@@ -865,6 +865,31 @@ shapes as `verdict='unreadable'` fail-closed, not as valid-with-no-holder, so th
 rather than granting — but repairing then requires following the same Recovery path. Follow §
 Migration boundary Recovery in either case.
 
+### Retired: the operator lane (2026-11)
+
+The operator lane (`spirrow_mindwire.operator_lane`, `deploy/lib/OperatorLane.ps1`, the
+`operator` pre-loop phase) was retired with the `operator` identity
+(T-retire-operator-identity-and-scope-next-fermi). Its code and its runbook are removed. The
+conductor no longer runs the lane's settlement pass, so anything the lane left behind is not
+picked up by any tick. Before you deploy the removal, and on every host that ever had
+`<data_dir>\config\operator_lane.json`, check the lane's leftovers by hand:
+
+1. **No run is still going.** No `claude` or `python -m spirrow_mindwire.operator_lane run-session`
+   process runs as `mw-operator`, and `<data_dir>\state\operator_lane.lock` is absent. If a run
+   is still going, let it finish (or stop it) before you deploy.
+2. **No report is waiting.** `<data_dir>\state\operator_reports\` holds no file outside `done\`.
+   A file there is a report the lane wrote and never posted. Read it, and post it by hand to the
+   thread whose head it names (its `run_id` line stays in the post). If its last line is
+   `NEXT: operator`, write `NEXT: human` instead: `operator` is retired. Do not delete the file
+   until the post exists.
+3. **Record what you saw.** Write in the removal PR body which paths you looked at, on which host
+   and when, and what each one held. "The directory does not exist" is a result; "nothing was
+   reported" is not.
+
+After those checks the rest is inert and may stay or go: `state\operator_lane.json`,
+`state\operator_lane.mutex`, `state\operator_lane.lock.stale-*`, `state\operator_reports\done\`
+and `logs\operator-lane\`. The `mw-operator` account and its firewall rule are no longer used.
+
 ### In-flight ledger and the hold acknowledgement
 
 A HOLD is acknowledged (`observed_state=hold`) by a launched conductor. An acknowledgement counts
