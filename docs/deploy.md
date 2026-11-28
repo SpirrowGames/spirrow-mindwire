@@ -720,7 +720,7 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   `parkwake[p]`, `head[p]`):
 
   ```text
-  pre-loop phases: sync=…s intake=…s gatebootstrap=…s control[p]=…s 1b[p]=…s parkwake[p]=…s head[p]=…s autogate=…s declaredparkwake=…s operator=…s resource=…s decide=…s (pre-loop=…s launch budget=…s)
+  pre-loop phases: sync=…s intake=…s gatebootstrap=…s control[p]=…s 1b[p]=…s parkwake[p]=…s head[p]=…s autogate=…s declaredparkwake=…s resource=…s decide=…s (pre-loop=…s launch budget=…s)
   ```
 
 - a notification (key `sweep:preloop-budget`) when ticks keep going over budget. Each tick's level
