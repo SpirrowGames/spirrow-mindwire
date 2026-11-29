@@ -878,10 +878,24 @@ picked up by any tick. Before you deploy the removal, and on every host that eve
    process runs as `mw-operator`, and `<data_dir>\state\operator_lane.lock` is absent. If a run
    is still going, let it finish (or stop it) before you deploy.
 2. **No report is waiting.** `<data_dir>\state\operator_reports\` holds no file outside `done\`.
-   A file there is a report the lane wrote and never posted. Read it, and post it by hand to the
-   thread whose head it names (its `run_id` line stays in the post). If its last line is
-   `NEXT: operator`, write `NEXT: human` instead: `operator` is retired. Do not delete the file
-   until the post exists.
+   A file left there is one of two kinds, and neither is posted blindly:
+   - **`<run_id>.md` (a complete report).** It may already be posted: the lane moved a posted
+     report to `done\` only on the following pass, and a post could land even when the runner
+     saw an error. So first search the thread it names for its marker
+     `<!-- operator-lane run_id=<run_id> kind=` . If a post carries that marker, it is posted:
+     do not post again, and move the file to `done\`. Only when no post carries the marker,
+     post the file by hand to that thread (its marker line stays in the post); if its last line
+     is `NEXT: operator`, write `NEXT: human` instead, because `operator` is retired. If you
+     cannot tell whether it was posted, do not post it; treat it like a `.tmp` file below.
+   - **`<run_id>.md.tmp` (an interrupted write).** The runner was killed while writing, so the
+     content may be cut short: it may lack its results or its handoff. Never post it as a
+     report. Read it and that run's logs in `<data_dir>\logs\operator-lane\`:
+     `<run_id>.runner.log`, `<run_id>.prompt.md`, `<run_id>.session.jsonl` and
+     `<run_id>.session.err` (any may be missing if the run stopped early). Then post a
+     short note to the thread it names saying the lane run `<run_id>` was interrupted,
+     what the log shows was and was not done, and end that note with `NEXT: human`.
+   Do not delete any of these files until the post (or your finding that one exists) is
+   recorded.
 3. **Record what you saw.** Write in the removal PR body which paths you looked at, on which host
    and when, and what each one held. "The directory does not exist" is a result; "nothing was
    reported" is not.
