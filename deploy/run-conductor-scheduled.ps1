@@ -288,6 +288,9 @@ $venvSyncStatePath = Join-Path $dataDir "state\venv-sync.json"
 # T-composer-entrypoint-missing-drops-decision-cards D-3: parked decisions whose material did not
 # reach magickit (key -> { signature, reason, first_seen, last_attempt, attempts, ... }).
 $materialMissingPath = Join-Path $dataDir "state\material-missing.json"
+# T-human-parked-threads-do-not-reach-the-todo-board (msg-10170 r2): per-project consecutive failures of
+# the board parked index PUT (project -> { failures; reason; last_attempt_at; last_success_at }).
+$boardParkedSyncPath = Join-Path $dataDir "state\board-parked-sync.json"
 # T-sweep-preloop-overhead-exceeds-launch-budget D-4: the over-budget alert state machine and the
 # per-tick pre-loop samples the digest line reads (deploy/lib/PreLoopBudget.ps1). Single writer.
 $preLoopBudgetStatePath = Join-Path $dataDir "state\preloop-budget.json"
@@ -327,6 +330,9 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # settled_close (T-done-disposition-auto-close boundary 6): Test-SettledCloseEnabled /
 # Invoke-SettledCloseTick. Off unless sweep.json sets settled_close.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/SettledClose.ps1')
+# Board parked index (T-human-parked-threads-do-not-reach-the-todo-board, msg-10170 r2): Invoke-
+# ParkedIndexSync / Get-BoardParkedSyncDigestLines. Calls Write-Log and Invoke-MaterialPut at call time.
+. (Join-Path $PSScriptRoot 'lib/BoardParkedSync.ps1')
 # ledger_drift (T-ledger-writeback-on-merge-and-thread-close-on-task-done): read-only ledger drift
 # report per project. Off unless sweep.json sets ledger_drift.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/LedgerDrift.ps1')
@@ -6083,7 +6089,9 @@ function Invoke-ParkedHumansProbe {
     $probe = Join-Path $repoRoot "scripts\parked_humans.py"
     if (-not (Test-Path -LiteralPath $probe)) {
         Write-Log "parked-humans probe not found at $probe — treating as no-parked (fail-closed, digest under-reports)"
-        return $empty
+        # An error row, not a bare empty result: the board parked index must not read a missing
+        # script as a complete read of zero rows and erase the board (msg-10170 r2, Obj-1-2).
+        return @{ parked = @(); errors = @(@{ thread_id = '__probe__'; reason = 'probe script not found' }); polled = 0 }
     }
 
     # Build the per-project candidate list. head_msg_id comes from the head probe when we have
@@ -6197,6 +6205,48 @@ function Invoke-ParkedHumansProbe {
     }
     $polled = if ($obj.PSObject.Properties.Name -contains 'polled') { [int]$obj.polled } else { $items.Count }
     return @{ parked = $parkedOut; errors = $errorsOut; polled = $polled }
+}
+
+# --- parked-humans poll + board parked index sync (msg-10170 r2; PR #617 gate round 1, obj. 2) ------
+# One Invoke-ParkedHumansProbe per project of Get-BoardParkedSyncProjects, each followed by
+# Invoke-ParkedIndexSync with the same result. The loop runs over the configured projects and the
+# projects already in the sync state, not only the ones with a candidate this tick: a project whose
+# last candidate disappeared is otherwise never polled again, never gets its empty replacement, and
+# its old rows stay on the board. Such a project's probe is the empty, error-free result (a complete
+# read of zero rows), so it PUTs `rows: []`. $SyncState is updated in place and pruned with
+# Limit-BoardSyncState; the caller saves it. -Probe / -Put are seams for the tests.
+# Returns @{ parked; errors; polled } aggregated over the projects, for the log line and the digest.
+function Invoke-ParkedHumansPollAndSync {
+    param(
+        [array]$Candidates,
+        [hashtable]$HeadsByProject,
+        [array]$ExtraThreads = @(),
+        [string[]]$ConfiguredProjects = @(),
+        [hashtable]$SyncState,
+        [string]$BaseUrl,
+        [scriptblock]$Probe = { param($p, $c, $h, $x) Invoke-ParkedHumansProbe -Project $p -Candidates $c -HeadsByProject $h -ExtraThreads $x },
+        [scriptblock]$Put = $null
+    )
+    $polledProjects = @(@($Candidates) + @($ExtraThreads) | Where-Object { $null -ne $_ } |
+        ForEach-Object { "$($_.project)" } | Sort-Object -Unique)
+    $keep = @(@($polledProjects) + @($ConfiguredProjects) | Sort-Object -Unique)
+    $projects = Get-BoardParkedSyncProjects -Polled $polledProjects -Configured $ConfiguredProjects -State $SyncState
+    $parked = @(); $errors = @(); $polled = 0
+    foreach ($proj in $projects) {
+        $pr = & $Probe $proj $Candidates $HeadsByProject $ExtraThreads
+        $parked += @($pr.parked)
+        $errors += @($pr.errors)
+        $polled += [int]$pr.polled
+        $nowIso = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        if ($null -ne $Put) {
+            $null = Invoke-ParkedIndexSync -State $SyncState -Project $proj -Probe $pr -BaseUrl $BaseUrl -NowIso $nowIso -Put $Put
+        }
+        else {
+            $null = Invoke-ParkedIndexSync -State $SyncState -Project $proj -Probe $pr -BaseUrl $BaseUrl -NowIso $nowIso
+        }
+    }
+    Limit-BoardSyncState -State $SyncState -Keep $keep
+    return @{ parked = $parked; errors = $errors; polled = $polled }
 }
 
 # --- loop control probe --------------------------------------------------------------------------
@@ -8650,13 +8700,21 @@ try {
     $parkedPollErrors = @()
     $parkedPolled = 0
     $parkedExtra = @($unregisteredIntake.refused)
-    foreach ($proj in (@($candidates) + $parkedExtra | ForEach-Object { $_.project } | Sort-Object -Unique)) {
-        $probe = Invoke-ParkedHumansProbe -Project $proj -Candidates $candidates -HeadsByProject $headsByProject `
-            -ExtraThreads $parkedExtra
-        $humanParked      += @($probe.parked)
-        $parkedPollErrors += @($probe.errors)
-        $parkedPolled     += [int]$probe.polled
-    }
+    # msg-10170 r2: the same probe result, per project, replaces that project's set on the board
+    # (lib/BoardParkedSync.ps1). Every tick, complete reads only, fail-open.
+    $boardParkedSyncState = Get-JsonState -Path $boardParkedSyncPath
+    # The configured projects (sweep.json `projects` and `clones`), so a project with zero candidates
+    # still gets its empty set and its heartbeat. A malformed `projects` key reads as none here; the
+    # declared-projects scan above already names it in the digest.
+    $boardConfiguredProjects = @(@((Get-SweepDeclaredProjects -Path $sweepConfigPath).projects) +
+        @($sweepIntakeConfig.clones.Keys | ForEach-Object { [string]$_ }) | Sort-Object -Unique)
+    $parkedPoll = Invoke-ParkedHumansPollAndSync -Candidates $candidates -HeadsByProject $headsByProject `
+        -ExtraThreads $parkedExtra -ConfiguredProjects $boardConfiguredProjects -SyncState $boardParkedSyncState `
+        -BaseUrl $DecisionDashboardBaseUrl
+    $humanParked      = @($parkedPoll.parked)
+    $parkedPollErrors = @($parkedPoll.errors)
+    $parkedPolled     = [int]$parkedPoll.polled
+    Save-JsonState -Path $boardParkedSyncPath -State $boardParkedSyncState
     # One log line every tick — msg-1370 §I-4 ("何件にしたか記録すること"). Includes the
     # per-project fetch error count so an outage is visible in the wrapper's log without
     # waiting for the digest.
@@ -8778,7 +8836,8 @@ try {
                 -LedgerDriftLines (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
                     -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
                     -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }) `
-                -MaterialMissingLines (Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) `
+                -MaterialMissingLines (@(Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) +
+                    @(Get-BoardParkedSyncDigestLines -State $boardParkedSyncState)) `
                 -UnregisteredIntake $unregisteredIntake `
                 -SummonLines (Get-SummonDigestLines -ControlByProject $controlByProject -SummonByKey $summonByKey `
                     -Dispositions $dispositions -EvaluatedState $evaluatedState -Now $nowUtc) `
