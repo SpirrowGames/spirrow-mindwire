@@ -9,8 +9,8 @@
 #       digest shows the ⚠ line while it is non-zero and nothing once it is 0
 #   W6  each row carries exactly the five contract keys, never operator_task / jev_line
 #   +   the body envelope (schema, scope, stale_after_seconds = 3 x tick interval), the URL encoding,
-#       a removed project's state is dropped, and the wrapper calls the sync once per polled project
-#       and hands its ⚠ lines to the digest
+#       state pruning, the project set, the wrapper-level one-to-zero candidate transition (PR #617
+#       gate round 1), the state-file path, and the wrapper wiring incl. the digest ⚠ lines
 #
 # Repo convention: plain pwsh with a Check helper, not Pester.
 
@@ -150,16 +150,91 @@ Reset-Fake -Answers @(500)
 $r = Invoke-ParkedIndexSync -State $disk -Project 'p3' -Probe $probe -BaseUrl $base -NowIso $now1 -Put $fakePut
 Check 'W5: count continues from a re-loaded entry' ($disk['p3'].failures -eq 5)
 
-# --- state pruning ------------------------------------------------------------------------------
-$st = @{ p1 = @{ failures = 2 }; gone = @{ failures = 9 } }
-Limit-BoardSyncState -State $st -Projects @('p1')
-Check 'a project no longer polled is dropped' ($st.ContainsKey('p1') -and -not $st.ContainsKey('gone'))
+# --- state pruning and the project set (PR #617 gate round 1, objection 2) -----------------------
+$st = @{ p1 = @{ failures = 0; rows = 0 }; gone = @{ failures = 0; rows = 0 }; failing = @{ failures = 9; rows = 0 }; shown = @{ failures = 0; rows = 2 } }
+Limit-BoardSyncState -State $st -Keep @('p1')
+Check 'prune: a kept project stays' ($st.ContainsKey('p1'))
+Check 'prune: an unkept project with nothing on the board is dropped' (-not $st.ContainsKey('gone'))
+Check 'prune: an unkept project whose sync is failing stays (retried)' ($st.ContainsKey('failing'))
+Check 'prune: an unkept project whose board still shows rows stays' ($st.ContainsKey('shown'))
+$disk = @{ old = ([PSCustomObject]@{ failures = 0; reason = $null; last_success_at = $now1 }) }
+Limit-BoardSyncState -State $disk -Keep @()
+Check 'prune: a re-loaded entry without rows reads as 0' (-not $disk.ContainsKey('old'))
+$set = Get-BoardParkedSyncProjects -Polled @('p1') -Configured @('p2', '') -State @{ p3 = @{ failures = 0 } }
+Check 'project set: polled + configured + state, blanks dropped' (($set -join ',') -eq 'p1,p2,p3')
+Reset-Fake
+$state = @{}
+$null = Invoke-ParkedIndexSync -State $state -Project 'p1' -Probe @{ parked = @((New-Row 'T-a' 'msg-1')); errors = @(); polled = 1 } -BaseUrl $base -NowIso $now1 -Put $fakePut
+Check 'state records the rows the board accepted' ($state['p1'].rows -eq 1)
+Reset-Fake -Answers @(404)
+$null = Invoke-ParkedIndexSync -State $state -Project 'p1' -Probe @{ parked = @(); errors = @(); polled = 0 } -BaseUrl $base -NowIso $now2 -Put $fakePut
+Check 'a failed PUT keeps the last accepted row count' ($state['p1'].rows -eq 1 -and $state['p1'].failures -eq 1)
+
+# --- wrapper level: a project goes from one candidate to none --------------------------------------
+# Lifts the wrapper's own Invoke-ParkedHumansPollAndSync and Invoke-ParkedHumansProbe from its AST.
+$sweepScript = Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1'
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($sweepScript, [ref]$null, [ref]$parseErrors)
+if ($parseErrors) { throw 'deploy/run-conductor-scheduled.ps1 does not parse' }
+$functions = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+foreach ($name in @('Invoke-ParkedHumansPollAndSync', 'Invoke-ParkedHumansProbe')) {
+    $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $fn) { throw "function not found in sweep script: $name" }
+    Invoke-Expression $fn.Extent.Text
+}
+# Tick 1: p1 has one candidate parked on a human (the probe is stubbed: no uv run in a unit test).
+$stubProbe = {
+    param($p, $c, $h, $x)
+    if (@($c | Where-Object { $_.project -eq $p }).Count -eq 0) { return @{ parked = @(); errors = @(); polled = 0 } }
+    return @{ parked = @((New-Row 'T-a' 'msg-1')); errors = @(); polled = 1 }
+}
+Reset-Fake
+$syncState = @{}
+$cands1 = @([PSCustomObject]@{ key = 'p1/T-a'; project = 'p1'; thread_id = 'T-a' })
+$t1 = Invoke-ParkedHumansPollAndSync -Candidates $cands1 -HeadsByProject @{} -ExtraThreads @() -ConfiguredProjects @() `
+    -SyncState $syncState -BaseUrl $base -Probe $stubProbe -Put $fakePut
+Check 'transition tick 1: p1 PUT with its one row' ($script:calls.Count -eq 1 -and @(($script:calls[0].body | ConvertFrom-Json).rows).Count -eq 1 -and $t1.parked.Count -eq 1)
+# Tick 2: p1 has no candidate and is not configured. The wrapper's REAL probe runs (it answers a
+# project with no candidate without starting uv), and the board must get p1's empty replacement.
+Reset-Fake
+$t2 = Invoke-ParkedHumansPollAndSync -Candidates @() -HeadsByProject @{} -ExtraThreads @() -ConfiguredProjects @() `
+    -SyncState $syncState -BaseUrl $base -Put $fakePut
+$p1Calls = @($script:calls | Where-Object { $_.url -like '*/v1/decisions/p1/parked' })
+Check 'transition tick 2: p1 still gets a PUT' ($p1Calls.Count -eq 1) "calls=$($script:calls.Count)"
+Check 'transition tick 2: the PUT is the empty replacement' ($p1Calls.Count -eq 1 -and ($p1Calls[0].body -match '"rows":\[\]'))
+Check 'transition tick 2: nothing parked is reported' (@($t2.parked).Count -eq 0 -and @($t2.errors).Count -eq 0)
+Check 'transition tick 2: the cleared, unconfigured project leaves the state' (-not $syncState.ContainsKey('p1'))
+Reset-Fake
+$null = Invoke-ParkedHumansPollAndSync -Candidates @() -HeadsByProject @{} -ConfiguredProjects @() -SyncState $syncState -BaseUrl $base -Put $fakePut
+Check 'transition tick 3: a cleared project is not PUT again' ($script:calls.Count -eq 0)
+# A failing clearing PUT is retried on the next tick.
+$syncState = @{}
+Reset-Fake
+$null = Invoke-ParkedHumansPollAndSync -Candidates $cands1 -HeadsByProject @{} -SyncState $syncState -BaseUrl $base -Probe $stubProbe -Put $fakePut
+Reset-Fake -Answers @(503)
+$null = Invoke-ParkedHumansPollAndSync -Candidates @() -HeadsByProject @{} -SyncState $syncState -BaseUrl $base -Put $fakePut
+Check 'failed clear: the entry stays with its rows and a failure' ($syncState.ContainsKey('p1') -and $syncState['p1'].failures -eq 1 -and $syncState['p1'].rows -eq 1)
+Reset-Fake
+$null = Invoke-ParkedHumansPollAndSync -Candidates @() -HeadsByProject @{} -SyncState $syncState -BaseUrl $base -Put $fakePut
+Check 'failed clear: retried next tick, then dropped' ($script:calls.Count -eq 1 -and -not $syncState.ContainsKey('p1'))
+# A configured project with zero candidates gets its empty set every tick (heartbeat) and stays.
+Reset-Fake
+$syncState = @{}
+$null = Invoke-ParkedHumansPollAndSync -Candidates @() -HeadsByProject @{} -ConfiguredProjects @('p9') -SyncState $syncState -BaseUrl $base -Put $fakePut
+Check 'configured, no candidate: empty PUT and the entry is kept' ($script:calls.Count -eq 1 -and $script:calls[0].url -like '*/p9/parked' -and $syncState.ContainsKey('p9'))
 
 # --- wiring -------------------------------------------------------------------------------------
-$wrapper = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1') -Raw
+$wrapper = Get-Content -LiteralPath $sweepScript -Raw
 Check 'wrapper dot-sources the lib' ($wrapper -match "\. \(Join-Path \`$PSScriptRoot 'lib/BoardParkedSync\.ps1'\)")
-Check 'wrapper syncs once, inside the per-project probe loop' (([regex]::Matches($wrapper, 'Invoke-ParkedIndexSync -State')).Count -eq 1 -and
-    $wrapper -match '(?s)\$probe = Invoke-ParkedHumansProbe -Project \$proj.{0,400}Invoke-ParkedIndexSync -State \$boardParkedSyncState -Project \$proj -Probe \$probe')
+$expectedPathLine = '$boardParkedSyncPath = Join-Path $dataDir "state' + [char]92 + 'board-parked-sync.json"'
+Check 'state file path is state + backslash + board-parked-sync.json' ($wrapper.Contains($expectedPathLine))
+Check 'wrapper carries no stray control character' (-not ($wrapper -match '[\x00-\x08\x0B\x0C\x0E-\x1F]'))
+Check 'the poll loop calls the sync with the same probe result' (
+    ([regex]::Matches($wrapper, 'Invoke-ParkedIndexSync -State \$SyncState -Project \$proj -Probe \$pr ')).Count -eq 2 -and
+    $wrapper -match '(?s)\$pr = & \$Probe \$proj.{0,600}Invoke-ParkedIndexSync -State \$SyncState -Project \$proj -Probe \$pr ')
+Check 'the sweep runs the poll-and-sync once, with the configured projects' (
+    ([regex]::Matches($wrapper, 'Invoke-ParkedHumansPollAndSync -Candidates \$candidates')).Count -eq 1 -and
+    $wrapper -match '(?s)\$boardConfiguredProjects = .{0,300}Get-SweepDeclaredProjects.{0,300}sweepIntakeConfig\.clones\.Keys')
 Check 'wrapper saves the sync state' ($wrapper -match 'Save-JsonState -Path \$boardParkedSyncPath -State \$boardParkedSyncState')
 Check 'digest receives the ⚠ lines' ($wrapper -match 'Get-BoardParkedSyncDigestLines -State \$boardParkedSyncState')
 Check 'a missing probe script is an error row, not a bare empty result' ($wrapper -match "reason = 'probe script not found'")

@@ -128,7 +128,7 @@ function Get-BoardSyncField {
 }
 
 # One project, one tick. Never throws. $State is the board-sync state map (project -> { failures;
-# reason; last_attempt_at; last_success_at }), updated in place. $Put defaults to the wrapper's
+# reason; last_attempt_at; last_success_at; rows }), updated in place. $Put defaults to the wrapper's
 # Invoke-MaterialPut seam. Returns @{ outcome = 'pushed'|'incomplete'|'put_failed'; reason; put }.
 function Invoke-ParkedIndexSync {
     param(
@@ -165,7 +165,7 @@ function Invoke-ParkedIndexSync {
 
     $rowCount = @($Probe.parked | Where-Object { $null -ne $_ }).Count
     if ($outcome -eq 'pushed') {
-        $State[$Project] = @{ failures = 0; reason = $null; last_attempt_at = $NowIso; last_success_at = $NowIso }
+        $State[$Project] = @{ failures = 0; reason = $null; last_attempt_at = $NowIso; last_success_at = $NowIso; rows = $rowCount }
         if ($prevFailures -gt 0) {
             Write-Log "board parked sync recovered [$Project]: $rowCount row(s) after $prevFailures failed tick(s)"
         }
@@ -173,7 +173,10 @@ function Invoke-ParkedIndexSync {
     }
     else {
         $n = $prevFailures + 1
-        $State[$Project] = @{ failures = $n; reason = $reason; last_attempt_at = $NowIso; last_success_at = $lastSuccess }
+        # rows = what the board last ACCEPTED, unchanged by a failed tick: Limit-BoardSyncState keeps
+        # an entry whose board still shows rows, so the clearing PUT is retried until it lands.
+        $State[$Project] = @{ failures = $n; reason = $reason; last_attempt_at = $NowIso; last_success_at = $lastSuccess
+                              rows = [int](Get-BoardSyncField -Entry $prev -Name 'rows') }
         if ($outcome -eq 'incomplete') {
             Write-Log "board parked sync skipped [$Project]: $reason — not PUT, board keeps its previous set (failed $n tick(s))"
         }
@@ -184,11 +187,30 @@ function Invoke-ParkedIndexSync {
     return @{ outcome = $outcome; reason = $reason; put = $putResult }
 }
 
-# Drop state for projects no longer polled, so a removed project does not hold a ⚠ forever.
+# The projects this tick syncs (PR #617 gate round 1, objection 2): the union of
+#   * the projects polled this tick (candidates and refused intake),
+#   * the projects sweep.json configures (`projects` and `clones` keys) — polled or not, so a project
+#     whose last candidate went away still gets its heartbeat and its complete empty set, and
+#   * every project already in the sync state — so a project that was synced with rows and has since
+#     left the configuration gets the empty replacement that clears its rows from the board.
+# A project with no candidate is a complete read of zero rows (Invoke-ParkedHumansProbe returns an
+# empty result with no error row), and the scope is sweep-candidates, so `rows: []` is its true set.
+function Get-BoardParkedSyncProjects {
+    param([string[]]$Polled = @(), [string[]]$Configured = @(), [hashtable]$State = @{})
+    $all = @($Polled) + @($Configured) + @(if ($null -ne $State) { @($State.Keys | ForEach-Object { [string]$_ }) })
+    return @($all | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+}
+
+# Drop state for a project that is neither polled nor configured, but only once the board holds
+# nothing for it: its last accepted set was empty and no sync is failing. Until then the entry stays,
+# so Get-BoardParkedSyncProjects keeps the project in the loop and the ⚠ line keeps showing.
 function Limit-BoardSyncState {
-    param([hashtable]$State, [string[]]$Projects)
+    param([hashtable]$State, [string[]]$Keep)
     foreach ($k in @($State.Keys)) {
-        if ($Projects -notcontains $k) { $State.Remove($k) }
+        if ($Keep -contains $k) { continue }
+        $failures = [int](Get-BoardSyncField -Entry $State[$k] -Name 'failures')
+        $rows = [int](Get-BoardSyncField -Entry $State[$k] -Name 'rows')
+        if ($failures -le 0 -and $rows -le 0) { $State.Remove($k) }
     }
 }
 
