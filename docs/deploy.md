@@ -889,8 +889,10 @@ picked up by any tick. Before you deploy the removal, and on every host that eve
      cannot tell whether it was posted, do not post it; treat it like a `.tmp` file below.
    - **`<run_id>.md.tmp` (an interrupted write).** The runner was killed while writing, so the
      content may be cut short: it may lack its results or its handoff. Never post it as a
-     report. Read it and the session log `<data_dir>\logs\operator-lane\<run_id>.log`, then
-     post a short note to the thread it names saying the lane run `<run_id>` was interrupted,
+     report. Read it and that run's logs in `<data_dir>\logs\operator-lane\`:
+     `<run_id>.runner.log`, `<run_id>.prompt.md`, `<run_id>.session.jsonl` and
+     `<run_id>.session.err` (any may be missing if the run stopped early). Then post a
+     short note to the thread it names saying the lane run `<run_id>` was interrupted,
      what the log shows was and was not done, and end that note with `NEXT: human`.
    Do not delete any of these files until the post (or your finding that one exists) is
    recorded.
