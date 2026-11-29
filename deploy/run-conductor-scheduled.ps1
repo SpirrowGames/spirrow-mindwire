@@ -320,10 +320,6 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # L0/L1 digest lines, the numbered follow-ups and the snapshot. Pure helpers; the probes, the send
 # and the snapshot write live in the run section below.
 . (Join-Path $PSScriptRoot 'lib/ProjectLiveness.ps1')
-# The operator pass (T-operator-task-lane PR2): Test-OperatorLaneEnabled / ConvertTo-OperatorLaneCandidates /
-# Invoke-OperatorLanePass / Publish-OperatorLaneResult. Calls Write-Log and Send-NotificationIfChanged
-# at call time, so they may be defined further down.
-. (Join-Path $PSScriptRoot 'lib/OperatorLane.ps1')
 # settled_close (T-done-disposition-auto-close boundary 6): Test-SettledCloseEnabled /
 # Invoke-SettledCloseTick. Off unless sweep.json sets settled_close.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/SettledClose.ps1')
@@ -7174,22 +7170,6 @@ try {
     foreach ($k in $declaredScan.byProject.Keys) { $stopClassByProject[$k] = $declaredScan.byProject[$k] }
     $stopClassFailed += @($declaredScan.failed)
     Add-PreLoopPhase -Phases $preLoopPhases -Name 'declaredparkwake' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
-
-    # Operator pass (T-operator-task-lane PR2, D1'; lib/OperatorLane.ps1). Here — after the head probe,
-    # before the sweep launches anything — so the lane sees this tick's heads and a held project
-    # (absent from $headsByProject) is never touched. At most one OPERATOR-TASK is dispatched, detached;
-    # the tick waits at most ~30 s for it. Fail-open for the sweep; the lane fails closed on its own.
-    $phaseStartUtc = Get-SweepNowUtc
-    if (Test-OperatorLaneEnabled -ConfigPath (Join-Path $dataDir 'config\operator_lane.json')) {
-        $operatorLaneResult = Invoke-OperatorLanePass `
-            -Rows (ConvertTo-OperatorLaneCandidates -Candidates $candidates -HeadsByProject $headsByProject) `
-            -DataDir $dataDir -HeadSkipPath $headSkipStatePath `
-            -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } `
-            -NewInputFile { param($j, $l) New-ProbeInputFile -Json $j -Label $l } `
-            -RemoveInputFile { param($f) Remove-ProbeInputFile -Path $f }
-        Publish-OperatorLaneResult -Result $operatorLaneResult -NotifyState $notifyState
-    }
-    Add-PreLoopPhase -Phases $preLoopPhases -Name 'operator' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
 
     # --- resource-axis HOLD: one probe per DISTINCT repo_dir (§5a v2, D-KEY-4c) ----------------
     # Batch the resolver call once per tick. The distinct repo_dir set is small (7 today per
