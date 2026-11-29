@@ -415,8 +415,8 @@ exit 3
     # no -UvOptions either.
     # +1 for Invoke-SummonGit (T-human-call-priority-interrupt, PR #475 review): a git launcher, so
     # no -UvOptions (it passes -Environment instead).
-    # +1 for the operator pass (T-operator-task-lane PR2, D1'): the -Invoke scriptblock handed to
-    # Invoke-OperatorLanePass; no -UvOptions either.
+    # -1 for the operator pass (T-operator-task-lane PR2, D1'), removed with the operator lane
+    # (T-retire-operator-identity-and-scope-next-fermi PR-2b): its -Invoke scriptblock is gone.
     # +1 for Invoke-AutoGateTick (T-gate-fires-on-pr-open 1c): no -UvOptions, like 1b.
     # +1 for Invoke-CloneRecover (T-dirty-clone-wip-retreat-and-silent-stall-alerts PR-0): no
     # -UvOptions, like Invoke-CloneCheck.
@@ -446,7 +446,7 @@ exit 3
     # in Invoke-SlotFinish, like Invoke-CloneRecover -Preserve; no -UvOptions.
     # +1 for Invoke-QuarantineGc (same thread, A5 D-6): -m spirrow_mindwire.cli quarantine-gc once per
     # slot-mode tick; no -UvOptions.
-    Check 'thirty-three helper call sites in the sweep script' 33 $helperCalls.Count
+    Check 'thirty-two helper call sites in the sweep script' 32 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count
