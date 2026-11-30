@@ -141,6 +141,13 @@ CODEX_OUTPUT_RESERVE_TOKENS = 65_536
 CODEX_TIER_PROMPT_CHAR_LIMIT = (
     CODEX_CONTEXT_WINDOW_TOKENS - CODEX_HARNESS_RESERVE_TOKENS - CODEX_OUTPUT_RESERVE_TOKENS
 )
+# The same three terms as a TOKEN budget (T-gate-diff-context-truncates-branch-bodies, design v3.6
+# R-4, Bohr msg-9786): the widened gate input's capacity check (E-2, msg-9788) compares UTF-8 bytes
+# against ``k`` times this. A separate name so ``CODEX_TIER_PROMPT_CHAR_LIMIT`` keeps its meaning;
+# both are defined from the same terms, so a re-pin moves them together.
+CODEX_TIER_PROMPT_TOKEN_BUDGET = (
+    CODEX_CONTEXT_WINDOW_TOKENS - CODEX_HARNESS_RESERVE_TOKENS - CODEX_OUTPUT_RESERVE_TOKENS
+)
 # The limit while the reserve was 32,000. A non-N-3 prompt above CODEX_TIER_PROMPT_CHAR_LIMIT and
 # at or below this used to reach codex and now bills Gemini; n3_routing marks those requests so the
 # Lexora ledger can count them.
