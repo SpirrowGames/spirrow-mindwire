@@ -2134,8 +2134,7 @@ async def test_fetch_file_at_returns_none_on_404() -> None:
 @pytest.mark.anyio
 async def test_fetch_file_at_5xx_raises_github_http_error() -> None:
     """AC-5 fail-loud. A 5xx from the ``contents`` endpoint surfaces as
-    :class:`GitHubHTTPError`; the driver's ``verify_citations`` propagates it and the
-    review fails rather than silently claiming the citation was verified."""
+    :class:`GitHubHTTPError` rather than reading as ``None`` ("path not there")."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, text="Service Unavailable")

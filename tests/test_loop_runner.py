@@ -314,8 +314,7 @@ class _FakeGitHub:
         raise NotImplementedError
 
     async def fetch_file_at(self, pr: Any, *, path: str, ref: str) -> str | None:
-        # T-gate-blocks-on-miscounted-line-numbers Protocol compliance. Never called in
-        # loop-runner tests.
+        # GitHubReviewClient Protocol compliance. Never called in loop-runner tests.
         raise AssertionError("not called")
 
     async def aclose(self) -> None:

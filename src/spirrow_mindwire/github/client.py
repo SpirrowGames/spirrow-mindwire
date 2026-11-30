@@ -2284,23 +2284,18 @@ class GitHubClient:
     async def fetch_file_at(self, pr: PrRef, *, path: str, ref: str) -> str | None:
         """``GET /repos/{owner}/{repo}/contents/{path}?ref={ref}`` → raw file bytes at ``ref``.
 
-        Backs the naysayer's citation-verification step: when a blocking objection
-        cites ``path:line``, the driver reads the head-side file at ``ref`` (the PR's
-        ``head.sha``) so the citation can be checked against the actual tree the
-        reviewer saw — not the compare-diff, which loses the line-number frame outside
-        each hunk.
+        Reads one file as it stands at ``ref`` (callers: the naysayer driver's N3 config
+        read and the N3 design-time reader). It was first written for the gate's
+        citation-verification pass, which T-gate-blocks-on-miscounted-line-numbers
+        removed (msg-10271 R-1); the fail directions below are kept as they were.
 
         Fail direction is fixed by design:
 
         * ``404`` → ``None``. "The path does not exist at ``ref``" is a definite,
-          machine-readable answer distinct from "we could not ask"; the caller keeps the
-          objection blocking on ``None`` (fail-closed on the DEMOTION direction — a
-          citation whose file cannot be read is not evidence that the citation is wrong).
+          machine-readable answer distinct from "we could not ask".
         * any other non-2xx / network error → :class:`GitHubHTTPError` (fail-loud). A
-          silent "do-not-demote" here would let a GitHub outage look identical to a
-          confirmed non-empty line, hiding the exact ``verify_citations`` failure the
-          gate notice needs to surface (ADR-2026-06-03-16: APPROVE implies verified CI
-          state, and by extension the gate never lies about what it read).
+          silent ``None`` here would let a GitHub outage look identical to "the path
+          does not exist", so a caller could not tell a read failure from a real answer.
 
         The ``Accept: application/vnd.github.raw`` header asks the ``contents`` endpoint to
         return the raw bytes rather than the base64-wrapped JSON envelope. GitHub decodes
@@ -2354,10 +2349,6 @@ class GitHubClient:
           broken copy-paste debug path within 3 weeks of this trade-off landing;
           the fix is to format a display-only encoded string from
           ``url.raw_path.decode("ascii")`` for the exception message.
-
-        See :func:`spirrow_mindwire.naysayer.pr_review.verify_citations` for the caller
-        contract (memoisation on ``(path, ref)``, single-line-``where`` gate, empty-line
-        predicate) and the driver-side gate-verdict override that consumes the result.
         """
         # Encode each nested segment; join with raw '/' so GitHub's catch-all route
         # receives ``Docs/T07 spec.md`` as two segments, not one literal filename.

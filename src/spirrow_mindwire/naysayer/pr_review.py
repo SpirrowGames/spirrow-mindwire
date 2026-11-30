@@ -1499,28 +1499,6 @@ class VerdictDecision:
     # short-circuit paths that construct no block at all.
     objections: ObjectionReport = ObjectionReport(status=ObjectionParse.MISSING)
     derived_verdict: ReviewEvent = ReviewEvent.REQUEST_CHANGES
-    # T-gate-blocks-on-miscounted-line-numbers (Bohr msg-3606 D-3 revise). When the driver's
-    # citation-verification pass demotes a blocking objection to advisory (its ``where``
-    # citation points at a blank line at head), the ORIGINAL objection is recorded here so
-    # the C-DEMOTED note in ``render_gate_notice`` can name what was demoted and why. The
-    # demotion itself is expressed on ``objections`` (the demoted entry has ``blocks=False``);
-    # this field carries the parallel evidence trail — same objection, unmodified — so the
-    # notice does not have to reconstruct "which advisory entries used to block" from
-    # ``objections`` alone. Empty tuple on the normal path.
-    demoted_objections: tuple[Objection, ...] = ()
-    # When the driver overrides ``gate_verdict`` because every blocking objection was demoted
-    # (Bohr msg-3606 D-3 revise: RC → COMMENT so the loop escalates to human instead of
-    # spending another Gemini round on a miscount). The override predicate is exactly the
-    # conjunction stated in that message — model wrote RC, no blocking objections remain
-    # after demotion, and none of the truncation safety valves fired (msg-1871). ``False``
-    # on the normal path.
-    gate_verdict_overridden: bool = False
-    # The head SHA the driver's citation-verification pass read blob content at, or ``None``
-    # when the pass did not run (test-only ``decide_verdict`` calls, or a run without CI
-    # head_sha). Preserved on the decision object so the C-DEMOTED note can name the exact
-    # commit whose bytes it inspected — a reader who wants to reproduce the demotion runs
-    # ``git show <sha>:<path>`` against this value.
-    verified_head_sha: str | None = None
     # How many column-zero ``VERDICT:`` lines the critique carried, from the same ``findall``
     # list the model verdict was taken from (msg-1978 §4). Read by the E-ambiguous note.
     # 0 on short-circuit paths that build a decision without parsing a critique.
@@ -1615,214 +1593,11 @@ _MARKER_A_HEADROOM = "<!-- mindwire:note A-headroom -->"
 _MARKER_B_DIFF = "<!-- mindwire:note B-diff -->"
 _MARKER_B_LEN = "<!-- mindwire:note B-len -->"
 _MARKER_C_SUPPRESSED = "<!-- mindwire:note C-suppressed -->"
-_MARKER_C_DEMOTED = "<!-- mindwire:note C-demoted -->"
 _MARKER_D_DIVERGENCE = "<!-- mindwire:note D-divergence -->"
 _MARKER_E_AMBIGUOUS = "<!-- mindwire:note E-ambiguous -->"
 _MARKER_F_CONDITIONS = "<!-- mindwire:note F-conditions -->"
 _MARKER_G_COVERAGE = "<!-- mindwire:note G-coverage -->"
 _MARKER_H_REVERSAL = "<!-- mindwire:note H-reversal -->"
-
-
-# ─── verify_citations: single-line where + empty-line predicate ─────────────────────
-#
-# T-gate-blocks-on-miscounted-line-numbers (Bohr msg-3604 D-2 revise, Einstein msg-3607).
-# The gate has an observed miscount pattern: a blocking objection's ``where`` cites
-# ``path:line`` where ``line`` is a paragraph-boundary blank at head, so the model's stated
-# premise ("Q-A is on line 287") is directly falsifiable and false. Left unhandled the
-# false-blocker consumes ``max_review_rounds`` on the same miscount over and over
-# (measured on ``spirrow-playproof#79``: 3 rounds spent, same 8/13 miscount rate across
-# the operator's 13-citation corpus in msg-3603).
-#
-# The v1 predicate is DELIBERATELY NARROW (§2 non-scope in msg-3604, tightened by
-# msg-3608 after Einstein's msg-3607 range objection): a blocking objection is demoted to
-# advisory iff (1) its ``where`` parses **exactly** as ``path:N`` (single integer, no
-# ranges/lists), (2) the head-side ``contents`` API reads the file (2xx or 404-→-None),
-# and (3) line ``N`` exists and is composed entirely of whitespace, OR ``N`` is past EOF.
-# All three failing → NO demotion. Ranges (``:N-M``) and lists (``:N,M``) are OUT for v1
-# because the endpoints-only shape false-demotes model padding, and the all-empty shape
-# defers to v2 telemetry (AC-8 ③ triggers v2).
-#
-# Path characters (PR #307 gate correction). The path segment permits any character other
-# than ``:`` (the line-number separator) and newlines — spaces are common in real
-# repositories (``Docs/My Spec.md``) and forbidding them made every objection whose
-# citation contained a space stay falsely blocking. ``:`` is still forbidden because a
-# citation like ``owner:path:line`` would parse ambiguously; the corpus does not carry
-# that shape and fetch_file_at fail-loud handles a nonsense path if one appears.
-_WHERE_SINGLE_LINE_RE = re.compile(r"^(?P<path>[^:\n]+):(?P<line>\d+)$")
-_EMPTY_LINE_RE = re.compile(r"^\s*$")
-
-# v1.1 (T-gate-blocks-on-miscounted-line-numbers, Bohr msg-8349 D-1 → msg-8355 D-1‴,
-# Einstein go after msg-8355). v1 demoted on the shape of the citation alone, and so
-# silenced a CORRECT blocking objection whose coordinate merely slipped onto a blank line
-# (msg-4792, #359: ``tests/test_script_writers_lf.py:108``, the claim held). What separates
-# #79 (false) from #359 (true) is whether the objection's ASSERTION is about the line
-# number, or the line number is only a coordinate. v1.1 adds a fourth conjunct (4‴): the
-# ``evidence`` must itself assert a miscount, in one of two structurally fixed shapes.
-#
-# P-1: "line 287 (not 288)" — and the FIRST number must equal the ``where`` N, so the
-#      objection claims "the right line is N" while N is blank at head: the claim is refuted
-#      on the spot. Every match is scanned (``finditer``), not just the first, so an earlier
-#      unrelated "line 10 (not 11)" cannot hide a later matching one (msg-8354 Obj-3-2).
-#      Whitespace and the colon are accepted in either order (msg-8355 Obj-3-1).
-# P-2: "pointing at (a|an|the) empty/blank line" — the claim is that the reference itself
-#      lands on nothing. No number check, so a plain ``search`` suffices.
-#
-# Deliberately NOT included (msg-8351 / msg-8353): bare "line N", "L123", ":N" (a
-# coordinate restated in prose), "off by N" (a real off-by-one bug report), "line number
-# references" (a parser-domain term), and a bare "blank line" (CRLF / fixture-writer PRs).
-# Adding a conjunct can only shrink the demoted set: v1.1 ⊆ v1 (D-2 monotonicity).
-_MISCOUNT_P1_RE = re.compile(
-    r"\blines?\s*:?\s*(?P<a>\d+)\s*\(\s*not\s+:?\s*\d+\s*\)", re.IGNORECASE
-)
-_MISCOUNT_P2_RE = re.compile(
-    r"\bpoint(?:s|ing)?\s+(?:at|to)\s+(?:(?:a|an|the)\s+)?(?:empty|blank)\s+lines?\b",
-    re.IGNORECASE,
-)
-
-
-def _miscount_assertion(evidence: str, line_no: int) -> str | None:
-    """Return the fragment of ``evidence`` that asserts a miscount at ``line_no``, else None.
-
-    (4‴) of the v1.1 demotion predicate (msg-8355 D-1‴). P-1 first: the first ``finditer``
-    match whose ``a`` equals ``line_no`` is returned. Failing that, P-2's matched substring.
-    The fragment is what the C-DEMOTED note quotes (D-4), so a human can check on the spot
-    that the objection really was about the line number.
-    """
-    for m in _MISCOUNT_P1_RE.finditer(evidence):
-        if int(m.group("a")) == line_no:
-            return m.group(0)
-    m2 = _MISCOUNT_P2_RE.search(evidence)
-    if m2 is not None:
-        return m2.group(0)
-    return None
-
-
-def _parse_single_line_where(where: str) -> tuple[str, int] | None:
-    """Return ``(path, line)`` iff ``where`` is exactly ``path:N`` for a positive integer N.
-
-    Deliberately strict: whitespace on either side of ``where`` is tolerated (models often
-    emit a trailing newline), but any INTERNAL structure that is not the ``path:N`` form —
-    a range ``:N-M``, a comma-separated list ``:N,M``, a "path only" citation without
-    ``:line``, a non-numeric suffix like ``:head`` or ``:abc``, a URL — returns ``None``
-    (caller keeps the objection blocking, unchanged). ``msg-3608 §D-2 (1) v1 final form``.
-
-    The path portion forbids ``:`` and newlines but permits any other character —
-    including spaces, since real repositories carry paths like ``Docs/My Spec.md`` (PR #307
-    gate correction). ``:`` remains forbidden because ``owner/repo:path:line`` would parse
-    ambiguously; a citation with an ``owner:`` fragment is a form the corpus has never
-    carried, and ``fetch_file_at`` will fail-loud on a nonsense path if one appears.
-    """
-    stripped = where.strip()
-    m = _WHERE_SINGLE_LINE_RE.match(stripped)
-    if m is None:
-        return None
-    line_no = int(m.group("line"))
-    if line_no < 1:
-        return None
-    return m.group("path"), line_no
-
-
-def _line_is_empty(content: str, line_no: int) -> bool:
-    """True iff line ``line_no`` of ``content`` (1-indexed) exists and is all whitespace.
-
-    Also true when ``line_no`` is past the file's last content line — an out-of-bounds
-    citation is fail-open on the DEMOTION direction (msg-3604 D-2 (3), "or N exceeds EOF"):
-    the citation is definitionally pointing at nothing, which is the exact ``pointing at
-    empty`` premise the demotion predicate targets.
-
-    Line-splitting matches ``str.splitlines()``: LF, CR, or CRLF each end one line, and a
-    trailing newline does not create a phantom empty line at EOF (so a file whose last
-    substantive line is ``:N`` returns ``False`` at ``line_no=N``, ``True`` at
-    ``line_no=N+1``). This matches what GitHub's own ``contents?ref=`` response yields —
-    the raw file bytes as committed — so a reader who fetches the same URL sees the same
-    line count.
-    """
-    lines = content.splitlines()
-    if line_no > len(lines):
-        return True
-    return _EMPTY_LINE_RE.match(lines[line_no - 1]) is not None
-
-
-async def verify_citations(
-    report: ObjectionReport,
-    *,
-    github: GitHubReviewClient,
-    pr: PrRef,
-    head_sha: str,
-) -> tuple[ObjectionReport, tuple[Objection, ...]]:
-    """Read the head tree for each single-line ``path:N`` citation; demote blocking→advisory
-    iff line N is blank AND the evidence asserts a miscount at N (v1.1 (4‴), see
-    :func:`_miscount_assertion`).
-
-    Returns ``(report', demoted)`` where ``report'`` carries the same objections in the same
-    order, with any that met the v1 demotion predicate replaced by their ``blocks=False``
-    variant; ``demoted`` is the tuple of ORIGINAL (still-blocking) objections that were
-    demoted, in encounter order, so the C-DEMOTED gate notice can name what was demoted
-    without hunting through ``objections`` for the "used to block" set.
-
-    **Read discipline (msg-3604 D-6, D-7).** Each ``(path, head_sha)`` is fetched at most
-    once per review — memoised in a local dict so a blocking objection citing the same
-    file twice does not double-bill the GitHub API. Any HTTP failure from
-    :meth:`fetch_file_at` other than 404 propagates as :class:`GitHubHTTPError`; the driver
-    does not swallow it. A read outage is fail-LOUD, not fail-open on the demotion
-    direction: "we could not read the file" is a different fact from "we read the file
-    and it says the line is non-empty", and collapsing them would hide the exact
-    verification outage the gate notice is supposed to make audible. 404 returns
-    ``None`` (a positive machine answer: the path does not exist at ``head_sha``),
-    which keeps the objection blocking — the missing-path case is not falsifiable by
-    this predicate.
-
-    **What is NOT touched** (msg-3608 §D-2 revise, Einstein msg-3607 dispose): non-single-
-    line ``where`` forms — ranges ``:N-M``, comma lists ``:N,M``, path-only citations,
-    ``:head`` / ``:abc`` non-numeric suffixes, URLs — are left as-is (blocking stays
-    blocking). Advisory objections are also untouched. A blocking objection whose
-    ``where`` fails the single-line parse costs zero reads: the parse fails before
-    :meth:`fetch_file_at` is called.
-    """
-    if not head_sha:
-        # No head sha to read against → cannot verify. The driver only calls this when
-        # ``ci.head_sha`` is known, but a defensive check keeps the helper callable in
-        # tests without threading a real CI status through.
-        return report, ()
-    cache: dict[tuple[str, str], str | None] = {}
-    demoted: list[Objection] = []
-    new_objs: list[Objection] = []
-    for o in report.objections:
-        if not o.blocks:
-            new_objs.append(o)
-            continue
-        parsed = _parse_single_line_where(o.where)
-        if parsed is None:
-            # Non-single-line where. Untouched (msg-3608 AC-3).
-            new_objs.append(o)
-            continue
-        path, line_no = parsed
-        if _miscount_assertion(o.evidence, line_no) is None:
-            # v1.1 (4‴): the evidence does not assert a miscount, so the line number is a
-            # coordinate, not the claim — a blank line there says nothing about whether the
-            # objection holds (msg-4792 / msg-4178). Keep blocking. Checked BEFORE the read:
-            # it is pure, and it spares the API call in the common coordinate-only case.
-            new_objs.append(o)
-            continue
-        cache_key = (path, head_sha)
-        if cache_key not in cache:
-            # Fail-loud: any non-404 HTTP error propagates and the whole review fails
-            # (msg-3604 D-7, AC-5). 404 → ``None`` (path missing at head).
-            cache[cache_key] = await github.fetch_file_at(pr, path=path, ref=head_sha)
-        content = cache[cache_key]
-        if content is None:
-            # 404: cannot verify, keep blocking (msg-3604 D-2 (2) fail-closed, AC-4).
-            new_objs.append(o)
-            continue
-        if _line_is_empty(content, line_no):
-            demoted.append(o)
-            new_objs.append(replace(o, blocks=False))
-        else:
-            # Line has content — the citation may still be wrong ("pointing at the WRONG
-            # non-empty line") but that is out of scope for v1; the objection stays
-            # blocking (msg-3604 D-2 (3) fail-closed, msg-3608 AC).
-            new_objs.append(o)
-    return replace(report, objections=tuple(new_objs)), tuple(demoted)
 
 
 def _model_verdict_label(mv: ModelVerdict) -> str:
@@ -1855,14 +1630,6 @@ def render_gate_notice(decision: VerdictDecision) -> str:
     # explains itself in the F note; without this guard the C note would blame a partial review
     # that never happened.
     fire_c = decision.suppressed and (view.truncated or decision.finish_reason == "length")
-    # C-DEMOTED (T-gate-blocks-on-miscounted-line-numbers, msg-3604 D-4 / msg-3606 D-3
-    # revise). Fires whenever ``verify_citations`` demoted at least one blocking objection,
-    # regardless of whether the demotion also triggered a gate_verdict override. The
-    # demotion itself is the fact the notice makes audible; the override rider is an
-    # extra clause inside the note. msg-1871's discipline reapplies verbatim: whenever
-    # the gate rewrites what the model wrote (blocking → advisory here, APPROVE → RC
-    # there), the notice must say so.
-    fire_c_demoted = bool(decision.demoted_objections)
     fire_d = decision.diverged
     fire_e = decision.model_verdict is ModelVerdict.AMBIGUOUS
     conditions = decision.design_conditions
@@ -1884,7 +1651,6 @@ def render_gate_notice(decision: VerdictDecision) -> str:
         or fire_b_diff
         or fire_b_len
         or fire_c
-        or fire_c_demoted
         or fire_d
         or fire_e
         or fire_f
@@ -2016,50 +1782,6 @@ def render_gate_notice(decision: VerdictDecision) -> str:
         lines.append(">")
         lines.append(f"> {_MARKER_F_CONDITIONS}")
         lines.extend(conditions.render_notice_lines())
-    if fire_c_demoted:
-        # T-gate-blocks-on-miscounted-line-numbers (msg-3604 D-4 / msg-3606 D-3 revise).
-        # The gate rewrote what the model wrote (a blocking objection became advisory
-        # because its cited line is blank at head); msg-1871's rule is that whenever the
-        # gate overrides the model, the notice names what and why. The note carries the
-        # ORIGINAL objection's ``where`` and the head sha the file was read at, so a
-        # reader can re-run the operator's own ``awk`` / ``sed`` verification against the
-        # same bytes and confirm the demotion for themselves — this citation is the
-        # audit trail msg-3602 §2 wanted from the gate.
-        head_sha_read = decision.verified_head_sha
-        head_short = head_sha_read[:12] if head_sha_read else "?"
-        demoted = decision.demoted_objections
-        wheres = ", ".join(f"`{o.where}`" for o in demoted)
-        lines.append(">")
-        lines.append(f"> {_MARKER_C_DEMOTED}")
-        lines.append(
-            f"> **Objection demoted by the gate — citation points at an empty line "
-            f"at head `{head_short}`.** {len(demoted)} blocking objection"
-            f"{'s' if len(demoted) != 1 else ''} demoted to advisory because the cited "
-            f"line(s) — {wheres} — are composed entirely of whitespace in the reviewed "
-            f"tree and each objection's own evidence asserts a miscount there. The "
-            f"objection text is preserved in the advisory bucket below; only its "
-            f"blocking classification was withdrawn."
-        )
-        # v1.1 D-4 (msg-8349 / msg-8355): quote the evidence fragment that satisfied (4‴),
-        # so a human can confirm on the spot that the claim really was about the line
-        # number. Recomputed from the preserved original objection with the same pure
-        # function the demotion used, so the quote cannot disagree with the decision.
-        for o in demoted:
-            parsed_where = _parse_single_line_where(o.where)
-            fragment = _miscount_assertion(o.evidence, parsed_where[1]) if parsed_where else None
-            if fragment is not None:
-                # \s* in the patterns can span a newline; collapse whitespace so the
-                # quote stays inside this one blockquote list item.
-                fragment = " ".join(fragment.split())
-                lines.append(f"> - `{o.where}` — miscount asserted: “{fragment}”")
-        if decision.gate_verdict_overridden:
-            lines.append(
-                "> Because every blocking objection was demoted and the model wrote "
-                "`VERDICT: REQUEST_CHANGES` on this run, the gate verdict was rewritten "
-                "from `REQUEST_CHANGES` to `COMMENT` — the same escalation path the "
-                "round-cap uses, so a human decides whether the miscount premise stands "
-                "instead of the loop spending another Gemini round on it."
-            )
     if fire_d:
         # Rider 1 (msg-2031) put in a channel that has readers. ``spec/process/README.md``
         # (fail-open 宣言先, 旧 §N.3) says a degradation announced only to a log is an
@@ -3064,8 +2786,8 @@ class NaysayerPrReviewDriver:
         # matrix — see ``_oracle_gate_verdict`` in tests/test_pr_review_driver.py, which
         # re-states the rule as a 3-line reference and asserts equivalence.
         decision = decide_verdict(body, view=view, finish_reason=completion.finish_reason)
-        # What the model wrote, before citation checks can demote anything: D4 counts its format,
-        # and a demoted LATE blocker must not read as an out-of-scope advisory.
+        # What the model wrote, before the design-conditions check can override the verdict:
+        # D4 counts the format of the model's own objection block.
         ledger_measure = await self._measure_ledger(
             pr,
             body_read,
@@ -3084,51 +2806,9 @@ class NaysayerPrReviewDriver:
             ),
         )
         _log_pr_round(pr.slug, tier, completion, round_context, decision.objections, ledger_measure)
-        # T-gate-blocks-on-miscounted-line-numbers (Bohr msg-3604 D-1 / msg-3606 D-3 revise).
-        # Between ``decide_verdict`` (which fixes ``gate_verdict`` from model verdict +
-        # truncation valves) and the notice/log/submit downstream, run one pass that verifies
-        # single-line ``path:N`` citations against the head-side tree — any blocking objection
-        # whose cited line is blank at head is demoted to advisory. If EVERY blocking objection
-        # was demoted AND the truncation valves are quiet AND the model wrote RC, the gate
-        # verdict is rewritten from REQUEST_CHANGES to COMMENT, so the loop escalates to the
-        # human instead of burning another Gemini round on the same falsified premise. msg-1871
-        # safety valve is preserved verbatim: a truncated review keeps its force-RC (no
-        # override), and an APPROVE model verdict short-circuits above so no override is
-        # relevant. The predicate is stated once here, then replayed by tests as the ORACLE
-        # (msg-3606 §D-3 revise) so a refactor cannot silently move it.
-        if ci.head_sha:
-            new_report, demoted = await verify_citations(
-                decision.objections,
-                github=self._github,
-                pr=pr,
-                head_sha=ci.head_sha,
-            )
-            if demoted:
-                gate_verdict_after = decision.gate_verdict
-                override_fired = False
-                safety_valves_quiet = not view.truncated and completion.finish_reason != "length"
-                if (
-                    not new_report.blocking
-                    and decision.model_verdict is ModelVerdict.REQUEST_CHANGES
-                    and decision.gate_verdict is ReviewEvent.REQUEST_CHANGES
-                    and safety_valves_quiet
-                ):
-                    gate_verdict_after = ReviewEvent.COMMENT
-                    override_fired = True
-                decision = replace(
-                    decision,
-                    gate_verdict=gate_verdict_after,
-                    objections=new_report,
-                    derived_verdict=derive_verdict(new_report),
-                    demoted_objections=demoted,
-                    gate_verdict_overridden=override_fired,
-                    verified_head_sha=ci.head_sha,
-                )
-            else:
-                decision = replace(decision, verified_head_sha=ci.head_sha)
         if conditions is not None and conditions.overrides:
-            # The deterministic design-conditions check has the last word, after the model and
-            # the citation pass: FAIL -> REQUEST_CHANGES, HOLD -> COMMENT. It can only close the
+            # The deterministic design-conditions check has the last word, after the model:
+            # FAIL -> REQUEST_CHANGES, HOLD -> COMMENT. It can only close the
             # gate (``cap`` never returns APPROVE).
             decision = replace(
                 decision,
