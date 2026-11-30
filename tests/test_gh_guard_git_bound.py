@@ -260,7 +260,9 @@ def test_git_needs_names_what_the_judgement_will_look_up() -> None:
     assert needs and {"feature/x", "main"} <= names
     assert g.git_needs("git status") == (False, frozenset())
     assert g.git_needs("gh auth setup-git") == (True, frozenset())
-    assert g.git_needs("gh pr view 12 " + R)[1] == frozenset()
+    # a numeric selector is looked up too (it may be a branch name); decide reads it as a number
+    assert g.git_needs("gh pr view 12 " + R)[1] == frozenset({"12"})
+    assert _key("gh pr view 12 " + R, g.GitSnapshot(("o", "r"), frozenset())) is None
     assert "x" in g.git_needs("gh pr list --base=x " + R)[1]
     assert g.git_needs(None) == (False, frozenset())
     many = "gh pr view " + " ".join(f"b{i}" for i in range(20)) + " " + R
@@ -413,3 +415,33 @@ def test_hook_reads_the_clone_at_its_cwd(tmp_path: Path, monkeypatch: pytest.Mon
     assert hook("gh pr view feature/y " + R, clone) != {}
     assert hook("gh pr view 1 -R github.com/x/y", clone) != {}
     assert hook("gh pr view 1 " + R, other) != {}  # not a git clone
+
+
+def test_git_needs_keeps_numeric_branch_candidates() -> None:
+    needs, names = g.git_needs("gh pr create " + R + " --head 123 --base 456 -t t --body b")
+    assert needs and {"123", "456"} <= names
+    _, names = g.git_needs("gh pr create " + R + " --head=123 --base=456 -t t --body b")
+    assert {"123", "456"} <= names
+
+
+@pytest.mark.skipif(_GIT is None, reason="git is not installed")
+def test_hook_accepts_numeric_branches(tmp_path: Path) -> None:
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _git(clone, "init", "-q", "-b", "main")
+    _git(clone, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+         "--allow-empty", "-m", "init")  # fmt: skip
+    _git(clone, "branch", "123")
+    _git(clone, "branch", "456")
+    _git(clone, "remote", "add", "origin", "https://github.com/o/r.git")
+
+    def hook(cmd: str) -> Any:
+        data = {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(clone)}
+        return asyncio.run(g.gh_write_pretooluse(data, None, {"signal": None}))  # type: ignore[arg-type]
+
+    assert hook("gh pr create " + R + " --head 123 --base main -t t --body b") == {}
+    assert hook("gh pr create " + R + " --head 123 --base 456 -t t --body b") == {}
+    assert hook("gh pr create " + R + " --head=123 --base=456 -t t --body b") == {}
+    assert hook("gh pr create " + R + " --head 789 --base main -t t --body b") != {}
+    assert hook("gh pr create " + R + " --head main --base 789 -t t --body b") != {}
+    assert hook("gh pr view 1 " + R) == {}

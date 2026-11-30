@@ -1561,7 +1561,11 @@ def git_needs(cmd: object) -> tuple[bool, frozenset[str]]:
                     cand = w.split("=", 1)[1]
                 elif w.startswith("-") and not w.startswith("--"):
                     cand = w[2:]
-                if _is_branch_name(cand) and not _l2_number(cand) and cand not in names:
+                # A numeric word is looked up too: as a ``--head``/``--base`` value it is a branch
+                # name (``123`` is a valid one), and a number looked up needlessly costs one
+                # ``show-ref``. Pinned by
+                # tests/test_gh_guard_git_bound.py::test_hook_accepts_numeric_branches.
+                if _is_branch_name(cand) and cand not in names:
                     names.append(cand)
         return needs, frozenset(names[:_MAX_REF_LOOKUPS])
     except Exception:
