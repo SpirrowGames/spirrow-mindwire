@@ -69,8 +69,8 @@ import functools
 import logging
 import os
 import sys
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -86,6 +86,8 @@ from .clone_guard import (
     DirtyCloneError,
     emit_dirty_clone_payload,
 )
+from .clone_slot import slot_index
+from .clone_slot_lease import Lease, LeaseStore
 from .conductor import Conductor, ConductorOutcome, LoopControlReader
 from .conductor.continuation import DEFAULT_CONTINUE_CAP
 from .conductor.core import (
@@ -156,13 +158,22 @@ from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
+    PREFLIGHT_REFUSED_EXIT_CODE,
     PreflightDeferredError,
     PreflightError,
     emit_preflight_deferred_payload,
     emit_preflight_ok,
+    emit_preflight_refused_payload,
     preflight_gate,
+    tierc_rules_drift,
 )
 from .repo_projects import load_repo_project_map
+from .slot_continuation import (
+    SLOT_CONTINUE_REFUSED_EXIT_CODE,
+    SlotContinuationRefused,
+    build_slot_continuation_check,
+    emit_slot_continue_refused_payload,
+)
 from .spec_pin import SpecPinWriter
 from .turn_isolation.errors import TurnIsolationStop
 from .turn_isolation.gate import TurnLaunchFactory, resolve_turn_launch
@@ -780,10 +791,16 @@ def _build_dispatcher(
     clone_guard: CloneGuard | None = None
     ref_snapshot_store: TurnRefSnapshotStore | None = None
     if cfg.repo_dir is not None:
-        clone_guard = CloneGuard(Path(cfg.repo_dir))
+        # A5 D-5: when this run borrowed a slot the guard judges that slot only, and the slot is
+        # on the thread's branch (see CloneGuard ``slot_mode``). Decided from the lease, not from
+        # ``[loop].slots_root``: a gate-lane launch borrows no slot and keeps the strict guard.
+        clone_guard = CloneGuard(Path(cfg.repo_dir), slot_mode=_runs_in_borrowed_slot(settings))
         # T-check-pushed-misreads-narrow-fetch-refspec-and-stale-branches D-2' 1: every
         # implementer launch records its starting ref state before the adapter runs.
-        ref_snapshot_store = TurnRefSnapshotStore(resolve_turn_ref_snapshot_dir(settings))
+        # A4 (msg-9400 §4): slot mode does not use the launch ref snapshot; the turn end's
+        # ledger row decides continuation instead (:mod:`spirrow_mindwire.slot_continuation`).
+        if settings.loop.slots_root is None:
+            ref_snapshot_store = TurnRefSnapshotStore(resolve_turn_ref_snapshot_dir(settings))
     dispatcher = Dispatcher(
         registry=registry,
         gateway=gateway,
@@ -794,6 +811,39 @@ def _build_dispatcher(
         ref_snapshot_store=ref_snapshot_store,
     )
     return mcp, registry, dispatcher
+
+
+def _runs_in_borrowed_slot(
+    settings: MindwireSettings,
+    *,
+    read_leases: Callable[[Path, str], Sequence[Lease]] | None = None,
+) -> bool:
+    """Whether ``[loop].repo_dir`` is a slot this run borrowed (A5 D-5, #603 gate Obj-1-1).
+
+    True only on positive evidence: ``[loop].slots_root`` is set, ``repo_dir`` is
+    ``<slots_root>/<repo>/slot-NN``, and ``state/slot-leases.json`` holds a lease on that slot.
+    Anything else — a gate-lane launch on the shared clone with a pool configured, a path outside
+    the pool, a lease file that cannot be read — is False, which keeps the strict shared-clone
+    guard (fail-closed: the default-branch comparison is skipped only for a leased slot).
+    """
+    loop_cfg = settings.loop
+    if loop_cfg.slots_root is None or loop_cfg.repo_dir is None:
+        return False
+    repo_dir = Path(loop_cfg.repo_dir)
+    if slot_index(repo_dir.name) is None:
+        return False
+    repo = repo_dir.parent.name
+    try:
+        if os.path.normcase(os.path.abspath(repo_dir.parent.parent)) != os.path.normcase(
+            os.path.abspath(loop_cfg.slots_root)
+        ):
+            return False
+        reader = read_leases or (lambda state_dir, r: LeaseStore(state_dir).leases(r))
+        leases = reader(settings.paths.data_dir / "state", repo)
+    except Exception:
+        logger.warning("slot lease read failed; clone guard stays strict", exc_info=True)
+        return False
+    return any(lease.slot == repo_dir.name for lease in leases)
 
 
 def _continuation_clone_check(
@@ -819,6 +869,25 @@ def _continuation_clone_check(
         guard.check_pushed(baseline=baseline)
 
     return check
+
+
+def _slot_continuation_check(
+    settings: MindwireSettings, thread_ref: ThreadRef
+) -> Callable[[], None] | None:
+    """The slot-mode continuation check, or ``None`` when ``[loop].slots_root`` is unset (INV-0:
+    the shared clone keeps :func:`_continuation_clone_check`)."""
+    loop_cfg = settings.loop
+    if loop_cfg.slots_root is None or loop_cfg.repo_dir is None:
+        return None
+    return build_slot_continuation_check(
+        slots_root=Path(loop_cfg.slots_root),
+        current_slot=Path(loop_cfg.repo_dir),
+        state_dir=settings.paths.data_dir / "state",
+        ledger_path=resolve_continuation_ledger_path(settings),
+        retreats_path=resolve_clone_retreat_log_path(settings),
+        project=thread_ref.project_id,
+        thread=thread_ref.thread_id,
+    )
 
 
 def resolve_implementer_turn_launch(
@@ -1122,6 +1191,15 @@ def build_conductor(
         )
     except ValueError as exc:
         raise SystemExit(f"decider misconfigured ([decider] in mindwire.toml): {exc}") from exc
+    if decider is not None and dec_cfg.tierc.questions == "tierc-v2":
+        # msg-9912 A: the runtime rules file Jev just loaded vs the packaged template. A warning,
+        # never a refusal (Einstein msg-9913): the runtime file may differ on purpose.
+        try:
+            drift = tierc_rules_drift(resolve_tierc_rules_path(settings))
+        except ValueError as exc:  # TierCRulesError; build_decider read it a moment ago
+            drift = f"tierc rules file could not be compared with the template: {exc}"
+        if drift is not None:
+            logger.warning("decider: %s", drift)
     # One INFO line each, on every start, whatever the value (DECIDED 2e-1b, the msg-4748
     # recurrence fix): the Decider sat at backend=off for days with nothing in the log to say so.
     # ``built`` is whether a Decider object exists — the only fact the hook acts on.
@@ -1163,7 +1241,11 @@ def build_conductor(
             dispatcher=dispatcher,
             # T-implementer-self-continuation condition 4: clean tree AND nothing unpushed, judged
             # by the same guard the dispatcher runs before every dispatch.
-            continuation_clone_check=_continuation_clone_check(dispatcher),
+            continuation_clone_check=(
+                _continuation_clone_check(dispatcher) if loop_cfg.slots_root is None else None
+            ),
+            # A4 (msg-9400 §3): slot mode decides from the ledger and the lease file.
+            slot_continuation_check=_slot_continuation_check(settings, thread_ref),
             # PR-2 (Bohr msg-7971 §1 / msg-7973): the per-project cap ([conductor].continue_cap,
             # default 3 when this project has no key) and the D-3 continuation ledger.
             continue_cap=_resolve_continue_cap(cond_cfg.continue_cap_for(loop_cfg.project)),
@@ -1328,9 +1410,10 @@ async def run_conductor(
     raised (exit 5). The budgets are checked first, before anything is read or spawned.
     """
     cond_cfg = settings.conductor
-    validate_budgets(
-        run_budget_s=cond_cfg.run_budget_s, run_hard_budget_s=cond_cfg.run_hard_budget_s
-    )
+    with _config_refusal():
+        validate_budgets(
+            run_budget_s=cond_cfg.run_budget_s, run_hard_budget_s=cond_cfg.run_hard_budget_s
+        )
     if mcp is None:
         mcp = StreamableHttpChatroomMcp()  # MINDWIRE_MAGICKIT_MCP_URL or default
     run_phase = RunPhase()
@@ -1432,18 +1515,19 @@ async def _run_conductor_once(
         )
         return outcome
     _preflight(settings.loop)
-    cond = build_conductor(
-        settings,
-        mcp=mcp,
-        stop_slot=stop_slot,
-        launches_same_head=launches_same_head,
-        launch_head_msg_id=launch_head_msg_id,
-        retry_of=retry_of,
-        run_phase=run_phase,
-        gate_only=gate_only,
-        summon_owner_project=summon_owner_project,
-        resume_notice=resume_notice,
-    )
+    with _config_refusal():
+        cond = build_conductor(
+            settings,
+            mcp=mcp,
+            stop_slot=stop_slot,
+            launches_same_head=launches_same_head,
+            launch_head_msg_id=launch_head_msg_id,
+            retry_of=retry_of,
+            run_phase=run_phase,
+            gate_only=gate_only,
+            summon_owner_project=summon_owner_project,
+            resume_notice=resume_notice,
+        )
     logger.info(
         "conductor started: project=%s thread=%s roster=%d max_rounds=%d",
         settings.loop.project,
@@ -1466,6 +1550,28 @@ async def _run_conductor_once(
     finally:
         with run_phase.enter("teardown"):
             await cond.aclose()
+
+
+@contextmanager
+def _config_refusal() -> Iterator[None]:
+    """Turn a daemon-configuration ``SystemExit(<message>)`` into a ``config`` refusal.
+
+    T-preflight-failure-counts-toward-stall D-2' inventory: ``validate_budgets`` and
+    ``build_conductor`` (with ``_build_dispatcher`` under it) fail closed with ``SystemExit`` and a
+    message, before any role is spawned. That used to end the run with exit 1, which the sweep
+    counts as a launch and as a thread failure. Only a ``SystemExit`` whose code is a message is
+    converted (an int code is a deliberate exit and passes through), and a :class:`PreflightError`
+    passes through untouched. Any other exception keeps the generic exit-1 path: an unknown failure
+    stays "unknown -> quarantine" (the sweep's front-compat rule).
+    """
+    try:
+        yield
+    except PreflightError:
+        raise
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            raise PreflightError(exc.code, check="config") from exc
+        raise
 
 
 def _preflight(cfg: Stage3LoopConfig) -> None:
@@ -1505,7 +1611,8 @@ def _preflight(cfg: Stage3LoopConfig) -> None:
         # Any unexpected exception at this layer is itself a fail-closed event —
         # the preflight either passes cleanly or halts the daemon.
         raise PreflightError(
-            f"preflight raised an unexpected exception (fail-closed by design): {exc}"
+            f"preflight raised an unexpected exception (fail-closed by design): {exc}",
+            check="unexpected",
         ) from exc
     # Design v2 D-5b: the sweep ends a repo's preflight-deferral episode on this row, whatever
     # the run's exit code (a role failing AFTER a passing preflight still proves the API answered).
@@ -1650,7 +1757,20 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except Exception as exc:
+        if args.mode != "conductor":
+            raise
+        # D-2' inventory: an unreadable mindwire.toml ends the run before any role is spawned, so
+        # the sweep must not count it as a launch (exit 13, check=config). Watcher mode keeps the
+        # plain failure: it is not driven by the sweep's launch accounting.
+        refused = PreflightError(
+            f"mindwire settings could not be loaded: {type(exc).__name__}: {exc}", check="config"
+        )
+        emit_preflight_refused_payload(refused)
+        logger.error("preflight refused exit=%d check=config: %s", PREFLIGHT_REFUSED_EXIT_CODE, exc)
+        sys.exit(PREFLIGHT_REFUSED_EXIT_CODE)
     # Created OUTSIDE ``asyncio.run`` so the except blocks below can read it after the loop has
     # unwound (Bohr msg-4440 D-1''/D-2'). Only the conductor mode writes it.
     stop_slot = ConductorStopSlot()
@@ -1732,6 +1852,22 @@ def main() -> None:
             preflight_exc,
         )
         sys.exit(PREFLIGHT_DEFERRED_EXIT_CODE)
+    except PreflightError as refused_exc:
+        # T-preflight-failure-counts-toward-stall (design v3 D-1'', Bohr msg-9812): the preflight
+        # REFUSED this run (P0/P1/P2/P3, or an unexpected exception it wrapped) before any role was
+        # spawned. It used to propagate as SystemExit(message) = exit 1, which the wrapper counts as
+        # a launch (launches_same_head -> STALLED "the role went silent") and as a thread failure
+        # (retry -> quarantine). A dedicated code instead: the wrapper reverts the LAUNCH, leaves
+        # retry-pending untouched, and notifies per candidate that the role was not started.
+        # Fail-closed is unchanged. The payload row only feeds the notification.
+        emit_preflight_refused_payload(refused_exc)
+        logger.error(
+            "preflight refused exit=%d check=%s: %s",
+            PREFLIGHT_REFUSED_EXIT_CODE,
+            refused_exc.check,
+            refused_exc.detail,
+        )
+        sys.exit(PREFLIGHT_REFUSED_EXIT_CODE)
     except RefSnapshotUnrecordedError as snap_exc:
         # T-ref-snapshot-unreadable-file-blocks-thread-forever (design v2 D-2): the launch's ref
         # snapshot could not be read, recovered or written. A state-directory fault of this one
@@ -1745,6 +1881,19 @@ def main() -> None:
             snap_exc,
         )
         sys.exit(REF_SNAPSHOT_UNRECORDED_EXIT_CODE)
+    except SlotContinuationRefused as slot_exc:
+        # A4 (msg-9400 §3): slot mode refused a CONTINUE whose turn end did not record its work
+        # as saved. This thread only is parked by the wrapper (exit 14), on the payload line
+        # naming the quarantine path or the slot still leased; never the repo, never a retry.
+        emit_slot_continue_refused_payload(slot_exc)
+        logger.warning(
+            "slot-continue-refused exit=%d: reason=%s path=%s %s",
+            SLOT_CONTINUE_REFUSED_EXIT_CODE,
+            slot_exc.verdict.reason,
+            slot_exc.verdict.path,
+            slot_exc.verdict.detail,
+        )
+        sys.exit(SLOT_CONTINUE_REFUSED_EXIT_CODE)
     except DirtyCloneError as dirty_exc:
         # T-timed-out-implementer-turn-leaves-dirty-shared-clone (design v4 D-2): the dispatch was
         # refused because ``[loop].repo_dir`` is not clean. Not this thread's fault, so it must not

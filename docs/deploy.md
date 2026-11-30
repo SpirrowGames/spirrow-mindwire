@@ -121,6 +121,9 @@ Copy `deploy/mindwire.toml.example` to `<data_dir>/config/mindwire.toml` and fil
 own **clone** — not a linked worktree). `[conductor].roster` maps chatroom personas to roles and
 `naysayer_identity` must map to the `naysayer` role.
 
+`[loop].slots_root` (per-turn clone slots) is unset by default. Turning it on or off follows
+[`docs/clone-slot-enable.md`](clone-slot-enable.md), including the trust step for each slot path.
+
 ### Choosing the role sessions' model (`[loop].role_model` / `[loop].role_cli_path`)
 
 Both default to unset, which is the behaviour every deploy had before they existed: the proposer and
@@ -434,6 +437,48 @@ Three rules are load-bearing:
 > unread announcement that `spec/process/README.md` (the fail-open-placement rule) exists to prevent. Alerts are deduped on the reason, so a
 > week spent on a feature branch costs one message, not 2016.
 
+### Tier-C rules file (six articles)
+
+T-tier-c-six-articles-security-boundary (Bohr msg-9912 A → msg-9914 Obj-1 → msg-9916 Obj-2-1 /
+Obj-2-3, Einstein msg-9913 / 9915 / 9917). Jev judges escalations by the **runtime** rules file,
+`<data_dir>/config/tierc_rules.toml` (or `[decider.tierc].rules_path`), never by the packaged
+template `src/spirrow_mindwire/decider/tierc_rules.default.toml`. `mindwire init-config tierc-rules`
+never overwrites an existing file, so a sync that brings in the six-article template leaves the
+runtime file on the five articles of 2026-09-28. **A code deploy does not move it; this step does.**
+
+At startup the conductor compares the runtime file's rule ids, `text` and `note` with the template
+and, if they differ, logs one WARNING naming both `rules_sha256` values and the ids that are
+missing (`missing rule_6`), worded differently, or not in the template
+(`preflight.tierc_rules_drift`). It is a warning, never a refusal: the runtime file may differ on
+purpose. A missing or malformed runtime file still refuses startup exactly as before.
+
+Steps (they belong to the production deploy, which needs Takahito's instruction):
+
+1. Diff the runtime file against the template.
+2. Carry any deliberate edits of the runtime file into the new one; with none, copy the template
+   over it. `rule_6` is wording Takahito confirmed: it takes the template's `text` and `note`
+   unchanged.
+3. Restart the conductor. Its startup log has `decider tierc-v2 rules loaded from … (rules_sha256=…)`
+   and writes the snapshot `<data_dir>/decider/rules/<sha256>.toml`.
+4. Check the startup log for the rules WARNING.
+
+**The deploy is done when all four hold, recorded in the thread** — not when the warning is gone:
+
+1. **Content.** The runtime file has `rule_1` … `rule_6`, and `rule_6`'s `text` and `note` equal
+   the template's exactly. If `rule_6` differs, the deploy is not done.
+2. **Deliberate differences.** Every rule id that still differs from the template is listed, each
+   with one line saying why it was kept.
+3. **Hash.** The runtime file's `rules_sha256` equals the sha256 of the snapshot written at that
+   restart (`<data_dir>/decider/rules/<sha256>.toml`).
+4. **Warning.** If the WARNING is still logged, the record says why, and the ids it names are the
+   ones listed in 2.
+
+The record also gives the restart time, taken from that startup log line. The 14-day measurement
+window is `[restart time, restart time + 14 days)` — the restart, not the time the record is
+posted — and is run with `scripts/tierc_gate_measure.py --since <restart> --until <restart + 14d>`;
+its `security` section counts from the decisions log, its `formal_recheck` section is a rerun of
+the label gate and is not an outcome.
+
 ### Migration boundary — lease-state substrate change (T-exclusive-resource-lease-queue PR 4)
 
 This subsection is the runbook that MUST be followed when a `main` merge lands PR 4 of
@@ -675,7 +720,7 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   `parkwake[p]`, `head[p]`):
 
   ```text
-  pre-loop phases: sync=…s intake=…s gatebootstrap=…s control[p]=…s 1b[p]=…s parkwake[p]=…s head[p]=…s autogate=…s declaredparkwake=…s operator=…s resource=…s decide=…s (pre-loop=…s launch budget=…s)
+  pre-loop phases: sync=…s intake=…s gatebootstrap=…s control[p]=…s 1b[p]=…s parkwake[p]=…s head[p]=…s autogate=…s declaredparkwake=…s resource=…s decide=…s (pre-loop=…s launch budget=…s)
   ```
 
 - a notification (key `sweep:preloop-budget`) when ticks keep going over budget. Each tick's level
@@ -819,6 +864,45 @@ shortcut. Truncating it (blank / whitespace / `[]`) does NOT bypass this: the wr
 shapes as `verdict='unreadable'` fail-closed, not as valid-with-no-holder, so the next tick defers
 rather than granting — but repairing then requires following the same Recovery path. Follow §
 Migration boundary Recovery in either case.
+
+### Retired: the operator lane (2026-11)
+
+The operator lane (`spirrow_mindwire.operator_lane`, `deploy/lib/OperatorLane.ps1`, the
+`operator` pre-loop phase) was retired with the `operator` identity
+(T-retire-operator-identity-and-scope-next-fermi). Its code and its runbook are removed. The
+conductor no longer runs the lane's settlement pass, so anything the lane left behind is not
+picked up by any tick. Before you deploy the removal, and on every host that ever had
+`<data_dir>\config\operator_lane.json`, check the lane's leftovers by hand:
+
+1. **No run is still going.** No `claude` or `python -m spirrow_mindwire.operator_lane run-session`
+   process runs as `mw-operator`, and `<data_dir>\state\operator_lane.lock` is absent. If a run
+   is still going, let it finish (or stop it) before you deploy.
+2. **No report is waiting.** `<data_dir>\state\operator_reports\` holds no file outside `done\`.
+   A file left there is one of two kinds, and neither is posted blindly:
+   - **`<run_id>.md` (a complete report).** It may already be posted: the lane moved a posted
+     report to `done\` only on the following pass, and a post could land even when the runner
+     saw an error. So first search the thread it names for its marker
+     `<!-- operator-lane run_id=<run_id> kind=` . If a post carries that marker, it is posted:
+     do not post again, and move the file to `done\`. Only when no post carries the marker,
+     post the file by hand to that thread (its marker line stays in the post); if its last line
+     is `NEXT: operator`, write `NEXT: human` instead, because `operator` is retired. If you
+     cannot tell whether it was posted, do not post it; treat it like a `.tmp` file below.
+   - **`<run_id>.md.tmp` (an interrupted write).** The runner was killed while writing, so the
+     content may be cut short: it may lack its results or its handoff. Never post it as a
+     report. Read it and that run's logs in `<data_dir>\logs\operator-lane\`:
+     `<run_id>.runner.log`, `<run_id>.prompt.md`, `<run_id>.session.jsonl` and
+     `<run_id>.session.err` (any may be missing if the run stopped early). Then post a
+     short note to the thread it names saying the lane run `<run_id>` was interrupted,
+     what the log shows was and was not done, and end that note with `NEXT: human`.
+   Do not delete any of these files until the post (or your finding that one exists) is
+   recorded.
+3. **Record what you saw.** Write in the removal PR body which paths you looked at, on which host
+   and when, and what each one held. "The directory does not exist" is a result; "nothing was
+   reported" is not.
+
+After those checks the rest is inert and may stay or go: `state\operator_lane.json`,
+`state\operator_lane.mutex`, `state\operator_lane.lock.stale-*`, `state\operator_reports\done\`
+and `logs\operator-lane\`. The `mw-operator` account and its firewall rule are no longer used.
 
 ### In-flight ledger and the hold acknowledgement
 

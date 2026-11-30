@@ -184,6 +184,17 @@ $RefSnapshotUnrecordedExitCode = 12
 # untouched, launch reverted, and the rest of the tick is not launched (every candidate on this
 # host would hit the same stop). Never reached while [turn.isolation] user is unset (INV-0).
 $TurnIsolationStopExitCode = 10
+# Exit code of mindwire-loop when the preflight REFUSED the run — a terminal P0/P1/P2/P3 failure or
+# an unexpected exception it wrapped (T-preflight-failure-counts-toward-stall, design v3: Bohr
+# msg-9812, go Einstein). Mirrors PREFLIGHT_REFUSED_EXIT_CODE in src/spirrow_mindwire/preflight.py
+# (a pytest pins the two). The role was never spawned: the launch is reverted (no backoff, no
+# launches_same_head, so no STALLED "the role went silent"), retry-pending is untouched, nobody is
+# quarantined, the repo is not skipped, and the notice is per candidate.
+$PreflightRefusedExitCode = 13
+# T-ephemeral-impl-clone-slot-per-thread A4 (msg-9400 §3): slot mode refused a CONTINUE whose turn
+# end did not record the work as saved (slot_continuation.SLOT_CONTINUE_REFUSED_EXIT_CODE). This
+# thread only is parked, on the MINDWIRE_SLOT_CONTINUE_REFUSED row; never the repo, never a retry.
+$SlotContinueRefusedExitCode = 14
 # A preflight-deferral episode alerts again, once, when it has lasted this long (design v2 D-5b):
 # a permanent failure misclassified as transient must not stay silent.
 $PreflightDeferredEscalateAfter = [TimeSpan]::FromHours(2)
@@ -193,6 +204,16 @@ $CloneCheckTimeoutSeconds = 60
 # PR-1a (T-dirty-clone-wip-retreat-and-silent-stall-alerts): the launch-end clone-retreat. Worst
 # case is five bounded aborts plus reset/clean/switch (20 s each) and one push (40 s).
 $CloneRetreatTimeoutSeconds = 240
+# T-ephemeral-impl-clone-slot-per-thread A3: `mindwire slot-prep` may clone the bare mirror and a
+# slot (clone_slot_prep.CLONE_TIMEOUT_S = 600 per git call), so it gets the longest bound;
+# `slot-finish` fetches, may push rescue refs and confirms them (clone_slot_save network calls are
+# bounded at 40 s each); `slot-lease` only edits state/slot-leases.json under its lock.
+$SlotPrepTimeoutSeconds = 900
+$SlotFinishTimeoutSeconds = 300
+# A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
+# also covers the uv start-up and the one file or 1 MiB a step can overrun by.
+$QuarantineGcTimeoutSeconds = 90
+$SlotLeaseTimeoutSeconds = 60
 
 # --- paths -------------------------------------------------------------------------------------
 # mindwire-loop reads <data_dir>/config/mindwire.toml; honour the same env var run-conductor.ps1 does.
@@ -267,6 +288,9 @@ $venvSyncStatePath = Join-Path $dataDir "state\venv-sync.json"
 # T-composer-entrypoint-missing-drops-decision-cards D-3: parked decisions whose material did not
 # reach magickit (key -> { signature, reason, first_seen, last_attempt, attempts, ... }).
 $materialMissingPath = Join-Path $dataDir "state\material-missing.json"
+# T-human-parked-threads-do-not-reach-the-todo-board (msg-10170 r2): per-project consecutive failures of
+# the board parked index PUT (project -> { failures; reason; last_attempt_at; last_success_at }).
+$boardParkedSyncPath = Join-Path $dataDir "state\board-parked-sync.json"
 # T-sweep-preloop-overhead-exceeds-launch-budget D-4: the over-budget alert state machine and the
 # per-tick pre-loop samples the digest line reads (deploy/lib/PreLoopBudget.ps1). Single writer.
 $preLoopBudgetStatePath = Join-Path $dataDir "state\preloop-budget.json"
@@ -299,13 +323,12 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # L0/L1 digest lines, the numbered follow-ups and the snapshot. Pure helpers; the probes, the send
 # and the snapshot write live in the run section below.
 . (Join-Path $PSScriptRoot 'lib/ProjectLiveness.ps1')
-# The operator pass (T-operator-task-lane PR2): Test-OperatorLaneEnabled / ConvertTo-OperatorLaneCandidates /
-# Invoke-OperatorLanePass / Publish-OperatorLaneResult. Calls Write-Log and Send-NotificationIfChanged
-# at call time, so they may be defined further down.
-. (Join-Path $PSScriptRoot 'lib/OperatorLane.ps1')
 # settled_close (T-done-disposition-auto-close boundary 6): Test-SettledCloseEnabled /
 # Invoke-SettledCloseTick. Off unless sweep.json sets settled_close.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/SettledClose.ps1')
+# Board parked index (T-human-parked-threads-do-not-reach-the-todo-board, msg-10170 r2): Invoke-
+# ParkedIndexSync / Get-BoardParkedSyncDigestLines. Calls Write-Log and Invoke-MaterialPut at call time.
+. (Join-Path $PSScriptRoot 'lib/BoardParkedSync.ps1')
 # ledger_drift (T-ledger-writeback-on-merge-and-thread-close-on-task-done): read-only ledger drift
 # report per project. Off unless sweep.json sets ledger_drift.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/LedgerDrift.ps1')
@@ -322,6 +345,11 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # above the Write-Log definition is safe. The wrapper's LEASE state-machine is still inert (the
 # candidate-loop gate lands in PR 4); what activates in PR 2 is the READER half of Lease.ps1.
 . (Join-Path $PSScriptRoot 'lib/Lease.ps1')
+# T-ephemeral-impl-clone-slot-per-thread A3/A4: the slot pool's decisions and notices (pure). Inert
+# unless [loop].slots_root is set (accepted since A4; off by default).
+# A7: TOML basic-string escaping for Set-TomlValue (and Get-SlotModeConfig, via CloneSlot.ps1).
+. (Join-Path $PSScriptRoot 'lib/TomlString.ps1')
+. (Join-Path $PSScriptRoot 'lib/CloneSlot.ps1')
 
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 
@@ -3329,13 +3357,14 @@ function Clear-RefSnapshotNotice {
 }
 
 # Whether a launch that ended with $ExitCode proves the candidate got past the ref snapshot. Exit
-# $DirtyCloneExitCode and $PreflightDeferredExitCode can stop before the snapshot is taken (clone
-# guard, preflight), and $RefSnapshotUnrecordedExitCode is the snapshot failing itself: none of the
-# three ends the episode. Every other code means the snapshot step was passed (or not needed).
+# $DirtyCloneExitCode, $PreflightDeferredExitCode and $PreflightRefusedExitCode can stop before the
+# snapshot is taken (clone guard, preflight), and $RefSnapshotUnrecordedExitCode is the snapshot
+# failing itself: none of them ends the episode. Every other code means the snapshot step was passed
+# (or not needed).
 function Test-RefSnapshotEpisodeOver {
     param([int]$ExitCode)
     return ($ExitCode -ne $RefSnapshotUnrecordedExitCode -and $ExitCode -ne $DirtyCloneExitCode -and
-            $ExitCode -ne $PreflightDeferredExitCode)
+            $ExitCode -ne $PreflightDeferredExitCode -and $ExitCode -ne $PreflightRefusedExitCode)
 }
 
 function Get-RefSnapshotNotice {
@@ -3536,6 +3565,72 @@ function Get-PreflightDeferredNotice {
     return @{ key = (Get-PreflightDeferredNoticeKey -RepoKey $RepoKey); signature = $Transition.signature; message = $body }
 }
 
+# --- preflight refusal (T-preflight-failure-counts-toward-stall, design v3: Bohr msg-9812) ---
+# The daemon exits $PreflightRefusedExitCode when the preflight refused the run (a terminal
+# P0/P1/P2/P3 failure, or an unexpected exception it wrapped). The role was never spawned.
+#
+# Reader of the notification: the operator. The key is PER CANDIDATE
+# ('preflight-refused:<candidate key>', Obj-2-1): a refusal shared by every candidate of a repo
+# notifies once per candidate, and only that candidate's own MINDWIRE_PREFLIGHT_OK clears it, so a
+# passing run in another clone of the same repo never hides a refusal that still stands. The
+# signature is the check plus the normalised detail: one alert per distinct refusal, a changed
+# refusal alerts again, and after the candidate's OK the same refusal alerts again from scratch.
+# The body names the stop reason 'preflight_refused' through the shared phrase map
+# (StopReason.ps1), so it never reads as "the role posted nothing".
+function Get-PreflightRefusedPayload {
+    param($Output)
+    foreach ($line in @($Output)) {
+        if ("$line" -match '^MINDWIRE_PREFLIGHT_REFUSED_PAYLOAD\s+(.*)$') {
+            try { return ($Matches[1] | ConvertFrom-Json -ErrorAction Stop) } catch { return $null }
+        }
+    }
+    return $null
+}
+
+function Get-PreflightRefusedNoticeKey {
+    param([string]$CandidateKey)
+    return "preflight-refused:$CandidateKey"
+}
+
+# Whitespace runs collapse to one space, so the same refusal printed with a different line layout
+# keeps one signature. The signature is the SHA-256 of the COMPLETE normalised detail (PR #596 gate
+# round 1, objection 2): a truncated prefix would give two refusals that differ only after it one
+# signature and swallow the "changed refusal alerts again" notice. The payload detail is already
+# bounded by the daemon; the body shows it in full and no display cap feeds the signature.
+function ConvertTo-PreflightRefusedSignatureDetail {
+    param([string]$Detail)
+    $d = ("$Detail" -replace '\s+', ' ').Trim()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($d)) } finally { $sha.Dispose() }
+    return (-join ($hash | ForEach-Object { $_.ToString('x2') }))
+}
+
+function Get-PreflightRefusedNotice {
+    param([string]$CandidateKey, [string]$RepoDir, $Output, [int]$ExitCode)
+    $payload = Get-PreflightRefusedPayload -Output $Output
+    $check = 'unknown'
+    $detail = '(payload parse failed)'
+    if ($null -ne $payload -and $payload.PSObject.Properties.Name -contains 'check') {
+        $check = "$($payload.check)"
+        if ($payload.PSObject.Properties.Name -contains 'detail' -and "$($payload.detail)") { $detail = "$($payload.detail)" }
+    }
+    $sig = "preflight-refused:${check}:$(ConvertTo-PreflightRefusedSignatureDetail -Detail $detail)"
+    $phrase = Get-StopReasonPhrase -StopReason 'preflight_refused'
+    $body = ("MindWire: **$CandidateKey** — $phrase (reason=preflight_refused, exit=$ExitCode)`n" +
+             "role は起動していません。preflight の $check が次の理由で拒否しました（clone: $RepoDir）。" +
+             "スレッドの不具合ではないので quarantine せず、STALLED のカウントにも入れません。retry-pending もそのままです。" +
+             "拒否の原因を解消すれば次の tick で起動します。`n$detail")
+    return @{ key = (Get-PreflightRefusedNoticeKey -CandidateKey $CandidateKey); signature = $sig; message = $body; check = $check }
+}
+
+# End this candidate's refusal episode (its OK row was seen). Returns $true when a key was removed.
+function Clear-PreflightRefusedNotice {
+    param([hashtable]$State, [string]$CandidateKey)
+    $key = Get-PreflightRefusedNoticeKey -CandidateKey $CandidateKey
+    if ($null -ne $State -and $State.ContainsKey($key)) { [void]$State.Remove($key); return $true }
+    return $false
+}
+
 # --- repo-level parking of a dirty clone (T-clone-guard-pin-ignored-only-in-mindwire, v2.1 D-3) ---
 # An exit $DirtyCloneExitCode used to be counted like any launch: the LAUNCH commit stayed in
 # head_skip.json, so three refused runs on one head reached T42's threshold and the conductor
@@ -3604,6 +3699,191 @@ function Invoke-CloneCheck {
     $out = @()
     if ($r.stdout) { $out = @($r.stdout -split "`r?`n" | Where-Object { $_ -ne '' }) }
     return @{ code = [int]$r.code; output = $out; stderr = "$($r.stderr)" }
+}
+
+# T-ephemeral-impl-clone-slot-per-thread A3 (Bohr msg-9386 D-1 改訂 2, msg-9754 §1): borrow a slot
+# for one launch. Returns @{ code; stdout; stderr }; a probe that could not run or timed out reports
+# code -1 (Get-SlotPrepDecision parks the thread with clone_slot_prep_crashed). --branch and --base
+# are left to slot-prep: loop/<stem> (the git-sync name) and the mirror's default branch.
+# A8 (Bohr msg-10088 fix 1): -HooksPath is the shared clone's core.hooksPath, which slot-prep copies
+# into the slot. It goes as one '--hooks-path=<value>' token so an empty value still reaches
+# slot-prep (which parks the turn with a reason) instead of being dropped from the argv.
+function Invoke-SlotPrep {
+    param([string]$SlotsRoot, [string]$Repo, [string]$OriginUrl, [string]$HooksPath, [string]$StateDir,
+          [int]$SlotsPerRepo, [string]$ThreadId, [string]$TurnId)
+    $perRepo = "$SlotsPerRepo"
+    $wrapperPid = "$PID"
+    $hooksArg = "--hooks-path=$HooksPath"
+    $r = Invoke-BoundedUvProbe -Label 'slot-prep' -TimeoutSeconds $SlotPrepTimeoutSeconds `
+        -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-prep', '--slots-root', $SlotsRoot, '--repo', $Repo,
+                     '--origin-url', $OriginUrl, $hooksArg, '--state-dir', $StateDir, '--slots-per-repo', $perRepo,
+                     '--thread-id', $ThreadId, '--turn-id', $TurnId, '--wrapper-pid', $wrapperPid)
+    if (-not $r.ok) { return @{ code = -1; stdout = ''; stderr = "$($r.error)" } }
+    return @{ code = [int]$r.code; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+}
+
+# A3 (msg-9400 §1-§2, msg-9402 Obj-36-4): the turn-end step for a borrowed slot — save check against
+# origin, the slot_turn_result row, then release / quarantine. Returns @{ code; stdout; stderr }.
+function Invoke-SlotFinish {
+    param([string]$SlotsRoot, [string]$Repo, [string]$Project, [string]$StateDir,
+          [string]$SlotName, [string]$ThreadId, [string]$TurnId, [string]$GuardReason = '')
+    # A5 D-5: on exit 8 the guard's reason rides along, and slot-finish quarantines the slot. Two
+    # literal call sites, so tests/test_bounded_probe_cli_contract.py checks each argv.
+    if ($GuardReason) {
+        $r = Invoke-BoundedUvProbe -Label 'slot-finish-guard' -TimeoutSeconds $SlotFinishTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-finish', '--slots-root', $SlotsRoot, '--repo', $Repo,
+                         '--project', $Project, '--state-dir', $StateDir, '--slot', $SlotName,
+                         '--thread-id', $ThreadId, '--turn-id', $TurnId, '--guard-reason', $GuardReason)
+    } else {
+        $r = Invoke-BoundedUvProbe -Label 'slot-finish' -TimeoutSeconds $SlotFinishTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-finish', '--slots-root', $SlotsRoot, '--repo', $Repo,
+                         '--project', $Project, '--state-dir', $StateDir, '--slot', $SlotName,
+                         '--thread-id', $ThreadId, '--turn-id', $TurnId)
+    }
+    if (-not $r.ok) { return @{ code = -1; stdout = ''; stderr = "$($r.error)" } }
+    return @{ code = [int]$r.code; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+}
+
+# A3: move one lease (spawning before the conductor starts; release when a borrowed slot is not
+# launched after all). Returns the exit code, -1 when the probe could not run.
+# A5 D-6 (Bohr msg-9901 / msg-9903 / msg-9905): one bounded quarantine GC pass per tick, slot mode
+# only, before any candidate launches. It deletes only quarantines whose export it re-verified;
+# everything it keeps comes back as notices, sent once each (key + signature dedup). A failure is
+# logged and the sweep goes on: GC is housekeeping, it never stops a launch.
+function Invoke-QuarantineGc {
+    param([string]$SlotsRoot, [string]$StateDir)
+    try {
+        $r = Invoke-BoundedUvProbe -Label 'quarantine-gc' -TimeoutSeconds $QuarantineGcTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'quarantine-gc', '--slots-root', $SlotsRoot, '--state-dir', $StateDir)
+        if (-not $r.ok) { Write-Log "WARN quarantine-gc: did not run ($($r.error)) — the sweep goes on"; return }
+        $row = Get-SlotRow -Stdout "$($r.stdout)" -Prefix 'MINDWIRE_QUARANTINE_GC '
+        if ($null -eq $row) { Write-Log "WARN quarantine-gc: exit=$($r.code), no row — $($r.stderr)"; return }
+        Send-SlotNotices -NotifyState $notifyState -Notices (Get-QuarantineGcNotices -Row $row)
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+        Write-Log ("quarantine-gc: deleted=$(@($row.deleted).Count) verified=$($row.verified) remaining_due=$($row.remaining_due) " +
+                   "deleting_pending=$($row.deleting_pending) kept_noticed=$(@($row.notices).Count) seconds=$($row.seconds)")
+    }
+    catch { Write-Log "WARN quarantine-gc: $($_.Exception.Message) — the sweep goes on" }
+}
+
+function Invoke-SlotLease {
+    param([string]$Action, [string]$StateDir, [string]$Repo, [string]$SlotName, [string]$TurnId)
+    $r = Invoke-BoundedUvProbe -Label 'slot-lease' -TimeoutSeconds $SlotLeaseTimeoutSeconds `
+        -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-lease', $Action, '--state-dir', $StateDir,
+                     '--repo', $Repo, '--slot', $SlotName, '--turn-id', $TurnId)
+    if (-not $r.ok) { return -1 }
+    return [int]$r.code
+}
+
+# The candidate's own clone's origin URL: what the slot pool's bare mirror follows. '' when unreadable
+# (slot-prep then fails to clone the mirror and parks the thread with a reason).
+function Get-SlotOriginUrl {
+    param([string]$RepoDir)
+    $url = git -C $RepoDir remote get-url origin 2>$null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return "$url".Trim()
+}
+
+# A8 (Bohr msg-10088 fix 1): the candidate's own clone's effective core.hooksPath, the secret guard
+# the slot is armed with. Effective and with --path, as preflight P3 reads it. '' when unset or
+# unreadable (slot-prep then parks the thread with provision_failed and a reason).
+function Get-SlotHooksPath {
+    param([string]$RepoDir)
+    $value = git -C $RepoDir config --get --path core.hooksPath 2>$null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return "$value".Trim()
+}
+
+# A borrowed slot that is not launched after all goes back to the pool: it was checked and nothing
+# has run in it since. Called on every not-launched path after the borrow. $null lease: no-op.
+function Undo-SlotBorrow {
+    param($Lease, [string]$StateDir, [string]$CandidateKey)
+    if ($null -eq $Lease) { return }
+    $rc = Invoke-SlotLease -Action 'release' -StateDir $StateDir -Repo $Lease.repo `
+        -SlotName $Lease.slot_name -TurnId $Lease.turn_id
+    Write-Log "slot-released ${CandidateKey}: $($Lease.slot) (not launched, exit=$rc)"
+}
+
+# A3: the turn-end step for a borrowed slot — slot-finish, its notices, its log line. Returns the
+# Get-SlotFinishDecision result (park_code set when this thread must park).
+function Complete-SlotTurn {
+    param($Lease, [string]$SlotsRoot, [string]$Project, [string]$StateDir, [string]$ThreadId, [string]$CandidateKey,
+          [string]$GuardReason = '')
+    $finRun = Invoke-SlotFinish -SlotsRoot $SlotsRoot -Repo $Lease.repo -Project $Project -StateDir $StateDir `
+        -SlotName $Lease.slot_name -ThreadId $ThreadId -TurnId $Lease.turn_id -GuardReason $GuardReason
+    $finRow = Get-SlotRow -Stdout $finRun.stdout -Prefix 'MINDWIRE_SLOT_FINISH '
+    $decision = Get-SlotFinishDecision -Code $finRun.code -Row $finRow -Repo $Lease.repo `
+        -SlotName $Lease.slot_name -CandidateKey $CandidateKey -Stderr $finRun.stderr
+    Send-SlotNotices -NotifyState $notifyState -Notices $decision.notices
+    Write-Log "slot-finish ${CandidateKey}: $($Lease.slot) outcome=$($decision.outcome) exit=$($finRun.code)"
+    return $decision
+}
+
+# A3/A4: what happens to a borrowed slot once the run returned. Exit 7 is a kill that could not be
+# confirmed: a session may still be writing in the slot, so slot-finish does not run and the lease
+# stays held (PR #594 gate Obj-1-1; the same rule as the inflight row), with one notice. Every other
+# code, including the hard budget's confirmed kill (exit 6), runs slot-finish. Either way the
+# lease is no longer open for the top-level finally. Returns @{ retained; park_code; unused }.
+# Exit 14 (slot mode refused a CONTINUE, A4) is raised before any implementer turn ran in this
+# borrow, so the borrow is UNUSED: it goes back to the pool by a plain release, with NO
+# slot_turn_result row (PR #598 gate Obj-1-1). A slot-finish here would record this unused clean
+# slot as `pushed`, and judge_slot_continuation, which reads the thread's LAST recorded turn,
+# would then admit the refused CONTINUE on its next retry or unpark although the earlier turn's
+# work is still unsaved (rescue_failed) or unrecorded (no_record). Releasing without a row keeps
+# the earlier turn the last one, so the refusal stands until that turn's work is dealt with.
+# Exit 8 (A5 D-5, Bohr msg-9899 §1): the clone guard refused the borrowed slot. slot-finish runs with
+# -GuardReason (the reason in the run's MINDWIRE_DIRTY_CLONE_PAYLOAD row, Get-DirtyClonePayloadReason),
+# so the slot is rescued, recorded and quarantined, never handed back as it is; a failed rename parks
+# this thread only (park_code). The repo is not parked.
+function Complete-SlotAfterRun {
+    param($Lease, [int]$Code, [string]$SlotsRoot, [string]$Project, [string]$StateDir, [string]$ThreadId, [string]$CandidateKey,
+          [string]$Output = '')
+    $script:slotOpen = $null
+    if ($Code -eq $SlotContinueRefusedExitCode) {
+        Undo-SlotBorrow -Lease $Lease -StateDir $StateDir -CandidateKey $CandidateKey
+        Write-Log "slot-returned-unused ${CandidateKey}: $($Lease.slot) turn=$($Lease.turn_id) — exit=$Code (CONTINUE refused before any turn ran); no slot_turn_result row"
+        return @{ retained = $false; park_code = $null; unused = $true }
+    }
+    if ($Code -eq $ConductorKillUnconfirmedExitCode) {
+        Send-SlotNotices -NotifyState $notifyState -Notices @(Get-SlotRetainedNotice -Repo $Lease.repo `
+            -SlotName $Lease.slot_name -Slot $Lease.slot -TurnId $Lease.turn_id -ThreadId $ThreadId `
+            -CandidateKey $CandidateKey -Cause "exit=$Code, kill not confirmed")
+        Write-Log "slot-retained ${CandidateKey}: $($Lease.slot) turn=$($Lease.turn_id) — exit=$Code, end not confirmed; lease kept, no slot-finish"
+        return @{ retained = $true; park_code = $null; unused = $false }
+    }
+    $guardReason = if ($Code -eq $DirtyCloneExitCode) { Get-DirtyClonePayloadReason -Output $Output } else { '' }
+    $finish = Complete-SlotTurn -Lease $Lease -SlotsRoot $SlotsRoot -Project $Project `
+        -StateDir $StateDir -ThreadId $ThreadId -CandidateKey $CandidateKey -GuardReason $guardReason
+    return @{ retained = $false; park_code = $finish.park_code; unused = $false }
+}
+
+# A3: the top-level finally's backstop for a lease still open when the tick ends by a throw. A
+# borrow that never spawned goes back to the pool: nothing has run in it. A spawned turn that threw
+# out of the run has no confirmed end, so it is NOT finished (PR #594 gate Obj-1-1): a session may
+# still be writing in the slot. The lease stays held and the operator is told
+# (Get-SlotRetainedNotice). Never throws: it runs inside `finally`.
+function Close-OpenSlot {
+    param($Open)
+    if ($null -eq $Open) { return }
+    try {
+        if ($Open.spawned) {
+            $l = $Open.lease
+            Send-SlotNotices -NotifyState $notifyState -Notices @(Get-SlotRetainedNotice -Repo $l.repo -SlotName $l.slot_name `
+                -Slot $l.slot -TurnId $l.turn_id -ThreadId $Open.thread -CandidateKey $Open.key -Cause 'the run threw')
+            Write-Log "slot-retained $($Open.key): $($l.slot) turn=$($l.turn_id) — the run threw, end not confirmed; lease kept, no slot-finish"
+        }
+        else { Undo-SlotBorrow -Lease $Open.lease -StateDir $Open.state_dir -CandidateKey $Open.key }
+    }
+    catch { Write-Log "WARN slot $($Open.key): closing the open lease failed: $($_.Exception.Message) — the lease stays held" }
+}
+
+# Send each notice of a slot decision through the sweep's dedup (key + signature).
+function Send-SlotNotices {
+    param([hashtable]$NotifyState, [object[]]$Notices)
+    foreach ($n in @($Notices)) {
+        if ($null -eq $n) { continue }
+        Send-NotificationIfChanged -State $NotifyState -Key $n.key -Signature $n.signature -Message $n.message
+    }
 }
 
 # T-dirty-clone-wip-retreat-and-silent-stall-alerts PR-0 (operator msg-7774, Takahito 2026-11-04
@@ -3675,7 +3955,8 @@ function Invoke-LaunchEndRetreat {
     param([string]$RepoDir, [string]$ThreadId, [string]$CandidateKey, [string]$HeadMsg,
           [string]$StopReason, [int]$ExitCode, [string]$StateDir, [scriptblock]$Retreat,
           [scriptblock]$Recover = $null)
-    if ($ExitCode -eq $DirtyCloneExitCode -or $ExitCode -eq $GitSyncDeferredExitCode -or
+    if ($ExitCode -eq $PreflightRefusedExitCode -or
+        $ExitCode -eq $DirtyCloneExitCode -or $ExitCode -eq $GitSyncDeferredExitCode -or
         $ExitCode -eq $PreflightDeferredExitCode -or $ExitCode -eq $RefSnapshotUnrecordedExitCode) { return 'skipped' }
     $rr = & $Retreat $RepoDir $ThreadId $HeadMsg $StopReason $StateDir
     $rcode = if ($null -ne $rr -and $null -ne $rr.code) { [int]$rr.code } else { -1 }
@@ -4651,6 +4932,37 @@ function Get-ParkedLaneFields {
     return $out
 }
 
+# The v2 Tier-C rule file hash for the material PUT body, read from the envelope's extras (cli.py
+# `_rules_hash_extras`; T-material-put-sends-rules-hash, Bohr msg-9992 §3 / msg-9994). Returns
+# @{ hash; note }:
+#   hash — the string to send as `rules_hash`, or $null when extras carries none (or an empty one:
+#          the IsNullOrEmpty guard, never `if ($x)`). With $null the key is LEFT OUT of the body,
+#          never sent as null.
+#   note — the token for the push log line: `rules_hash=<sha>` or `rules_hash=absent`, plus
+#          ` (rules_hash_error: ...)` when the composer could not hash the file and
+#          ` rules_snapshot=<saved|failed>` when it reported one. The `material push` line is the
+#          "value B sent" source for Done-when (1); the snapshot file is secondary (Obj-1-1).
+# A PUT without the key: magickit writes material with INSERT OR REPLACE on (project, thread_id),
+# so an earlier `rules_hash` stored for that thread is cleared to NULL, not kept (same as `jev`
+# below). That is right — a hash belongs to the head it was sent with, and labels copy it only
+# when head_msg_id matches (S-1). Read from a local magickit checkout, not from production
+# (Bohr msg-9994 Obj-1-3).
+function Get-RulesHashField {
+    param($Envelope)
+    $extras = Get-EnvelopeField -Object $Envelope -Name 'extras'
+    $hash = Get-EnvelopeField -Object $extras -Name 'rules_hash'
+    $err = Get-EnvelopeField -Object $extras -Name 'rules_hash_error'
+    $snap = Get-EnvelopeField -Object $extras -Name 'rules_snapshot'
+    $out = @{ hash = $null; note = 'rules_hash=absent' }
+    if (-not [string]::IsNullOrEmpty($hash)) {
+        $out.hash = "$hash"
+        $out.note = "rules_hash=$hash"
+    }
+    if (-not [string]::IsNullOrEmpty($err)) { $out.note += " (rules_hash_error: $err)" }
+    if (-not [string]::IsNullOrEmpty($snap)) { $out.note += " rules_snapshot=$snap" }
+    return $out
+}
+
 # Push the composer's material to magickit's `/v1/decisions/{project}/{thread_id}/material`.
 # Never throws, never blocks the notification path.
 #
@@ -4782,6 +5094,10 @@ function Push-DecisionMaterial {
     # extras -> body mapping lives in Get-ParkedLaneFields; read its comment before touching it.
     $parked = Get-ParkedLaneFields -Envelope $Envelope
     foreach ($k in $parked.Keys) { $body[$k] = $parked[$k] }
+    # The v2 rule file hash (T-material-put-sends-rules-hash). Get-RulesHashField's comment says
+    # what an absent key means on the receiver.
+    $rulesHash = Get-RulesHashField -Envelope $Envelope
+    if ($null -ne $rulesHash.hash) { $body['rules_hash'] = $rulesHash.hash }
     # PR #171 pre-merge review round 2: the guard here must NOT use `if ($x)`. PowerShell
     # evaluates the string literal `"0"` as $false under implicit boolean cast, so a composer
     # output where `question` or `recommendation` or `recommendation_reason` equals "0"
@@ -4859,17 +5175,17 @@ function Push-DecisionMaterial {
             }
             catch { }
         }
-        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote ($($result.elapsed_ms) ms) url=$url link=$link"
+        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote $($rulesHash.note) ($($result.elapsed_ms) ms) url=$url link=$link"
     }
     elseif ($result.status) {
         $bodySnippet = if ($result.body) {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote — HTTP $($result.status) $bodySnippet — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) — HTTP $($result.status) $bodySnippet — 通知は継続"
     }
     else {
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote — $($result.error) — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) — $($result.error) — 通知は継続"
     }
     if ($result.ok) { return @{ outcome = 'pushed'; reason = $null; put = $result } }
     $why = if ($result.status) { "put_http_$($result.status)" } else { 'put_error' }
@@ -5554,7 +5870,7 @@ function Set-TomlValue {
 
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match '^\s*\[([^\]]+)\]\s*$') { $section = $Matches[1]; continue }
-        if ($section -eq $Section -and $lines[$i] -match ('^\s*' + [regex]::Escape($Key) + '\s*=\s*"(.*)"\s*$')) {
+        if ($section -eq $Section -and $lines[$i] -match ('^\s*' + [regex]::Escape($Key) + '\s*=\s*"(' + $TomlBasicStringBodyPattern + ')"\s*$')) {
             $index = $i
             $current = $Matches[1]
             break
@@ -5564,13 +5880,20 @@ function Set-TomlValue {
     if ($index -lt 0) {
         throw "no [$Section].$Key line found in $Path — refusing to guess; fix the config by hand."
     }
-    if ($current -eq $Value) { return }
+    # A7 (msg-10049): the value is written as a TOML basic string (lib/TomlString.ps1), so a slot
+    # path with backslashes stays exactly what slot-prep returned and the settings loader can read
+    # it. The comparison is on the decoded value, or the same path would be rewritten every turn; a
+    # line that does not decode is refused like a missing one.
+    try { $decoded = ConvertFrom-TomlBasicString -Text $current }
+    catch { throw "[$Section].$Key in $Path is not a valid TOML basic string ($($_.Exception.Message)) — refusing to guess; fix the config by hand." }
+    if ($decoded -ceq $Value) { return }
+    $encoded = ConvertTo-TomlBasicString -Value $Value
 
-    $lines[$index] = $Key + ' = "' + $Value + '"'
+    $lines[$index] = $Key + ' = "' + $encoded + '"'
     # UTF-8 without BOM, LF-preserving via explicit join (ReadAllLines already stripped the endings).
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, ($lines -join "`n") + "`n", $utf8NoBom)
-    Write-Log "[$Section].$Key : `"$current`" -> `"$Value`""
+    Write-Log "[$Section].$Key : `"$decoded`" -> `"$Value`""
 }
 
 # --- head probe ----------------------------------------------------------------------------------
@@ -5762,7 +6085,9 @@ function Invoke-ParkedHumansProbe {
     $probe = Join-Path $repoRoot "scripts\parked_humans.py"
     if (-not (Test-Path -LiteralPath $probe)) {
         Write-Log "parked-humans probe not found at $probe — treating as no-parked (fail-closed, digest under-reports)"
-        return $empty
+        # An error row, not a bare empty result: the board parked index must not read a missing
+        # script as a complete read of zero rows and erase the board (msg-10170 r2, Obj-1-2).
+        return @{ parked = @(); errors = @(@{ thread_id = '__probe__'; reason = 'probe script not found' }); polled = 0 }
     }
 
     # Build the per-project candidate list. head_msg_id comes from the head probe when we have
@@ -5876,6 +6201,48 @@ function Invoke-ParkedHumansProbe {
     }
     $polled = if ($obj.PSObject.Properties.Name -contains 'polled') { [int]$obj.polled } else { $items.Count }
     return @{ parked = $parkedOut; errors = $errorsOut; polled = $polled }
+}
+
+# --- parked-humans poll + board parked index sync (msg-10170 r2; PR #617 gate round 1, obj. 2) ------
+# One Invoke-ParkedHumansProbe per project of Get-BoardParkedSyncProjects, each followed by
+# Invoke-ParkedIndexSync with the same result. The loop runs over the configured projects and the
+# projects already in the sync state, not only the ones with a candidate this tick: a project whose
+# last candidate disappeared is otherwise never polled again, never gets its empty replacement, and
+# its old rows stay on the board. Such a project's probe is the empty, error-free result (a complete
+# read of zero rows), so it PUTs `rows: []`. $SyncState is updated in place and pruned with
+# Limit-BoardSyncState; the caller saves it. -Probe / -Put are seams for the tests.
+# Returns @{ parked; errors; polled } aggregated over the projects, for the log line and the digest.
+function Invoke-ParkedHumansPollAndSync {
+    param(
+        [array]$Candidates,
+        [hashtable]$HeadsByProject,
+        [array]$ExtraThreads = @(),
+        [string[]]$ConfiguredProjects = @(),
+        [hashtable]$SyncState,
+        [string]$BaseUrl,
+        [scriptblock]$Probe = { param($p, $c, $h, $x) Invoke-ParkedHumansProbe -Project $p -Candidates $c -HeadsByProject $h -ExtraThreads $x },
+        [scriptblock]$Put = $null
+    )
+    $polledProjects = @(@($Candidates) + @($ExtraThreads) | Where-Object { $null -ne $_ } |
+        ForEach-Object { "$($_.project)" } | Sort-Object -Unique)
+    $keep = @(@($polledProjects) + @($ConfiguredProjects) | Sort-Object -Unique)
+    $projects = Get-BoardParkedSyncProjects -Polled $polledProjects -Configured $ConfiguredProjects -State $SyncState
+    $parked = @(); $errors = @(); $polled = 0
+    foreach ($proj in $projects) {
+        $pr = & $Probe $proj $Candidates $HeadsByProject $ExtraThreads
+        $parked += @($pr.parked)
+        $errors += @($pr.errors)
+        $polled += [int]$pr.polled
+        $nowIso = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        if ($null -ne $Put) {
+            $null = Invoke-ParkedIndexSync -State $SyncState -Project $proj -Probe $pr -BaseUrl $BaseUrl -NowIso $nowIso -Put $Put
+        }
+        else {
+            $null = Invoke-ParkedIndexSync -State $SyncState -Project $proj -Probe $pr -BaseUrl $BaseUrl -NowIso $nowIso
+        }
+    }
+    Limit-BoardSyncState -State $SyncState -Keep $keep
+    return @{ parked = $parked; errors = $errors; polled = $polled }
 }
 
 # --- loop control probe --------------------------------------------------------------------------
@@ -6816,6 +7183,8 @@ try {
         -Clones $sweepIntakeConfig.clones -ControlSink $offCandidateControl
     $autoGate = Invoke-AutoGateTick -Projects $passedHoldProjects
     $autoGateDigestLines = @(if ($null -ne $autoGate -and $autoGate.cap_line) { $autoGate.cap_line })
+    # T-gate-fires-on-review-request v1.1 §B: review-request notices that could not be written.
+    $autoGateDigestLines += @(if ($null -ne $autoGate -and $autoGate.notice_line) { $autoGate.notice_line })
     Add-PreLoopPhase -Phases $preLoopPhases -Name 'autogate' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
 
     # T-thread-relations-unused-so-parallel-rule-cannot-be-checked: once per tick, before any launch,
@@ -6851,22 +7220,6 @@ try {
     foreach ($k in $declaredScan.byProject.Keys) { $stopClassByProject[$k] = $declaredScan.byProject[$k] }
     $stopClassFailed += @($declaredScan.failed)
     Add-PreLoopPhase -Phases $preLoopPhases -Name 'declaredparkwake' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
-
-    # Operator pass (T-operator-task-lane PR2, D1'; lib/OperatorLane.ps1). Here — after the head probe,
-    # before the sweep launches anything — so the lane sees this tick's heads and a held project
-    # (absent from $headsByProject) is never touched. At most one OPERATOR-TASK is dispatched, detached;
-    # the tick waits at most ~30 s for it. Fail-open for the sweep; the lane fails closed on its own.
-    $phaseStartUtc = Get-SweepNowUtc
-    if (Test-OperatorLaneEnabled -ConfigPath (Join-Path $dataDir 'config\operator_lane.json')) {
-        $operatorLaneResult = Invoke-OperatorLanePass `
-            -Rows (ConvertTo-OperatorLaneCandidates -Candidates $candidates -HeadsByProject $headsByProject) `
-            -DataDir $dataDir -HeadSkipPath $headSkipStatePath `
-            -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } `
-            -NewInputFile { param($j, $l) New-ProbeInputFile -Json $j -Label $l } `
-            -RemoveInputFile { param($f) Remove-ProbeInputFile -Path $f }
-        Publish-OperatorLaneResult -Result $operatorLaneResult -NotifyState $notifyState
-    }
-    Add-PreLoopPhase -Phases $preLoopPhases -Name 'operator' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
 
     # --- resource-axis HOLD: one probe per DISTINCT repo_dir (§5a v2, D-KEY-4c) ----------------
     # Batch the resolver call once per tick. The distinct repo_dir set is small (7 today per
@@ -7234,6 +7587,16 @@ try {
     # SOT via New-NotificationHeader — see T-park-alert-says-judgement-when-it-is-a-fault msg-1465.
     $needsHuman = Get-StopReasonPhraseMap
 
+    # T-ephemeral-impl-clone-slot-per-thread A3: the slot pool is used only when [loop].slots_root
+    # is set (refused by the Python config until A4). $null keeps the shared-clone path unchanged.
+    $slotMode = Get-SlotModeConfig -ConfigPath $configPath
+    if ($null -ne $slotMode) {
+        Write-Log "slot mode: slots_root=$($slotMode.slots_root) slots_per_repo=$($slotMode.slots_per_repo)"
+    }
+    $slotStateDir = Join-Path $dataDir 'state'
+    $script:slotOpen = $null
+    if ($null -ne $slotMode) { Invoke-QuarantineGc -SlotsRoot $slotMode.slots_root -StateDir $slotStateDir }
+
     foreach ($cand in $candidates) {
         $attempt++
         $thread = $cand.thread_id
@@ -7424,6 +7787,47 @@ try {
 
         Confirm-LogWorthKeeping
         Write-Log "--- candidate $attempt/$($candidates.Count): $($cand.key) (head_skip LAUNCH, lane=$lane, admission=$($admission.reason), reason=$($v.reason), token=$($v.token)) ---"
+        # A3 (msg-9386 D-1 改訂 2/4/7, msg-9754 §1-§4): in slot mode, borrow a slot before anything
+        # about this launch is recorded. A gate-lane launch stops before the implementer turn
+        # (Get-ConductorLaneArgs), so it borrows nothing. No free slot: not launched, not parked. A park
+        # stops this thread only, through the per-thread quarantine record.
+        $slotLease = $null
+        if ($null -ne $slotMode -and $lane -ne 'gate') {
+            $slotRepo = Get-SlotRepoName -RepoDir $cand.repo_dir
+            $slotTurnId = New-SlotTurnId -NowUtc ((Get-Date).ToUniversalTime())
+            $originUrl = Get-SlotOriginUrl -RepoDir $cand.repo_dir
+            $hooksPath = Get-SlotHooksPath -RepoDir $cand.repo_dir
+            $prepRun = Invoke-SlotPrep -SlotsRoot $slotMode.slots_root -Repo $slotRepo -OriginUrl $originUrl -HooksPath $hooksPath `
+                -StateDir $slotStateDir -SlotsPerRepo $slotMode.slots_per_repo -ThreadId $thread -TurnId $slotTurnId
+            $prepRow = Get-SlotRow -Stdout $prepRun.stdout -Prefix 'MINDWIRE_SLOT_PREP '
+            $slotDecision = Get-SlotPrepDecision -Code $prepRun.code -Row $prepRow -Repo $slotRepo `
+                -CandidateKey $cand.key -Stderr $prepRun.stderr
+            Send-SlotNotices -NotifyState $notifyState -Notices $slotDecision.notices
+            if ($slotDecision.action -eq 'wait') {
+                Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'slot-waiting'
+                $dispositions[$cand.key] = 'slot-waiting'
+                Write-Log "slot-waiting $($cand.key): $($slotDecision.detail) — not launched, not parked (launch_wait_since kept)"
+                continue
+            }
+            if ($slotDecision.action -eq 'park') {
+                Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'slot-parked'
+                $dispositions[$cand.key] = "slot-parked:$($slotDecision.park_code)"
+                $quarantineState[$cand.key] = New-QuarantineRecord `
+                    -FirstFailureAt ((Get-Date).ToUniversalTime().ToString('o')) -ExitCode $prepRun.code `
+                    -StopReason $slotDecision.park_code -FailureHead $probeHead -FailureControl $currentControl `
+                    -SessionLogPath $logPath -SessionLogTail @("$($slotDecision.detail)") -FailureClass 'clone_slot'
+                $newlyQuarantined++
+                Write-Log "slot-parked $($cand.key): $($slotDecision.park_code) — $($slotDecision.detail) (this thread only)"
+                continue
+            }
+            $slotLease = @{ repo = $slotRepo; slot = $slotDecision.slot; slot_name = $slotDecision.slot_name; turn_id = $slotDecision.turn_id }
+            Write-Log "slot-borrowed $($cand.key): $($slotLease.slot) turn=$($slotLease.turn_id)"
+            # Until slot-finish or a release has run, the lease is open. If anything throws out of
+            # this iteration (the not-launched catch rethrows; the conductor run can throw), the wrapper's
+            # top-level finally closes it (Close-OpenSlot): kept if spawned, released if not.
+            $script:slotOpen = @{ lease = $slotLease; spawned = $false; key = $cand.key; thread = $thread
+                                  project = $cand.project; slots_root = $slotMode.slots_root; state_dir = $slotStateDir }
+        }
         # commit-launch BEFORE spawn: the "session-start-before write" contract that survives a
         # forced kill (head_skip.py docstring, test #10). The record is written with
         # attempts_after=v.attempts_after so the backoff floor applies to any retry, even one after
@@ -7442,6 +7846,8 @@ try {
         $inflightLaunchId = $mark.launch_id
         foreach ($ev in $mark.events) { Write-Log "inflight $($cand.key): $ev" }
         if (-not $mark.ok) {
+            Undo-SlotBorrow -Lease $slotLease -StateDir $slotStateDir -CandidateKey $cand.key
+            $script:slotOpen = $null
             Write-Log "inflight-mark-unwritable $($cand.key): $($mark.error) — not launching it or anything after it"
             $breakReason = 'inflight-mark-unwritable'
             break
@@ -7470,7 +7876,10 @@ try {
             # and the implementer's clone from [loop], so a stale [loop] would drive the right thread
             # against the wrong repo.
             Set-TomlValue -Path $configPath -Section 'loop'      -Key 'project'        -Value $cand.project
-            Set-TomlValue -Path $configPath -Section 'loop'      -Key 'repo_dir'       -Value $cand.repo_dir
+            # A3: in slot mode the implementer's clone is the borrowed slot, so reap_orphans (whose
+            # targets are sessions with cwd == repo_dir) reaches the borrowed slot only (Obj-36-3).
+            $turnRepoDir = if ($null -ne $slotLease) { $slotLease.slot } else { $cand.repo_dir }
+            Set-TomlValue -Path $configPath -Section 'loop'      -Key 'repo_dir'       -Value $turnRepoDir
             Set-TomlValue -Path $configPath -Section 'conductor' -Key 'task_thread_id' -Value $thread
 
             $launched++
@@ -7523,8 +7932,39 @@ try {
             else { Write-Log "WARN inflight $($cand.key): not launched, row $inflightLaunchId not removed ($($undo.error)) — kept" }
             throw
         }
+        # A3 (msg-9391 Obj-33-1): the spawning marker goes up right before the child starts. The
+        # conductor runs in this process (the inner script), so there is no child pid to record as
+        # `running`; the lease keeps this wrapper's pid, and a wrapper that dies without its
+        # finally leaves the lease kept (job_containment_unverified, msg-9395 Obj-35-1 §2).
+        if ($null -ne $slotLease) {
+            $rc = Invoke-SlotLease -Action 'spawning' -StateDir $slotStateDir -Repo $slotLease.repo `
+                -SlotName $slotLease.slot_name -TurnId $slotLease.turn_id
+            if ($rc -ne 0) { Write-Log "WARN slot $($cand.key): spawning mark not written (exit=$rc) — launching anyway" }
+        }
+        $slotFinished = $false
+        if ($null -ne $script:slotOpen) { $script:slotOpen.spawned = $true }
         $output = (& $inner @stallArgs @laneArgs @summonArgs *>&1) | ForEach-Object { "$_" }
         $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+        # A3 (msg-8047 D-4, msg-9400 §1-§2, msg-9402 Obj-36-4): once the run's end is confirmed —
+        # including the hard budget's confirmed kill (exit 6) — the slot is checked, recorded, and
+        # only then released or quarantined. Exit 7 is a kill that could not be confirmed: a session
+        # may still be writing in the slot, so slot-finish does not run and the lease stays held
+        # (PR #594 gate Obj-1-1; the same rule as the inflight row below). A throw out of the run
+        # skips this and is handled by the top-level finally (Close-OpenSlot), the same way.
+        if ($null -ne $slotLease) {
+            $slotAfter = Complete-SlotAfterRun -Lease $slotLease -Code $code -SlotsRoot $slotMode.slots_root `
+                -Project $cand.project -StateDir $slotStateDir -ThreadId $thread -CandidateKey $cand.key `
+                -Output ($output -join "`n")
+            if ($slotAfter.park_code) {
+                $quarantineState[$cand.key] = New-QuarantineRecord `
+                    -FirstFailureAt ((Get-Date).ToUniversalTime().ToString('o')) -ExitCode $code `
+                    -StopReason $slotAfter.park_code -FailureHead $probeHead -FailureControl $currentControl `
+                    -SessionLogPath $logPath -SessionLogTail @("slot $($slotLease.slot) quarantine failed") -FailureClass 'clone_slot'
+                $newlyQuarantined++
+                Write-Log "slot-parked $($cand.key): $($slotAfter.park_code) (this thread only)"
+            }
+            $slotFinished = $true
+        }
         # PR-B: the run's exit is confirmed on every code but 7, so drop this launch's own row. On
         # exit 7 the row stays (an orphan may be alive); a failed removal leaves it too. Either way
         # the project is kept out of the sweep's hold acknowledgement until an operator clears it.
@@ -7539,7 +7979,7 @@ try {
         # its next outage alerts again (see Get-GitSyncDeferredNotice). An exit-$PreflightDeferredExitCode
         # run stopped before git-sync was reached, so it proves nothing about git-sync either way;
         # neither does an exit-$RefSnapshotUnrecordedExitCode run (the snapshot precedes git-sync).
-        if ($code -ne $RefSnapshotUnrecordedExitCode -and
+        if ($code -ne $PreflightRefusedExitCode -and $code -ne $RefSnapshotUnrecordedExitCode -and
             $code -ne $PreflightDeferredExitCode -and $code -ne $GitSyncDeferredExitCode -and
             (Clear-GitSyncDeferredNotice -State $notifyState -RepoDir $cand.repo_dir -CandidateKey $cand.key)) {
             Save-JsonState -Path $notifyStatePath -State $notifyState
@@ -7554,6 +7994,16 @@ try {
         # A run whose preflight passed (MINDWIRE_PREFLIGHT_OK, any exit code) ends that repo's
         # preflight-deferral episode, so its next outage alerts from 'open' again (D-5b).
         $preflightOk = Get-PreflightOkRepos -Output $output
+        # T-preflight-failure-counts-toward-stall D-1'': the same OK row ends THIS candidate's
+        # refusal notice (and only this candidate's — another clone of the same repo proves nothing
+        # about this one), so the next refusal is heard again. A run that printed OK and still exited
+        # $PreflightRefusedExitCode (a check=config refusal raised after the preflight) is NOT a
+        # recovery: clearing there would re-alert the same standing refusal every tick (PR #596 gate
+        # round 1, objection 1).
+        if ($preflightOk.seen -and $code -ne $PreflightRefusedExitCode -and (Clear-PreflightRefusedNotice -State $notifyState -CandidateKey $cand.key)) {
+            Save-JsonState -Path $notifyStatePath -State $notifyState
+            Write-Log "preflight-refused $($cand.key): episode over (preflight passed, exit=$code) — notice key cleared"
+        }
         if ($preflightOk.seen -and $preflightDeferredEpisodes.Count -gt 0) {
             $endedEpisodes = Clear-PreflightDeferredEpisodes -Episodes $preflightDeferredEpisodes -NotifyState $notifyState `
                 -Repos $preflightOk.repos -RepoDir $cand.repo_dir
@@ -7607,11 +8057,16 @@ try {
         Write-Log "$($cand.key) -> exit=$code reason=$($verdict.reason) rounds=$($verdict.rounds) last_msg=$($verdict.last_msg)"
         # PR-1a: the launch is over, so leave the shared clone clean for the next one (see
         # Invoke-LaunchEndRetreat). Before every exit-code branch, so every way a run ends is covered.
+        # A3: a slot-mode launch ran in its slot and slot-finish has already handled it; this turn
+        # did not use the shared clone, so the PR-1a retreat does not run against it.
+        if ($slotFinished) { $retreatOutcome = 'skipped' }
+        else {
         $retreatOutcome = Invoke-LaunchEndRetreat -RepoDir $cand.repo_dir -ThreadId $thread -CandidateKey $cand.key `
             -HeadMsg "$probeHead" -StopReason "$($verdict.reason)" -ExitCode $code `
             -StateDir (Join-Path $dataDir 'state') `
             -Retreat { param($d, $t, $h, $r, $s) Invoke-CloneRetreat -RepoDir $d -ThreadId $t -HeadMsg $h -StopReason $r -StateDir $s } `
             -Recover { param($d, $t, $s) Invoke-CloneRecover -RepoDir $d -Preserve -ThreadId $t -StateDir $s }
+        }
         # PR-3: a retreat that may have appended a record invalidates the per-tick table, so the
         # exit-8 alert below never shows a record older than the file. Only no-op outcomes keep it.
         if ("$retreatOutcome" -notin @('skipped', 'clean', 'not_eligible')) { $recordsByRepoTick = $null }
@@ -7700,10 +8155,47 @@ try {
             continue
         }
 
+        # EXIT CODE $SlotContinueRefusedExitCode — slot mode refused a CONTINUE (A4, msg-9400 §3): the
+        # thread's last turn end recorded rescue_failed / quarantine_failed, recorded nothing, or its
+        # lease is still held. No role ran, so Complete-SlotAfterRun already returned the borrow
+        # unused, with no slot_turn_result row (PR #598 gate Obj-1-1): the refusing turn stays the
+        # thread's last recorded one. This thread only is parked, naming where the work is;
+        # the other threads of the repo keep launching. MUST stay above the generic non-zero branch
+        # (which would retry and then quarantine as an error).
+        if ($code -eq $SlotContinueRefusedExitCode) {
+            $dispositions[$cand.key] = 'slot-continue-refused'
+            $refused = Get-SlotContinueRefusedDecision -Output ($output -join "`n") -CandidateKey $cand.key
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if (-not $revert.ok) { Write-Log "WARN slot-continue-refused $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
+            $quarantineState[$cand.key] = New-QuarantineRecord `
+                -FirstFailureAt ((Get-Date).ToUniversalTime().ToString('o')) -ExitCode $code `
+                -StopReason $refused.park_code -FailureHead $probeHead -FailureControl $currentControl `
+                -SessionLogPath $logPath -SessionLogTail @("$($refused.detail)") -FailureClass 'clone_slot'
+            $newlyQuarantined++
+            Send-SlotNotices -NotifyState $notifyState -Notices @($refused.notice)
+            Save-JsonState -Path $notifyStatePath -State $notifyState
+            Write-Log "slot-continue-refused $($cand.key): $($refused.park_code) path=$($refused.path) — $($refused.detail) (this thread only)"
+            continue
+        }
+
         # EXIT CODE $DirtyCloneExitCode — dirty shared clone (T-timed-out-implementer-turn-leaves-
         # dirty-shared-clone, design v4 D-2). The daemon's pre-dispatch guard refused to start a
         # role on this repo_dir. MUST stay above the generic non-zero branch below: falling into it
         # would retry and then quarantine a thread that did nothing wrong.
+        # A5 D-5 (Bohr msg-9899 §1): in slot mode the guard judged the borrowed slot only, and
+        # Complete-SlotAfterRun has already quarantined it (or, when every rename failed, parked
+        # this thread with clone_slot_unrecoverable). Nothing is written to dirty-clones.json and
+        # the repo's other threads keep launching. Like the shared-clone branch, the launch is
+        # reverted (not counted toward backoff / launches_same_head). A gate-lane launch borrows no
+        # slot, so its exit 8 is about the shared clone and takes the branch below unchanged.
+        if ($code -eq $DirtyCloneExitCode -and $null -ne $slotLease) {
+            $dispositions[$cand.key] = 'slot-dirty'
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if (-not $revert.ok) { Write-Log "WARN slot-dirty $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
+            $parkNote = if ($slotAfter.park_code) { "thread parked $($slotAfter.park_code)" } else { 'slot quarantined, retried next tick' }
+            Write-Log "slot-dirty $($cand.key): exit=$code guard refused $($slotLease.slot) — $parkNote; repo NOT parked, other threads CONTINUE"
+            continue
+        }
         if ($code -eq $DirtyCloneExitCode) {
             $dispositions[$cand.key] = 'dirty-clone'
             $notice = Get-DirtyCloneNotice -RepoDir $cand.repo_dir -CandidateKey $cand.key -Output $output -ExitCode $code
@@ -7822,6 +8314,28 @@ try {
                 Save-JsonState -Path $notifyStatePath -State $notifyState
             }
             Write-Log "preflight-deferred $($cand.key): exit=$code repo=$pfRepoKey episode=$($pfTransition.action) count=$($pfTransition.record.count) — no quarantine, retry-pending untouched; other candidates on this repo_dir skipped this tick, other repos CONTINUE"
+            continue
+        }
+
+        # EXIT CODE $PreflightRefusedExitCode — the preflight refused the run (T-preflight-failure-
+        # counts-toward-stall, design v3 D-1''). The role was never spawned. MUST stay above the
+        # generic non-zero branch below: there it counted toward launches_same_head (three refusals
+        # became a STALLED "the role posted nothing", msg-9782) and toward retry -> quarantine.
+        # Like exit 11 for the launch and retry-pending (reverted / untouched), but NOT repo-scoped:
+        # no other candidate is skipped (Obj-1-2), and the notice is this candidate's own (Obj-2-1).
+        if ($code -eq $PreflightRefusedExitCode) {
+            $dispositions[$cand.key] = 'preflight-refused'
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if ($revert.ok) { Write-Log "preflight-refused $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head)" }
+            else { Write-Log "WARN preflight-refused $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
+            if ($retryState.pending.ContainsKey($cand.key)) {
+                $retryLaunched--
+                Write-Log "retry-launch $($cand.key): preflight refused (exit $code) — retry-pending kept, retry not consumed"
+            }
+            $prNotice = Get-PreflightRefusedNotice -CandidateKey $cand.key -RepoDir $cand.repo_dir -Output $output -ExitCode $code
+            Send-NotificationIfChanged -State $notifyState -Key $prNotice.key -Signature $prNotice.signature -Message $prNotice.message
+            Save-JsonState -Path $notifyStatePath -State $notifyState
+            Write-Log "preflight-refused $($cand.key): exit=$code check=$($prNotice.check) sig=$($prNotice.signature) — role NOT started; no quarantine, retry-pending untouched, no repo skip; sweep CONTINUES"
             continue
         }
 
@@ -8166,13 +8680,21 @@ try {
     $parkedPollErrors = @()
     $parkedPolled = 0
     $parkedExtra = @($unregisteredIntake.refused)
-    foreach ($proj in (@($candidates) + $parkedExtra | ForEach-Object { $_.project } | Sort-Object -Unique)) {
-        $probe = Invoke-ParkedHumansProbe -Project $proj -Candidates $candidates -HeadsByProject $headsByProject `
-            -ExtraThreads $parkedExtra
-        $humanParked      += @($probe.parked)
-        $parkedPollErrors += @($probe.errors)
-        $parkedPolled     += [int]$probe.polled
-    }
+    # msg-10170 r2: the same probe result, per project, replaces that project's set on the board
+    # (lib/BoardParkedSync.ps1). Every tick, complete reads only, fail-open.
+    $boardParkedSyncState = Get-JsonState -Path $boardParkedSyncPath
+    # The configured projects (sweep.json `projects` and `clones`), so a project with zero candidates
+    # still gets its empty set and its heartbeat. A malformed `projects` key reads as none here; the
+    # declared-projects scan above already names it in the digest.
+    $boardConfiguredProjects = @(@((Get-SweepDeclaredProjects -Path $sweepConfigPath).projects) +
+        @($sweepIntakeConfig.clones.Keys | ForEach-Object { [string]$_ }) | Sort-Object -Unique)
+    $parkedPoll = Invoke-ParkedHumansPollAndSync -Candidates $candidates -HeadsByProject $headsByProject `
+        -ExtraThreads $parkedExtra -ConfiguredProjects $boardConfiguredProjects -SyncState $boardParkedSyncState `
+        -BaseUrl $DecisionDashboardBaseUrl
+    $humanParked      = @($parkedPoll.parked)
+    $parkedPollErrors = @($parkedPoll.errors)
+    $parkedPolled     = [int]$parkedPoll.polled
+    Save-JsonState -Path $boardParkedSyncPath -State $boardParkedSyncState
     # One log line every tick — msg-1370 §I-4 ("何件にしたか記録すること"). Includes the
     # per-project fetch error count so an outage is visible in the wrapper's log without
     # waiting for the digest.
@@ -8294,7 +8816,8 @@ try {
                 -LedgerDriftLines (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
                     -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
                     -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }) `
-                -MaterialMissingLines (Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) `
+                -MaterialMissingLines (@(Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) +
+                    @(Get-BoardParkedSyncDigestLines -State $boardParkedSyncState)) `
                 -UnregisteredIntake $unregisteredIntake `
                 -SummonLines (Get-SummonDigestLines -ControlByProject $controlByProject -SummonByKey $summonByKey `
                     -Dispositions $dispositions -EvaluatedState $evaluatedState -Now $nowUtc) `
@@ -8443,6 +8966,12 @@ catch {
     Write-Log ($_.ScriptStackTrace | Out-String)
 }
 finally {
+    # A3: a slot lease the tick left open by a throw is kept (spawned) or released here (Close-OpenSlot).
+    if ($null -ne $script:slotOpen) {
+        Close-OpenSlot -Open $script:slotOpen
+        $script:slotOpen = $null
+        if ($null -ne $notifyState -and $notifyStatePath) { Save-JsonState -Path $notifyStatePath -State $notifyState }
+    }
     if ($script:logCommitted) { Write-Log "=== scheduled conductor run finished (exit $exitCode) ===" }
     else { Write-QuietSummary "sweep finished with nothing to do (exit $exitCode)" }
 }

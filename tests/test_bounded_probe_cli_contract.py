@@ -92,7 +92,48 @@ def test_every_call_site_was_found() -> None:
     # --liveness only on the digest tick: twenty-two.
     # T-thread-relations-unused-so-parallel-rule-cannot-be-checked adds
     # Invoke-ThreadReferencesProbe: twenty-three.
-    assert len(_SITES) == 23, _SITES
+    # T-ephemeral-impl-clone-slot-per-thread A3 adds Invoke-SlotPrep, Invoke-SlotFinish and
+    # Invoke-SlotLease -> -m spirrow_mindwire.cli slot-prep / slot-finish / slot-lease: twenty-six.
+    # A5 (D-5) adds the exit-8 slot-finish call with --guard-reason: twenty-seven.
+    # A5 (D-6) adds Invoke-QuarantineGc -> -m spirrow_mindwire.cli quarantine-gc: twenty-eight.
+    assert len(_SITES) == 28, _SITES
+
+
+def test_slot_pool_call_sites_pass_cli_flags() -> None:
+    sites = {label: (target, flags) for label, target, flags in _SITES}
+    assert sites["'slot-prep'"][0] == "-m spirrow_mindwire.cli slot-prep"
+    assert "--wrapper-pid" in sites["'slot-prep'"][1]
+    assert "--branch" not in sites["'slot-prep'"][1]  # slot-prep derives loop/<stem> itself
+    assert sites["'slot-finish'"][0] == "-m spirrow_mindwire.cli slot-finish"
+    assert sites["'slot-lease'"][0] == "-m spirrow_mindwire.cli slot-lease"
+    assert "--guard-reason" not in sites["'slot-finish'"][1]
+    assert sites["'slot-finish-guard'"][0] == "-m spirrow_mindwire.cli slot-finish"
+    assert "--guard-reason" in sites["'slot-finish-guard'"][1]
+    assert sites["'quarantine-gc'"] == (
+        "-m spirrow_mindwire.cli quarantine-gc",
+        ["--slots-root", "--state-dir"],
+    )
+
+
+def test_slot_prep_passes_the_hooks_path_as_one_token() -> None:
+    """A8 (Bohr msg-10088 fix 1): ``--hooks-path=<value>`` is one token built in a variable, so
+    the ``'--flag'`` scan above cannot see it. Check it here: the variable is in the slot-prep
+    argv, it is built with the flag ``slot-prep --help`` lists, and the caller reads the value."""
+    text = _WRAPPER.read_text(encoding="utf-8")
+    call = next(m for m in _CALL.finditer(text) if m.group("label") == "'slot-prep'")
+    assert "$hooksArg" in call.group("args")
+    assert '$hooksArg = "--hooks-path=$HooksPath"' in text
+    assert "$hooksPath = Get-SlotHooksPath -RepoDir $cand.repo_dir" in text
+    assert "-HooksPath $hooksPath" in text
+    assert "git -C $RepoDir config --get --path core.hooksPath" in text
+    out = subprocess.run(
+        _help_command("-m spirrow_mindwire.cli slot-prep"),
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=_REPO_ROOT,
+    ).stdout
+    assert "--hooks-path" in out
 
 
 def test_hold_ack_call_site_uses_the_hold_only_flag() -> None:
