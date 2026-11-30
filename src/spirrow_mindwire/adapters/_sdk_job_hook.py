@@ -70,6 +70,7 @@ import contextvars
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -237,6 +238,105 @@ def close_handle(state: JobState) -> None:
             state.session_id,
             getattr(exc, "winerror", None),
         )
+
+
+#: How long :func:`terminate_and_confirm_exit` keeps reading ``ActiveProcesses`` after it asked
+#: the Job to terminate (T-duplicate-dispatch-onto-one-thread-has-no-detector, design v8 / PR-A).
+#: ``TerminateJobObject`` returns before every process in the Job is gone, so a single read right
+#: after it can see a non-zero count for a tree that is in fact being torn down. The bound is
+#: short on purpose: it runs inside ``halt``'s ``finally`` on the event loop thread, and a count
+#: still non-zero at the deadline is the safe answer (no exit evidence → the caller leaves its
+#: session row open), not an error.
+EXIT_CONFIRM_TIMEOUT_S: float = 2.0
+#: The interval between two reads inside that bound.
+EXIT_CONFIRM_POLL_S: float = 0.05
+
+
+def _terminate_job(handle: int) -> None:
+    import win32job
+
+    win32job.TerminateJobObject(handle, 1)
+
+
+def read_active_processes(handle: int) -> int:
+    """``ActiveProcesses`` of the Job behind ``handle``: every live process in it, descendants too.
+
+    Raises whatever the query raises (``pywintypes.error`` for a bad handle). ``KeyError`` /
+    ``TypeError`` from an unexpected pywin32 shape propagate as well: the caller treats every
+    exception as "no evidence".
+    """
+    import win32job
+
+    info = win32job.QueryInformationJobObject(handle, win32job.JobObjectBasicAccountingInformation)
+    return int(info["ActiveProcesses"])
+
+
+def terminate_and_confirm_exit(
+    state: JobState,
+    *,
+    timeout_s: float = EXIT_CONFIRM_TIMEOUT_S,
+    poll_s: float = EXIT_CONFIRM_POLL_S,
+    terminate: Any = None,
+    read_active: Any = None,
+    monotonic: Any = None,
+    sleep: Any = None,
+) -> bool:
+    """Terminate the Job and return ``True`` only if its process count was then read as 0.
+
+    This is the exit evidence of design v8 (Obj-12-1, Bohr msg-10358): the implementer's session
+    row may be ended only once every process of the run — the CLI **and** everything it started,
+    because they all live in this Job — is known to be gone. ``HALTED`` is not that evidence (a
+    swallowed ``wait()`` failure still ends in ``HALTED``), and neither is ``TerminateJobObject``
+    returning (its failure is swallowed by :func:`close_handle`).
+
+    The handle is **not** closed here; :func:`close_handle` does that afterwards. The count is
+    read while the handle is still open, because after the last close the Job — and its
+    accounting — no longer exists. A terminate failure is not fatal on its own: the count is
+    still read, and only a read of 0 counts.
+
+    Returns ``False`` — never raises — when the handle is already closed (``None``), when every
+    read before the deadline is non-zero, or when a read raises. ``terminate`` / ``read_active``
+    / ``monotonic`` / ``sleep`` are test seams; production passes none of them.
+    """
+    handle = state.handle
+    if handle is None:
+        return False
+    if not _IS_WINDOWS and (terminate is None or read_active is None):
+        return False
+    do_terminate = terminate if terminate is not None else _terminate_job
+    do_read = read_active if read_active is not None else read_active_processes
+    now = monotonic if monotonic is not None else time.monotonic
+    pause = sleep if sleep is not None else time.sleep
+    try:
+        do_terminate(handle)
+    except Exception as exc:
+        logger.debug(
+            "adapter.job_terminate_failed session=%s (%s) — reading the count anyway",
+            state.session_id,
+            exc,
+        )
+    deadline = now() + timeout_s
+    while True:
+        try:
+            active = do_read(handle)
+        except Exception as exc:
+            logger.warning(
+                "adapter.job_exit_unconfirmed session=%s: ActiveProcesses could not be read (%s)",
+                state.session_id,
+                exc,
+            )
+            return False
+        if active == 0:
+            return True
+        if now() >= deadline:
+            logger.warning(
+                "adapter.job_exit_unconfirmed session=%s: ActiveProcesses=%d after %.2fs",
+                state.session_id,
+                active,
+                timeout_s,
+            )
+            return False
+        pause(poll_s)
 
 
 def is_process_in_job(pid: int, job_state: JobState) -> bool:

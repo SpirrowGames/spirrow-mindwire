@@ -15,6 +15,7 @@ import httpx
 import pytest
 from legacy_none_time import PRE_CUTOFF
 
+from spirrow_mindwire import orchestrator as orchestrator_module
 from spirrow_mindwire.conductor import handoff as handoff_mod
 from spirrow_mindwire.conductor.gate_records import RELAY_AUTHOR, render_relay_heading
 from spirrow_mindwire.conductor.handoff import HandoffKind, resolve_handoff
@@ -50,7 +51,10 @@ from spirrow_mindwire.pr_event_advance.auto_gate.decide import (
     resolve_thread_link,
     tail_decision,
 )
-from spirrow_mindwire.pr_event_advance.auto_gate.request_runner import undeliverable_digest_line
+from spirrow_mindwire.pr_event_advance.auto_gate.request_runner import (
+    RECEIVING_OWNER,
+    undeliverable_digest_line,
+)
 from spirrow_mindwire.pr_event_advance.auto_gate.runner import (
     AutoGateConfig,
     DailyCounterStore,
@@ -1393,14 +1397,30 @@ def _ev(event_id: int = 11, *, actor: str = "dany1468", actor_type: str = "User"
 class RequestMcp(FakeMcp):
     """FakeMcp plus ``chatroom_open_thread``, and "not found" for an absent receiving thread."""
 
-    def __init__(self, *args: Any, open_race: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        open_race: bool = False,
+        registered: set[str] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.opened: list[dict[str, Any]] = []
         self._open_race = open_race
+        #: Magickit's identity registry, as far as ``owner`` is concerned (msg-10373 §2).
+        self.registered = registered if registered is not None else {"orchestrator"}
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         thread_id = arguments["thread_id"]
         if name == "chatroom_open_thread":
+            owner = arguments["owner"]
+            if owner not in self.registered:
+                # The envelope magickit returned in production (msg-10251 §2).
+                raise MagickitMcpError(
+                    "magickit tool returned an error envelope: total=3 keys=['details', "
+                    "'error', 'error_type'] error_type='OwnerUnknownError' "
+                    f"error=\"owner '{owner}' is not a registered identity\""
+                )
             if self._open_race:
                 # Someone else opened it a moment ago, with this same request's fire post.
                 self._open_race = False
@@ -1454,7 +1474,8 @@ async def test_request_opens_the_receiving_thread_and_fires_once_per_event(
     assert len(mcp.opened) == 1
     opened = mcp.opened[0]
     assert opened["thread_id"] == _RECV
-    assert opened["owner"] == PR_EVENT_RELAY_AUTHOR
+    assert opened["owner"] in mcp.registered  # a registered identity, not the post author
+    assert opened["owner"] == RECEIVING_OWNER == orchestrator_module._DEFAULT_OWNER
     assert opened["propose_content"].splitlines()[-1] == f"NEXT: pr-review {_REPO}#7"
     assert '"trigger": "review-request", "event": 11' in opened["propose_content"]
     assert report.fired == 1 and _fired_state(tmp_path)["fired"] == 1
@@ -1469,6 +1490,45 @@ async def test_request_opens_the_receiving_thread_and_fires_once_per_event(
     assert _fires(mcp) == 2
     assert '"event": 12' in mcp.posts[-1]["content"]
     assert _notices(gh) == []
+
+
+async def test_request_open_with_an_unregistered_owner_fails(tmp_path: Path) -> None:
+    """msg-10373 §2 regression: an owner the registry does not know is ``open-failed``."""
+    mcp = RequestMcp({}, registered={PR_EVENT_RELAY_AUTHOR})  # only the post author: not ours
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    report = await _run(mcp, gh, tmp_path)
+    assert mcp.opened == [] and report.fired == 0
+    [failure] = [f for f in report.failures if f.get("trigger") == "review-request"]
+    assert failure["reason"].startswith("open-failed:")
+    assert "OwnerUnknownError" in failure["reason"]
+
+
+async def test_request_open_failure_is_noticed_once_then_fires_on_recovery(
+    tmp_path: Path,
+) -> None:
+    """msg-10373 §3 / Einstein: one notice while opening fails, retried every tick; the tick
+    the open succeeds fires once, and the same event never fires again."""
+    mcp = RequestMcp({}, registered=set())
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    for _ in range(3):
+        report = await _run(mcp, gh, tmp_path)
+        assert report.fired == 0 and mcp.opened == []
+    [notice] = _notices(gh)
+    assert "受け皿スレッドを作れなかった" in notice
+    assert '"event": 11, "reason": "open-failed"' in notice
+    # The registry is fixed: the next tick opens the thread and fires.
+    mcp.registered.add(RECEIVING_OWNER)
+    report = await _run(mcp, gh, tmp_path)
+    assert report.fired == 1 and len(mcp.opened) == 1
+    assert mcp.opened[0]["owner"] == RECEIVING_OWNER
+    # Still the same pending request: no second fire, no second notice.
+    for _ in range(2):
+        report = await _run(mcp, gh, tmp_path)
+        assert _fires(mcp) == 1  # ``fired`` is the day's running total, so count the posts
+        assert report.noops.get("request-already-fired") == [f"{_REPO}#7"]
+    assert len(_notices(gh)) == 1
 
 
 async def test_request_ignores_a_changed_thread_line(tmp_path: Path) -> None:
