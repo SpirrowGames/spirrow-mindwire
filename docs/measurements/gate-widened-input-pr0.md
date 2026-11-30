@@ -113,7 +113,27 @@ that context, so these are NOT D-A' measurements.** The D-A' sizes — the repor
 msg-9783 item 6 asks for — are measured again with PR-2's real generator
 (Bohr v3.10 Obj-14-3).
 
-Method (scratch prototype, not committed):
+Method (prototype, committed as run under
+[`gate-widened-input-pr0/`](gate-widened-input-pr0/): `widen.py` builds the widened
+input, `prompt_size.py` builds the finished prompts and prints the table's numbers):
+
+- Inputs, as immutable commit pairs (`base...head`):
+
+  | PR | base | head |
+  |---|---|---|
+  | #216 | `97ffd89204716f4a25b5d4cd9b8fb9ed54e6aa9c` | `59cd40546de64bcf19c05e6daf8e32b4af7380ed` |
+  | #525 | `717d9bab93a9608d64c86c41c922a7cd5c0c09fc` | `db07efbacd6a58dcf280eff31b2b342a1e48c282` |
+  | #562 | `8f711d841d14912f417dc9a6b1dd3f7f1cd74385` | `fe4f6de367fc19871976a67744c5b37dd9e9ac2d` |
+  | #557 | `36e735bd335d3a1a9b648d35ec8414c182668a0e` | `bd8da23338eae23e5bada051987913a514f49d87` |
+
+- Prompt builders: `_build_messages` / `_build_pass2_messages` from `main` at
+  `2c13bb05979fdd7c1f1f5ade9055c2cacec9e899`. To reproduce, from the repository root,
+  with a checkout of that commit at `<wt>`:
+  `PYTHONPATH=<wt>/src uv run python docs/measurements/gate-widened-input-pr0/prompt_size.py`.
+  Re-run on 2026-11-30 this reproduced every number in the table exactly. Against a
+  later `main` the diff, widened and pass-1 figures are unchanged, but pass-2 grows
+  by 372 bytes per PR, because the pass-2 instructions have changed since
+  (still a fail for #525 and #562).
 
 - Diff = three-dot `base...head` of each PR (same as the gate). This repository
   has no `.naysayer-ignore`, so nothing is excluded.
