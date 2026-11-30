@@ -224,3 +224,115 @@ def test_g1_branch_body_is_inside_the_hunk(tmp_path: Path) -> None:
     )
     assert "            pairs.append(pr)" in w.text
     _apply_and_check(repo, w.text, head)
+
+
+# Paths Git quotes in ---/+++ headers (C-style escapes, octal for non-ASCII under the default
+# core.quotePath) and a path with a space (unquoted, trailing tab). Built in the index only, so
+# names no Windows filesystem accepts (tab, quote, backslash) are exercised on every host.
+ODD_PATHS = ["a\tb.py", "日本語.py", 'q"uote.py', "back\\slash.py", "sp ace.py", "plain.py"]
+
+
+def _index_commit(repo: Path, files: dict[str, str], parent: str | None) -> str:
+    _git(repo, "read-tree", "--empty")
+    for p, c in files.items():
+        sha = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo,
+                input=c.encode(),
+                check=True,
+                capture_output=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{sha},{p}")
+    tree = _git(repo, "write-tree").strip()
+    args = ["commit-tree", tree, "-m", "c"] + (["-p", parent] if parent else [])
+    return _git(repo, *args).strip()
+
+
+def _index_blobs(repo: Path) -> dict[str, str]:
+    out = subprocess.run(
+        ["git", "ls-files", "-s", "-z"], cwd=repo, check=True, capture_output=True
+    ).stdout.decode("utf-8")
+    blobs = {}
+    for entry in filter(None, out.split("\0")):
+        meta, path = entry.split("\t", 1)
+        blobs[path] = meta.split()[1]
+    return blobs
+
+
+class _RepoBlobs:
+    def __init__(self, repo: Path, head: str) -> None:
+        self.repo, self.head = repo, head
+
+    async def fetch_compare_blob_shas(
+        self, owner: str, repo: str, base_ref: str, head_sha: str
+    ) -> dict[str, str]:
+        _git(self.repo, "read-tree", self.head)
+        return _index_blobs(self.repo)
+
+    async def fetch_blob_bytes(self, owner: str, repo: str, sha: str) -> bytes:
+        return subprocess.run(
+            ["git", "cat-file", "blob", sha], cwd=self.repo, check=True, capture_output=True
+        ).stdout
+
+
+@pytest.mark.anyio
+async def test_quoted_and_non_ascii_paths_resolve(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.gate_input.build import build_widened_input
+
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "core.protectNTFS", "false")  # index-only names; nothing is checked out
+    base_files = dict.fromkeys(ODD_PATHS, "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n")
+    head_files = {p: c.replace("d = 4", "d = 40") for p, c in base_files.items()}
+    base = _index_commit(repo, base_files, None)
+    head = _index_commit(repo, head_files, base)
+    raw = _git(repo, "diff", "-U3", base, head)
+    assert '+++ "b/a\\tb.py"' in raw and '"b/\\346\\227\\245' in raw  # git really quotes them
+    assert "+++ b/sp ace.py\t" in raw
+
+    assert sorted(str(fd.path) for fd in parse_diff(raw)) == sorted(ODD_PATHS)
+
+    widened = await build_widened_input(
+        _RepoBlobs(repo, head),
+        None,
+        owner="o",
+        repo="r",
+        base_ref=base,
+        head_sha=head,
+        raw_diff=raw,
+    )
+    assert sorted(f.path for f in widened.files) == sorted(ODD_PATHS)
+    assert {f.mode for f in widened.files} == {"whole"}
+
+    # Units path too: answers are keyed by the decoded name.
+    answers = {p: FileUnits(p, FileStatus.OK, (UnitRange(3, 5),)) for p in ODD_PATHS}
+    heads = {p: HeadFile(c.encode(), git_blob_sha(c.encode())) for p, c in head_files.items()}
+    units = build_widened_diff(raw, heads, answers)
+    assert {f.mode for f in units.files} == {"units"}
+
+    # Reconstruction: both diffs apply to the base index and reproduce every head blob.
+    for text in (widened.text, units.text):
+        _git(repo, "read-tree", base)
+        patch = tmp_path / "w.patch"
+        patch.write_bytes(text.encode())
+        _git(repo, "apply", "--cached", "--unidiff-zero", str(patch))
+        assert _index_blobs(repo) == {p: git_blob_sha(c.encode()) for p, c in head_files.items()}
+
+
+def test_header_path_decoding() -> None:
+    from spirrow_mindwire.naysayer.gate_input.hunks import header_path
+
+    assert header_path("b/plain.py") == "b/plain.py"
+    assert header_path("/dev/null") == "/dev/null"
+    assert header_path("b/sp ace.py\t") == "b/sp ace.py"
+    assert header_path('"b/a\\tb\\"c\\\\d.py"') == 'b/a\tb"c\\d.py'
+    assert header_path('"b/\\346\\227\\245.py"') == "b/日.py"
+    with pytest.raises(ValueError):
+        header_path('"b/unterminated')

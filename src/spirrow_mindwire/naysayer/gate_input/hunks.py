@@ -16,7 +16,7 @@ and checked by mindwire, v3.1 §3), and the selected set S per file from Lexora'
 
 Old-side numbers of context lines come from the constant offset of the change regions before them
 (v2 D-4(a)); the result applies with ``git apply --unidiff-zero`` and reproduces head (AC-4,
-``tests/test_gate_input_hunks.py::test_widened_diff_applies_and_reproduces_head``).
+``tests/test_gate_input_hunks.py::test_units_context_only_and_whole_fallback``).
 """
 
 from __future__ import annotations
@@ -85,6 +85,51 @@ class FileDiff:
         return [*self.header, *self.raw_body]
 
 
+_C_ESCAPES = {
+    "a": 0x07,
+    "b": 0x08,
+    "t": 0x09,
+    "n": 0x0A,
+    "v": 0x0B,
+    "f": 0x0C,
+    "r": 0x0D,
+    '"': 0x22,
+    "\\": 0x5C,
+}
+
+
+def header_path(spelling: str) -> str:
+    """The path a ``---``/``+++`` header names, as the compare's ``files[].filename`` spells it.
+
+    Git writes a path that needs quoting as a C-style string (``"b/a\\tb.py"``, non-ASCII bytes as
+    octal escapes under the default ``core.quotePath``) and appends a tab to an unquoted path that
+    contains a space. Both are undone here; ``/dev/null`` and plain paths come back unchanged.
+    Pinned by ``tests/test_gate_input_hunks.py::test_quoted_and_non_ascii_paths_resolve``.
+    """
+    if not spelling.startswith('"'):
+        return spelling[:-1] if spelling.endswith("\t") and " " in spelling else spelling
+    out = bytearray()
+    i = 1
+    while i < len(spelling):
+        c = spelling[i]
+        if c == '"':
+            return out.decode("utf-8", errors="surrogateescape")
+        if c != "\\":
+            out += c.encode("utf-8")
+            i += 1
+            continue
+        nxt = spelling[i + 1 : i + 2]
+        if nxt in _C_ESCAPES:
+            out.append(_C_ESCAPES[nxt])
+            i += 2
+        elif re.fullmatch(r"[0-7]{3}", spelling[i + 1 : i + 4]):
+            out.append(int(spelling[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            raise ValueError(f"bad escape in quoted path: {spelling[:80]!r}")
+    raise ValueError(f"unterminated quoted path: {spelling[:80]!r}")
+
+
 def parse_diff(text: str) -> list[FileDiff]:
     """Split a ``git diff`` / compare diff into files, hunks and change regions."""
     lines = text.split("\n")
@@ -103,7 +148,7 @@ def parse_diff(text: str) -> list[FileDiff]:
         path: str | None = None
         for h in header:
             if h.startswith("+++ "):
-                target = h[4:]
+                target = header_path(h[4:])
                 path = None if target == "/dev/null" else target.removeprefix("b/")
         fd = FileDiff(header=header, path=path, raw_body=[])
         while i < len(lines) and lines[i].startswith("@@ "):
