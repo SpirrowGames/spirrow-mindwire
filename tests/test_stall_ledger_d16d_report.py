@@ -76,22 +76,23 @@ def test_report_lists_open_records_under_their_group(tmp_path: Path) -> None:
         "A": [_key("T-a")],
         "B": [],
         "C": [_key("T-c"), _key("T-m1")],
-        "D": [_key("T-d"), _key("T-h")],
+        "D": [_key("T-d")],
         NOT_THREAD: [],
     }
     assert set(_store(tmp_path)["records"]) == {k for keys in by_group.values() for k in keys}
 
 
-def test_next_human_head_still_opens_at_72h_and_is_listed(tmp_path: Path) -> None:
-    # msg-8552 Obj-7-1: NEXT: human stays in D at 72h (the M-1-class backstop); not count-only.
+def test_next_human_head_never_opens_and_is_listed(tmp_path: Path) -> None:
+    # T-unified-stop-watchdog (Takahito 2026-11-30): a stop is "the next turn is not a person's and
+    # nothing moved". NEXT: human is listed (the human-waiting surface) and never opened. This
+    # supersedes msg-8552 Obj-7-1's 72h backstop: the M-1 shape (a next_participant field that
+    # disagrees with the body) is C and opens at 6h on its own.
     room = FakeChatroom(FakeClock())
     room.put("T-h", "merge wait\n\nNEXT: human")
-    assert _tick(tmp_path, room, LAST + timedelta(hours=70)).counters.opened == 0
-    assert _tick(tmp_path, room, LAST + timedelta(hours=73)).counters.opened == 1
+    assert _tick(tmp_path, room, LAST + timedelta(days=30)).counters.opened == 0
     report = report_from_path(tmp_path / STORE)
     assert report["next_human"]["threads"] == [_key("T-h")]
-    (row,) = report["open_records_by_group"]["D"]
-    assert (row["key"], row["detail"]) == (_key("T-h"), "next_human")
+    assert report["open_records_by_group"]["D"] == []
 
 
 def test_pending_heads_are_kept_for_the_report_and_read_as_c(tmp_path: Path) -> None:

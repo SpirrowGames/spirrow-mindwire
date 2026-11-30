@@ -80,16 +80,13 @@ class TestNeedsActorPr:
 
 class TestNeedsActorThread:
     def test_resolved_thread_is_not_needs_actor(self) -> None:
-        st = ThreadState(status="resolved", dormant_until_expired=True)
+        st = ThreadState(status="resolved")
         assert needs_actor_thread(st) is False
 
-    def test_dormant_thread_is_not_needs_actor(self) -> None:
-        """A thread that has an active dormant-until pin is intentionally
-        parked — that is participant motion, not silent stall."""
-        assert needs_actor_thread(ThreadState(status="open", dormant_until_expired=False)) is False
-
-    def test_open_and_not_dormant_is_needs_actor(self) -> None:
-        assert needs_actor_thread(ThreadState(status="open", dormant_until_expired=True)) is True
+    def test_open_thread_is_needs_actor(self) -> None:
+        """No dormant-until pin exists any more (T-unified-stop-watchdog): a wait is declared
+        on the head (``BLOCKED-ON:`` / ``NEXT: human``) and read by ``heads.py``."""
+        assert needs_actor_thread(ThreadState(status="open")) is True
 
 
 class TestNeedsActorQuarantine:
