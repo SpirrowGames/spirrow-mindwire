@@ -45,7 +45,6 @@ from spirrow_mindwire.naysayer.pr_review import (
     _MARKER_A_HEADROOM,
     _MARKER_B_DIFF,
     _MARKER_B_LEN,
-    _MARKER_C_DEMOTED,
     _MARKER_C_SUPPRESSED,
     _MARKER_D_DIVERGENCE,
     _MARKER_E_AMBIGUOUS,
@@ -64,18 +63,14 @@ from spirrow_mindwire.naysayer.pr_review import (
     _build_messages,
     _ci_gate_response,
     _format_b_a_marker,
-    _line_is_empty,
-    _miscount_assertion,
     _nesting_exceeds,
     _parse_model_verdict,
-    _parse_single_line_where,
     _scan_verdict_lines,
     decide_verdict,
     derive_verdict,
     parse_objections,
     prepend_gate_notice,
     render_gate_notice,
-    verify_citations,
 )
 from spirrow_mindwire.naysayer.pr_review_adr_pointers import (
     build_pr_review_pass1_system_prompt,
@@ -165,17 +160,15 @@ class _FakeGitHub:
         self._coverage_exc = coverage_exc
         # D-1' (msg-8810): failed-read labels the client would report alongside the coverage.
         self.read_failures: tuple[str, ...] = ()
-        # T-gate-blocks-on-miscounted-line-numbers. Map (path, ref) -> content-or-None (None
-        # models a 404 at that ref). Absent entries default to None (fail-closed on the
-        # demotion direction — an unknown (path, ref) reads as "path not there").
+        # Map (path, ref) -> content-or-None (None models a 404 at that ref). Absent entries
+        # default to None — an unknown (path, ref) reads as "path not there".
         self._files: dict[tuple[str, str], str | None] = dict(files or {})
         self._file_exc = file_exc
         self.fetched: list[PrRef] = []
         self.submitted: list[tuple[PrRef, ReviewEvent, str]] = []
         self.coverage_requested: list[tuple[PrRef, str]] = []
-        # Every fetch_file_at call, in order: the driver's ``verify_citations`` MUST memoise
-        # per ``(path, ref)`` on a single review, so tests can assert on the exact call
-        # sequence rather than just the final content.
+        # Every fetch_file_at call, in order, so tests can assert on the exact call sequence
+        # rather than just the final content.
         self.file_reads: list[tuple[PrRef, str, str]] = []
         # ADR-14 §7.3: what ``fetch_pr_routing_facts`` returns; ``None`` → it raises.
         self.routing_facts: PrRoutingFacts | None = None
@@ -251,12 +244,11 @@ class _FakeGitHub:
         return self.routing_facts
 
     async def fetch_file_at(self, pr: PrRef, *, path: str, ref: str) -> str | None:
-        # T-gate-blocks-on-miscounted-line-numbers. Default fixture behaviour: raise if the
-        # test configured ``file_exc`` (AC-5 fail-loud), else look ``(path, ref)`` up in
-        # ``files`` — the entry may be a string (content) or None (models a 404). Absent
-        # keys read as ``None``: an accidental unmapped call in a test that never touches
-        # this method costs zero, and any test that does exercise it must supply the
-        # fixture explicitly.
+        # Default fixture behaviour: raise if the test configured ``file_exc``, else look
+        # ``(path, ref)`` up in ``files`` — the entry may be a string (content) or None
+        # (models a 404). Absent keys read as ``None``: an accidental unmapped call in a
+        # test that never touches this method costs zero, and any test that does exercise
+        # it must supply the fixture explicitly.
         self.file_reads.append((pr, path, ref))
         if self._file_exc is not None:
             raise self._file_exc
@@ -4590,619 +4582,43 @@ async def test_same_identity_422_fallback_target_terminal_raises_target_terminal
     assert excinfo.value.status_code == 422
 
 
-# ---------- T-gate-blocks-on-miscounted-line-numbers -----------------------
+# ---------- T-gate-blocks-on-miscounted-line-numbers: demotion removed -----------------
 #
-# The v1 predicate is deliberately narrow (Bohr msg-3604 D-2 / msg-3606 D-3 revise,
-# tightened by msg-3608 after Einstein msg-3607): a blocking objection is demoted to
-# advisory iff its ``where`` parses exactly as ``path:N`` and line N at head is empty
-# (or past EOF). When every blocking objection was demoted AND the model wrote RC AND
-# the truncation safety valves are quiet, the gate verdict is overridden from
-# REQUEST_CHANGES to COMMENT so the loop escalates to the human instead of consuming
-# another Gemini round on the same falsified premise. Tests below pin each AC in the
-# design's §5 receipt table.
-
-
-# v1.1 (msg-8355 D-1‴): demotion now also needs the evidence to assert a miscount. The v1
-# tests below pin the citation-shape half of the predicate, so their default evidence is a
-# P-2 miscount assertion (N-independent) — the v1 behaviour they pin is unchanged for
-# objections that do claim a miscount. The AC-v11 tests further down vary the evidence.
-_MISCOUNT_EVIDENCE = "the citation is pointing at an empty line"
-
-
-def _blocking_where(where: str, evidence: str = _MISCOUNT_EVIDENCE) -> str:
-    return f'{{"class": "{_blocking_class()}", "where": "{where}", "evidence": "{evidence}"}}'
-
-
-def _critique_blocking(where: str) -> str:
-    """A critique whose objection block carries exactly one blocking element at ``where``."""
-    payload = f"[{_blocking_where(where)}]"
-    return _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
-
-
-def _empty_line_file(target_line: int, non_empty_line: str = "some content") -> str:
-    """A file whose ``target_line`` is composed entirely of whitespace.
-
-    Every other line is ``non_empty_line`` so a test can flip the target between
-    empty/non-empty without renumbering. Newline-terminated so line counting matches
-    ``str.splitlines`` (see :func:`_line_is_empty`).
-    """
-    lines = [non_empty_line] * (target_line + 3)
-    lines[target_line - 1] = "   "
-    return "\n".join(lines) + "\n"
-
-
-def _non_empty_line_file(target_line: int) -> str:
-    """A file whose ``target_line`` carries a non-whitespace character."""
-    lines = ["content"] * (target_line + 3)
-    return "\n".join(lines) + "\n"
-
-
-# ---------- verify_citations helper (unit tests, no driver flow) ---------
-
-
-def test_parse_single_line_where_accepts_path_colon_integer() -> None:
-    assert _parse_single_line_where("src/x.py:42") == ("src/x.py", 42)
-    assert _parse_single_line_where("Docs/T07.md:287") == ("Docs/T07.md", 287)
-    assert _parse_single_line_where(" src/y.py:1\n") == ("src/y.py", 1)
-    # PR #307 gate correction: paths containing spaces are legitimate and must parse
-    # (the previous ``[^\s:]+`` regex silently kept such objections falsely blocking).
-    assert _parse_single_line_where("Docs/My Spec.md:287") == ("Docs/My Spec.md", 287)
-
-
-@pytest.mark.parametrize(
-    "where",
-    [
-        "src/x.py",  # path-only, no colon
-        "src/x.py:",  # empty line number
-        "src/x.py:abc",  # non-numeric suffix
-        "src/x.py:287-289",  # range
-        "src/x.py:287,289",  # comma-separated list
-        "src/x.py:0",  # zero: invalid line index
-        "https://github.com/o/r/pull/1#L42",  # URL
-        "",  # empty
-    ],
-)
-def test_parse_single_line_where_rejects_non_single_line_forms(where: str) -> None:
-    """AC-3. The v1 parser is strict on shape; non-``path:N`` forms return None and the
-    caller leaves the objection blocking (deferred to v2 telemetry — msg-3608 §7)."""
-    assert _parse_single_line_where(where) is None
+# The v1 / v1.1 citation demotion (blocking -> advisory when a single-line ``path:N`` sits on
+# a blank line at head and the evidence asserts a miscount) was removed by msg-10271 R-1: it
+# fired 0 times in 495 verdicts over three weeks (msg-10249 / msg-10385). AC-R-1 replays the
+# #79 round-3 shape that motivated it and pins that the gate now leaves it alone.
 
 
 @pytest.mark.anyio
-async def test_verify_citations_demotes_blocking_on_empty_line() -> None:
-    """AC-1 predicate half. verify_citations rewrites the blocking entry to blocks=False
-    when the cited line is blank at head."""
-    report = parse_objections(_critique_blocking("Docs/T07.md:287"))
-    assert len(report.blocking) == 1
-    github = _FakeGitHub(files={("Docs/T07.md", "sha-head"): _empty_line_file(287)})
-    new_report, demoted = await verify_citations(
-        report, github=github, pr=_pr(), head_sha="sha-head"
+async def test_ac_r_1_79_round_3_miscount_claim_stays_blocking_and_rc() -> None:
+    """AC-R-1 (msg-10271). Blank single-line ``:287`` and evidence "line 287 (not 288)":
+    the objection stays blocking, the verdict stays REQUEST_CHANGES, no C-demoted note is
+    posted, and the gate does not read the cited file at all."""
+    evidence = "Q-A is on line 287 (not 288)"
+    payload = (
+        f'[{{"class": "{_blocking_class()}", "where": "Docs/T07.md:287", '
+        f'"evidence": "{evidence}"}}]'
     )
-    assert len(new_report.blocking) == 0
-    assert len(new_report.advisory) == 1
-    assert len(demoted) == 1
-    assert demoted[0].where == "Docs/T07.md:287"
-    assert demoted[0].blocks is True  # ORIGINAL preserved (for the notice)
-
-
-@pytest.mark.anyio
-async def test_verify_citations_leaves_non_empty_line_blocking() -> None:
-    """A line that has content — even if the model's PREMISE about that line is still
-    wrong — stays blocking (msg-3604 D-2 (3) fail-closed)."""
-    report = parse_objections(_critique_blocking("src/y.py:5"))
-    github = _FakeGitHub(files={("src/y.py", "sha-head"): _non_empty_line_file(5)})
-    new_report, demoted = await verify_citations(
-        report, github=github, pr=_pr(), head_sha="sha-head"
-    )
-    assert len(new_report.blocking) == 1
-    assert demoted == ()
-
-
-@pytest.mark.anyio
-async def test_verify_citations_leaves_range_where_untouched() -> None:
-    """AC-3 (Einstein msg-3607 → Bohr msg-3608): range citations are OUT of v1 scope,
-    regardless of whether the endpoints are empty at head."""
-    report = parse_objections(_critique_blocking("Docs/T07.md:287-289"))
-    github = _FakeGitHub(files={("Docs/T07.md", "sha-head"): _empty_line_file(287)})
-    new_report, demoted = await verify_citations(
-        report, github=github, pr=_pr(), head_sha="sha-head"
-    )
-    assert len(new_report.blocking) == 1
-    assert demoted == ()
-    # Zero reads: the parse fails BEFORE fetch_file_at is called (msg-3606 D-6 cost note).
-    assert github.file_reads == []
-
-
-@pytest.mark.anyio
-async def test_verify_citations_keeps_blocking_when_path_missing_at_head() -> None:
-    """AC-4. fetch_file_at returning None (404 → definite "not there at ref") keeps the
-    objection blocking (msg-3604 D-2 (2) fail-closed on the DEMOTION direction)."""
-    report = parse_objections(_critique_blocking("Docs/missing.md:10"))
-    github = _FakeGitHub()  # empty files map → all reads default to None
-    new_report, demoted = await verify_citations(
-        report, github=github, pr=_pr(), head_sha="sha-head"
-    )
-    assert len(new_report.blocking) == 1
-    assert demoted == ()
-    # AC-4 costs one read to CONFIRM the 404, and then remembers it (AC-7 memoisation
-    # would coalesce a second citation of the same path).
-    assert github.file_reads == [(_pr(), "Docs/missing.md", "sha-head")]
-
-
-@pytest.mark.anyio
-async def test_verify_citations_propagates_http_error_fail_loud() -> None:
-    """AC-5. A non-404 HTTP error from fetch_file_at surfaces — the driver does not
-    swallow it (msg-3604 D-7 fail-loud)."""
-    report = parse_objections(_critique_blocking("Docs/T07.md:5"))
-    github = _FakeGitHub(file_exc=GitHubHTTPError("boom", status_code=503))
-    with pytest.raises(GitHubHTTPError):
-        await verify_citations(report, github=github, pr=_pr(), head_sha="sha-head")
-
-
-@pytest.mark.anyio
-async def test_verify_citations_memoises_reads_per_path_ref_pair() -> None:
-    """AC-7. Two blocking objections citing the same file at the same head produce ONE
-    fetch_file_at call — the (path, ref) key is memoised for the review."""
-    payload = f"[{_blocking_where('Docs/T07.md:5')}, {_blocking_where('Docs/T07.md:9')}]"
-    report = parse_objections(_critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload))
-    file_content = "content\n\ncontent\n\ncontent\n\ncontent\n\ncontent\n"
-    github = _FakeGitHub(files={("Docs/T07.md", "sha-head"): file_content})
-    await verify_citations(report, github=github, pr=_pr(), head_sha="sha-head")
-    assert len(github.file_reads) == 1
-    assert github.file_reads[0] == (_pr(), "Docs/T07.md", "sha-head")
-
-
-@pytest.mark.anyio
-async def test_verify_citations_demotes_when_line_is_past_eof() -> None:
-    """The predicate covers "past EOF" as a special case of "the line points at
-    nothing" (msg-3604 D-2 (3) or-clause). A citation ``:99`` against a 3-line file
-    is demoted for the same structural reason as one against a blank line."""
-    report = parse_objections(_critique_blocking("Docs/T07.md:99"))
-    github = _FakeGitHub(files={("Docs/T07.md", "sha-head"): "one\ntwo\nthree\n"})
-    new_report, demoted = await verify_citations(
-        report, github=github, pr=_pr(), head_sha="sha-head"
-    )
-    assert len(new_report.blocking) == 0
-    assert len(demoted) == 1
-
-
-# ---------- driver flow: gate_verdict override + notice ---------------------
-
-
-def _blocking_body(where: str) -> str:
-    return _critique_blocking(where)
-
-
-@pytest.mark.anyio
-async def test_ac_1_single_empty_line_blocking_overrides_gate_to_comment() -> None:
-    """AC-1 (Bohr msg-3606 revise). One blocking objection with ``where`` at an empty
-    line, model wrote RC, truncation valves quiet → gate_verdict = COMMENT (NOT
-    APPROVE — msg-1871 safety valve is preserved). Rounds cap is not consumed on this
-    miscount again because the loop escalates to the human on COMMENT."""
-    critique = _blocking_body("Docs/T07.md:287")
-    lexora = _FakeLexora(content=critique)
+    critique = _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
+    lines = ["some content"] * 290
+    lines[286] = "   "
     github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-1", []),
-        files={("Docs/T07.md", "sha-head-1"): _empty_line_file(287)},
+        ci=CiStatus(CiState.SUCCESS, "sha-r-1", []),
+        files={("Docs/T07.md", "sha-r-1"): "\n".join(lines) + "\n"},
     )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
+    posted, post = _capture()
+    driver = NaysayerPrReviewDriver(lexora=_FakeLexora(content=critique), github=github)
     outcome = await driver.review(_pr(), post_critique=post)
 
-    assert outcome.verdict is ReviewEvent.COMMENT
+    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
     assert len(github.submitted) == 1
-    _pr_ref, event, _body = github.submitted[0]
-    assert event is ReviewEvent.COMMENT
-
-
-@pytest.mark.anyio
-async def test_ac_1b_model_approve_keeps_approve_notice_still_records_demotion() -> None:
-    """AC-1b (Bohr msg-3606 revise). If the model wrote APPROVE, gate_verdict is already
-    APPROVE and no override is needed. Demotion is still recorded on the decision so
-    the notice can name it (a blocking-class objection under an APPROVE model verdict
-    is a diverged case in its own right)."""
-    payload = f"[{_blocking_where('Docs/T07.md:287')}]"
-    critique = _critique_with_objections(ModelVerdict.APPROVE, payload)
-    lexora = _FakeLexora(content=critique)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-1b", []),
-        files={("Docs/T07.md", "sha-head-1b"): _empty_line_file(287)},
-    )
-    posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    # APPROVE → APPROVE. The gate did NOT override.
-    assert outcome.verdict is ReviewEvent.APPROVE
-    # Notice still records the demotion.
-    assert _MARKER_C_DEMOTED in posted[0]
-
-
-@pytest.mark.anyio
-async def test_ac_2_partial_demotion_leaves_remaining_blocker_stays_rc() -> None:
-    """AC-2 (Bohr msg-3606 revise). Two blocking objections; one cites an empty line
-    (demoted), the other a non-empty line (kept). ``report.blocking`` still holds one
-    element → override predicate fails → gate_verdict stays REQUEST_CHANGES."""
-    payload = f"[{_blocking_where('Docs/A.md:5')}, {_blocking_where('src/y.py:3')}]"
-    critique = _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
-    lexora = _FakeLexora(content=critique)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-2", []),
-        files={
-            ("Docs/A.md", "sha-head-2"): _empty_line_file(5),
-            ("src/y.py", "sha-head-2"): _non_empty_line_file(3),
-        },
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
-
-
-@pytest.mark.anyio
-async def test_ac_3_range_where_is_left_unchanged_and_stays_rc() -> None:
-    """AC-3 (Einstein msg-3607 → Bohr msg-3608). Range citations are OUT of v1; the
-    objection stays blocking and no override fires."""
-    critique = _blocking_body("Docs/T07.md:287-289")
-    lexora = _FakeLexora(content=critique)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-3", []),
-        files={("Docs/T07.md", "sha-head-3"): _empty_line_file(287)},
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
-
-
-@pytest.mark.anyio
-async def test_ac_4_missing_path_does_not_demote_stays_rc() -> None:
-    """AC-4 (Bohr msg-3604 D-2 (2)). A 404 on the head-side path keeps the objection
-    blocking — reading is not the same as verifying, and a missing path is not
-    evidence that the citation is wrong."""
-    critique = _blocking_body("Docs/moved.md:10")
-    lexora = _FakeLexora(content=critique)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-4", []),
-        files={("Docs/moved.md", "sha-head-4"): None},  # 404
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
-
-
-@pytest.mark.anyio
-async def test_ac_5_read_failure_propagates_and_review_fails() -> None:
-    """AC-5 (Bohr msg-3604 D-7 fail-loud). A non-404 HTTP failure on the read surfaces
-    — the driver does not swallow it. Silence would let a GitHub outage look identical
-    to a confirmed non-empty line."""
-    critique = _blocking_body("Docs/T07.md:287")
-    lexora = _FakeLexora(content=critique)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-5", []),
-        file_exc=GitHubHTTPError("upstream 503", status_code=503),
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    with pytest.raises(GitHubHTTPError):
-        await driver.review(_pr(), post_critique=post)
-
-
-@pytest.mark.anyio
-async def test_ac_6_gate_notice_names_path_line_and_head_and_records_override() -> None:
-    """AC-6 (Bohr msg-3604 D-4 / msg-3606 D-3 revise). When demotion + override fire,
-    the notice must carry: (i) the C-DEMOTED marker, (ii) the ``path:line`` of the
-    demoted citation, (iii) the head SHA (short form) the file was read at, (iv) the
-    fact that the gate rewrote RC → COMMENT. Absent any of these, an operator cannot
-    reproduce the demotion by hand (which is msg-3602 §2's original ask of the gate)."""
-    critique = _blocking_body("Docs/T07.md:287")
-    lexora = _FakeLexora(content=critique)
-    head_sha = "sha6abcdef012345"
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, head_sha, []),
-        files={("Docs/T07.md", head_sha): _empty_line_file(287)},
-    )
-    posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    body = posted[0]
-    assert _GATE_NOTICE_SENTINEL in body
-    assert _MARKER_C_DEMOTED in body
-    assert "Docs/T07.md:287" in body
-    assert head_sha[:12] in body
-    # "override" text names both endpoints of the rewrite so a reader can grep it.
-    assert "REQUEST_CHANGES" in body
-    assert "COMMENT" in body
-    assert outcome.verdict is ReviewEvent.COMMENT
-
-
-@pytest.mark.anyio
-async def test_ac_7_driver_memoises_per_path_head_pair() -> None:
-    """AC-7. Two blocking objections at different lines of the SAME file cause ONE
-    fetch_file_at read across the whole driver review (memoisation in the helper
-    survives at the driver-invocation layer too)."""
-    payload = f"[{_blocking_where('Docs/T07.md:5')}, {_blocking_where('Docs/T07.md:7')}]"
-    critique = _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
-    lexora = _FakeLexora(content=critique)
-    # Both lines empty → both demoted → override fires → outcome is COMMENT.
-    lines = ["content", "content", "content", "content", "  ", "content", "  ", "content"]
-    file_content = "\n".join(lines) + "\n"
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-7", []),
-        files={("Docs/T07.md", "sha-head-7"): file_content},
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.COMMENT
-    # Exactly one file read — proves memoisation at the driver layer.
-    assert len(github.file_reads) == 1
-
-
-@pytest.mark.anyio
-async def test_ac_9_truncated_diff_never_overrides_gate() -> None:
-    """AC-9 (msg-1871 safety valve). ``view.truncated == True`` forces RC regardless of
-    demotion — a partial review can never open the gate, not even to COMMENT. The
-    demotion is still RECORDED (in the notice) but the gate verdict stays RC."""
-    critique = _blocking_body("Docs/T07.md:287")
-    lexora = _FakeLexora(content=critique)
-    # A diff LONGER than _MAX_DIFF_CHARS forces view.truncated=True.
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-9", []),
-        diff="x" * (_MAX_DIFF_CHARS + 1),
-        files={("Docs/T07.md", "sha-head-9"): _empty_line_file(287)},
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    # Truncation short-circuits the override: gate stays REQUEST_CHANGES.
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
-
-
-@pytest.mark.anyio
-async def test_ac_10_finish_length_never_overrides_gate() -> None:
-    """AC-10 (msg-1871 safety valve). ``finish_reason == "length"`` (the model was cut
-    off mid-critique) is the OTHER partial-review case. Same rule: no override."""
-    critique = _blocking_body("Docs/T07.md:287")
-    lexora = _FakeLexora(content=critique, finish_reason="length")
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-10", []),
-        files={("Docs/T07.md", "sha-head-10"): _empty_line_file(287)},
-    )
-    _posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
-
-
-@pytest.mark.anyio
-async def test_gate_notice_absent_when_no_demotion_fires() -> None:
-    """Anti-tautology: on the ordinary blocking-and-non-empty path the C-DEMOTED note
-    stays out of the body. (Enforces OBL-NO-POLLUTING-PR-HEADER for this axis: the
-    C-DEMOTED sentinel is rare and noticed, not an unconditional banner.)"""
-    critique = _blocking_body("src/y.py:5")
-    lexora = _FakeLexora(content=critique)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-head-noise", []),
-        files={("src/y.py", "sha-head-noise"): _non_empty_line_file(5)},
-    )
-    posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=lexora, github=github)
-    await driver.review(_pr(), post_critique=post)
-    body = posted[0]
-    assert _MARKER_C_DEMOTED not in body
-
-
-# ---------- v1.1: (4‴) the evidence must assert a miscount -------------------------
-#
-# Bohr msg-8349 → msg-8355 (D-1‴), Einstein go on msg-8355. v1 demoted on citation shape
-# alone and silenced a correct blocking objection (msg-4792, #359). v1.1 additionally needs
-# the evidence to assert a miscount: P-1 "line N (not M)" with N == the where's line, or
-# P-2 "pointing at (a|an|the) empty/blank line". Tests are AC-v11-1 … AC-v11-13 from
-# msg-8353 / msg-8355 (numbered there so they do not collide with v1's AC-n).
-
-_LINE_287_FILE = _empty_line_file(287)
-_LINE_108_FILE = _empty_line_file(108)
-
-
-def _critique_blocking_with(where: str, evidence: str) -> str:
-    payload = json.dumps([{"class": _blocking_class(), "where": where, "evidence": evidence}])
-    return _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
-
-
-async def _verify_one(where: str, evidence: str, content: str | None) -> tuple[int, int]:
-    """Run verify_citations on one blocking objection; return (blocking, demoted) counts."""
-    report = parse_objections(_critique_blocking_with(where, evidence))
-    assert len(report.blocking) == 1
-    path = where.rsplit(":", 1)[0]
-    github = _FakeGitHub(files={(path, "sha-v11"): content})
-    new_report, demoted = await verify_citations(
-        report, github=github, pr=_pr(), head_sha="sha-v11"
-    )
-    return len(new_report.blocking), len(demoted)
-
-
-@pytest.mark.anyio
-async def test_ac_v11_1_p1_assertion_matching_where_is_demoted() -> None:
-    """AC-v11-1 (#79 shape). Blank :287, evidence claims "line 287 (not 288)" → demoted."""
-    assert await _verify_one("Docs/T07.md:287", "Q-A is on line 287 (not 288)", _LINE_287_FILE) == (
-        0,
-        1,
-    )
-
-
-@pytest.mark.anyio
-async def test_ac_v11_2_359_coordinate_only_stays_blocking_and_rc() -> None:
-    """AC-v11-2 (#359 / msg-4792). Blank :108, evidence makes no line-number claim → the
-    objection stays blocking and the gate verdict is NOT rewritten RC → COMMENT."""
-    evidence = (
-        "_named_targets uses ast.walk over every ast.Name, so reads such as d[m] = 1 "
-        "are counted as bindings"
-    )
-    critique = _critique_blocking_with("tests/test_script_writers_lf.py:108", evidence)
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-v11-2", []),
-        files={("tests/test_script_writers_lf.py", "sha-v11-2"): _LINE_108_FILE},
-    )
-    posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=_FakeLexora(content=critique), github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
     assert github.submitted[0][1] is ReviewEvent.REQUEST_CHANGES
-    assert _MARKER_C_DEMOTED not in posted[0]
-
-
-# (where, evidence, file) cases for the monotonicity check: the v1 shapes (blank, non-blank,
-# past EOF, range, missing path) crossed with asserting / non-asserting evidence, plus every
-# AC-v11 evidence string.
-_V11_CORPUS: list[tuple[str, str, str | None]] = [
-    ("Docs/T07.md:287", "Q-A is on line 287 (not 288)", _LINE_287_FILE),
-    ("Docs/T07.md:287", "n is 0", _LINE_287_FILE),
-    ("Docs/T07.md:287", _MISCOUNT_EVIDENCE, _LINE_287_FILE),
-    ("Docs/T07.md:287", "Q-A is on line 287 (not 288)", _non_empty_line_file(287)),
-    ("Docs/T07.md:287", _MISCOUNT_EVIDENCE, "one\ntwo\n"),
-    ("Docs/T07.md:287-289", "Q-A is on line 287 (not 288)", _LINE_287_FILE),
-    ("Docs/T07.md:287", "Q-A is on line 287 (not 288)", None),
-    ("Docs/T07.md:287", "line: 287 (not 288)", _LINE_287_FILE),
-    (
-        "Docs/T07.md:287",
-        "See valid line 10 (not 11). Bug is Q-A on line 287 (not 288)",
-        _LINE_287_FILE,
-    ),
-    ("t.py:108", "line 108 uses ast.walk without checking the node type", _LINE_108_FILE),
-    ("t.py:108", "the bug is at :108", _LINE_108_FILE),
-    ("t.py:108", "see L108", _LINE_108_FILE),
-    ("t.py:108", "the writer emits CRLF on every blank line of the fixture", _LINE_108_FILE),
-    ("t.py:108", "the loop upper bound is off by 1", _LINE_108_FILE),
-    ("t.py:108", "array index is off by exactly +1", _LINE_108_FILE),
-    ("t.py:108", "the AST visitor fails to update line number references", _LINE_108_FILE),
-    ("t.py:108", "the parser reports line 5 (not 6)", _LINE_108_FILE),
-    ("t.py:108", "the citation is pointing at the empty line", _LINE_108_FILE),
-    ("t.py:108", "the citation is pointing at the empty line", _non_empty_line_file(108)),
-]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(("where", "evidence", "content"), _V11_CORPUS)
-async def test_ac_v11_3_v11_demotions_are_a_subset_of_v1(
-    where: str, evidence: str, content: str | None
-) -> None:
-    """AC-v11-3 (D-2 monotonicity). Whenever v1.1 demotes, the v1 predicate (single-line
-    where, file read, line blank or past EOF — evidence ignored) also demotes."""
-    parsed = _parse_single_line_where(where)
-    v1_demotes = parsed is not None and content is not None and _line_is_empty(content, parsed[1])
-    _blocking, demoted = await _verify_one(where, evidence, content)
-    if demoted:
-        assert v1_demotes
-
-
-@pytest.mark.anyio
-async def test_ac_v11_4_only_the_asserting_blocker_is_demoted_verdict_stays_rc() -> None:
-    """AC-v11-4. Two blockers on blank lines, only one asserts a miscount → one demoted,
-    the other stays blocking, gate verdict is not rewritten."""
-    payload = json.dumps(
-        [
-            {
-                "class": _blocking_class(),
-                "where": "Docs/T07.md:287",
-                "evidence": "Q-A is on line 287 (not 288)",
-            },
-            {
-                "class": _blocking_class(),
-                "where": "Docs/T07.md:290",
-                "evidence": "the invariant is broken by the unconditional assignment",
-            },
-        ]
-    )
-    critique = _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
-    lines = ["content"] * 300
-    lines[286] = ""
-    lines[289] = ""
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-v11-4", []),
-        files={("Docs/T07.md", "sha-v11-4"): "\n".join(lines) + "\n"},
-    )
-    posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=_FakeLexora(content=critique), github=github)
-    outcome = await driver.review(_pr(), post_critique=post)
-
-    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
-    body = posted[0]
-    assert _MARKER_C_DEMOTED in body
-    assert "1 blocking objection demoted" in body
-    # D-4: the note quotes the matched fragment, for the demoted objection only.
-    assert "`Docs/T07.md:287` — miscount asserted: “line 287 (not 288)”" in body
-    assert "`Docs/T07.md:290` — miscount asserted" not in body
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "evidence",
-    [
-        "line 108 uses ast.walk without checking the node type",  # AC-v11-5
-        "the bug is at :108",  # AC-v11-6
-        "see L108",  # AC-v11-6
-        "the writer emits CRLF on every blank line",  # AC-v11-7
-        "the loop upper bound is off by 1",  # AC-v11-8
-        "array index is off by exactly +1",  # AC-v11-8
-        "the AST visitor fails to update line number references",  # AC-v11-9
-        "the parser reports line 5 (not 6)",  # AC-v11-10
-    ],
-)
-async def test_ac_v11_5_to_10_coordinate_and_domain_phrasing_stays_blocking(
-    evidence: str,
-) -> None:
-    """AC-v11-5 … AC-v11-10. Blank :108; coordinate restatements, off-by-one bug reports,
-    parser-domain terms and a P-1 whose number is not the where's N all stay blocking."""
-    assert await _verify_one("t.py:108", evidence, _LINE_108_FILE) == (1, 0)
-    assert _miscount_assertion(evidence, 108) is None
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "evidence",
-    ["line: 287 (not 288)", "line :287 (not :288)", "line:287 (not 288)", "Line 287 (Not 288)"],
-)
-async def test_ac_v11_11_p1_accepts_colon_and_space_in_either_order(evidence: str) -> None:
-    """AC-v11-11 (msg-8354 Obj-3-1). The colon may attach to the word or to the number."""
-    assert await _verify_one("Docs/T07.md:287", evidence, _LINE_287_FILE) == (0, 1)
-
-
-@pytest.mark.anyio
-async def test_ac_v11_12_p1_scans_every_match_not_only_the_first() -> None:
-    """AC-v11-12 (msg-8354 Obj-3-2). The second match satisfies a == N → demoted; against
-    :108 no match has a == N → stays blocking."""
-    evidence = "See valid line 10 (not 11). Bug is Q-A on line 287 (not 288)"
-    assert await _verify_one("Docs/T07.md:287", evidence, _LINE_287_FILE) == (0, 1)
-    assert _miscount_assertion(evidence, 287) == "line 287 (not 288)"
-    assert await _verify_one("t.py:108", evidence, _LINE_108_FILE) == (1, 0)
-
-
-@pytest.mark.anyio
-async def test_ac_v11_13_p2_accepts_the_definite_article() -> None:
-    """AC-v11-13 (msg-8354 advisory, msg-8355 Obj-3-3)."""
-    assert await _verify_one(
-        "t.py:108", "the citation is pointing at the empty line", _LINE_108_FILE
-    ) == (0, 1)
-
-
-@pytest.mark.anyio
-async def test_v11_coordinate_only_objection_costs_no_read() -> None:
-    """(4‴) is pure and checked before the head read, so a coordinate-only blocker on a
-    single-line where costs zero ``fetch_file_at`` calls."""
-    report = parse_objections(_critique_blocking_with("t.py:108", "n is 0"))
-    github = _FakeGitHub(files={("t.py", "sha"): _LINE_108_FILE})
-    await verify_citations(report, github=github, pr=_pr(), head_sha="sha")
-    assert github.file_reads == []
+    assert "mindwire:note C-demoted" not in posted[0]
+    assert "demoted" not in posted[0]
+    assert [r for r in github.file_reads if r[1] == "Docs/T07.md"] == []
+    report = parse_objections(posted[0])
+    assert [o.where for o in report.blocking] == ["Docs/T07.md:287"]
 
 
 # ---------- T-gate-review-submit-failure-handling PR-B': in-run submit retry ----------
@@ -6058,38 +5474,3 @@ async def test_pr_gate_timeout_degrade_skips_the_backend_read_back(
     assert "VERDICT: COMMENT" in posted[0]
     assert reads == []
     assert _attest_lines(caplog) == []
-
-
-@pytest.mark.anyio
-async def test_ac_v11_d4_fragment_with_newline_stays_in_one_blockquote_item() -> None:
-    """D-4 polish (PR-gate advisory on #535): a P-1 match spanning a newline is quoted
-    on one line, so the blockquote list item does not break."""
-    payload = json.dumps(
-        [
-            {
-                "class": _blocking_class(),
-                "where": "Docs/T07.md:287",
-                "evidence": "Q-A is on line 287\n(not 288)",
-            },
-            {
-                "class": _blocking_class(),
-                "where": "Docs/T07.md:290",
-                "evidence": "Q-B is on line 290 (not 291)",
-            },
-        ]
-    )
-    critique = _critique_with_objections(ModelVerdict.REQUEST_CHANGES, payload)
-    lines = ["content"] * 300
-    lines[286] = ""
-    lines[289] = ""
-    github = _FakeGitHub(
-        ci=CiStatus(CiState.SUCCESS, "sha-v11-d4nl", []),
-        files={("Docs/T07.md", "sha-v11-d4nl"): "\n".join(lines) + "\n"},
-    )
-    posted, post = _capture()
-    driver = NaysayerPrReviewDriver(lexora=_FakeLexora(content=critique), github=github)
-    await driver.review(_pr(), post_critique=post)
-
-    body = posted[0]
-    assert "`Docs/T07.md:287` — miscount asserted: “line 287 (not 288)”" in body
-    assert "each objection's own evidence" in body
