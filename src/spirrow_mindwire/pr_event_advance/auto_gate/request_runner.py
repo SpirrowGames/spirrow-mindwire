@@ -13,7 +13,8 @@ timeline is read before the project is resolved):
    (minutes later) takes it, and a "daily cap" notice would be false (D6: a wait is not noticed);
 6. M7: the thread's tail is someone else's turn -> wait;
 7. fire: open the thread with the fire post as its ``propose_content``, or post into it. An
-   "already exists" on open re-reads once and goes back to 4.
+   "already exists" on open re-reads once and goes back to 4; any other open failure is
+   noticed once as ``open-failed`` and retried next tick (msg-10373 §3).
 
 Chatroom producer surface (OBL-CHATROOM-PRODUCER-READER-SURFACE)
 ----------------------------------------------------------------
@@ -39,6 +40,7 @@ from typing import Any, Protocol
 
 from ...chatroom.status import is_terminal_status
 from ...conductor.handoff import posted_at_of
+from ...gate_bootstrap import DEFAULT_SWEEPER_OWNER
 from ...github.client import (
     GatePr,
     GateRequestReadError,
@@ -71,6 +73,11 @@ from .request import (
 
 logger = logging.getLogger(__name__)
 
+#: The registered identity a receiving thread is opened under (msg-10373). The one the other
+#: mechanical thread openers use (``orchestrator._DEFAULT_OWNER``, ``gate_bootstrap``):
+#: ``pr-event-relay`` is a post author only, never a registered owner. The fire post's author
+#: stays ``pr-event-relay``.
+RECEIVING_OWNER = DEFAULT_SWEEPER_OWNER
 #: The thread tags a receiving thread is opened with. None of them is a sweep-exclude tag.
 RECEIVING_TAGS: tuple[str, ...] = ("gate-request", "naysayer")
 #: A request waiting for the next tick's slots, or behind someone else's turn (no notice).
@@ -286,7 +293,7 @@ async def _judge_and_fire(
         _decision(ctx, pr, "would-fire", thread_id)
         return "done"
     if messages is None:
-        opened = await _open(ctx, pr, project, thread_id, post)
+        opened = await _open(ctx, pr, event, project, thread_id, post)
         if opened != "ok":
             return opened
         msg_id = ""
@@ -309,7 +316,10 @@ async def _judge_and_fire(
     return "done"
 
 
-async def _open(ctx: _Ctx, pr: GatePr, project: str, thread_id: str, post: Post) -> str:
+async def _open(
+    ctx: _Ctx, pr: GatePr, event: ReviewRequestEvent, project: str, thread_id: str, post: Post
+) -> str:
+    """Open the receiving thread. A failure is noticed once per request and retried (D6)."""
     try:
         await ctx.mcp.call_tool(
             "chatroom_open_thread",
@@ -317,7 +327,7 @@ async def _open(ctx: _Ctx, pr: GatePr, project: str, thread_id: str, post: Post)
                 "project": project,
                 "thread_id": thread_id,
                 "title": f"gate request: {pr.ref.slug}",
-                "owner": PR_EVENT_RELAY_AUTHOR,
+                "owner": RECEIVING_OWNER,
                 "propose_content": post.render(),
                 "tags": list(RECEIVING_TAGS),
             },
@@ -326,6 +336,8 @@ async def _open(ctx: _Ctx, pr: GatePr, project: str, thread_id: str, post: Post)
         if "already exists" in str(exc).lower():
             return "exists"  # opened by someone else meanwhile: re-read (v1.1 §A step 7)
         _skip(ctx, pr, f"open-failed: {exc}")
+        # D6: not silent. One PR comment per (event, open-failed); the next tick retries.
+        await _notice(ctx, pr, event.event_id, RequestNotice.OPEN_FAILED.value, detail=str(exc))
         return "done"
     return "ok"
 
@@ -402,6 +414,7 @@ def undeliverable_digest_line(refs: Collection[str]) -> str | None:
 
 
 __all__ = [
+    "RECEIVING_OWNER",
     "RECEIVING_TAGS",
     "WAIT_QUEUED_BEHIND",
     "WAIT_TICK_SLOTS",

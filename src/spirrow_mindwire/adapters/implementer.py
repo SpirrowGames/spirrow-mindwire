@@ -65,6 +65,7 @@ import asyncio
 import contextlib
 import os
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -412,6 +413,9 @@ class _Session:
     # T45 (loop side): the Claude Code session UUID from ``SystemMessage(init)``;
     # distinct from the handle's mindwire ULID ``session_id`` (Bohr msg-4884 §2).
     cc_session_uuid: str | None = None
+    # Design v8 exit evidence: set by ``halt`` — ``True`` only when the Job's ``ActiveProcesses``
+    # was read as 0 before its handle closed. ``None`` until halted (see ``HealthStatus``).
+    exit_confirmed: bool | None = None
     # The message this session is answering, for the ledger tools' provenance header. ``None``
     # when the adapter was built without a ledger (``ledger_mcp=None``).
     ledger_head: LedgerHead | None = None
@@ -642,7 +646,11 @@ class ImplementerSdkAdapter:
         return head, build_ledger_mcp_server(notes)
 
     def _make_options(
-        self, *, ledger_server: Any = None, telemetry: TurnTelemetryState | None = None
+        self,
+        *,
+        ledger_server: Any = None,
+        telemetry: TurnTelemetryState | None = None,
+        cc_session_uuid: str | None = None,
     ) -> ClaudeAgentOptions:
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
@@ -702,6 +710,11 @@ class ImplementerSdkAdapter:
             # D-1' Point-4: observe auto-compaction of this reused session (primary path only).
             hooks.update(precompact_hooks(telemetry))
         kwargs["hooks"] = hooks
+        if cc_session_uuid is not None:
+            # Design v6 (T-duplicate-dispatch-onto-one-thread-has-no-detector): the CLI starts on
+            # the caller's UUID (``--session-id``), so the value declared before spawn is the
+            # session's real id. Checked against the real CLI: msg-10355.
+            kwargs["session_id"] = cc_session_uuid
         return ClaudeAgentOptions(**kwargs)
 
     async def spawn(
@@ -740,8 +753,21 @@ class ImplementerSdkAdapter:
             )
         ledger = self._ledger_for(thread_ref, ctx)
         telemetry = TurnTelemetryState()
+        chosen_uuid = ctx.cc_session_uuid
+        if chosen_uuid is not None:
+            try:
+                chosen_uuid = str(uuid.UUID(chosen_uuid))
+            except ValueError as exc:
+                # The CLI refuses a non-UUID ``--session-id``; refusing here says why, before a
+                # process is started.
+                raise ImplementerSdkSpawnError(
+                    f"cc_session_uuid {chosen_uuid!r} is not a UUID (role {role.value} on "
+                    f"thread {thread_ref.thread_id})"
+                ) from exc
         options = self._make_options(
-            ledger_server=None if ledger is None else ledger[1], telemetry=telemetry
+            ledger_server=None if ledger is None else ledger[1],
+            telemetry=telemetry,
+            cc_session_uuid=chosen_uuid,
         )
         try:
             check_command_line(options)
@@ -1008,7 +1034,18 @@ class ImplementerSdkAdapter:
             # v12 § halt Job cleanup — MUST run even if shutdown raised
             # or was cancelled. The helper is idempotent (sentinel + guard)
             # so a repeat halt or a concurrent spawn-finally-close is safe.
+            session.exit_confirmed = False
             if session.job_state is not None:
+                # Design v8 (T-duplicate-dispatch-onto-one-thread-has-no-detector): terminate the
+                # Job and read its process count BEFORE the handle closes — after the close the
+                # Job and its accounting are gone. Only a read of 0 is exit evidence; anything
+                # else (non-zero at the deadline, a failed read, a job module without the call)
+                # leaves it False. Diagnostic only for the halt itself: it never overrides the
+                # halt error, and the close below runs whatever it did.
+                with contextlib.suppress(Exception):
+                    session.exit_confirmed = (
+                        self._job_module.terminate_and_confirm_exit(session.job_state) is True
+                    )
                 # Cleanup diagnostic only — do not override the halt
                 # error with a close diagnostic.
                 with contextlib.suppress(Exception):
@@ -1034,6 +1071,7 @@ class ImplementerSdkAdapter:
             last_active_at=session.last_active_at,
             error=session.error,
             details={"adapter_id": self.adapter_id, "session_id": handle.session_id},
+            exit_confirmed=session.exit_confirmed,
         )
 
 

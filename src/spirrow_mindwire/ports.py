@@ -60,6 +60,7 @@ class SpawnContext:
       cannot re-stamp it afterwards, hence it is delivered here at spawn
       (mirrors ``own_role``; keeps the ``RoleAdapter.spawn`` signature
       unchanged per ADR-08 §2.3).
+    - ``cc_session_uuid``: optional; see the field comment.
 
     Not ``frozen`` (holds live callables); not identity-constrained.
     """
@@ -68,6 +69,11 @@ class SpawnContext:
     on_event_log: Callable[[Event], Awaitable[None]]
     own_role: Role
     own_instance_id: str
+    #: A Claude Code session UUID chosen by the caller before spawn, for adapters that can start
+    #: their CLI on it (``--session-id``). ``None`` = the adapter / CLI picks one, as before.
+    #: Design v6 (T-duplicate-dispatch-onto-one-thread-has-no-detector): the caller declares this
+    #: value before the process exists, so the declared row and the real session are one key.
+    cc_session_uuid: str | None = None
 
 
 class RoleAdapter(Protocol):

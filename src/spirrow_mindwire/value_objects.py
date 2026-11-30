@@ -433,6 +433,11 @@ class HealthStatus:
     last_active_at: datetime
     error: ErrorInfo | None
     details: dict[str, Any]  # adapter-specific, observability only (I2)
+    # Exit evidence (T-duplicate-dispatch-onto-one-thread-has-no-detector, design v8): ``True`` only
+    # when the adapter read its session's process count as 0 after halting it — the CLI and every
+    # descendant. ``False`` = halted but no such evidence; ``None`` = not halted yet, or an adapter
+    # that cannot produce the evidence. A typed field, not ``details``: a caller may branch on it.
+    exit_confirmed: bool | None = None
 
 
 # --------------------------------------------------------------------------- #
