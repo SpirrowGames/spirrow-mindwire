@@ -1,13 +1,15 @@
 """T-retire-operator-identity-and-scope-next-fermi PR-2b-2: the operator lane package is gone and
-nothing in the repository still calls it.
+no deploy script or Python source under ``deploy/`` or ``src/`` still calls it.
 
 PR-2b-1 (#620, merged as ``11f6e6b``) removed the lane's caller from
 ``deploy/run-conductor-scheduled.ps1`` (the ``lib/OperatorLane.ps1`` dot-source, the
 ``Test-OperatorLaneEnabled`` / ``Invoke-OperatorLanePass`` / ``Publish-OperatorLaneResult`` block
 and the ``operator`` pre-loop phase) and the PowerShell helper itself. PR-2b-2 deletes the
 ``spirrow_mindwire.operator_lane`` package and ``deploy/operator-lane/``. These tests pin that the
-two halves agree: the package cannot be imported, and no deploy script or Python source still
-names it, so no scheduled tick can reach ``python -m spirrow_mindwire.operator_lane``.
+two halves agree: the package cannot be imported, and no ``.ps1`` / ``.psm1`` / ``.py`` /
+``.toml`` / ``.json`` file under ``deploy/`` or ``src/`` still names it, so the scheduled
+wrapper cannot reach ``python -m spirrow_mindwire.operator_lane``. Other directories
+(``docs/``, ``eval/``, ``tests/``) and other file types are not scanned.
 """
 
 from __future__ import annotations
