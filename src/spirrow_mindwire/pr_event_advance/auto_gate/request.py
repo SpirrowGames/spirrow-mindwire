@@ -69,6 +69,8 @@ class RequestNotice(StrEnum):
     REQUEST_EVENT_MISSING = "request-event-missing"
     PR_PROJECT_INCOMPLETE = "pr-project-incomplete"
     PR_PROJECT_AMBIGUOUS = "pr-project-ambiguous"
+    #: The receiving thread could not be opened (msg-10373 §3). Retried every tick.
+    OPEN_FAILED = "open-failed"
 
 
 #: Noop: this request has fired already (M4). Nothing is written.
@@ -86,6 +88,9 @@ _NOTICE_TEXT: Mapping[str, str] = {
     RequestNotice.RECEIVING_THREAD_CLOSED: (
         "この PR の gate 受け皿スレッドが既に閉じているので、gate は起動しません。"
         "loop の担当者に連絡してください。"
+    ),
+    RequestNotice.OPEN_FAILED: (
+        "受け皿スレッドを作れなかったため gate を起動できていません。運用側で確認します。"
     ),
     RequestNotice.CAP: (
         "gate の 1 日の起動上限に達したので、まだ起動していません。"
