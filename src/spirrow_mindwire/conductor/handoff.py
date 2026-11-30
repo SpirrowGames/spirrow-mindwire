@@ -469,11 +469,13 @@ NONE_MALFORMED_AFTER: datetime | None = datetime(2026, 11, 18, 0, 0, tzinfo=UTC)
 # ``next_participant`` field -- is MALFORMED (:attr:`MalformedHandoff.OPERATOR_RETIRED`) instead
 # of operator work; one posted before it is read as it always was, so history keeps its reading.
 #
-# PR-1 ships it ``None``: no reader changes whenever PR-1 is deployed. PR-3 is the one-line commit
-# that sets it, under the switch conditions recorded on the design thread. Only the retired
+# PR-1 shipped it ``None``, which applied it nowhere. PR-3 (Bohr msg-10484) set the instant below --
+# 2026-12-08 00:00 UTC -- after the switch conditions of msg-8935 §1 were measured (msg-10475 /
+# msg-10483). As with :data:`NONE_MALFORMED_AFTER`, it must stay at least 24 h after the merge that
+# carries it; a merge that cannot meet that moves the value forward first. Only the retired
 # ``operator`` word is touched: a ``HUMAN-TASK:`` form or a plain ``NEXT: human`` is never refused
 # by it, whatever its posting time.
-OPERATOR_MALFORMED_AFTER: datetime | None = None
+OPERATOR_MALFORMED_AFTER: datetime | None = datetime(2026, 12, 8, 0, 0, tzinfo=UTC)
 
 BLOCKED_ON_KEYWORD = "BLOCKED-ON"
 STOP_DONE = "done"

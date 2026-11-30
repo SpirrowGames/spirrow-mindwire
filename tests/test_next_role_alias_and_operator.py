@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 import pytest
 from test_conductor_core import _ROSTER, _FakeChatroomMcp, _ScriptedDispatcher, _thread_ref
 
+from spirrow_mindwire.conductor import handoff as handoff_mod
 from spirrow_mindwire.conductor.core import Conductor, StopReason
 from spirrow_mindwire.conductor.handoff import (
     HUMAN_TASK_FORM_EXAMPLE,
@@ -45,6 +46,16 @@ from spirrow_mindwire.conductor.parked_lane import ParkedLane, classify_parked
 from spirrow_mindwire.conductor.stand_down import StandDownReason
 from spirrow_mindwire.conductor.stop_marker import parse_stop_marker
 from spirrow_mindwire.value_objects import Role
+
+
+@pytest.fixture(autouse=True)
+def _pre_operator_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the reading of ``NEXT: operator`` from before the operator cutoff (PR-3,
+    Bohr msg-10484). Unset the cutoff so they keep pinning it; a test that exercises the cutoff
+    sets it by name, and the shipped value is pinned by
+    ``tests/test_retire_operator_pr1.py::test_the_operator_cutoff_is_set``."""
+    monkeypatch.setattr(handoff_mod, "OPERATOR_MALFORMED_AFTER", None)
+
 
 _VALID_OPERATOR = f"setup notes\n\n{OPERATOR_FORM_EXAMPLE}"
 

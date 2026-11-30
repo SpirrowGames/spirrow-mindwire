@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 
+from spirrow_mindwire.conductor import handoff as handoff_mod
 from spirrow_mindwire.conductor.handoff import OPERATOR_TOKEN
 from spirrow_mindwire.conductor.head_skip import (
     BODY_DEPENDENT_STOP_TOKENS,
@@ -36,6 +37,16 @@ from spirrow_mindwire.conductor.head_skip import (
     commit_observation,
     stage1_skips,
 )
+
+
+@pytest.fixture(autouse=True)
+def _pre_operator_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the reading of ``NEXT: operator`` from before the operator cutoff (PR-3,
+    Bohr msg-10484). Unset the cutoff so they keep pinning it; a test that exercises the cutoff
+    sets it by name, and the shipped value is pinned by
+    ``tests/test_retire_operator_pr1.py::test_the_operator_cutoff_is_set``."""
+    monkeypatch.setattr(handoff_mod, "OPERATOR_MALFORMED_AFTER", None)
+
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SCRIPT_PATH = _REPO_ROOT / "scripts" / "head_skip_decide.py"
