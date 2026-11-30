@@ -750,3 +750,27 @@ obligations:
       (2) In that PR's body keep the `Thread:` line and add a section headed exactly `## Design conditions`. Under it put one line per condition, `Cond-<r>-<n>: <its fix_min, copied verbatim from the go's objections block> — applied: <file, place or test name>`: k lines in total, and no other line in the section that starts with `Cond-`. The PR gate reads the go from the thread and checks these lines against it; a missing, extra or reworded line holds the PR.
       (3) If a condition cannot be applied as written — it conflicts with what a human decided or with the design's intent, or what you copied does not match the go — do not apply it and do not settle the design yourself: reply in the thread with `Cond-<r>-<n>: not applied — <reason>` and hand to the naysayer (`NEXT: <naysayer persona>`). The naysayer decides what happens to it.
       (4) If the work cannot fit one pull request (the measured diff exceeds the gate's warn threshold), do not split it, whatever the size rule says for ordinary work: reply with `Cond-<r>-<n>: not applied — split` for the conditions concerned and hand to the naysayer the same way.
+
+  - id: OBL-RUNTIME-CLAIM-PIN
+    role: implementer
+    # Net-new formulation (no origin). Origin: spirrow-magickit thread
+    # T-prose-claims-runtime-behavior-without-a-pin — the question raised at msg-465 and the one
+    # moved there from msg-636; design Bohr msg-1661, endorsed Einstein msg-1662 (objections: 0,
+    # the earlier Tier-C: goal call withdrawn). The work moved to spirrow-mindwire thread
+    # T-obl-runtime-claim-pin (Bohr msg-1664; msg-10234 / msg-10325, endorsed Einstein) because
+    # this manifest, not a global CLAUDE.md, is what reaches the loop's implementer: the session
+    # runs with `setting_sources=[]` (src/spirrow_mindwire/adapters/_session_isolation.py; pinned by
+    # tests/test_claude_code_sdk_adapter.py::test_spawn_isolates_host_settings_and_mcp_config).
+    #
+    # Track record: msg-1661 bases the rule on four recorded incidents of a comment or docstring
+    # claiming runtime behaviour that no test pinned. They are enumerated on the source thread and
+    # are not restated here.
+    #
+    # Q2 / Q3 decisions (msg-1661, endorsed msg-1662): no lint is built for this rule, and the body
+    # is not duplicated on the naysayer / PR-gate side. Enforcement is the reviewer's judgement in
+    # review. The stated basis is only that the four-incident track record does not justify the cost
+    # of an additional mechanism. Scope is comments and docstrings, not PR bodies; existing comments
+    # are not retro-fixed.
+    body_sha256: 1142d76edcb14659373fa73685f5b6f71800b1515117f2868963f141c49ecf5f
+    body: |
+      COMMENTS THAT CLAIM RUNTIME BEHAVIOUR NEED A PIN: when a comment or docstring you write states what code refuses, permits, never reaches, or always does, name in it the test that pins that claim (`tests/<file>::<test_name>`). It must be a test whose assertions exercise the same condition and the same quantifier the comment states; a test that merely runs through the code path does not count. If you cannot name such a test, the claim is a guess: do not write it. If a measured fact cannot be made into a test, write it as history, not as present fact — what was measured, at which commit, on which date, under which inputs, configuration and environment (`measured at <commit> on <YYYY-MM-DD> with <inputs/env>: …`). Such a record is kept as history, not revalidated, and is only as true as the measurement was.

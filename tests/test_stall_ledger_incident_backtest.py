@@ -468,7 +468,10 @@ def test_unit_kinds_are_consistent_with_registry() -> None:
 # msg-2833 §1 D-12″: "各 pin の docstring に「何が変われば red になるか」を書く".
 
 
-_THREAD_STATE_FIELDS_AT_E1DE998 = frozenset({"status", "dormant_until_expired"})
+# T-unified-stop-watchdog removed ``dormant_until_expired``: no grammar ever set it (the chatroom
+# adapter always passed True), so the field carried no information. Neither M-5 nor M-6 changes:
+# the remaining field still cannot tell the incident from the valid wait.
+_THREAD_STATE_FIELDS_AT_E1DE998 = frozenset({"status"})
 
 
 def _assert_thread_state_schema_unchanged(observed_field_names: set[str]) -> None:
@@ -529,9 +532,7 @@ def test_thread_state_schema_pin_reds_on_field_addition() -> None:
     """
 
     with pytest.raises(AssertionError, match="field set changed"):
-        _assert_thread_state_schema_unchanged(
-            {"status", "dormant_until_expired", "completion_time_of_awaited_act"}
-        )
+        _assert_thread_state_schema_unchanged({"status", "completion_time_of_awaited_act"})
 
 
 def test_m5_collision_pin_incident_equivalent_to_valid_wait() -> None:
@@ -573,12 +574,12 @@ def test_m5_collision_pin_incident_equivalent_to_valid_wait() -> None:
 
     # Incident: T-stalled-pr-has-no-detector's msg-2712 nominated 'human',
     # Takahito merged PR #237 at 07:17:57Z, the thread stayed silent 19h21m.
-    incident_state = ThreadState(status="active", dormant_until_expired=True)
+    incident_state = ThreadState(status="active")
     # Valid counterexample: a legitimate Tier-C wait where the human has
     # not yet acted. Bohr msg-2744 §5-1 walks the same 19h window: this is
     # the shape of any healthy nomination that has simply not been picked
     # up yet, and it is a permanent presence in the loop.
-    valid_wait_state = ThreadState(status="active", dormant_until_expired=True)
+    valid_wait_state = ThreadState(status="active")
 
     assert incident_state == valid_wait_state, (
         "M-5 collision pin: expected ThreadState byte-equivalence between "
@@ -651,10 +652,10 @@ def test_m6_collision_pin_incident_equivalent_to_valid_wait() -> None:
     # Incident: a manually-fired PR-gate review was posted on a mindwire PR,
     # no relay reached the corresponding design thread, thread head still
     # names the role that already acted.
-    incident_state = ThreadState(status="active", dormant_until_expired=True)
+    incident_state = ThreadState(status="active")
     # Valid counterexample: the reviewer has legitimately not posted yet.
     # The design thread is correctly waiting.
-    valid_wait_state = ThreadState(status="active", dormant_until_expired=True)
+    valid_wait_state = ThreadState(status="active")
 
     assert incident_state == valid_wait_state, (
         "M-6 collision pin: ThreadState byte-equivalence broke — the schema "
@@ -692,9 +693,11 @@ def test_m7_collision_pin_no_hold_kind_in_registry() -> None:
     the incident carries.
     """
 
-    assert {k.value for k in UnitKind} == {"pr", "thread", "quarantine"}, (
+    # Widened deliberately (T-unified-stop-watchdog): ``conductor`` is the conductor's tick
+    # liveness. It carries no (desired_at, observed_at) pair, so M-7 stays not-representable.
+    assert {k.value for k in UnitKind} == {"pr", "thread", "quarantine", "conductor"}, (
         f"UnitKind registry changed: observed {sorted(k.value for k in UnitKind)}, "
-        "expected ['pr', 'quarantine', 'thread']. If a kind carrying a (desired_at, "
+        "expected ['conductor', 'pr', 'quarantine', 'thread']. If a kind carrying a (desired_at, "
         "observed_at) pair was added, the M-7 fixture may no longer belong in the "
         "not-representable bucket — retire this pin and supersede the fixture. If the "
         "change is unrelated to holds, widen the expected set here explicitly."

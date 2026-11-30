@@ -11,9 +11,13 @@
 #   <data_dir>/logs/stall-ledger-YYYY-MM-DD.jsonl   stdout, one JSON object per line (append)
 #   <data_dir>/logs/stall-ledger-YYYY-MM-DD.err.log stderr (append), kept out of the JSONL file
 #
-# Log-only (D-16ab §0 still holds): nothing here posts to Discord, the chatroom or GitHub. Alerts
-# are D-16d. A tick that cannot evaluate still writes its `heartbeat` line with `evaluated=false`,
-# so a stop is visible in the JSONL file rather than silent.
+# Stop notices (T-unified-stop-watchdog): the tick itself sends them to the Discord webhook
+# (MINDWIRE_NOTIFY_DISCORD_WEBHOOK, through MINDWIRE_NOTIFY_PROXY) according to MINDWIRE_STALL_NOTIFY
+# (off / shadow / on; unset = shadow, which only logs `notify_shadow` lines). This wrapper adds the
+# whole loop to the watch: every project and repository of `<data_dir>/config/sweep.json`, the
+# conductor's last finished tick (`<data_dir>/logs/conductor-*.log`) and the weekly reboot's
+# planned-stop marker. A tick that cannot evaluate still writes its `heartbeat` line with
+# `evaluated=false`, and a source it cannot read is itself noticed after an hour.
 #
 # Overlap needs no handling here: the task is MultipleInstancesPolicy=IgnoreNew, and the ledger's
 # own OS lock makes a second concurrent tick log `tick_skipped=locked` and exit.
@@ -55,6 +59,12 @@ if ($env:MINDWIRE_STALL_LEDGER_GITHUB_TOKEN -and $env:MINDWIRE_STALL_LEDGER_GITH
 $tickArgs = @('run', 'python', (Join-Path $repoRoot 'scripts/stall_ledger_tick.py'), '--data-dir', $dataDir)
 foreach ($r in $Repo) { $tickArgs += @('--repo', $r) }
 foreach ($p in $Project) { $tickArgs += @('--project', $p) }
+$sweepJson = Join-Path $dataDir "config\sweep.json"
+$tickArgs += @('--sweep-json', $sweepJson, '--conductor-log-dir', $logDir)
+# The weekly reboot (~\ops\weekly-reboot) disables the conductor task on Sundays and leaves this
+# marker while it does. MINDWIRE_PLANNED_STOP_MARKER overrides the path.
+$plannedStop = if ($env:MINDWIRE_PLANNED_STOP_MARKER) { $env:MINDWIRE_PLANNED_STOP_MARKER } else { Join-Path $HOME "ops\weekly-reboot\conductor-stopped.txt" }
+$tickArgs += @('--planned-stop-marker', $plannedStop)
 
 Push-Location $repoRoot
 try {

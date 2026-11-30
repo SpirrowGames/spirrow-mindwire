@@ -43,12 +43,15 @@ import argparse
 import asyncio
 import getpass
 import json
+import os
+import socket
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
+from spirrow_mindwire.stall_ledger import board
 from spirrow_mindwire.stall_ledger.adapters import (
     DEFAULT_FETCH_TIMEOUT,
     Adapter,
@@ -56,10 +59,23 @@ from spirrow_mindwire.stall_ledger.adapters import (
     GitHubOpenPrAdapter,
     QuarantineFileAdapter,
     github_credential_present,
+    read_project_control,
 )
+from spirrow_mindwire.stall_ledger.conductor_source import ConductorTickAdapter
 from spirrow_mindwire.stall_ledger.driver import DEFAULT_T_TICK_MAX, TickPaths, run_tick
-from spirrow_mindwire.stall_ledger.lock import read_payload
+from spirrow_mindwire.stall_ledger.lock import LedgerLock, read_payload
+from spirrow_mindwire.stall_ledger.notify import (
+    ENV_MODE,
+    Mode,
+    NoticeState,
+    mode_from_env,
+    notice_state_filename,
+    open_stops,
+    run_notify,
+)
+from spirrow_mindwire.stall_ledger.reasons import load_state_files
 from spirrow_mindwire.stall_ledger.report import report_from_path
+from spirrow_mindwire.stall_ledger.scope import LoopScope, load_scope
 from spirrow_mindwire.stall_ledger.store import (
     load_store_readonly,
     read_clear_requests,
@@ -124,10 +140,52 @@ def clear_quarantined(paths: TickPaths, unit_key: str, requested_by: str) -> int
     return 0
 
 
+def _failing_sources(lines: list[dict[str, Any]], scope: LoopScope | None) -> dict[str, str]:
+    """Sources this tick could not read, by name -> outcome (the notifier's "blind" input)."""
+    failing: dict[str, str] = {}
+    beats = [line for line in lines if line.get("kind") == "heartbeat"]
+    if beats:
+        beat = beats[-1]
+        for source in beat.get("sources") or []:
+            if not isinstance(source, dict):
+                continue
+            name = str(source.get("name"))
+            if source.get("fetch_outcome") != "ok":
+                failing[name] = str(source.get("fetch_outcome"))
+            elif isinstance(source.get("unrecognized"), int) and source["unrecognized"] > 0:
+                # Listed, but some units could not be read: their records are frozen, so a stop
+                # among them goes unseen. One tick of this is normal (GitHub computes merge state
+                # lazily); an hour of it is a blind spot (2026-11-30 07:42: 5 of 5 PRs unread).
+                failing[name] = (
+                    f"partial: {source['unrecognized']} of {source.get('examined')} unreadable"
+                )
+        if beat.get("evaluated") is False:
+            failing["stall-ledger"] = str(
+                beat.get("tick_aborted") or beat.get("tick_skipped") or "not evaluated"
+            )
+    if scope is not None:
+        for i, problem in enumerate(scope.problems):
+            failing[f"scope#{i}"] = problem
+    return failing
+
+
 async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
     fetch_timeout = timedelta(seconds=args.fetch_timeout_seconds)
     adapters: list[Adapter] = []
     github = None
+    scope: LoopScope | None = None
+    if args.sweep_json is not None:
+        # T-unified-stop-watchdog: every project and repository the loop serves, not just the
+        # ones named on the command line (the scheduled task names spirrow-mindwire only).
+        scope = load_scope(args.sweep_json)
+        for problem in scope.problems:
+            print(f"stall_ledger_tick: scope: {problem}", file=sys.stderr)
+        for repo in scope.repos:
+            if repo not in args.repo:
+                args.repo.append(repo)
+        for project in scope.projects:
+            if project not in args.project:
+                args.project.append(project)
     if args.repo:
         from spirrow_mindwire.github.client import GitHubClient, github_token
 
@@ -159,10 +217,21 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
 
         mcp = StreamableHttpChatroomMcp(args.url)
         for project in args.project:
-            adapters.append(ChatroomThreadAdapter(mcp, project, fetch_timeout=fetch_timeout))
+            control = await read_project_control(mcp, project, fetch_timeout=fetch_timeout)
+            adapters.append(
+                ChatroomThreadAdapter(mcp, project, fetch_timeout=fetch_timeout, control=control)
+            )
     adapters.append(QuarantineFileAdapter(paths.quarantine_json))
+    if args.conductor_log_dir is not None:
+        adapters.append(
+            ConductorTickAdapter(
+                args.conductor_log_dir,
+                args.host or socket.gethostname().lower(),
+                planned_stop_markers=tuple(args.planned_stop_marker),
+            )
+        )
     try:
-        await run_tick(
+        outcome = await run_tick(
             paths=paths,
             adapters=adapters,
             t_tick_max=timedelta(seconds=args.t_tick_max_seconds),
@@ -171,7 +240,70 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
     finally:
         if github is not None:
             await github.aclose()
+    _notify(args, paths, getattr(outcome, "lines", []), scope)
     return 0
+
+
+def _since(entry: object, now: datetime) -> datetime:
+    """``failing_since`` of a source in the notice state, else ``now``."""
+    if isinstance(entry, dict) and isinstance(entry.get("failing_since"), str):
+        try:
+            return datetime.fromisoformat(entry["failing_since"].replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    return now
+
+
+def _notify(
+    args: argparse.Namespace, paths: TickPaths, lines: list[dict[str, Any]], scope: LoopScope | None
+) -> None:
+    """The notify pass, under the ledger lock (the notice state has one writer)."""
+    mode = Mode(args.notify) if args.notify else mode_from_env(os.environ.get(ENV_MODE))
+    if mode is Mode.OFF:
+        return
+    now = datetime.now(UTC)
+    lock = LedgerLock(paths.lock)
+    if not lock.acquire({"pid": os.getpid(), "started_at": now.isoformat(), "phase": "notify"}):
+        _print({"at": now.isoformat(), "kind": "notify_skipped", "reason": "locked"})
+        return
+    try:
+        try:
+            raw = json.loads(paths.store.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        envelope: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        files = load_state_files(paths.state_dir)
+        loop_scope = scope if scope is not None else LoopScope((), ())
+        failing = _failing_sources(lines, scope)
+        # The board first: a board that cannot be reached is a blind source like any other, and
+        # the notices below then say so (T-unified-stop-watchdog, Takahito 2026-11-30).
+        stops = open_stops(envelope, files=files, scope=loop_scope, now=now)
+        known = NoticeState.load(paths.state_dir / notice_state_filename(mode)).sources
+        blind = {name: (outcome, _since(known.get(name), now)) for name, outcome in failing.items()}
+        result = board.push(
+            base_url=os.environ.get(board.ENV_BASE_URL),
+            host=args.host or socket.gethostname().lower(),
+            stops=stops,
+            blind=blind,
+            now=now,
+        )
+        _print(
+            {"at": now.isoformat(), "kind": "board_put", "ok": result.ok, "detail": result.detail}
+        )
+        if not result.ok:
+            failing["board"] = result.detail
+        run_notify(
+            mode=mode,
+            state_dir=paths.state_dir,
+            envelope=envelope,
+            failing_sources=failing,
+            files=files,
+            scope=loop_scope,
+            now=now,
+            log=lambda line: _print({"at": now.isoformat(), **line}),
+        )
+    finally:
+        lock.release({"released_at": datetime.now(UTC).isoformat()})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -185,6 +317,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", action="append", type=_parse_repo, default=[])
     parser.add_argument("--project", action="append", default=[])
     parser.add_argument("--url", default=None, help="magickit MCP URL (default: env/in-code)")
+    parser.add_argument(
+        "--sweep-json",
+        type=Path,
+        default=None,
+        help="watch every project / repository of this sweep.json too (T-unified-stop-watchdog)",
+    )
+    parser.add_argument(
+        "--conductor-log-dir",
+        type=Path,
+        default=None,
+        help="watch the conductor's last finished tick in conductor-<date>.log under this dir",
+    )
+    parser.add_argument("--host", default=None, help="name of the conductor unit (default: host)")
+    parser.add_argument(
+        "--planned-stop-marker",
+        action="append",
+        type=Path,
+        default=[],
+        help="a file whose fresh presence declares a planned conductor stop (weekly reboot)",
+    )
+    parser.add_argument(
+        "--notify",
+        choices=[m.value for m in Mode],
+        default=None,
+        help=f"stop notices: off / shadow / on (default: env {ENV_MODE}, else shadow)",
+    )
     parser.add_argument(
         "--t-tick-max-seconds",
         type=float,

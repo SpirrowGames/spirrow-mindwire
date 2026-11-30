@@ -44,6 +44,8 @@ class UnitKind(StrEnum):
     PR = "pr"
     THREAD = "thread"
     QUARANTINE = "quarantine"
+    #: The conductor's own liveness (T-unified-stop-watchdog): its last finished tick.
+    CONDUCTOR = "conductor"
 
 
 class OriginKind(StrEnum):

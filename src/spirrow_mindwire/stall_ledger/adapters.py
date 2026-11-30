@@ -199,6 +199,9 @@ class UnitObservation:
     classifier_input: ClassifierInput
     motion: tuple[MotionEvent, ...]
     baseline_at: datetime
+    #: Why this unit needs an actor, in words, for the stop notice (T-unified-stop-watchdog).
+    #: Kept on the open record as ``evidence.note`` and refreshed every tick. Empty = unknown.
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -512,6 +515,21 @@ def _pr_ref_from_identifier(identifier: str) -> PrRef | None:
     return PrRef(owner=m.group("owner"), repo=m.group("repo"), number=int(m.group("n")))
 
 
+def pr_note(state: PrState, mergeable_state: str | None) -> str:
+    """What the PR is waiting for, in the words of the stop notice."""
+    if state.is_draft:
+        return "draft"
+    if not state.has_verdict:
+        return "今の head に gate の verdict が無い (撃ち直し待ちのまま)"
+    if state.verdict_is_request_changes:
+        return "REQUEST_CHANGES の後に修正が push されていない"
+    if state.verdict_recorded_as_indefinite_input:
+        return "gate の verdict が COMMENT (ci 不定) のまま"
+    if not state.merge_state_is_executable:
+        return f"APPROVE 済みだが merge できない状態 (mergeable_state={mergeable_state})"
+    return ""
+
+
 def build_pr_observation(
     *,
     pr: OpenPr,
@@ -553,6 +571,7 @@ def build_pr_observation(
     )
     return UnitObservation(
         unit=GitHubOpenPrAdapter.unit_for(pr.ref),
+        note=pr_note(pr_state, mergeable_state),
         needs_actor=needs_actor_pr(pr_state),
         n=N_THRESHOLDS["pr_with_verdict"],
         classifier_input=classifier_input,
@@ -566,6 +585,45 @@ def build_pr_observation(
 #: The chatroom tools this adapter may call. Both are reads.
 CHATROOM_READ_TOOLS = frozenset({"chatroom_list_threads", "chatroom_get_thread"})
 
+#: Threads that are PR-review ledgers (``T-pr-review-<project>-<n>``), not loop threads.
+PR_REVIEW_THREAD_PREFIX = "T-pr-review-"
+
+#: The loop-control read the tick makes per project (T-unified-stop-watchdog). A read.
+CONTROL_READ_TOOLS = frozenset({"loop_control_get"})
+
+
+@dataclass(frozen=True)
+class ProjectControl:
+    """A project's ``loop_control`` as the tick read it.
+
+    ``held``: the project is on hold, so none of its threads is expected to move -- the threads
+    read as not needing an actor (a hold is a human's declared stop, not a stall).
+    ``run_since``: when the project was last set to ``run``; it counts as motion on every thread,
+    so a hold that is lifted does not turn every waiting thread into a stop at the next tick.
+    """
+
+    held: bool
+    run_since: datetime | None
+
+
+async def read_project_control(
+    mcp: ToolCaller, project: str, *, fetch_timeout: timedelta = DEFAULT_FETCH_TIMEOUT
+) -> ProjectControl | None:
+    """``None`` when the control cannot be read: the caller then treats it as running."""
+    reader = ReadOnlyMcp(mcp, CONTROL_READ_TOOLS, label="stall ledger control")
+    try:
+        payload = await _bounded(
+            reader.call_tool("loop_control_get", {"project": project}), fetch_timeout
+        )
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("desired_state"), str):
+        return None
+    held = payload["desired_state"] != "run"
+    since = _parse_ts(payload.get("desired_at"))
+    return ProjectControl(held=held, run_since=None if held else since)
+
+
 _THREAD_PAGE = 200
 
 
@@ -574,9 +632,9 @@ class ChatroomThreadAdapter:
 
     Mapping (implementer's reading):
 
-    * ``ThreadState.status`` = the listing's ``status``; ``dormant_until_expired`` is
-      always True, because the listing carries no dormant-until pin -- reading every
-      thread as un-pinned is the loud side.
+    * ``ThreadState.status`` = the listing's ``status``.
+    * ``control`` (T-unified-stop-watchdog): a held project's threads need no actor; a running
+      project's last switch to ``run`` is one more motion event (see :class:`ProjectControl`).
     * ``N`` = ``other_thread`` (72h) as the listing builds it. D-16d-1 (msg-8368 ①) refines
       it from the thread head: the listing only reports ``head_rows`` and this adapter is the
       ``head_reader``; the driver reads a head only when its ``(last_msg_id,
@@ -594,10 +652,12 @@ class ChatroomThreadAdapter:
         project: str,
         *,
         fetch_timeout: timedelta = DEFAULT_FETCH_TIMEOUT,
+        control: ProjectControl | None = None,
     ) -> None:
         self._mcp = ReadOnlyMcp(mcp, CHATROOM_READ_TOOLS, label="stall ledger")
         self._project = project
         self._timeout = fetch_timeout
+        self._control = control
         self.name = f"chatroom:{project}"
 
     def scope(self, unit: Unit) -> bool:
@@ -730,13 +790,31 @@ class ChatroomThreadAdapter:
             return None
         if created is None or last_at is None or not isinstance(last_id, str) or not last_id:
             return None
-        state = ThreadState(status=status, dormant_until_expired=True)
+        state = ThreadState(status=status)
+        motion: tuple[MotionEvent, ...] = (MotionEvent(MotionType.CHATROOM_MSG, last_id, last_at),)
+        needs_actor = needs_actor_thread(state)
+        control = self._control
+        if thread_id.startswith(PR_REVIEW_THREAD_PREFIX):
+            # A PR-review ledger thread records gate verdicts and names no next actor. Its PR is
+            # watched as a ``pr:`` unit in every repository of the sweep, so the thread itself is
+            # not a stop (146 of them read as C on 2026-11-30, burying the real stops).
+            needs_actor = False
+        elif control is not None and control.held:
+            needs_actor = False
+        elif control is not None and control.run_since is not None:
+            motion += (
+                MotionEvent(
+                    MotionType.HEAD_PUSH,
+                    f"control-run@{control.run_since.isoformat()}",
+                    control.run_since,
+                ),
+            )
         return UnitObservation(
             unit=Unit(UnitKind.THREAD, f"{self._project}/{thread_id}"),
-            needs_actor=needs_actor_thread(state),
+            needs_actor=needs_actor,
             n=N_THRESHOLDS["other_thread"],
             classifier_input=ClassifierInput(),
-            motion=(MotionEvent(MotionType.CHATROOM_MSG, last_id, last_at),),
+            motion=motion,
             baseline_at=created,
         )
 
