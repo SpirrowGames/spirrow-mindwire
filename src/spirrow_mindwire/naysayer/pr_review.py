@@ -49,7 +49,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from ..github.client import (
     PR_FILES_LIST_CAP,
@@ -88,12 +88,20 @@ from ..lexora.client import (
     ChatMessage,
     LexoraChatClient,
     LexoraClient,
+    LexoraHTTPError,
     LexoraTimeoutError,
 )
 from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
 from .conditions_check import ConditionsOutcome, ConditionsResolver, DesignConditionsCheck
+from .gate_input.build import build_widened_input
+from .gate_input.capacity import (
+    WidenedInputSettings,
+    flatten_for_lexora,
+    require_within_capacity,
+)
+from .gate_input.syntax_client import SyntaxUnitsClient
 from .n3_routing import (
     N3Request,
     TierDecision,
@@ -2282,6 +2290,38 @@ def _format_b_a_marker(coverage: list[CrossPrApproveCoverage]) -> str:
     return "\n".join(lines)
 
 
+def _log_prompt_bytes(
+    pr_slug: str,
+    trace_id: str | None,
+    pass1: list[ChatMessage],
+    pass2: list[ChatMessage],
+    *,
+    widened: bool,
+    k_source: tuple[float, str] | None,
+) -> None:
+    """One line per review: each finished prompt's UTF-8 byte count with its ``trace_id``.
+
+    Calibration data for E-2(i) (design v3.9 §3), paired with the Lexora ledger's real input
+    token counts by ``trace_id``. Logged with the switch off too; the U=3 prompt is measured the
+    same way, flattened as Lexora flattens it.
+    """
+    p1 = flatten_for_lexora(pass1)
+    p2 = flatten_for_lexora(pass2)
+    k_text = "-" if k_source is None else f"{k_source[0]:g}/{k_source[1]}"
+    logger.info(
+        "gate prompt size %s trace_id=%s input=%s pass1_bytes=%d pass1_chars=%d "
+        "pass2_bytes=%d pass2_chars=%d k=%s",
+        pr_slug,
+        trace_id or "-",
+        "widened" if widened else "u3",
+        len(p1.encode("utf-8")),
+        len(p1),
+        len(p2.encode("utf-8")),
+        len(p2),
+        k_text,
+    )
+
+
 def _build_messages(
     text: str,
     pr_slug: str,
@@ -2459,7 +2499,16 @@ class NaysayerPrReviewDriver:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         n3_notifier: UnresolvedNotifier | None = None,
         turn_rows: TurnRowReader | None = None,
+        widened_input: WidenedInputSettings | None = None,
+        syntax_client: SyntaxUnitsClient | None = None,
     ) -> None:
+        # Widened gate input (T-gate-diff-context-truncates-branch-bodies). Off by default, and
+        # ``WidenedInputSettings`` refuses ``enabled=True`` unless EN holds, so the default path
+        # is the U=3 review exactly as before.
+        self._widened = widened_input if widened_input is not None else WidenedInputSettings()
+        self._syntax: SyntaxUnitsClient | None = syntax_client
+        if self._widened.enabled and self._syntax is None:
+            self._syntax = SyntaxUnitsClient(lexora_url)
         # ``None`` (the default): the tier is decided per PR by ``route_tier`` (ADR-14 §7.3 /
         # §7.6, :meth:`_route`). A string pins it (tests / an operator override).
         self._model = model
@@ -2679,6 +2728,10 @@ class NaysayerPrReviewDriver:
         rules = await read_head_rules(self._github, pr.owner, pr.repo, diff_head)
         view = await self._ignore_view(pr, diff, rules, base_ref=base_ref, head_sha=diff_head)
         truncated = view.truncated
+        # Widened gate input (design v3.6 R-1): a SEPARATE text, built from the raw diff, so the
+        # 150k truncation above stays on the raw U=3 diff only. ``None`` while the switch is off.
+        widened_text = await self._widened_text(pr, diff, rules, base_ref, diff_head)
+        review_text = widened_text if widened_text is not None else view.text
 
         # B-(a) accountability marker (msg-473 §5, msg-475 §5): resolve which commits in this
         # diff already carry a head-bound APPROVE on ANOTHER PR — the stacked-PR scenario
@@ -2705,7 +2758,7 @@ class NaysayerPrReviewDriver:
         coverage: list[CrossPrApproveCoverage] = list(coverage_lookup.coverage)
         # Fingerprint of the diff text the model reads (``view.text``: after ignore filtering
         # and truncation) — msg-8810 D-2''.
-        this_diff_sha256 = reviewed_diff_sha256(view.text)
+        this_diff_sha256 = reviewed_diff_sha256(review_text)
 
         # A-3 two-pass structure (msg-692 §1): run pass 1 (verdict) and pass 2 (ADR-pointer
         # collection) in parallel. Pass 1 = judge; pass 2 = index-injected hint collection whose
@@ -2723,6 +2776,7 @@ class NaysayerPrReviewDriver:
                 coverage=coverage,
                 round_context=round_context,
                 conditions=conditions,
+                review_text=review_text,
             )
         )
         tier = self._model if routing is None else routing.tier
@@ -2744,8 +2798,33 @@ class NaysayerPrReviewDriver:
             round_context=round_context,
             trace_id=trace_id,
             conditions=conditions,
+            widened_text=widened_text,
         )
 
+        if (
+            widened_text is not None
+            and isinstance(pass1_result, LexoraHTTPError)
+            and not isinstance(pass1_result, LexoraTimeoutError)
+        ):
+            # R-3 (design v3.6, v3.9 §3): with the widened input, a non-timeout Lexora failure on
+            # pass 1 (a context-length refusal arrives as one, most likely HTTP 502) takes the
+            # timeout's path: a COMMENT hold addressed to the human, no REQUEST_CHANGES, no retry
+            # at U=3 or with a cut input. Pinned by
+            # ``tests/test_gate_input_driver.py::test_ac8_pass1_refusal_is_a_comment_hold``.
+            return await self._degrade_on_timeout(
+                pr,
+                ci,
+                tier=tier,
+                pass2_selection=pass2_selection,
+                pass2_raw=pass2_raw,
+                post_critique=post_critique,
+                would_skip_head_unchanged=would_skip_head_unchanged,
+                would_cap=would_cap,
+                what_happened=(
+                    f"the naysayer's pass-1 review call on the widened gate input failed "
+                    f"({type(pass1_result).__name__}: {pass1_result})"
+                ),
+            )
         if isinstance(pass1_result, LexoraTimeoutError):
             # T-infra-failure-posts-empty-rc: pass 1 did not finish within the client timeout.
             # Degrade to a COMMENT-hold (addressed to the human) via the same post_critique +
@@ -3022,6 +3101,7 @@ class NaysayerPrReviewDriver:
         coverage: list[CrossPrApproveCoverage],
         round_context: PrRoundContext | None = None,
         conditions: DesignConditionsCheck | None = None,
+        review_text: str | None = None,
     ) -> TierDecision:
         """Decide this PR's naysayer tier with :func:`route_tier` (ADR-14 §7.3 / §7.5 / §7.6).
 
@@ -3078,7 +3158,7 @@ class NaysayerPrReviewDriver:
                     listed.entries == facts.changed_files and listed.entries < PR_FILES_LIST_CAP
                 )
         messages = _build_messages(
-            view.text,
+            review_text if review_text is not None else view.text,
             pr.slug,
             coverage=coverage,
             round_context=round_context,
@@ -3165,6 +3245,7 @@ class NaysayerPrReviewDriver:
         round_context: PrRoundContext | None = None,
         trace_id: str | None = None,
         conditions: DesignConditionsCheck | None = None,
+        widened_text: str | None = None,
     ) -> tuple[Any, AdrPointerSelection, str]:
         """Execute pass 1 + pass 2 concurrently, return their (typed) outcomes.
 
@@ -3199,16 +3280,36 @@ class NaysayerPrReviewDriver:
         ``trace_id`` is set only for a request in the codex limit band, and both passes carry it,
         so the ledger's distinct trace ids count reviews rather than passes.
         """
+        text = widened_text if widened_text is not None else view.text
+        pass1_messages = _build_messages(
+            text,
+            pr_slug,
+            coverage=coverage,
+            round_context=round_context,
+            conditions=conditions,
+            ignore_report=view.ignore_report,
+        )
+        pass2_messages = _build_pass2_messages(text, pr_slug)
+        selected = self._widened.select_k() if widened_text is not None else None
+        if widened_text is not None:
+            # E-2 (design v3.7/v3.8): each finished prompt is checked on its own, before ANY call.
+            # Over either limit raises WidenedInputCapacityError: never cut, never U=3. Pinned by
+            # ``tests/test_gate_input_driver.py::test_ac7_over_capacity_fails_before_any_call``.
+            assert selected is not None  # enabled implies EN (WidenedInputSettings)
+            k, source = selected
+            for name, msgs in (("pass-1", pass1_messages), ("pass-2", pass2_messages)):
+                require_within_capacity(name, msgs, k=k, source=source)
+        _log_prompt_bytes(
+            pr_slug,
+            trace_id,
+            pass1_messages,
+            pass2_messages,
+            widened=widened_text is not None,
+            k_source=None if selected is None else (selected[0], selected[1].value),
+        )
         pass1_task = self._lexora.chat_completion(
             model=tier,
-            messages=_build_messages(
-                view.text,
-                pr_slug,
-                coverage=coverage,
-                round_context=round_context,
-                conditions=conditions,
-                ignore_report=view.ignore_report,
-            ),
+            messages=pass1_messages,
             # The codex tier's prompt limit is derived from CODEX_OUTPUT_RESERVE_TOKENS, so the
             # request stays within it. At the default budget this changes nothing; it caps a
             # deployment's larger review_max_tokens on this tier only.
@@ -3221,7 +3322,7 @@ class NaysayerPrReviewDriver:
             n3_routed=n3_routed,
         )
         pass2_task = self._collect_adr_pointers(
-            view.text, pr_slug, tier=tier, n3_routed=n3_routed, trace_id=trace_id
+            text, pr_slug, tier=tier, n3_routed=n3_routed, trace_id=trace_id
         )
         # ``return_exceptions=True`` isolates the two passes: pass 2's exception must never
         # reach the caller (fail-open), and pass 1's exception is inspected below so the
@@ -3269,6 +3370,27 @@ class NaysayerPrReviewDriver:
         selection = select_adr_pointers(raw, manifest_ids)
         return selection, raw
 
+    async def _widened_text(
+        self, pr: PrRef, diff: str, rules: IgnoreRules, base_ref: str, head_sha: str
+    ) -> str | None:
+        """The widened gate input with ``.naysayer-ignore`` applied, or ``None`` when off.
+
+        Fails loud (fetch errors, ``GateInputCorrespondenceError``): an input that cannot be
+        built is not replaced by the U=3 diff (msg-9184, msg-9783 item 2).
+        """
+        if not self._widened.enabled:
+            return None
+        widened = await build_widened_input(
+            cast(Any, self._github),
+            self._syntax,
+            owner=pr.owner,
+            repo=pr.repo,
+            base_ref=base_ref,
+            head_sha=head_sha,
+            raw_diff=diff,
+        )
+        return apply_ignore(widened.text, rules).text
+
     async def _degrade_on_timeout(
         self,
         pr: PrRef,
@@ -3280,6 +3402,7 @@ class NaysayerPrReviewDriver:
         post_critique: PostCritique,
         would_skip_head_unchanged: bool = False,
         would_cap: bool = False,
+        what_happened: str | None = None,
     ) -> PrReviewOutcome:
         """T-infra-failure-posts-empty-rc: a timed-out Lexora review → COMMENT-hold + human stop.
 
@@ -3310,14 +3433,19 @@ class NaysayerPrReviewDriver:
         on the safe-degrade path.
         """
         head = ci.head_sha or "?"
+        happened = (
+            f"What happened: {what_happened}, against head {head}.\n\n"
+            if what_happened is not None
+            else f"What happened: the naysayer's pass-1 review call exceeded the configured "
+            f"Lexora client timeout against head {head} and did not complete.\n\n"
+        )
         body = (
             # 1. This is NOT a fix request — do not push a "fix" on the strength of this post.
             f"This is not a fix request. Do not push a change on the strength of this posting: "
             f"the naysayer gate for {pr.slug} did not reach a verdict, so there is no critique to "
             f"answer.\n\n"
-            # 2. What failed (client timeout / head SHA).
-            f"What happened: the naysayer's pass-1 review call exceeded the configured Lexora "
-            f"client timeout against head {head} and did not complete.\n\n"
+            # 2. What failed (client timeout or, R-3, a widened-input refusal / head SHA).
+            f"{happened}"
             # 3. No verdict was reached ∴ this PR has NOT been approved by the gate.
             f"No verdict was reached. This PR has not been approved by the naysayer gate; do not "
             f"merge on the strength of this review.\n\n"
@@ -3968,6 +4096,8 @@ class NaysayerPrReviewDriver:
         """Close the shared Lexora + GitHub clients (driver teardown)."""
         await self._lexora.aclose()
         await self._github.aclose()
+        if self._syntax is not None:
+            await self._syntax.aclose()
 
 
 __all__ = [
