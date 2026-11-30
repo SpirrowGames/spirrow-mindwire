@@ -1018,6 +1018,13 @@ A source the tick cannot read for an hour (a chatroom project, a repository, the
 way. Only a delivered message is recorded (`state/stall-notify.json`); an undelivered one is sent
 again at the next tick.
 
+**Board.** In every mode except `off`, each tick also replaces this host's set on the Operator
+board with `PUT <MINDWIRE_DECISION_DASHBOARD_URL>/v1/stops/<host>` (direct to the tailnet host, not
+through the notification proxy; `stale_after_seconds` = 2700, three ticks). The board runs on
+another machine and turns red when the puts stop arriving, which is how a whole-host outage of the
+loop host is seen (Takahito 2026-11-30, option (b)). A put that fails makes `board` a blind source,
+noticed after an hour like the others.
+
 `MINDWIRE_STALL_NOTIFY` (User environment) selects the mode: `on` sends; `shadow` (the default,
 also for an unset or unknown value) writes each message as a `notify_shadow` line in the JSONL and
 keeps its own `state/stall-notify-shadow.json`; `off` does nothing.

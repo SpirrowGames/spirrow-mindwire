@@ -72,6 +72,11 @@ def mode_from_env(value: str | None) -> Mode:
         return Mode.SHADOW
 
 
+def notice_state_filename(mode: Mode) -> str:
+    """The notice state of ``mode``: shadow keeps its own, so switching to ``on`` starts fresh."""
+    return SHADOW_STATE_FILENAME if mode is Mode.SHADOW else STATE_FILENAME
+
+
 Sender = Callable[[str], bool]
 LogFn = Callable[[dict[str, Any]], None]
 
@@ -359,7 +364,7 @@ def run_notify(
     """One notify pass. Returns the plan (for tests and the log), ``None`` when ``off``."""
     if mode is Mode.OFF:
         return None
-    path = state_dir / (SHADOW_STATE_FILENAME if mode is Mode.SHADOW else STATE_FILENAME)
+    path = state_dir / notice_state_filename(mode)
     state = NoticeState.load(path)
     stops = open_stops(envelope, files=files, scope=scope, now=now)
     plan_ = plan(stops, state=state, failing_sources=failing_sources, now=now)
@@ -412,6 +417,7 @@ __all__ = [
     "Plan",
     "apply_delivered",
     "mode_from_env",
+    "notice_state_filename",
     "open_stops",
     "plan",
     "run_notify",

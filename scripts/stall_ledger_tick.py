@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
+from spirrow_mindwire.stall_ledger import board
 from spirrow_mindwire.stall_ledger.adapters import (
     DEFAULT_FETCH_TIMEOUT,
     Adapter,
@@ -63,7 +64,15 @@ from spirrow_mindwire.stall_ledger.adapters import (
 from spirrow_mindwire.stall_ledger.conductor_source import ConductorTickAdapter
 from spirrow_mindwire.stall_ledger.driver import DEFAULT_T_TICK_MAX, TickPaths, run_tick
 from spirrow_mindwire.stall_ledger.lock import LedgerLock, read_payload
-from spirrow_mindwire.stall_ledger.notify import ENV_MODE, Mode, mode_from_env, run_notify
+from spirrow_mindwire.stall_ledger.notify import (
+    ENV_MODE,
+    Mode,
+    NoticeState,
+    mode_from_env,
+    notice_state_filename,
+    open_stops,
+    run_notify,
+)
 from spirrow_mindwire.stall_ledger.reasons import load_state_files
 from spirrow_mindwire.stall_ledger.report import report_from_path
 from spirrow_mindwire.stall_ledger.scope import LoopScope, load_scope
@@ -138,8 +147,18 @@ def _failing_sources(lines: list[dict[str, Any]], scope: LoopScope | None) -> di
     if beats:
         beat = beats[-1]
         for source in beat.get("sources") or []:
-            if isinstance(source, dict) and source.get("fetch_outcome") != "ok":
-                failing[str(source.get("name"))] = str(source.get("fetch_outcome"))
+            if not isinstance(source, dict):
+                continue
+            name = str(source.get("name"))
+            if source.get("fetch_outcome") != "ok":
+                failing[name] = str(source.get("fetch_outcome"))
+            elif isinstance(source.get("unrecognized"), int) and source["unrecognized"] > 0:
+                # Listed, but some units could not be read: their records are frozen, so a stop
+                # among them goes unseen. One tick of this is normal (GitHub computes merge state
+                # lazily); an hour of it is a blind spot (2026-11-30 07:42: 5 of 5 PRs unread).
+                failing[name] = (
+                    f"partial: {source['unrecognized']} of {source.get('examined')} unreadable"
+                )
         if beat.get("evaluated") is False:
             failing["stall-ledger"] = str(
                 beat.get("tick_aborted") or beat.get("tick_skipped") or "not evaluated"
@@ -225,6 +244,16 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
     return 0
 
 
+def _since(entry: object, now: datetime) -> datetime:
+    """``failing_since`` of a source in the notice state, else ``now``."""
+    if isinstance(entry, dict) and isinstance(entry.get("failing_since"), str):
+        try:
+            return datetime.fromisoformat(entry["failing_since"].replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    return now
+
+
 def _notify(
     args: argparse.Namespace, paths: TickPaths, lines: list[dict[str, Any]], scope: LoopScope | None
 ) -> None:
@@ -239,16 +268,37 @@ def _notify(
         return
     try:
         try:
-            envelope = json.loads(paths.store.read_text(encoding="utf-8"))
+            raw = json.loads(paths.store.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            envelope = {}
+            raw = {}
+        envelope: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        files = load_state_files(paths.state_dir)
+        loop_scope = scope if scope is not None else LoopScope((), ())
+        failing = _failing_sources(lines, scope)
+        # The board first: a board that cannot be reached is a blind source like any other, and
+        # the notices below then say so (T-unified-stop-watchdog, Takahito 2026-11-30).
+        stops = open_stops(envelope, files=files, scope=loop_scope, now=now)
+        known = NoticeState.load(paths.state_dir / notice_state_filename(mode)).sources
+        blind = {name: (outcome, _since(known.get(name), now)) for name, outcome in failing.items()}
+        result = board.push(
+            base_url=os.environ.get(board.ENV_BASE_URL),
+            host=args.host or socket.gethostname().lower(),
+            stops=stops,
+            blind=blind,
+            now=now,
+        )
+        _print(
+            {"at": now.isoformat(), "kind": "board_put", "ok": result.ok, "detail": result.detail}
+        )
+        if not result.ok:
+            failing["board"] = result.detail
         run_notify(
             mode=mode,
             state_dir=paths.state_dir,
-            envelope=envelope if isinstance(envelope, dict) else {},
-            failing_sources=_failing_sources(lines, scope),
-            files=load_state_files(paths.state_dir),
-            scope=scope if scope is not None else LoopScope((), ()),
+            envelope=envelope,
+            failing_sources=failing,
+            files=files,
+            scope=loop_scope,
             now=now,
             log=lambda line: _print({"at": now.isoformat(), **line}),
         )
