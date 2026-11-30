@@ -399,6 +399,7 @@ async def evaluate(
                 _close(store, record, "b", now, lpm, "motion", log, counters)
             else:
                 store.reclassify(key, classify(obs.classifier_input).value, now)
+                store.set_note(key, obs.note)
                 still_open[key] = (result, obs)
         if not result.complete:
             continue
@@ -481,7 +482,7 @@ async def _open(
     counters: TickCounters,
 ) -> None:
     flags: list[str] = []
-    evidence: dict[str, Any] = {}
+    evidence: dict[str, Any] = {"note": obs.note} if obs.note else {}
     verdict = _EVerdict((), None)
     if untrusted:
         flags.append(FLAG_EPOCH_UNKNOWN)

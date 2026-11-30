@@ -989,7 +989,38 @@ The stall ledger (`src/spirrow_mindwire/stall_ledger/`, T-stalled-pr-has-no-dete
 evaluates open PRs, chatroom threads and `quarantine.json`, updates
 `<data_dir>/state/stall-ledger.json`, and appends JSON lines to
 `<data_dir>/logs/stall-ledger-YYYY-MM-DD.jsonl` (stderr goes to `…-YYYY-MM-DD.err.log`).
-It is **log-only**: it sends no Discord message and posts nothing anywhere. Alerts come with D-16d.
+
+### The stop watchdog (T-unified-stop-watchdog)
+
+The ledger is the loop's **one** stop watchdog. A unit is stopped when it needs an actor and nothing
+moved for its `N`; the watchdog does not need to know why. What it watches:
+
+| Unit | Needs an actor when | `N` |
+|---|---|---|
+| `thread:` (every project of `sweep.json`) | the head names a role / `pr-review` (A), or no machine-readable control line (C: no `NEXT:`, retired `NEXT: operator`, refused terminal form) | 6h |
+| `thread:` waiting | `BLOCKED-ON: <arm> <ref>` + `NEXT: <wake>` (D) — the only declared wait | 72h ceiling |
+| `pr:` (every repository of `sweep.json` `clones`) | no gate verdict on the current head, REQUEST_CHANGES not fixed, a COMMENT (ci unknown) verdict, or APPROVE that cannot merge | 12h |
+| `quarantine:` | the entry exists | 0 |
+| `conductor:<host>` | no `tick elapsed=` line in `conductor-*.log` (the weekly reboot's fresh `conductor-stopped.txt` declares a planned stop; one older than 6h does not) | 90 min |
+
+Never a stop: `NEXT: human` (the human-waiting list owns it), `STOP: done`, `T-pr-review-*` ledger
+threads (their PRs are `pr:` units), and every thread of a project whose `loop_control` is `hold`
+(when it is set back to `run`, that time counts as motion).
+
+**Notices.** The tick sends them itself (not the conductor wrapper, so they still arrive when the
+conductor is down) to `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` through `MINDWIRE_NOTIFY_PROXY`
+(default `http://127.0.0.1:3128`): a stop when it opens, again every 24h while it stays open, and
+once when it closes, grouped by reason. The reason comes from the conductor's state files
+(`quarantine.json`, `retry-pending.json`, `dirty-clones.json`, `head_skip.json`,
+`conductor-inflight.json`) and the head; when nothing explains a stop the notice says `理由不明`.
+A source the tick cannot read for an hour (a chatroom project, a repository, the conductor log, a
+`sweep.json` problem such as a project with candidates but no `clones` entry) is noticed the same
+way. Only a delivered message is recorded (`state/stall-notify.json`); an undelivered one is sent
+again at the next tick.
+
+`MINDWIRE_STALL_NOTIFY` (User environment) selects the mode: `on` sends; `shadow` (the default,
+also for an unset or unknown value) writes each message as a `notify_shadow` line in the JSONL and
+keeps its own `state/stall-notify-shadow.json`; `off` does nothing.
 
 Timing (`src/spirrow_mindwire/stall_ledger/timing.py`; a test fails if these stop holding):
 

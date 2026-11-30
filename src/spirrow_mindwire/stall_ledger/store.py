@@ -317,6 +317,14 @@ class LoadedStore:
             evidence["marker_reason"] = marker_reason
         self.records[key] = record_from_json(key, raw)
 
+    def set_note(self, key: str, note: str) -> None:
+        """Set or remove ``evidence.note`` (T-unified-stop-watchdog). Changes nothing else."""
+        for evidence in (self.records_raw[key]["evidence"], self.records[key].evidence):
+            if note:
+                evidence["note"] = note
+            else:
+                evidence.pop("note", None)
+
     def close_record(self, key: str) -> None:
         del self.records_raw[key]
         del self.records[key]
