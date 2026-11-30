@@ -134,6 +134,12 @@ input, `prompt_size.py` builds the finished prompts and prints the table's numbe
   later `main` the diff, widened and pass-1 figures are unchanged, but pass-2 grows
   by 372 bytes per PR, because the pass-2 instructions have changed since
   (still a fail for #525 and #562).
+  After the #622 review two script fixes were made: every `git` call now fails
+  loudly (`check=True`) instead of measuring an empty diff when a commit is
+  missing, and `widen.py` treats `--- ` / `+++ ` / `diff ` / `index ` … as file
+  metadata only before a file's first `@@`, so a hunk row such as `--- option`
+  (a deleted `-- option`) is kept. Re-run on 2026-11-30 against `2c13bb0` after
+  both fixes, every number in the table was unchanged.
 
 - Diff = three-dot `base...head` of each PR (same as the gate). This repository
   has no `.naysayer-ignore`, so nothing is excluded.

@@ -35,13 +35,16 @@ for n, b, h in [
     fs = [
         f
         for f in subprocess.run(
-            ["git", "diff", "--name-only", f"{b}...{h}"], capture_output=True, text=True
+            ["git", "diff", "--name-only", f"{b}...{h}"],
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.split("\n")
         if f
     ]
     wide = "".join(widen.widen_file(b, h, f)[0] for f in fs)
     raw = subprocess.run(
-        ["git", "diff", "--no-color", f"{b}...{h}"], capture_output=True
+        ["git", "diff", "--no-color", f"{b}...{h}"], capture_output=True, check=True
     ).stdout.decode("utf-8", "replace")
     slug = f"SpirrowGames/spirrow-mindwire#{n}"
     p1 = size(_build_messages(wide, slug))

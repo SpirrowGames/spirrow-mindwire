@@ -117,10 +117,16 @@ def md_blocks(lines):
 def full_alignment(base, head, path):
     out = git("diff", "-U100000000", "--no-color", f"{base}...{head}", "--", path)
     rows, old, new = [], 0, 0
+    in_hunk = False
     for l in out.split("\n"):
-        if l.startswith(
+        # File metadata exists only before the first @@ of a file section. Inside
+        # a hunk every row is classified by its diff prefix alone, so content such
+        # as a deleted "-- option" (row "--- option") is not taken for a header.
+        if l.startswith("diff "):
+            in_hunk = False
+            continue
+        if not in_hunk and l.startswith(
             (
-                "diff ",
                 "index ",
                 "--- ",
                 "+++ ",
@@ -137,6 +143,9 @@ def full_alignment(base, head, path):
         if l.startswith("@@"):
             m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", l)
             old, new = int(m.group(1)) - 1, int(m.group(2)) - 1
+            in_hunk = True
+            continue
+        if not in_hunk:
             continue
         if l.startswith("\\") or l == "":
             continue
