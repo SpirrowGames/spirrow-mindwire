@@ -104,6 +104,11 @@ from .conductor.run_budget import (
     run_with_budget,
     validate_budgets,
 )
+from .conductor.spawn_refused import (
+    SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
+    chain_has_spawn_refusal,
+    emit_spawn_refused_payload,
+)
 from .conductor.stand_down import post_stand_down_notice, resolve_launch
 from .conductor.summon import ResumeNotice, parse_resume_notice
 from .conductor.tierc_gate import TierCGate
@@ -1956,6 +1961,32 @@ def main() -> None:
         # pre-change behaviour exactly.
         sig = find_sdk_error_signal(exc)
         snapshot = stop_slot.snapshot
+        # T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-2''): the
+        # first spawn of the run was refused before anything started (the naysayer's pre-start
+        # checks, or the dispatcher's two refusals) and no role was spawned before it. All of: the
+        # conductor's record, the marker on the exception chain, no snapshot, no SDK signal — any
+        # one missing keeps the exit-1 path below ("unknown → counted"). Exit 15 only changes the
+        # sweep's LAUNCH accounting; it still retries, then quarantines and notifies.
+        spawn_refused = stop_slot.spawn_refused
+        if (
+            spawn_refused is not None
+            and snapshot is None
+            and sig is None
+            and chain_has_spawn_refusal(exc)
+        ):
+            import traceback
+
+            traceback.print_exception(exc, file=sys.stdout)
+            sys.stdout.flush()
+            emit_spawn_refused_payload(spawn_refused)
+            logger.error(
+                "spawn refused before start exit=%d role=%s exc_type=%s: %s",
+                SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
+                spawn_refused.role,
+                spawn_refused.exc_type,
+                spawn_refused.detail,
+            )
+            sys.exit(SPAWN_REFUSED_BEFORE_START_EXIT_CODE)
         if sig is None and snapshot is None:
             raise
         import traceback

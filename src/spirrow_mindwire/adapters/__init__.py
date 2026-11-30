@@ -38,6 +38,7 @@ from .naysayer_sdk import (
     NaysayerSdkHaltError,
     NaysayerSdkHealthError,
     NaysayerSdkSpawnError,
+    NaysayerSdkSpawnRefusedError,
 )
 
 __all__ = [
@@ -61,4 +62,5 @@ __all__ = [
     "NaysayerSdkHaltError",
     "NaysayerSdkHealthError",
     "NaysayerSdkSpawnError",
+    "NaysayerSdkSpawnRefusedError",
 ]

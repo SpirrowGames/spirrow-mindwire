@@ -91,6 +91,7 @@ from ..exceptions import (
     AdapterHaltError,
     AdapterHealthError,
     AdapterSpawnError,
+    AdapterSpawnRefusedError,
 )
 from ..lexora.client import LexoraClient
 from ..naysayer.adr_index import adr_manifest_path, build_adr_index_block
@@ -217,6 +218,17 @@ def design_time_tier_decision() -> TierDecision:
 
 class NaysayerSdkSpawnError(AdapterSpawnError):
     """``spawn`` failure for the naysayer SDK agent (§3.4)."""
+
+
+class NaysayerSdkSpawnRefusedError(NaysayerSdkSpawnError, AdapterSpawnRefusedError):
+    """The naysayer's pre-start checks refused the spawn (Bohr msg-10333 v2.1 D-1'').
+
+    Raised only from the three checks at the top of :meth:`NaysayerSdkAdapter.spawn` — no base URL,
+    the attestation preflight, ``check_command_line`` — all of which run before this adapter
+    creates a session, a process or an SDK client (the client is built per turn inside
+    ``deliver_event``). A subclass of :class:`NaysayerSdkSpawnError`, so every existing
+    ``except`` still catches it.
+    """
 
 
 class NaysayerSdkDeliveryError(AdapterDeliveryError):
@@ -738,7 +750,7 @@ class NaysayerSdkAdapter:
         ctx: SpawnContext,
     ) -> SessionHandle:
         if not self._inference_base_url:
-            raise NaysayerSdkSpawnError(
+            raise NaysayerSdkSpawnRefusedError(
                 f"no inference base URL configured (set inference_base_url or {_ENV_BASE_URL}): "
                 "the naysayer must route inference via the Lexora Gemini tier, never "
                 "api.anthropic.com directly (ADR-05 §5 independence)"
@@ -800,7 +812,7 @@ class NaysayerSdkAdapter:
         try:
             await self._run_preflight()  # dry-run: result deliberately discarded
         except Exception as exc:
-            raise NaysayerSdkSpawnError(
+            raise NaysayerSdkSpawnRefusedError(
                 f"preflight attestation failed for role {role.value} on thread "
                 f"{thread_ref.thread_id}; refusing to spawn an unattested naysayer "
                 f"session: {exc}"
@@ -811,7 +823,7 @@ class NaysayerSdkAdapter:
         try:
             check_command_line(options)
         except Exception as exc:
-            raise NaysayerSdkSpawnError(
+            raise NaysayerSdkSpawnRefusedError(
                 f"spawn failed for role {role.value} on thread {thread_ref.thread_id}: {exc}"
             ) from exc
 
@@ -1375,5 +1387,6 @@ __all__ = [
     "NaysayerSdkHaltError",
     "NaysayerSdkHealthError",
     "NaysayerSdkSpawnError",
+    "NaysayerSdkSpawnRefusedError",
     "build_naysayer_system_prompt",
 ]

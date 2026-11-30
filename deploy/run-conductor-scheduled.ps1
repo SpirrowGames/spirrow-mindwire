@@ -195,6 +195,14 @@ $PreflightRefusedExitCode = 13
 # end did not record the work as saved (slot_continuation.SLOT_CONTINUE_REFUSED_EXIT_CODE). This
 # thread only is parked, on the MINDWIRE_SLOT_CONTINUE_REFUSED row; never the repo, never a retry.
 $SlotContinueRefusedExitCode = 14
+# T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-3'): the run's first
+# spawn was refused before anything of the role started (the naysayer's pre-start checks, or the
+# dispatcher's own refusals) and no role was spawned before it. Mirrors
+# SPAWN_REFUSED_BEFORE_START_EXIT_CODE in src/spirrow_mindwire/conductor/spawn_refused.py (a pytest
+# pins the two). ONLY the LAUNCH is reverted (not counted toward backoff / launches_same_head); the
+# run then takes the generic non-zero path unchanged — retry once (the retry IS consumed), then
+# quarantine + Discord until Clear-Quarantine. The fail-loud handling is kept on purpose.
+$SpawnRefusedBeforeStartExitCode = 15
 # A preflight-deferral episode alerts again, once, when it has lasted this long (design v2 D-5b):
 # a permanent failure misclassified as transient must not stay silent.
 $PreflightDeferredEscalateAfter = [TimeSpan]::FromHours(2)
@@ -3585,6 +3593,28 @@ function Get-PreflightRefusedPayload {
         }
     }
     return $null
+}
+
+# The one line the quarantine notice gains for an exit-$SpawnRefusedBeforeStartExitCode run (D-3'):
+# the role was never started, so the reader does not go looking for a turn that never ran. Reads
+# the MINDWIRE_SPAWN_REFUSED_PAYLOAD row; an unreadable or missing row still yields the line, with
+# the exception type 'unknown' — the exit code alone already says nothing was started.
+function Get-SpawnRefusedBeforeStartNote {
+    param($Output)
+    $excType = 'unknown'
+    $role = ''
+    foreach ($line in @($Output)) {
+        if ("$line" -match '^MINDWIRE_SPAWN_REFUSED_PAYLOAD\s+(.*)$') {
+            try {
+                $p = $Matches[1] | ConvertFrom-Json -ErrorAction Stop
+                if ($p.exc_type) { $excType = "$($p.exc_type)" }
+                if ($p.role) { $role = "$($p.role)" }
+            } catch { }
+            break
+        }
+    }
+    $roleText = if ($role) { " role=$role" } else { '' }
+    return "どの role も起動していません（spawn 前に拒否: $excType$roleText）。この run は launches_same_head に数えていません。"
 }
 
 function Get-PreflightRefusedNoticeKey {
@@ -8339,6 +8369,21 @@ try {
             continue
         }
 
+        # EXIT CODE $SpawnRefusedBeforeStartExitCode — the first spawn of the run was refused before
+        # anything started (T-naysayer-attestation-preflight-counts-toward-stall, design v2.1 D-3').
+        # MUST stay above the generic non-zero branch, and MUST NOT `continue`: only the LAUNCH is
+        # reverted here (no backoff, no launches_same_head — msg-9782 "the role went silent"), then
+        # the run falls through to the generic branch exactly like exit 1. Unlike exits 11 / 13 the
+        # retry IS consumed (no $retryLaunched--, retry-pending is written as for exit 1), so the
+        # second refusal reaches quarantine + Discord (fail-loud kept, Tier-C msg-970 §2).
+        $spawnRefusedNote = ''
+        if ($code -eq $SpawnRefusedBeforeStartExitCode) {
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if ($revert.ok) { Write-Log "spawn-refused-before-start $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head); retry / quarantine as for exit 1" }
+            else { Write-Log "WARN spawn-refused-before-start $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
+            $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $output
+        }
+
         # NON-ZERO EXIT — retry once, then quarantine; notify; keep going. (T-retry-once-before-
         # quarantine, msg-5424: the FIRST failure goes to retry-pending and is relaunched on a later
         # tick; only a failed retry reaches the quarantine below.) The old wrapper broke the sweep here
@@ -8420,6 +8465,7 @@ try {
                 $notificationBody += "`n前のラウンドまで $($verdict.rounds) 件は投稿済み (last_msg=$($verdict.last_msg))。" +
                                      "失敗したターンの reply は失われています。session_log を確認してください。"
             }
+            if ($spawnRefusedNote) { $notificationBody += "`n$spawnRefusedNote" }
             if ($reproHint) { $notificationBody += "`n$reproHint" }
             Send-NotificationIfChanged -State $notifyState -Key "__quarantine__/$($cand.key)" `
                 -Signature "${nowIso}:${code}:${quarantineReason}:${probeHead}" `

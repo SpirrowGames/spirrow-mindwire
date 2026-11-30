@@ -100,7 +100,7 @@ from ..decider.hook import (
 from ..decider.questions import UNHELD_YES, HoldRef
 from ..decider.result import DecisionResult
 from ..decider.verdict import TierCV2Verdict, TierCVerdictKind
-from ..exceptions import AdapterSpawnTimeoutError
+from ..exceptions import AdapterSpawnTimeoutError, SpawnRefusedBeforeStart
 from ..gate_admission import (
     CAP_MERGE_UNKNOWN,
     RED_CONCLUSIONS,
@@ -220,6 +220,7 @@ from .human_identity import is_human_identity
 from .retry_notice import RetryOf, retry_notice_for
 from .roster import RoleResolutionError, derive_identity_by_role
 from .run_budget import RunPhase, enter_phase
+from .spawn_refused import SpawnRefusedRecord, spawn_refused_record
 from .spawn_timeout import (
     SPAWN_ATTEMPTS,
     SpawnGaveUp,
@@ -579,6 +580,12 @@ class ConductorStopSlot:
     """
 
     snapshot: ConductorStopSnapshot | None = None
+    # T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-1''): written by
+    # :meth:`Conductor._spawn` when a spawn was refused before start AND no role had been spawned
+    # earlier in this run. ``loop_runner.main`` maps that run to exit 15 (see
+    # :mod:`.spawn_refused`); never written together with ``snapshot`` (a snapshot needs a
+    # dispatch, a dispatch needs a spawned role).
+    spawn_refused: SpawnRefusedRecord | None = None
 
 
 def adapter_error_code(exc: BaseException) -> str:
@@ -851,6 +858,10 @@ class Conductor:
         # Adapter-error side channel (Bohr msg-4440 D-1''). ``None`` = nobody reads it; the
         # dispatch still re-raises unchanged, so a bare Conductor behaves exactly as before.
         self._stop_slot = stop_slot
+        # Whether any role was spawned in this run (Bohr msg-10333 v2.1 D-1''). Set only when
+        # ``_spawn`` gets a handle back; a relay post is not a spawn (Obj-1-2). Read by ``_spawn``
+        # to decide whether a refusal-before-start means "this run started no role at all".
+        self._any_role_spawned = False
         # T42 stall watchdog input, handed down by the sweep (``--launches-same-head`` /
         # ``--launch-head-msg-id``). The defaults (0 / None) never stall, so a bare Conductor
         # and every caller that predates T42 behave exactly as before.
@@ -4326,11 +4337,24 @@ class Conductor:
         other exception leaves here exactly as the dispatcher raised it, first attempt, no retry
         and no notice: a spawn that failed for a stated reason fails the same way again, and its
         exit 1 → quarantine path is unchanged.
+
+        One bookkeeping addition (T-naysayer-attestation-preflight-counts-toward-stall, Bohr
+        msg-10333 v2.1 D-1''): a refusal carrying
+        :class:`~spirrow_mindwire.exceptions.SpawnRefusedBeforeStart`, while no role has been
+        spawned in this run, is recorded in the stop slot before it propagates unchanged — that is
+        what lets ``loop_runner.main`` exit 15 (launch not counted) instead of 1. Any other
+        exception, or a refusal after an earlier spawn, records nothing.
         """
         for attempt in range(1, SPAWN_ATTEMPTS + 1):
             try:
                 with enter_phase(self._run_phase, f"{role.value}.spawn"):
-                    return await self._dispatcher.spawn_instance(self._thread_ref, role, identity)
+                    handle = await self._dispatcher.spawn_instance(self._thread_ref, role, identity)
+                self._any_role_spawned = True
+                return handle
+            except SpawnRefusedBeforeStart as refused:
+                if not self._any_role_spawned and self._stop_slot is not None:
+                    self._stop_slot.spawn_refused = spawn_refused_record(role.value, refused)
+                raise
             except AdapterSpawnTimeoutError as exc:
                 event = spawn_timeout_event(
                     adapter_id=exc.adapter_id,

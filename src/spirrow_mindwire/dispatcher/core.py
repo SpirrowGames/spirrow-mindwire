@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
 from ..clone_guard import CloneGuard, DirtyCloneError, DirtyCloneReason
+from ..exceptions import SpawnRefusedBeforeStart
 from ..git_sync import GitSyncHook, GitSyncParkError, ThreadBranch
 from ..pin_ignore import ensure_pin_ignored
 from ..ports import AdapterRegistry, RoleAdapter, SpawnContext
@@ -42,8 +43,21 @@ EventSink = Callable[[Event], Awaitable[None]]
 """Async sink for observational Event-log entries (flat JSONL writer at runtime)."""
 
 
-class NoQualifiedAdapterError(LookupError):
-    """Raised by :meth:`Dispatcher.spawn_instance` when no adapter qualifies for a role."""
+class NoQualifiedAdapterError(LookupError, SpawnRefusedBeforeStart):
+    """Raised by :meth:`Dispatcher.spawn_instance` when no adapter qualifies for a role.
+
+    Raised before any adapter is called, so it carries the
+    :class:`~spirrow_mindwire.exceptions.SpawnRefusedBeforeStart` marker (Bohr msg-10333 v2.1).
+    """
+
+
+class BlankInstanceIdError(ValueError, SpawnRefusedBeforeStart):
+    """Raised by :meth:`Dispatcher.spawn_instance` for an empty/blank ``instance_id``.
+
+    A :class:`ValueError` as before (existing ``except ValueError`` still catches it), and marked
+    :class:`~spirrow_mindwire.exceptions.SpawnRefusedBeforeStart`: it is raised before any
+    adapter is called (Bohr msg-10333 v2.1).
+    """
 
 
 class UnknownSessionError(KeyError):
@@ -139,13 +153,14 @@ class Dispatcher:
         ADR-06 §3.2 ``qualified_for`` policy-isation is Phase 2). Raises
         :class:`NoQualifiedAdapterError` if none qualify (e.g. no
         ``NAYSAYER_QUALIFIED`` adapter for the naysayer slot — ADR-05 §5).
-        Raises :class:`ValueError` on an empty/blank ``instance_id``: it becomes
+        Raises :class:`ValueError` (:class:`BlankInstanceIdError`) on an empty/blank
+        ``instance_id``: it becomes
         the chatroom reply author (I3 v2.2), so a blank label would post an
         author-less reply. Phase 1's only caller (``WatchSpec``) always mints a
         non-empty id, but this Port is the Phase 2 public surface — fail loud.
         """
         if not instance_id.strip():
-            raise ValueError("spawn_instance requires a non-empty instance_id")
+            raise BlankInstanceIdError("spawn_instance requires a non-empty instance_id")
         candidates = self._registry.qualified_for(role)
         if not candidates:
             raise NoQualifiedAdapterError(f"no adapter qualified for role {role.value!r}")
@@ -419,6 +434,7 @@ class Dispatcher:
 
 
 __all__ = [
+    "BlankInstanceIdError",
     "Dispatcher",
     "EventSink",
     "NoQualifiedAdapterError",
