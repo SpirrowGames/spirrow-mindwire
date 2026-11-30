@@ -35,6 +35,7 @@ thread that was actually nominated (6h). The adapter's docstring says why.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -229,6 +230,10 @@ class SourceResult:
     #: against the store's cache before evaluating (``driver.resolve_heads``).
     head_rows: Mapping[str, HeadRow] | None = None
     head_reader: HeadReader | None = None
+    #: D-16d-2 (msg-10257 §3, msg-10259 Obj-8-4): ``owner/repo`` of a GitHub open-PR source,
+    #: set on a failed fetch too. The driver keeps this tick's listing (complete or not, and
+    #: the open PR numbers) for the digest; no other source sets it.
+    pr_listing_repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -429,15 +434,15 @@ class GitHubOpenPrAdapter:
 
     async def fetch(self) -> SourceResult:
         if not self._credential_present:
-            return _failed(self.name, FetchOutcome.AUTH_MISSING, self.scope, self)
+            return self._failed(FetchOutcome.AUTH_MISSING)
         try:
             listing = await _bounded(
                 self._client.list_open_prs(self._owner, self._repo), self._timeout
             )
         except TimeoutError:
-            return _failed(self.name, FetchOutcome.TIMEOUT, self.scope, self)
+            return self._failed(FetchOutcome.TIMEOUT)
         except OpenPrListingError as exc:
-            return _failed(self.name, FetchOutcome(exc.outcome), self.scope, self)
+            return self._failed(FetchOutcome(exc.outcome))
 
         observations: list[UnitObservation] = []
         unobservable: set[str] = set()
@@ -464,6 +469,13 @@ class GitHubOpenPrAdapter:
             complete=listing.unrecognized == 0,
             scope=self.scope,
             checker=self,
+            pr_listing_repo=f"{self._owner}/{self._repo}",
+        )
+
+    def _failed(self, outcome: FetchOutcome) -> SourceResult:
+        return dataclasses.replace(
+            _failed(self.name, outcome, self.scope, self),
+            pr_listing_repo=f"{self._owner}/{self._repo}",
         )
 
     async def _observe(self, pr: OpenPr) -> UnitObservation | None:

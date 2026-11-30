@@ -28,9 +28,9 @@ C, not D -- the loud side. The terminal ``BLOCKED-ON:`` form needs no roster and
 **What a group changes.** :func:`apply_head` turns a group into the observation's ``N`` and
 ``needs_actor`` (msg-8368 ① table): A and C open after 6h; B does not open; D uses its wait
 threshold; a head not read yet keeps today's ``other_thread`` 72h. ``T_WAIT_AUTO`` and
-``T_WAIT_MANUAL`` are fixed in D-16d-2 from the distribution D-16d-1 measures (msg-8363 /
-msg-8365); until then both are the 72h every thread used before D-16d-1, so a D thread opens no
-later and no earlier than it did.
+``T_WAIT_MANUAL`` stay the 72h every thread used before D-16d-1 (D-16d-2 kept them for want of
+evidence to change them; see the constants), so a D thread opens no later and no earlier than it
+did.
 
 **The posting time (boundary 5-C, T-done-disposition-auto-close msg-9237 §4).** The conductor and
 the settled-closer refuse a ``NEXT: none`` posted at or after the cutoff, ``STOP: done`` above it
@@ -99,8 +99,12 @@ WAIT_KIND_BY_ARM: dict[str, WaitKind] = {
     "queue-empty": WaitKind.MANUAL,
 }
 
-#: D thresholds. PROVISIONAL: D-16d-2 sets them from D-16d-1's distribution (msg-8363 /
-#: msg-8365). Until then they equal the ``other_thread`` value every thread used before D-16d-1.
+#: D thresholds. Kept at 72h by D-16d-2 (msg-10257 §1 as corrected by msg-10259 Obj-8-5): there
+#: is no evidence to change them, and whether they are right is NOT verified yet. The evidence
+#: read was a snapshot of the records open at the time, not a distribution of waits that ended,
+#: so it cannot justify a shorter value; and a record's opening time is not the time anyone was
+#: told of it. ``T_WAIT_AUTO`` has no sample at all (0 ``deploy`` records): unmeasured. They equal
+#: the ``other_thread`` value every thread used before D-16d-1.
 T_WAIT_AUTO: timedelta = N_THRESHOLDS["other_thread"]
 T_WAIT_MANUAL: timedelta = N_THRESHOLDS["other_thread"]
 T_WAIT_HUMAN: timedelta = N_THRESHOLDS["other_thread"]

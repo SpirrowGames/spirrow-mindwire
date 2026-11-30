@@ -16,6 +16,12 @@ Four modes::
     # the store only (no chatroom / GitHub call, no lock, no write)
     uv run python scripts/stall_ledger_tick.py --data-dir ... --report
 
+    # D-16d-2: the stall digest message, read from the store, the notice state and the newest
+    # heartbeat line only (no chatroom / GitHub call, no write). Prints the text and the records
+    # it shows; deploy/lib/StallDigest.ps1 posts it and, only if the post landed, acks them:
+    uv run python scripts/stall_ledger_tick.py --data-dir ... --digest-render --budget 1950
+    uv run python scripts/stall_ledger_tick.py --data-dir ... --digest-ack <posted.json>
+
     # ask the next tick to clear one quarantined ledger record
     uv run python scripts/stall_ledger_tick.py --data-dir ... \\
         --clear-quarantined pr:SpirrowGames/spirrow-mindwire#206
@@ -25,7 +31,9 @@ hard-codes it.
 
 **Single writer.** Only a tick holding the OS lock on ``stall-ledger.lock`` writes the
 store. ``--clear-quarantined`` never touches the store: it drops a request file that the
-next tick applies (msg-4699 §2). ``--list-quarantined`` and ``--report`` only read.
+next tick applies (msg-4699 §2). ``--list-quarantined``, ``--report`` and ``--digest-render``
+only read. ``--digest-ack`` writes ``<data-dir>/state/stall_digest_state.json`` and nothing else
+(its own lock, never the ledger lock: the tick never touches that file).
 
 **What this never touches.** It writes nothing to the digest, Discord, the chatroom or
 GitHub (msg-4685 §8). It reads ``quarantine.json`` and never writes it, and it never
@@ -57,6 +65,7 @@ from spirrow_mindwire.stall_ledger.adapters import (
     QuarantineFileAdapter,
     github_credential_present,
 )
+from spirrow_mindwire.stall_ledger.digest import AckLockHeldError, ack, render_from_dir
 from spirrow_mindwire.stall_ledger.driver import DEFAULT_T_TICK_MAX, TickPaths, run_tick
 from spirrow_mindwire.stall_ledger.lock import read_payload
 from spirrow_mindwire.stall_ledger.report import report_from_path
@@ -107,6 +116,37 @@ def list_quarantined(paths: TickPaths) -> int:
 def report(paths: TickPaths) -> int:
     """Read-only: the head cache and open records (``stall_ledger.report``). Fetches nothing."""
     _print(report_from_path(paths.store))
+    return 0
+
+
+def digest_render(paths: TickPaths, logs_dir: Path, budget: int) -> int:
+    """Read-only: the stall digest message (``stall_ledger.digest.render``). Fetches nothing."""
+    result = render_from_dir(paths.state_dir, logs_dir, now=datetime.now(UTC), budget=budget)
+    _print(result.to_json())
+    return 0
+
+
+#: ``--digest-ack`` exit codes: the ack file is unusable / the notice-state lock is held.
+EXIT_ACK_BAD_INPUT = 2
+EXIT_ACK_LOCKED = 3
+
+
+def digest_ack(paths: TickPaths, posted_file: Path) -> int:
+    """Record the delivered entries in the notice state. Nothing else is written."""
+    try:
+        data = json.loads(posted_file.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        _print({"kind": "stall_digest_ack_refused", "reason": "bad_input", "detail": str(exc)})
+        return EXIT_ACK_BAD_INPUT
+    entries = data.get("posted") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        _print({"kind": "stall_digest_ack_refused", "reason": "bad_input", "detail": "no list"})
+        return EXIT_ACK_BAD_INPUT
+    try:
+        _print(ack(paths.state_dir, entries, now=datetime.now(UTC)))
+    except AckLockHeldError as exc:
+        _print({"kind": "stall_digest_ack_refused", "reason": "lock_held", "detail": str(exc)})
+        return EXIT_ACK_LOCKED
     return 0
 
 
@@ -201,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--list-quarantined", action="store_true")
     mode.add_argument("--clear-quarantined", metavar="UNIT_KEY")
     mode.add_argument("--report", action="store_true")
+    mode.add_argument("--digest-render", action="store_true")
+    mode.add_argument("--digest-ack", metavar="POSTED_JSON", type=Path)
+    parser.add_argument("--budget", type=int, default=None, help="--digest-render: max length")
     parser.add_argument("--requested-by", default=None)
     args = parser.parse_args(argv)
     # An override that leaves no room for one body fetch would stop owed fetches from
@@ -218,6 +261,12 @@ def main(argv: list[str] | None = None) -> int:
         return list_quarantined(paths)
     if args.report:
         return report(paths)
+    if args.digest_render:
+        if args.budget is None or args.budget <= 0:
+            parser.error("--digest-render needs a positive --budget")
+        return digest_render(paths, args.data_dir / "logs", args.budget)
+    if args.digest_ack is not None:
+        return digest_ack(paths, args.digest_ack)
     if args.clear_quarantined:
         requested_by = args.requested_by or getpass.getuser()
         return clear_quarantined(paths, args.clear_quarantined, requested_by)

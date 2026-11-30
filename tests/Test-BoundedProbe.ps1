@@ -446,7 +446,9 @@ exit 3
     # in Invoke-SlotFinish, like Invoke-CloneRecover -Preserve; no -UvOptions.
     # +1 for Invoke-QuarantineGc (same thread, A5 D-6): -m spirrow_mindwire.cli quarantine-gc once per
     # slot-mode tick; no -UvOptions.
-    Check 'thirty-two helper call sites in the sweep script' 32 $helperCalls.Count
+    # +1 for the stall ledger digest (T-stalled-pr-has-no-detector D-16d-2): the -Invoke scriptblock
+    # handed to Send-StallLedgerDigest (render, then ack); no -UvOptions.
+    Check 'thirty-three helper call sites in the sweep script' 33 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count

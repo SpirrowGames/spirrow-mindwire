@@ -76,6 +76,11 @@ THREAD_HEADS_KEY = "thread_heads"
 #: kept so ``--report`` can show them without fetching (msg-8477 ⑤). Rewritten every tick.
 PENDING_HEADS_KEY = "thread_heads_pending"
 
+#: D-16d-2 (msg-10259 Obj-8-4): this tick's open-PR listings, ``owner/repo`` -> ``{"complete":
+#: bool, "open": [number, ...]}``. Rewritten whole by every evaluated tick, so nothing in it
+#: outlives the tick that wrote it: a ``pr_gone`` is never carried over from an earlier listing.
+PR_LISTING_KEY = "pr_listing"
+
 #: The major version this binary understands, and the version it writes on a new store.
 KNOWN_MAJOR = 1
 WRITE_VERSION = "1.0"
@@ -354,6 +359,14 @@ class LoadedStore:
         """
         assert self.envelope is not None
         self.envelope[PENDING_HEADS_KEY] = {"keys": sorted(set(keys))}
+
+    def set_pr_listing(self, listing: dict[str, dict[str, Any]]) -> None:
+        """This tick's open-PR listings (``PR_LISTING_KEY``); replaces the previous tick's.
+
+        No timestamp, for the same reason as :meth:`set_pending_heads`.
+        """
+        assert self.envelope is not None
+        self.envelope[PR_LISTING_KEY] = {repo: listing[repo] for repo in sorted(listing)}
 
 
 def fresh_envelope() -> dict[str, Any]:

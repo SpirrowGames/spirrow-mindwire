@@ -323,6 +323,9 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # L0/L1 digest lines, the numbered follow-ups and the snapshot. Pure helpers; the probes, the send
 # and the snapshot write live in the run section below.
 . (Join-Path $PSScriptRoot 'lib/ProjectLiveness.ps1')
+# Stall ledger digest (T-stalled-pr-has-no-detector D-16d-2): Send-StallLedgerDigest renders the stall
+# message, sends it as its own message after the daily digest, and acks only what landed.
+. (Join-Path $PSScriptRoot 'lib/StallDigest.ps1')
 # settled_close (T-done-disposition-auto-close boundary 6): Test-SettledCloseEnabled /
 # Invoke-SettledCloseTick. Off unless sweep.json sets settled_close.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/SettledClose.ps1')
@@ -8892,6 +8895,17 @@ try {
                     $notifyHealth['last_error'] = $result['error']
                     $notifyHealth['last_error_class'] = $result['class']
                 }
+            }
+
+            # Stall ledger digest (D-16d-2): its own message, only once the digest itself is delivered
+            # for this period -- a transient digest failure retries both next tick. It never changes
+            # $result: the stall message's own failure is handled by not acking (its records come back
+            # at the next digest), not by holding the digest's cadence.
+            if (Test-DigestDelivered -Result $result) {
+                $null = Send-StallLedgerDigest -ScriptPath (Join-Path $repoRoot 'scripts/stall_ledger_tick.py') `
+                    -DataDir $dataDir -Budget $DigestBudget -CurrentPeriod $currentPeriod `
+                    -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } `
+                    -Send { param($m) Send-Notification -Message $m }
             }
 
             # Cadence advance: any DELIVERED outcome (sent full, sent degraded, skipped-no-webhook)

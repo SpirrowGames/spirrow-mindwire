@@ -56,7 +56,7 @@ from spirrow_mindwire.stall_ledger.heads import (
     cached_head_needs_reread,
     classify_head,
 )
-from spirrow_mindwire.stall_ledger.heartbeat import HeartbeatRecord, derive_state
+from spirrow_mindwire.stall_ledger.heartbeat import FetchOutcome, HeartbeatRecord, derive_state
 from spirrow_mindwire.stall_ledger.lock import LOCK_FILENAME, LedgerLock
 from spirrow_mindwire.stall_ledger.model import (
     Event,
@@ -249,6 +249,32 @@ async def _judge_e(
         return _EVerdict(tuple(extra), reason)
     log({"kind": "unknown_motion_type", "unit": obs.unit.key, "type": e.type})
     return _EVerdict((FLAG_ORIGIN_UNKNOWN,), None)
+
+
+def pr_listing_snapshot(results: Sequence[SourceResult]) -> dict[str, dict[str, Any]]:
+    """This tick's open-PR listings, for the digest's ``pr_gone`` (msg-10259 Obj-8-4).
+
+    ``complete`` is the source's own ``complete`` AND an ``ok`` fetch: only then does a PR's
+    absence mean it is not open. An incomplete listing carries no ``open`` numbers at all, so
+    nothing can be read as gone from it. The open set is every listed PR -- the observed ones
+    and the ``unobservable`` ones (listed, but a per-PR read failed).
+    """
+    snapshot: dict[str, dict[str, Any]] = {}
+    for result in results:
+        repo = result.pr_listing_repo
+        if repo is None:
+            continue
+        complete = result.complete and result.report.fetch_outcome is FetchOutcome.OK
+        if not complete:
+            snapshot[repo] = {"complete": False, "open": []}
+            continue
+        numbers: set[int] = set()
+        for key in [*(o.unit.key for o in result.observations), *result.unobservable]:
+            _, _, number = key.rpartition("#")
+            if number.isdigit():
+                numbers.add(int(number))
+        snapshot[repo] = {"complete": True, "open": sorted(numbers)}
+    return snapshot
 
 
 async def resolve_heads(
@@ -726,6 +752,7 @@ async def _locked_tick(
         results = await resolve_heads(
             store=store, results=results, now=tick_now, budget=budget, counters=outcome.counters
         )
+        store.set_pr_listing(pr_listing_snapshot(results))
         await evaluate(
             store=store,
             results=results,

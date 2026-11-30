@@ -1099,7 +1099,23 @@ count and list — they still open at 72h like the rest of D) and `open_records_
 open record under its thread's group; an unread thread is under C with `head_read: false`, a
 PR record under `not_thread`, and every `quarantined_records` entry under `not_thread` with
 `quarantined: true` and its `reason`). `--repo` / `--project` are not needed for `--report`. The report does not tell a `T-pr-review-*` thread
-whose PR is merged or closed apart from others: neither the store nor the tick has PR state.
+whose PR is merged or closed apart from others; the stall digest below does.
+
+**Stall digest (D-16d-2).** Once a day, right after the daily digest is delivered, the sweep wrapper
+sends one more Discord message through the same webhook and the same `$DigestBudget`
+(`deploy/lib/StallDigest.ps1`). It is rendered by `scripts/stall_ledger_tick.py --digest-render
+--budget <n>`, which reads the store, `<data_dir>/state/stall_digest_state.json` and the newest
+`heartbeat` line of `<data_dir>/logs/stall-ledger-*.jsonl` and writes nothing. The message carries:
+warnings first (no heartbeat, or one older than 4h; an incomplete PR listing; an unreadable notice
+state; a leftover ack lock), the open records per group, the `T-pr-review-*` `no_next` threads whose
+PR the latest tick's complete listing does not hold (`PR なし`) or whose repository the tick does not
+list (`PR 状態不明`) as counts only, then one line per record not shown before, or past a new 7-day
+milestone, in the order A, `not_thread`, D, C, B. What does not fit is counted as `…ほか N 件`. Only
+when the message lands does the wrapper run `--digest-ack <file>`, which records exactly the lines
+shown in `stall_digest_state.json` (its own lock, `stall_digest_state.lock`; the tick never touches
+either file). A failed send or ack therefore repeats lines at the next digest instead of losing them.
+A `stall_digest_state.lock` left by a crashed ack blocks every later ack and is reported in the
+message's first lines; remove it by hand once no ack is running.
 
 Known limit: the chatroom offers no way to edit a message (no edit tool on the MCP surface, and no
 edit field on a message, checked 2026-11-09). If one is added and an edit does not move
