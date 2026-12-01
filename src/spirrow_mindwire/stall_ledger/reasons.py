@@ -1,11 +1,12 @@
-"""Why a unit is stopped, in words a person can act on -- or "理由不明" when nothing says.
+"""Why a unit is stopped and what clears it -- or "理由不明" / "次の一手: 不明" when nothing says.
 
 Spec: T-unified-stop-watchdog (Takahito, 2026-11-30): "拾ったら必ず通知する。
 理由が分かればその理由を、分からなければ「理由不明」と明記して出す".
 
 The watchdog does not need to know a stop's cause to detect it (the predicate is "needs an
 actor, no motion for N"); this module only labels it, from the conductor's own state files. It
-reads, never writes, and never raises: a file it cannot read just contributes nothing.
+reads, never writes, and never raises: a file it cannot read just contributes nothing. It only
+picks :data:`~.playbook.PLAYBOOK` codes; the words and the next steps are in the playbook.
 
 Sources, all under ``<data-dir>/state`` (written by the conductor wrapper):
 
@@ -28,29 +29,39 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from spirrow_mindwire.stall_ledger.playbook import (
+    PLAYBOOK,
+    UNKNOWN_REASON,
+    Diagnosis,
+    Finding,
+    diagnose,
+)
 from spirrow_mindwire.stall_ledger.scope import LoopScope
 
-UNKNOWN = "理由不明"
+UNKNOWN = UNKNOWN_REASON
 
-#: Detail of a head (``heads.HeadClass.detail``) -> the words for it.
+#: Detail of a head (``heads.HeadClass.detail``) -> its playbook code.
 _HEAD_DETAIL: dict[str, str] = {
-    "no_next": "head に NEXT: 行が無い",
-    "field_body_mismatch": "next_participant 欄と本文の NEXT: が食い違っている",
-    "refused_terminal_form": "STOP:/BLOCKED-ON: の書き方が受け付けられていない",
-    "legacy_none_after_cutoff": "廃止済みの NEXT: none で止まっている",
-    "operator_retired": "廃止された operator を指名している (誰も起こせない)",
-    "head_missing": "head のメッセージが読めない",
-    "head_malformed": "head のメッセージが壊れている",
+    "no_next": "head_no_next",
+    "field_body_mismatch": "head_field_body_mismatch",
+    "refused_terminal_form": "head_refused_terminal_form",
+    "legacy_none_after_cutoff": "head_legacy_none",
+    "operator_retired": "head_operator_retired",
+    "head_missing": "head_missing",
+    "head_malformed": "head_malformed",
 }
 
-#: ``head_skip.json`` ``terminal_stop_reason`` -> the words for it.
+#: ``head_skip.json`` ``terminal_stop_reason`` -> its playbook code.
 _TERMINAL: dict[str, str] = {
-    "no_progress_to_human": "起動した role が何も投稿せずに終わり、conductor が駐機した",
-    "stalled_to_human": "同じ head で起動を繰り返したため conductor が駐機した",
-    "no_handoff_to_human": "head の指名を conductor が読めず駐機した",
-    "self_handoff_to_human": "自分自身への指名で conductor が駐機した",
-    "malformed_handoff": "制御行の書き方が誤っていて conductor が駐機した",
+    "no_progress_to_human": "park_no_progress",
+    "stalled_to_human": "park_stalled",
+    "no_handoff_to_human": "park_no_handoff",
+    "self_handoff_to_human": "park_self_handoff",
+    "malformed_handoff": "park_malformed",
 }
+
+#: Where a reader looks when nothing explains a thread's stop.
+_THREAD_FILES = "state/head_skip.json・state/conductor-inflight.json・logs/conductor-<日付>.log"
 
 
 @dataclass(frozen=True)
@@ -86,13 +97,26 @@ def _norm_dir(path: str) -> str:
     return path.replace("\\", "/").rstrip("/").casefold()
 
 
-def _quarantine_words(entry: Mapping[str, Any]) -> str:
+def _head_finding(detail: str) -> Finding:
+    code = _HEAD_DETAIL.get(detail)
+    if code is not None:
+        return Finding(code)
+    if detail == "none_stop_absent":
+        return Finding("head_none_without_stop")
+    if detail.startswith("none_stop_"):
+        return Finding("head_none_stop_unreadable", {"detail": detail})
+    if detail.startswith("blocked_on_"):
+        return Finding("head_blocked_on_malformed", {"detail": detail})
+    return Finding("head_unreadable", {"detail": detail})
+
+
+def _quarantine(entry: Mapping[str, Any]) -> Finding:
     parts = [f"failure_class={entry.get('failure_class') or '?'}"]
     if entry.get("exit_code") is not None:
         parts.append(f"exit={entry.get('exit_code')}")
     if entry.get("stop_reason"):
         parts.append(f"stop_reason={entry.get('stop_reason')}")
-    return "隔離 (quarantine) 中: " + ", ".join(parts) + "。解除は deploy/Clear-Quarantine.ps1"
+    return Finding("quarantined", {"words": ", ".join(parts)})
 
 
 def explain_thread(
@@ -103,50 +127,62 @@ def explain_thread(
     files: StateFiles,
     scope: LoopScope,
     now: datetime,
-) -> str:
-    """The reason for a stopped thread. Several causes can hold; they are joined with " / "."""
+    motion_at: str | None = None,
+) -> Diagnosis:
+    """The reason and next step of a stopped thread. Every cause that holds is named."""
     key = f"{project}/{thread_id}"
-    found: list[str] = []
+    found: list[Finding] = []
     if head is not None:
         group = head.get("group")
         detail = str(head.get("detail") or "")
         if group == "D" and head.get("trigger"):
-            found.append(f"BLOCKED-ON: {head.get('trigger')} の待ちが期限 (72h) を超えた")
+            found.append(Finding("blocked_on_expired", {"trigger": head.get("trigger")}))
         elif group == "C":
-            found.append(_HEAD_DETAIL.get(detail, f"head の制御行が読めない ({detail})"))
+            found.append(_head_finding(detail))
     entry = files.quarantine.get(key)
     if isinstance(entry, dict):
-        found.append(_quarantine_words(entry))
+        found.append(_quarantine(entry))
     retry = files.retry_pending.get(key)
     if isinstance(retry, dict):
-        found.append(
-            f"異常終了して再試行待ち ({retry.get('error_code') or retry.get('stop_reason')})"
-        )
+        error = retry.get("error_code") or retry.get("stop_reason")
+        found.append(Finding("retry_pending", {"error": error}))
     clone = scope.clone_by_project.get(project)
     if clone is not None:
         for parked in files.dirty_clones.values():
             if isinstance(parked, dict) and _norm_dir(str(parked.get("repo_dir", ""))) == _norm_dir(
                 clone
             ):
-                why, since = parked.get("reason"), parked.get("since")
-                found.append(f"共有 clone が汚れていて起動できない ({why}、{since} から)")
+                params = {"why": parked.get("reason"), "since": parked.get("since")}
+                found.append(Finding("clone_dirty_for_thread", params))
     skip = files.head_skip.get(thread_id)
     if isinstance(skip, dict):
         terminal = str(skip.get("terminal_stop_reason") or "")
         if terminal:
-            found.append(_TERMINAL.get(terminal, f"conductor が駐機した ({terminal})"))
+            code = _TERMINAL.get(terminal)
+            found.append(Finding(code) if code else Finding("park_other", {"terminal": terminal}))
     for run in files.inflight.values():
         if isinstance(run, dict) and run.get("key") == key:
-            found.append(f"role の実行が終わっていない ({run.get('started_at')} 開始)")
+            found.append(Finding("run_unfinished", {"started": run.get("started_at")}))
             break
     if not found and scope.registered and key not in scope.registered:
-        found.append("sweep.json に登録されておらず、ループが起動しない (intake の対象外の可能性)")
+        found.append(Finding("not_in_sweep"))
+    facts: list[str] = []
     if not found:
-        hint = ""
-        if isinstance(skip, dict) and skip.get("last_launch_at"):
-            hint = f" (最後の起動: {skip.get('last_launch_at')})"
-        return UNKNOWN + hint
-    return " / ".join(dict.fromkeys(found))
+        launched = skip.get("last_launch_at") if isinstance(skip, dict) else None
+        facts.append(f"最後の起動 {launched}" if launched else "起動の記録なし")
+        if head is not None and head.get("last_msg_id"):
+            facts.append(f"最後の msg {head.get('last_msg_id')} ({head.get('last_activity_at')})")
+        if motion_at:
+            facts.append(f"最後に動いた時刻 {motion_at}")
+        facts.append("見る場所 " + _THREAD_FILES)
+    return diagnose(found, unknown_facts=facts)
+
+
+def _pr_finding(note: str, identifier: str) -> Finding | None:
+    code, _, param = note.partition(":")
+    if code == "pr_unmergeable":
+        return Finding(code, {"state": param or "?", "ref": identifier})
+    return Finding(code, {"ref": identifier}) if code in PLAYBOOK else None
 
 
 def explain(
@@ -157,9 +193,11 @@ def explain(
     files: StateFiles,
     scope: LoopScope,
     now: datetime,
-) -> str:
-    """The reason for any stopped unit: ``thread:``, ``pr:``, ``quarantine:`` or ``conductor:``."""
+) -> Diagnosis:
+    """The diagnosis of a stopped ``thread:``, ``pr:``, ``quarantine:`` or ``conductor:`` unit."""
     kind, _, identifier = unit_key.partition(":")
+    motion_raw = evidence.get("motion_at_open")
+    motion = str(motion_raw) if motion_raw else None
     if kind == "thread":
         project, _, thread_id = identifier.partition("/")
         head = heads.get(unit_key)
@@ -170,24 +208,34 @@ def explain(
             files=files,
             scope=scope,
             now=now,
+            motion_at=motion,
         )
     if kind == "pr":
-        note = evidence.get("note")
-        return str(note) if note else UNKNOWN
+        note = str(evidence.get("note") or "")
+        finding = _pr_finding(note, identifier) if note else None
+        if finding is not None:
+            return diagnose([finding])
+        facts = [
+            f"最後に動いた時刻 {motion}" if motion else "",
+            "PR の画面で head・review・CI を見る",
+        ]
+        unknown = diagnose([], unknown_facts=facts)
+        # A note written before the playbook keeps its words until the next tick refreshes it.
+        return Diagnosis(note, unknown.next_action, ()) if note else unknown
     if kind == "quarantine":
         entry = files.quarantine.get(identifier)
-        return _quarantine_words(entry) if isinstance(entry, dict) else "隔離 (quarantine) 中"
+        if isinstance(entry, dict):
+            return diagnose([_quarantine(entry)])
+        return diagnose([Finding("quarantined", {"words": "?"})])
     if kind == "conductor":
         running = [
             f"{run.get('key')} ({run.get('started_at')} 開始)"
             for run in files.inflight.values()
             if isinstance(run, dict) and run.get("key")
         ]
-        base = "conductor の tick が完了していない (タスクの停止・tick 中の例外・ホストの停止など)"
-        if running:
-            return base + "。実行中の記録: " + "、".join(running[:3])
-        return base + "。" + UNKNOWN
-    return UNKNOWN
+        tail = "。実行中の記録: " + "、".join(running[:3]) if running else "。" + UNKNOWN
+        return diagnose([Finding("conductor_silent", {"running": tail})])
+    return diagnose([], unknown_facts=[f"unit {unit_key}"])
 
 
 __all__ = ["UNKNOWN", "StateFiles", "explain", "explain_thread", "load_state_files"]

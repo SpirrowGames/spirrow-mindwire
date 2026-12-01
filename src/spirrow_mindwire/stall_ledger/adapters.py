@@ -521,17 +521,20 @@ def _pr_ref_from_identifier(identifier: str) -> PrRef | None:
 
 
 def pr_note(state: PrState, mergeable_state: str | None) -> str:
-    """What the PR is waiting for, in the words of the stop notice."""
+    """What the PR is waiting for, as a :data:`~.playbook.PLAYBOOK` code (``code[:param]``).
+
+    The words and the next step live in the playbook; the record keeps only the code.
+    """
     if state.is_draft:
-        return "draft"
+        return "pr_draft"
     if not state.has_verdict:
-        return "今の head に gate の verdict が無い (撃ち直し待ちのまま)"
+        return "pr_no_verdict"
     if state.verdict_is_request_changes:
-        return "REQUEST_CHANGES の後に修正が push されていない"
+        return "pr_request_changes"
     if state.verdict_recorded_as_indefinite_input:
-        return "gate の verdict が COMMENT (ci 不定) のまま"
+        return "pr_comment_verdict"
     if not state.merge_state_is_executable:
-        return f"APPROVE 済みだが merge できない状態 (mergeable_state={mergeable_state})"
+        return f"pr_unmergeable:{mergeable_state}"
     return ""
 
 

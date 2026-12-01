@@ -36,6 +36,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from spirrow_mindwire.stall_ledger.playbook import UNKNOWN_STEP, blind_step
 from spirrow_mindwire.stall_ledger.reasons import StateFiles, explain
 from spirrow_mindwire.stall_ledger.scope import LoopScope
 from spirrow_mindwire.stall_ledger.store import utc_iso
@@ -123,6 +124,10 @@ class OpenStop:
     reason: str
     #: How often a still-open stop is repeated; ``None`` = :data:`REMIND_EVERY`.
     remind_every: timedelta | None = None
+    #: Who does what to clear it (:mod:`~spirrow_mindwire.stall_ledger.playbook`), or 不明 + facts.
+    next_action: str = UNKNOWN_STEP
+    #: The playbook codes behind ``reason`` (empty = unknown); kept in the resolution log.
+    causes: tuple[str, ...] = ()
 
 
 def _parse(raw: object) -> datetime | None:
@@ -157,15 +162,16 @@ def open_stops(
         epoch = str(raw.get("stall_epoch_start") or "")
         head = heads.get(key)
         next_token = head.get("next_token") if isinstance(head, dict) else None
+        diagnosis = explain(key, evidence=evidence, heads=heads, files=files, scope=scope, now=now)
         out.append(
             OpenStop(
                 notice_id=f"{key}@{epoch}",
                 unit=key,
                 since=since,
                 next_token=next_token if isinstance(next_token, str) else None,
-                reason=explain(
-                    key, evidence=evidence, heads=heads, files=files, scope=scope, now=now
-                ),
+                reason=diagnosis.reason,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
             )
         )
     out.sort(key=lambda s: (s.since, s.unit))
@@ -214,8 +220,12 @@ def _pack(
     text = title
     carries: list[tuple[str, str]] = []
     for heading, lines in groups:
-        block_head = f"\n\n**{heading}**"
-        if len(text) + len(block_head) > MESSAGE_LIMIT and carries:
+        # Only a heading's first line is bold; a second line (the next step) follows it plain.
+        first, _, rest = heading.partition("\n")
+        block_head = f"\n\n**{first}**" + (f"\n{rest}" if rest else "")
+        # The heading moves on with its first line: never a heading alone at a message's end.
+        first_line = len(lines[0][0]) + 1 if lines else 0
+        if len(text) + len(block_head) + first_line > MESSAGE_LIMIT and carries:
             messages.append(Message(text, tuple(carries)))
             text, carries = title + " (続き)", []
         text += block_head
@@ -233,10 +243,13 @@ def _pack(
 def _by_reason(
     stops: Sequence[OpenStop], render: Callable[[OpenStop], str], kind: str
 ) -> list[tuple[str, list[tuple[str, tuple[str, str]]]]]:
-    grouped: dict[str, list[tuple[str, tuple[str, str]]]] = {}
+    grouped: dict[tuple[str, str], list[tuple[str, tuple[str, str]]]] = {}
     for stop in stops:
-        grouped.setdefault(stop.reason, []).append((render(stop), (kind, stop.notice_id)))
-    return [(f"理由: {reason}", lines) for reason, lines in grouped.items()]
+        group = (stop.reason, stop.next_action)
+        grouped.setdefault(group, []).append((render(stop), (kind, stop.notice_id)))
+    return [
+        (f"理由: {reason}\n次の一手: {step}", lines) for (reason, step), lines in grouped.items()
+    ]
 
 
 @dataclass
@@ -255,6 +268,7 @@ def plan(
     state: NoticeState,
     failing_sources: Mapping[str, str],
     now: datetime,
+    resolved_by: Mapping[str, str] | None = None,
 ) -> Plan:
     """Decide what to send this tick. Pure: reads ``state``, changes nothing."""
     open_ids = {s.notice_id for s in stops}
@@ -282,7 +296,11 @@ def plan(
     messages: list[Message] = []
     if blind or recovered:
         lines = [
-            (f"- `{name}`: {outcome} ({_hours(now - since)} 前から)", ("blind", name))
+            (
+                f"- `{name}`: {outcome} ({_hours(now - since)} 前から)"
+                f" — 次の一手: {blind_step(name)}",
+                ("blind", name),
+            )
             for name, outcome, since in blind
         ]
         lines += [(f"- `{name}`: 回復", ("recovered", name)) for name in recovered]
@@ -302,7 +320,10 @@ def plan(
         for nid, entry in resolved:
             stopped_at = _parse(entry.get("since"))
             took = f" ({_hours(now - stopped_at)} 止まっていた)" if stopped_at else ""
-            lines.append((f"- {_unit_label(str(entry.get('unit', nid)))}{took}", ("resolved", nid)))
+            how = (resolved_by or {}).get(nid)
+            by = f" — {how}" if how else ""
+            unit = _unit_label(str(entry.get("unit", nid)))
+            lines.append((f"- {unit}{took}{by}", ("resolved", nid)))
         messages += _pack(f"✅ MindWire 停止が解消 — {len(resolved)} 件", [("解消", lines)])
     return Plan(messages, first, reminders, resolved, blind, recovered)
 
@@ -370,6 +391,7 @@ def run_notify(
     log: LogFn,
     sender: Sender | None = None,
     stops: Sequence[OpenStop] | None = None,
+    resolved_by: Mapping[str, str] | None = None,
 ) -> Plan | None:
     """One notify pass. Returns the plan (for tests and the log), ``None`` when ``off``.
 
@@ -383,7 +405,9 @@ def run_notify(
     if stops is None:
         stops = open_stops(envelope, files=files, scope=scope, now=now)
     stops = list(stops)
-    plan_ = plan(stops, state=state, failing_sources=failing_sources, now=now)
+    plan_ = plan(
+        stops, state=state, failing_sources=failing_sources, now=now, resolved_by=resolved_by
+    )
     delivered: list[Message] = []
     failed = 0
     for message in plan_.messages[:MAX_MESSAGES_PER_TICK]:

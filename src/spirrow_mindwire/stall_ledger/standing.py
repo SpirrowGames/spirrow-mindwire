@@ -26,6 +26,7 @@ from typing import Any
 
 from spirrow_mindwire.stall_ledger.adapters import ProjectControl
 from spirrow_mindwire.stall_ledger.notify import OpenStop
+from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, one
 from spirrow_mindwire.stall_ledger.reasons import StateFiles
 
 #: A hold older than this is notified (the board shows every hold from the start).
@@ -53,19 +54,22 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
         if not isinstance(entry, dict):
             continue
         since = _parse(entry.get("since")) or now
-        why = entry.get("reason") or "?"
         detail = entry.get("detail")
-        where = entry.get("repo_dir") or key
-        reason = f"共有 clone が汚れていて、この repo の role を起動できない ({why}"
-        reason += f": {detail})" if detail else ")"
-        reason += f"。clone: {where}"
+        diagnosis = one(
+            "clone_dirty",
+            why=entry.get("reason") or "?",
+            detail=f": {detail}" if detail else "",
+            where=entry.get("repo_dir") or key,
+        )
         out.append(
             OpenStop(
                 notice_id=f"clone:{key}@{entry.get('since') or ''}",
                 unit=f"clone:{key}",
                 since=since,
                 next_token=None,
-                reason=reason,
+                reason=diagnosis.reason,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
             )
         )
     return out
@@ -79,17 +83,17 @@ def hold_stops(controls: Mapping[str, ProjectControl | None], *, now: datetime) 
             continue
         since = control.held_since or now
         stamp = control.held_since.isoformat() if control.held_since else ""
+        diagnosis = one("hold", project=project, notify_after=HOLD_NOTIFY_AFTER.days)
         out.append(
             OpenStop(
                 notice_id=f"hold:{project}@{stamp}",
                 unit=f"hold:{project}",
                 since=since,
                 next_token=None,
-                reason=(
-                    "loop_control が hold のまま (このプロジェクトのスレッドは監視の対象外。"
-                    f"解除忘れでないか確認。{HOLD_NOTIFY_AFTER.days} 日を超えると通知)"
-                ),
+                reason=diagnosis.reason,
                 remind_every=HOLD_REMIND_EVERY,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
             )
         )
     return out
@@ -114,7 +118,8 @@ def parked_sync_failures(state_dir: Path) -> dict[str, str]:
         failures = entry.get("failures")
         if isinstance(failures, int) and not isinstance(failures, bool) and failures > 0:
             reason = entry.get("reason") or "unknown"
-            out[f"board-parked:{project}"] = f"人待ちの一覧をボードへ送れていない ({reason})"
+            words = PLAYBOOK["blind_parked"].reason
+            out[f"board-parked:{project}"] = f"{words} ({reason})"
     return out
 
 

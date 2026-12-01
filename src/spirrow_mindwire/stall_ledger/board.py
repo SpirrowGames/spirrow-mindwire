@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import quote
 
 from spirrow_mindwire.stall_ledger.notify import OpenStop
+from spirrow_mindwire.stall_ledger.playbook import blind_step
 
 ENV_BASE_URL = "MINDWIRE_DECISION_DASHBOARD_URL"
 SCHEMA = 1
@@ -51,11 +52,22 @@ def payload(
         "generated_at": _z(now),
         "stale_after_seconds": int(STALE_AFTER.total_seconds()),
         "stops": [
-            {"unit": s.unit, "since": _z(s.since), "next": s.next_token, "reason": s.reason}
+            {
+                "unit": s.unit,
+                "since": _z(s.since),
+                "next": s.next_token,
+                "reason": s.reason,
+                "next_action": s.next_action,
+            }
             for s in stops
         ],
         "blind": [
-            {"source": name, "outcome": outcome, "since": _z(since)}
+            {
+                "source": name,
+                "outcome": outcome,
+                "since": _z(since),
+                "next_action": blind_step(name),
+            }
             for name, (outcome, since) in sorted(blind.items())
         ],
     }

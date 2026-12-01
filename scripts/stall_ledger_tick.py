@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
-from spirrow_mindwire.stall_ledger import board
+from spirrow_mindwire.stall_ledger import board, resolutions
 from spirrow_mindwire.stall_ledger.adapters import (
     DEFAULT_FETCH_TIMEOUT,
     Adapter,
@@ -284,7 +284,7 @@ def _notify(
         try:
             raw = json.loads(paths.store.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            raw = {}
+            raw = None
         envelope: dict[str, Any] = raw if isinstance(raw, dict) else {}
         files = load_state_files(paths.state_dir)
         loop_scope = scope if scope is not None else LoopScope((), ())
@@ -312,6 +312,25 @@ def _notify(
         )
         if not result.ok:
             failing["board"] = result.detail
+        resolved_by: dict[str, str] = {}
+        # An unreadable store would make every ledger stop look cleared: log nothing then.
+        if isinstance(raw, dict):
+            carry = {f"hold:{p}" for p, c in (controls or {}).items() if c is None}
+            clone_reasons = {
+                f"clone:{key}": str(entry.get("reason"))
+                for key, entry in files.dirty_clones.items()
+                if isinstance(entry, dict)
+            }
+            for item in resolutions.track(
+                paths.state_dir,
+                stops,
+                lines=lines,
+                now=now,
+                carry=carry,
+                clone_reasons=clone_reasons,
+            ):
+                _print({"at": now.isoformat(), **item.to_json()})
+                resolved_by[item.notice_id] = resolutions.LABEL[item.resolved_by]
         run_notify(
             mode=mode,
             state_dir=paths.state_dir,
@@ -322,6 +341,7 @@ def _notify(
             now=now,
             log=lambda line: _print({"at": now.isoformat(), **line}),
             stops=notify_stops,
+            resolved_by=resolved_by,
         )
     finally:
         lock.release({"released_at": datetime.now(UTC).isoformat()})

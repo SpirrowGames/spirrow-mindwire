@@ -1015,10 +1015,24 @@ conductor is down) to `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` through `MINDWIRE_NOTIFY
 once when it closes, grouped by reason. The reason comes from the conductor's state files
 (`quarantine.json`, `retry-pending.json`, `dirty-clones.json`, `head_skip.json`,
 `conductor-inflight.json`) and the head; when nothing explains a stop the notice says `理由不明`.
+Every reason comes with one `次の一手` line: who (Takahito / the direct session on tomtebo / the
+loop) does what to clear it, with the command where it is fixed; an unexplained stop says
+`次の一手: 不明` and lists what is known (last launch, last message, the state files to read).
+The causes, their words and their next steps are one table,
+`src/spirrow_mindwire/stall_ledger/playbook.py` (`PLAYBOOK`); nothing else spells a cause out.
 A source the tick cannot read for an hour (a chatroom project, a repository, the conductor log, a
 `sweep.json` problem such as a project with candidates but no `clones` entry) is noticed the same
-way. Only a delivered message is recorded (`state/stall-notify.json`); an undelivered one is sent
-again at the next tick.
+way, with its own next step. Only a delivered message is recorded (`state/stall-notify.json`); an
+undelivered one is sent again at the next tick.
+
+**Resolution log.** When a stop clears, the tick appends one line to
+`state/stall-resolutions.jsonl` (append-only): the unit, its cause codes, when it stopped, when it
+cleared, the hours in between, and `resolved_by` — `progressed` (a participant moved it: a new
+message, commit or review; a clean `wrong_head` clone put back by clone-recover), `human` (the only
+way out is a person's act: a quarantine entry removed, a hold lifted) or `unknown`. To see what the
+last tick had open it keeps `state/stall-open.json`. It runs in `shadow` too, so the counts exist
+before notices are switched on. `resolutions.summarize(path)` gives, per cause, the count, how they
+cleared, and the median and longest hours.
 
 **Board.** In every mode except `off`, each tick also replaces this host's set on the Operator
 board with `PUT <MINDWIRE_DECISION_DASHBOARD_URL>/v1/stops/<host>` (direct to the tailnet host, not

@@ -260,8 +260,12 @@ def test_no_conductor_log_is_a_failed_source(tmp_path: Path) -> None:
 
 
 def test_reason_unknown_is_said_out_loud() -> None:
-    words = explain_thread(PROJECT, "T-a", head=None, files=EMPTY_FILES, scope=_scope(), now=LAST)
-    assert words == UNKNOWN
+    got = explain_thread(PROJECT, "T-a", head=None, files=EMPTY_FILES, scope=_scope(), now=LAST)
+    assert got.reason == UNKNOWN
+    # 次の一手: 不明, with the facts that are known and where to look.
+    assert got.next_action.startswith("不明 (分かっていること: 起動の記録なし")
+    assert "state/head_skip.json" in got.next_action
+    assert got.causes == ()
 
 
 def test_reason_names_every_cause_that_holds() -> None:
@@ -272,7 +276,7 @@ def test_reason_names_every_cause_that_holds() -> None:
         head_skip={"T-a": {"terminal_stop_reason": "no_progress_to_human"}},
         inflight={},
     )
-    words = explain_thread(
+    got = explain_thread(
         PROJECT,
         "T-a",
         head={"group": "A", "detail": "next_participant"},
@@ -280,13 +284,18 @@ def test_reason_names_every_cause_that_holds() -> None:
         scope=_scope(clone_by_project={PROJECT: "C:/impl"}),
         now=LAST,
     )
+    words = got.reason
     assert "failure_class=turn_timeout" in words
     assert "wrong_head" in words
     assert "何も投稿せずに終わり" in words
+    assert got.causes == ("quarantined", "clone_dirty_for_thread", "park_no_progress")
+    # One next step per cause, each naming who acts.
+    assert "Takahito: 続けるなら `pwsh deploy/Clear-Quarantine.ps1 -Thread" in got.next_action
+    assert got.next_action.count("tomtebo の直接セッション:") == 2
 
 
 def test_reason_not_in_the_sweep() -> None:
-    words = explain_thread(
+    got = explain_thread(
         PROJECT,
         "T-x",
         head={"group": "A"},
@@ -294,7 +303,8 @@ def test_reason_not_in_the_sweep() -> None:
         scope=_scope(registered=frozenset({f"{PROJECT}/T-other"})),
         now=LAST,
     )
-    assert "sweep.json に登録されておらず" in words
+    assert "sweep.json に登録されておらず" in got.reason
+    assert "config/sweep.json に登録する" in got.next_action
 
 
 # ─── the November 2026 stops, replayed ─────────────────────────────────────────────────
@@ -343,7 +353,8 @@ def test_incident_quarantine_after_two_turn_timeouts(tmp_path: Path) -> None:
     files = StateFiles(json.loads(qfile.read_text(encoding="utf-8")), {}, {}, {}, {})
     (stop,) = open_stops(_envelope(tmp_path), files=files, scope=_scope(), now=LAST)
     assert stop.unit == f"quarantine:{PROJECT}/T-daily"
-    assert "隔離 (quarantine) 中" in stop.reason and "Clear-Quarantine" in stop.reason
+    assert "隔離 (quarantine) 中" in stop.reason
+    assert stop.next_action.startswith("Takahito: 続けるなら `pwsh deploy/Clear-Quarantine.ps1")
 
 
 def _pr_obs(reviews: list[ReviewInfo], head: str = "H2") -> Any:
@@ -373,7 +384,7 @@ def test_incident_fix_push_never_regated() -> None:
     )
     obs = _pr_obs([rc], head="H2")
     assert obs.needs_actor is True
-    assert obs.note == "今の head に gate の verdict が無い (撃ち直し待ちのまま)"
+    assert obs.note == "pr_no_verdict"
     assert obs.n == timedelta(hours=12)
 
 
@@ -385,7 +396,7 @@ def test_incident_rc_without_a_fix_push() -> None:
         submitted_at="2026-09-01T00:00:00Z",
         review_id="r1",
     )
-    assert _pr_obs([rc]).note == "REQUEST_CHANGES の後に修正が push されていない"
+    assert _pr_obs([rc]).note == "pr_request_changes"
 
 
 def test_incident_declared_pr_wait_has_a_ceiling(tmp_path: Path) -> None:
