@@ -46,17 +46,19 @@ import json
 import os
 import socket
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
-from spirrow_mindwire.stall_ledger import board
+from spirrow_mindwire.stall_ledger import board, resolutions
 from spirrow_mindwire.stall_ledger.adapters import (
     DEFAULT_FETCH_TIMEOUT,
     Adapter,
     ChatroomThreadAdapter,
     GitHubOpenPrAdapter,
+    ProjectControl,
     QuarantineFileAdapter,
     github_credential_present,
     read_project_control,
@@ -76,6 +78,12 @@ from spirrow_mindwire.stall_ledger.notify import (
 from spirrow_mindwire.stall_ledger.reasons import load_state_files
 from spirrow_mindwire.stall_ledger.report import report_from_path
 from spirrow_mindwire.stall_ledger.scope import LoopScope, load_scope
+from spirrow_mindwire.stall_ledger.standing import (
+    clone_stops,
+    hold_is_due,
+    hold_stops,
+    parked_sync_failures,
+)
 from spirrow_mindwire.stall_ledger.store import (
     load_store_readonly,
     read_clear_requests,
@@ -172,6 +180,7 @@ def _failing_sources(lines: list[dict[str, Any]], scope: LoopScope | None) -> di
 async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
     fetch_timeout = timedelta(seconds=args.fetch_timeout_seconds)
     adapters: list[Adapter] = []
+    controls: dict[str, ProjectControl | None] = {}
     github = None
     scope: LoopScope | None = None
     if args.sweep_json is not None:
@@ -218,6 +227,7 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
         mcp = StreamableHttpChatroomMcp(args.url)
         for project in args.project:
             control = await read_project_control(mcp, project, fetch_timeout=fetch_timeout)
+            controls[project] = control
             adapters.append(
                 ChatroomThreadAdapter(mcp, project, fetch_timeout=fetch_timeout, control=control)
             )
@@ -240,7 +250,7 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
     finally:
         if github is not None:
             await github.aclose()
-    _notify(args, paths, getattr(outcome, "lines", []), scope)
+    _notify(args, paths, getattr(outcome, "lines", []), scope, controls)
     return 0
 
 
@@ -255,7 +265,11 @@ def _since(entry: object, now: datetime) -> datetime:
 
 
 def _notify(
-    args: argparse.Namespace, paths: TickPaths, lines: list[dict[str, Any]], scope: LoopScope | None
+    args: argparse.Namespace,
+    paths: TickPaths,
+    lines: list[dict[str, Any]],
+    scope: LoopScope | None,
+    controls: Mapping[str, ProjectControl | None] | None = None,
 ) -> None:
     """The notify pass, under the ledger lock (the notice state has one writer)."""
     mode = Mode(args.notify) if args.notify else mode_from_env(os.environ.get(ENV_MODE))
@@ -270,14 +284,20 @@ def _notify(
         try:
             raw = json.loads(paths.store.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            raw = {}
+            raw = None
         envelope: dict[str, Any] = raw if isinstance(raw, dict) else {}
         files = load_state_files(paths.state_dir)
         loop_scope = scope if scope is not None else LoopScope((), ())
         failing = _failing_sources(lines, scope)
+        failing.update(parked_sync_failures(paths.state_dir))
         # The board first: a board that cannot be reached is a blind source like any other, and
         # the notices below then say so (T-unified-stop-watchdog, Takahito 2026-11-30).
-        stops = open_stops(envelope, files=files, scope=loop_scope, now=now)
+        ledger_stops = open_stops(envelope, files=files, scope=loop_scope, now=now)
+        clones = clone_stops(files, now=now)
+        holds = hold_stops(controls or {}, now=now)
+        # The board shows every hold with its age; Discord hears of one past HOLD_NOTIFY_AFTER.
+        stops = ledger_stops + clones + holds
+        notify_stops = ledger_stops + clones + [h for h in holds if hold_is_due(h, now=now)]
         known = NoticeState.load(paths.state_dir / notice_state_filename(mode)).sources
         blind = {name: (outcome, _since(known.get(name), now)) for name, outcome in failing.items()}
         result = board.push(
@@ -292,6 +312,25 @@ def _notify(
         )
         if not result.ok:
             failing["board"] = result.detail
+        resolved_by: dict[str, str] = {}
+        # An unreadable store would make every ledger stop look cleared: log nothing then.
+        if isinstance(raw, dict):
+            carry = {f"hold:{p}" for p, c in (controls or {}).items() if c is None}
+            clone_reasons = {
+                f"clone:{key}": str(entry.get("reason"))
+                for key, entry in files.dirty_clones.items()
+                if isinstance(entry, dict)
+            }
+            for item in resolutions.track(
+                paths.state_dir,
+                stops,
+                lines=lines,
+                now=now,
+                carry=carry,
+                clone_reasons=clone_reasons,
+            ):
+                _print({"at": now.isoformat(), **item.to_json()})
+                resolved_by[item.notice_id] = resolutions.LABEL[item.resolved_by]
         run_notify(
             mode=mode,
             state_dir=paths.state_dir,
@@ -301,6 +340,8 @@ def _notify(
             scope=loop_scope,
             now=now,
             log=lambda line: _print({"at": now.isoformat(), **line}),
+            stops=notify_stops,
+            resolved_by=resolved_by,
         )
     finally:
         lock.release({"released_at": datetime.now(UTC).isoformat()})

@@ -39,10 +39,16 @@ def test_payload_matches_the_receiver_contract() -> None:
                 "since": "2026-11-30T00:00:00Z",
                 "next": "Bohr",
                 "reason": "理由不明",
+                "next_action": "不明",
             }
         ],
         "blind": [
-            {"source": "chatroom:p", "outcome": "http_error", "since": "2026-11-30T05:00:00Z"}
+            {
+                "source": "chatroom:p",
+                "outcome": "http_error",
+                "since": "2026-11-30T05:00:00Z",
+                "next_action": "tomtebo の直接セッション: magickit (MCP) が応答しているか確かめる",
+            }
         ],
     }
 
