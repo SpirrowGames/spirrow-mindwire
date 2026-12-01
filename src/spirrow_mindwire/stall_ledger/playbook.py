@@ -247,7 +247,7 @@ PLAYBOOK: dict[str, Play] = {
     "blind_ledger": Play(
         "stall-ledger の tick が評価まで進んでいない",
         Who.DIRECT,
-        "state/stall-ledger-*.jsonl の heartbeat 行で中断の理由を確かめる",
+        "logs/stall-ledger-<日付>.jsonl の heartbeat 行で中断の理由を確かめる",
     ),
     "blind_board": Play(
         "Operator ボードに停止の一覧を送れていない",
@@ -345,7 +345,7 @@ def blind_step(source: str) -> str:
     code = blind_code(source)
     if code is None:
         return unknown_step(
-            [f"入力 {source} が読めない", "state/stall-ledger-*.jsonl の heartbeat 行"]
+            [f"入力 {source} が読めない", "logs/stall-ledger-<日付>.jsonl の heartbeat 行"]
         )
     return step_line(PLAYBOOK[code], {})
 
