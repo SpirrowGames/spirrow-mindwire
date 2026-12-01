@@ -253,3 +253,47 @@ def test_the_state_file_is_read(tmp_path: Path) -> None:
         json.dumps({"p/T-a": _entry(NOW - timedelta(hours=2))}), encoding="utf-8"
     )
     assert "p/T-a" in load_state_files(tmp_path).spawn_refused
+
+
+def test_an_open_cause_stays_open_while_a_younger_refusal_remains() -> None:
+    """Gate round 2, objection 1: A (2h) recovers while B (10 min) is still refused.
+
+    Without continuity the cause would vanish (read as a recovery) and be announced again when B
+    reaches an hour. The hour opens the stop; an open stop stays while any refusal remains.
+    """
+    both = _files(
+        {"p/T-a": _entry(NOW - timedelta(hours=2)), "p/T-b": _entry(NOW - timedelta(minutes=10))}
+    )
+    (opened,) = standing.spawn_refused_stops(both, now=NOW)
+    only_b = _files({"p/T-b": _entry(NOW - timedelta(minutes=10))})
+    later = NOW + timedelta(minutes=15)
+    assert standing.spawn_refused_stops(only_b, now=later) == []  # not yet open: no stop
+    (kept,) = standing.spawn_refused_stops(only_b, now=later, open_units={opened.unit})
+    assert kept.notice_id == opened.notice_id  # same notice: no recovery, no second "new"
+    assert "スレッド 1 本: p/T-b" in kept.reason
+    state = NoticeState(
+        records={
+            opened.notice_id: {
+                "unit": opened.unit,
+                "since": opened.since.isoformat(),
+                "last_sent_at": NOW.isoformat(),
+            }
+        }
+    )
+    assert plan([kept], state=state, failing_sources={}, now=later).messages == []
+
+
+def test_open_units_come_from_the_last_ticks_open_list(tmp_path: Path) -> None:
+    from spirrow_mindwire.stall_ledger import resolutions
+    from spirrow_mindwire.stall_ledger.notify import OpenStop
+
+    assert resolutions.open_units(tmp_path) == set()
+    stop = OpenStop(
+        notice_id="spawn-refused:naysayer",
+        unit="spawn-refused:naysayer",
+        since=NOW,
+        next_token=None,
+        reason="r",
+    )
+    resolutions.track(tmp_path, [stop], lines=[], now=NOW)
+    assert resolutions.open_units(tmp_path) == {"spawn-refused:naysayer"}

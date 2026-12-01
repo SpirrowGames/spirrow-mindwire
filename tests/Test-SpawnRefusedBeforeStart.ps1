@@ -97,11 +97,14 @@ Check 'past the backoff -> not waiting' $false (Test-SpawnRefusedWaiting -State 
 Check 'unknown key -> not waiting' $false (Test-SpawnRefusedWaiting -State $st -Key 'p/T-x' -NowUtc $last)
 $round = ConvertTo-SpawnRefusedState -State (($st | ConvertTo-Json -Depth 5) | ConvertFrom-Json)
 Check 'state survives a JSON round trip' 4 $round['p/T-a'].attempts
-Check 'episode ends on exit 0' $true (Test-SpawnRefusedEpisodeOver -ExitCode 0)
-Check 'episode ends on exit 1 (spawned, then failed)' $true (Test-SpawnRefusedEpisodeOver -ExitCode 1)
-Check 'episode does not end on exit 15' $false (Test-SpawnRefusedEpisodeOver -ExitCode 15)
+# Gate round 2, objection 2: only proof of a spawn (rounds > 0 on the conductor's stop line) ends it.
+Check 'episode ends on exit 0 with a dispatched round' $true (Test-SpawnRefusedEpisodeOver -ExitCode 0 -Rounds 1)
+Check 'episode ends on exit 1 after a dispatched round (spawned, then failed)' $true (Test-SpawnRefusedEpisodeOver -ExitCode 1 -Rounds 2)
+Check 'objection 2: exit 1 without a stop line does not end it (start state unknown)' $false (Test-SpawnRefusedEpisodeOver -ExitCode 1 -Rounds $null)
+Check 'objection 2: exit 0 with rounds=0 does not end it (12-01: STALLED, nothing spawned)' $false (Test-SpawnRefusedEpisodeOver -ExitCode 0 -Rounds 0)
+Check 'episode does not end on exit 15' $false (Test-SpawnRefusedEpisodeOver -ExitCode 15 -Rounds 1)
 foreach ($c in $GitSyncDeferredExitCode, $RefSnapshotUnrecordedExitCode, $DirtyCloneExitCode, $PreflightDeferredExitCode, $PreflightRefusedExitCode) {
-    Check "episode does not end on pre-spawn exit $c" $false (Test-SpawnRefusedEpisodeOver -ExitCode $c)
+    Check "episode does not end on pre-spawn exit $c" $false (Test-SpawnRefusedEpisodeOver -ExitCode $c -Rounds 1)
 }
 $prune = @{ 'p/T-a' = @{}; 'p/T-gone' = @{} }
 $removed = Remove-SpawnRefusedNotCandidates -State $prune -CandidateKeys @('p/T-a', 'p/T-b')
@@ -153,7 +156,7 @@ $nonZero = $loop.Body.FindAll({ param($n)
         $n.Clauses[0].Item1.Extent.Text -eq '$code -ne 0' -and $n.Clauses[0].Item2.Extent.Text -match "dispositions\[\`$cand\.key\] = 'failed'" }, $true) | Select-Object -First 1
 Check 'generic branch found' $true ($null -ne $nonZero)
 Check 'generic branch has no exit-15 exception' $false ($nonZero.Clauses[0].Item2.Extent.Text -match 'SpawnRefusedBeforeStart')
-Check 'a run past the spawn ends the episode' $true ($body -match 'Test-SpawnRefusedEpisodeOver -ExitCode \$code\) -and \$spawnRefusedState\.ContainsKey\(\$cand\.key\)')
+Check 'the episode ends only on the run''s own rounds' $true ($body -match '\$srRounds = \(Get-ConductorVerdict -Output \$output\)\.rounds' -and $body -match 'Test-SpawnRefusedEpisodeOver -ExitCode \$code -Rounds \$srRounds')
 
 # --- driver: the 2026-12-01 incident, and the revert-failed fallback ----------------------------------
 # Mirrors the pinned order: wait check -> LAUNCH commit -> exit-15 branch (revert ok: defer + continue;
@@ -161,7 +164,7 @@ Check 'a run past the spawn ends the episode' $true ($body -match 'Test-SpawnRef
 $script:headSkip = @{}
 function Invoke-Run {
     param([hashtable]$RetryState, [hashtable]$Refused, [string]$Key, [int]$Code, $Output, [datetime]$Now,
-          [bool]$RevertOk = $true)
+          [bool]$RevertOk = $true, $Rounds = $null)
     if (Test-SpawnRefusedWaiting -State $Refused -Key $Key -NowUtc $Now) { return @{ action = 'waiting'; note = '' } }
     if (-not $script:headSkip.ContainsKey($Key)) { $script:headSkip[$Key] = 0 }
     $script:headSkip[$Key]++                          # the LAUNCH commit made before spawn
@@ -174,7 +177,7 @@ function Invoke-Run {
         }
         $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $Output -RevertError 'revert refused'
     }
-    if ((Test-SpawnRefusedEpisodeOver -ExitCode $Code) -and $Refused.ContainsKey($Key)) { [void]$Refused.Remove($Key) }
+    if ($Refused.ContainsKey($Key) -and (Test-SpawnRefusedEpisodeOver -ExitCode $Code -Rounds $Rounds)) { [void]$Refused.Remove($Key) }
     if ($Code -eq 0) { return @{ action = 'ok'; note = '' } }
     $rec = New-RetryPendingRecord -FirstFailureAt ($Now.ToString('o')) -ExitCode $Code -StopReason '' `
         -ErrorCode '' -FailureClass 'unknown' -FailureHead 'm9' -FailureControl 'run' -SessionLogPath 'x.log'
@@ -189,10 +192,16 @@ $a2 = Invoke-Run -RetryState $rs -Refused $ref -Key $key -Code 15 -Output $out15
 Check 'incident: both refusals are deferrals' 'deferred/deferred' "$($a1.action)/$($a2.action)"
 Check 'incident: nothing quarantined, no retry-pending' 0 $rs.pending.Count
 Check 'incident: launches_same_head stays 0 through the refusals' 0 $script:headSkip[$key]
-$a3 = Invoke-Run -RetryState $rs -Refused $ref -Key $key -Code 0 -Output @() -Now ([datetime]::new(2026, 12, 1, 7, 30, 0, [DateTimeKind]::Utc))
+$a3 = Invoke-Run -RetryState $rs -Refused $ref -Key $key -Code 0 -Output @() -Now ([datetime]::new(2026, 12, 1, 7, 30, 0, [DateTimeKind]::Utc)) -Rounds 1
 Check 'incident: the next launch is the FIRST on this head (was 3 -> STALLED on 12-01)' 1 $script:headSkip[$key]
-Check 'incident: a launch past the spawn ends the episode' $false ($ref.ContainsKey($key))
+Check 'incident: a launch that dispatched a round ends the episode' $false ($ref.ContainsKey($key))
 Check 'incident: that launch ran' 'ok' $a3.action
+$keep = @{}
+$k1 = Invoke-Run -RetryState @{ pending = @{}; events = @() } -Refused $keep -Key 'p/T-k' -Code 15 -Output $out15 -Now $t0
+$k2 = Invoke-Run -RetryState @{ pending = @{}; events = @() } -Refused $keep -Key 'p/T-k' -Code 0 -Output @() -Now $t0.AddMinutes(20) -Rounds 0
+Check 'objection 2: a stand-down that spawned nothing keeps the episode' $true ($keep.ContainsKey('p/T-k'))
+$k3 = Invoke-Run -RetryState @{ pending = @{}; events = @() } -Refused $keep -Key 'p/T-k' -Code 1 -Output @() -Now $t0.AddMinutes(40)
+Check 'objection 2: an exit 1 with no stop line keeps the episode' $true ($keep.ContainsKey('p/T-k'))
 $w = Invoke-Run -RetryState @{ pending = @{}; events = @() } -Refused @{ 'p/T-w' = @{ next_at = '2026-12-01T08:00:00.0000000Z'; attempts = 1 } } `
     -Key 'p/T-w' -Code 0 -Output @() -Now ([datetime]::new(2026, 12, 1, 7, 55, 0, [DateTimeKind]::Utc))
 Check 'a candidate inside its backoff is not launched' 'waiting' $w.action

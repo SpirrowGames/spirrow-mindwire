@@ -19,7 +19,7 @@ T-unified-stop-watchdog, design answers B-1..B-3 (2026-12-01):
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -105,7 +105,9 @@ def hold_stops(controls: Mapping[str, ProjectControl | None], *, now: datetime) 
     return out
 
 
-def spawn_refused_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
+def spawn_refused_stops(
+    files: StateFiles, *, now: datetime, open_units: Collection[str] = ()
+) -> list[OpenStop]:
     """One stop per role whose spawns have been refused before start for an hour or more.
 
     T-naysayer-attestation-preflight-counts-toward-stall (Takahito 2026-12-02): such a refusal is
@@ -113,6 +115,12 @@ def spawn_refused_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
     (the naysayer backend down), the watchdog says so once, with the threads it holds up; the
     stop's unit is the cause, so its end is one recovery notice. The thread stops themselves are
     explained by the ``spawn_refused_thread`` reason.
+
+    The hour is a threshold for *opening* the stop only. ``open_units`` are the units open at the
+    last tick: a cause already open stays open while any refusal of it remains, however recent
+    (PR #626 gate round 2, objection 1 -- otherwise the oldest thread recovering while a younger
+    one is still refused would read as a recovery, and the continuing outage would be announced
+    again an hour later).
     """
     groups: dict[str, list[tuple[str, dict[str, object]]]] = {}
     for key, entry in files.spawn_refused.items():
@@ -122,7 +130,8 @@ def spawn_refused_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
     for role, rows in sorted(groups.items()):
         firsts = [t for t in (_parse(e.get("first_at")) for _, e in rows) if t is not None]
         since = min(firsts) if firsts else now
-        if now - since < SPAWN_REFUSED_NOTIFY_AFTER:
+        unit = f"spawn-refused:{role}"
+        if now - since < SPAWN_REFUSED_NOTIFY_AFTER and unit not in open_units:
             continue
         keys = sorted(k for k, _ in rows)
         shown = ", ".join(keys[:_SPAWN_REFUSED_LIST])
@@ -136,7 +145,6 @@ def spawn_refused_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
             count=len(keys),
             threads=shown,
         )
-        unit = f"spawn-refused:{role}"
         out.append(
             OpenStop(
                 notice_id=unit,

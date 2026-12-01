@@ -3702,13 +3702,18 @@ function Test-SpawnRefusedWaiting {
     return $NowUtc.ToUniversalTime() -lt $next
 }
 
-# Whether a run that ended with $ExitCode ends $Key's refusal episode: it must have got past the
-# spawn. Exits that stop before the spawn (clone guard, git-sync, ref snapshot, preflight) prove
-# nothing either way, and exit $SpawnRefusedBeforeStartExitCode is the refusal itself.
+# Whether a run ends a refusal episode: only proof that a role was spawned does (PR #626 gate round
+# 2, objection 2). That proof is the conductor's own stop line reporting at least one dispatched
+# round (`rounds=N`, N > 0, from Get-ConductorVerdict). An exit code alone proves nothing: exit 1
+# also covers spawn failures whose start state is unknown, and exit 0 also covers a stand-down that
+# spawned nothing (12-01: STALLED, rounds=0). Exits that stop before the spawn (clone guard,
+# git-sync, ref snapshot, preflight) and exit $SpawnRefusedBeforeStartExitCode never end it. An
+# episode that is not ended stays until a run proves a spawn or the thread leaves the sweep.
 function Test-SpawnRefusedEpisodeOver {
-    param([int]$ExitCode)
-    return ($ExitCode -ne $SpawnRefusedBeforeStartExitCode -and $ExitCode -ne $GitSyncDeferredExitCode -and
-            (Test-RefSnapshotEpisodeOver -ExitCode $ExitCode))
+    param([int]$ExitCode, $Rounds)
+    if ($ExitCode -eq $SpawnRefusedBeforeStartExitCode -or $ExitCode -eq $GitSyncDeferredExitCode -or
+        -not (Test-RefSnapshotEpisodeOver -ExitCode $ExitCode)) { return $false }
+    return ($null -ne $Rounds -and "$Rounds" -match '^\d+$' -and [int]$Rounds -gt 0)
 }
 
 # Drop entries whose thread left the sweep (closed, unregistered): nothing will retry them, and the
@@ -8136,10 +8141,16 @@ try {
         }
         # A run that got past the spawn ends this candidate's spawn-refused episode (its thread drops
         # out of the watchdog's per-cause notice; the last one out is the recovery notice).
-        if ((Test-SpawnRefusedEpisodeOver -ExitCode $code) -and $spawnRefusedState.ContainsKey($cand.key)) {
-            [void]$spawnRefusedState.Remove($cand.key)
-            Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
-            Write-Log "spawn-refused $($cand.key): episode over (exit=$code) — spawned past the pre-start checks"
+        if ($spawnRefusedState.ContainsKey($cand.key)) {
+            $srRounds = (Get-ConductorVerdict -Output $output).rounds
+            if (Test-SpawnRefusedEpisodeOver -ExitCode $code -Rounds $srRounds) {
+                [void]$spawnRefusedState.Remove($cand.key)
+                Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+                Write-Log "spawn-refused $($cand.key): episode over (exit=$code rounds=$srRounds) — a role was spawned"
+            }
+            elseif ($code -ne $SpawnRefusedBeforeStartExitCode) {
+                Write-Log "spawn-refused $($cand.key): episode kept (exit=$code rounds=$srRounds) — no proof that a role was spawned"
+            }
         }
         # Same for the ref-snapshot episode (see Test-RefSnapshotEpisodeOver).
         if ((Test-RefSnapshotEpisodeOver -ExitCode $code) -and

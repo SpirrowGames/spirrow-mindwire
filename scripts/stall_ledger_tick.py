@@ -298,7 +298,9 @@ def _notify(
         holds = hold_stops(controls or {}, now=now)
         # The board shows every hold with its age; Discord hears of one past HOLD_NOTIFY_AFTER.
         # One per cause, already past its hour (the sweep defers such launches, never quarantines).
-        refused = spawn_refused_stops(files, now=now)
+        refused = spawn_refused_stops(
+            files, now=now, open_units=resolutions.open_units(paths.state_dir)
+        )
         stops = ledger_stops + clones + holds + refused
         notify_stops = (
             ledger_stops + clones + [h for h in holds if hold_is_due(h, now=now)] + refused

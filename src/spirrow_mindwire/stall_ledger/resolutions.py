@@ -126,6 +126,12 @@ def _load_open(path: Path) -> dict[str, dict[str, Any]] | None:
     return dict(stops) if isinstance(stops, dict) else None
 
 
+def open_units(state_dir: Path) -> set[str]:
+    """The units open at the last tick (empty when :data:`OPEN_FILE` is missing or unreadable)."""
+    stops = _load_open(state_dir / OPEN_FILE) or {}
+    return {str(e.get("unit")) for e in stops.values() if isinstance(e, dict) and e.get("unit")}
+
+
 def _hours(since: str, now: datetime) -> float:
     try:
         start = datetime.fromisoformat(since.replace("Z", "+00:00"))
@@ -244,6 +250,7 @@ __all__ = [
     "Resolution",
     "classify",
     "close_rules",
+    "open_units",
     "summarize",
     "track",
 ]
