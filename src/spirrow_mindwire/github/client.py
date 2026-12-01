@@ -465,6 +465,23 @@ _MERGEABLE_TO_CONFLICTING: dict[str, bool] = {"CONFLICTING": True, "MERGEABLE": 
 
 
 @dataclass(frozen=True)
+class HeadSummary:
+    """The PR head as the stall-ledger needs it: which commit, when, and whether CI concluded.
+
+    Read by :meth:`GitHubClient.fetch_head_summary`, which -- unlike
+    :meth:`GitHubClient.fetch_check_rollup` -- never asks for the per-check ``contexts``. A
+    fine-grained PAT is refused those on private repositories (the GraphQL answer is partial
+    data plus a ``FORBIDDEN`` error), so a read that needs them can never see a private repo's
+    PRs. ``rollup_state`` is ``statusCheckRollup.state`` (``SUCCESS`` / ``FAILURE`` / ``ERROR`` /
+    ``PENDING`` / ``EXPECTED``), or ``None`` when the head has no checks at all.
+    """
+
+    head_sha: str
+    head_committed_date: datetime
+    rollup_state: str | None
+
+
+@dataclass(frozen=True)
 class CheckRollup:
     """The facts :func:`~spirrow_mindwire.gate_admission.gate_admission` needs about a head.
 
@@ -1355,6 +1372,69 @@ class GitHubClient:
             if isinstance(mergeable, str)
             else None,
             base_sha=base if isinstance(base, str) else "",
+        )
+
+    async def fetch_head_summary(self, pr: PrRef) -> HeadSummary | None:
+        """The head SHA, its commit clock and the aggregate CI state, or ``None`` if unread.
+
+        One GraphQL request without ``contexts`` -- the shape :meth:`_fetch_ci_status_graphql`
+        already uses because it is the one a fine-grained PAT may read on a private repository
+        (T-unified-stop-watchdog, 2026-12-01: every Spirrow-VoxelWorld PR was unreadable to the
+        stall-ledger through :meth:`fetch_check_rollup`). Every failure -- transport, non-2xx,
+        unparseable body, a GraphQL ``errors`` array, a missing commit clock -- is ``None``.
+        """
+        query = (
+            "query($owner:String!,$name:String!,$number:Int!){"
+            "repository(owner:$owner,name:$name){"
+            "pullRequest(number:$number){headRefOid "
+            "commits(last:1){nodes{commit{committedDate statusCheckRollup{state}}}}}}}"
+        )
+        variables: dict[str, Any] = {"owner": pr.owner, "name": pr.repo, "number": pr.number}
+        try:
+            resp = await self._client.post(
+                "/graphql", json={"query": query, "variables": variables}
+            )
+        except httpx.RequestError as exc:
+            logger.warning("fetch_head_summary: %s (unread)", exc)
+            return None
+        if resp.status_code >= 400:
+            logger.warning("fetch_head_summary: -> %s (unread)", resp.status_code)
+            return None
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            logger.warning("fetch_head_summary: malformed JSON: %s (unread)", exc)
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("errors"):
+            errors = payload.get("errors")
+            first = errors[0] if isinstance(errors, list) and errors else None
+            logger.warning(
+                "fetch_head_summary: GraphQL returned errors (%s) (unread)",
+                _error_element(first) or "unspecified",
+            )
+            return None
+        try:
+            pull = payload["data"]["repository"]["pullRequest"]
+            head_sha = str(pull["headRefOid"] or "")
+            nodes = pull["commits"]["nodes"]
+            commit = nodes[0]["commit"] if nodes else None
+        except (KeyError, TypeError, IndexError) as exc:
+            logger.warning("fetch_head_summary: cannot parse: %s (unread)", exc)
+            return None
+        if not head_sha or not isinstance(commit, dict):
+            return None
+        committed = _parse_github_timestamp(commit.get("committedDate"))
+        if committed is None:
+            logger.warning("fetch_head_summary: no committedDate on %s (unread)", head_sha[:12])
+            return None
+        rollup = commit.get("statusCheckRollup")
+        state = rollup.get("state") if isinstance(rollup, dict) else None
+        return HeadSummary(
+            head_sha=head_sha,
+            head_committed_date=committed,
+            rollup_state=str(state) if state else None,
         )
 
     async def list_open_prs(self, owner: str, repo: str) -> OpenPrListing:

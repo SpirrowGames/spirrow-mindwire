@@ -354,7 +354,7 @@ def _pr_obs(reviews: list[ReviewInfo], head: str = "H2") -> Any:
         reviews=reviews,
         mergeable_state="blocked",
         head_committed_at=LAST,
-        ci_rows_completed=[True],
+        ci_definitive=True,
     )
 
 

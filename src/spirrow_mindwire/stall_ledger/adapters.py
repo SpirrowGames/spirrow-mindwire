@@ -48,6 +48,7 @@ from spirrow_mindwire.conductor.handoff import posted_at_of
 from spirrow_mindwire.github.client import (
     GitHubClient,
     GitHubError,
+    HeadSummary,
     OpenPr,
     OpenPrListingError,
     PrRef,
@@ -358,8 +359,10 @@ class GitHubOpenPrAdapter:
 
     Per heartbeat: one paginated listing (``list_open_prs``, the request pinned by
     ``build_open_pr_query``), then per open PR three existing reads -- reviews
-    (strict), the PR object (for ``mergeable_state``) and the check rollup (for the
-    head commit's clock and the CI rows). A PR whose per-PR reads fail -- or whose
+    (strict), the PR object (for ``mergeable_state``) and the head summary (the head
+    commit's clock and the aggregate CI state, :meth:`GitHubClient.fetch_head_summary`;
+    it never asks for per-check ``contexts``, which a fine-grained PAT may not read on
+    a private repository). A PR whose per-PR reads fail -- or whose
     ``mergeable_state`` GitHub has not computed yet (``unknown`` / null, msg-5157 §3) --
     is counted as ``unrecognized`` and reported ``unobservable``: its record is neither
     opened nor closed on a heartbeat that could not see it.
@@ -381,7 +384,9 @@ class GitHubOpenPrAdapter:
       is failing CI -- in each the PR's actor is still expected to move (msg-5157 §3).
     * ``mergeable_state`` ``unknown`` / null -> the PR is unobservable this tick (see
       above), never mapped to blocked or not-blocked.
-    * ``ci_became_definitive`` = the rollup has rows and every row is completed.
+    * ``ci_became_definitive`` = the aggregate ``statusCheckRollup.state`` is a conclusion
+      (SUCCESS / FAILURE / ERROR). It only labels the class (refireable); it never decides
+      whether a stall opens.
     * motion: the head as ``head_push`` at the head commit's ``committedDate``, and every
       submitted review as ``review`` at ``submitted_at``. ``committedDate`` is used
       rather than the rollup's ``head_pushed_at`` because the latter falls back to the
@@ -473,21 +478,21 @@ class GitHubOpenPrAdapter:
         try:
             reviews = await _bounded(self._client.fetch_pr_reviews_strict(pr.ref), self._timeout)
             state = await _bounded(self._client.fetch_pr_state(pr.ref), self._timeout)
-            rollup = await _bounded(self._client.fetch_check_rollup(pr.ref), self._timeout)
+            head = await _bounded(self._client.fetch_head_summary(pr.ref), self._timeout)
         except (TimeoutError, GitHubError):
             return None
-        if state.resolution != PrResolution.OPEN or rollup is None:
+        if state.resolution != PrResolution.OPEN or head is None:
             return None
         if not mergeable_state_is_observed(state.mergeable_state):
             return None
-        head_sha = state.head_sha or pr.head_sha
+        head_sha = state.head_sha or head.head_sha or pr.head_sha
         return build_pr_observation(
             pr=pr,
             head_sha=head_sha,
             reviews=reviews,
             mergeable_state=state.mergeable_state,
-            head_committed_at=rollup.head_committed_date,
-            ci_rows_completed=[row.status == "completed" for row in rollup.rows],
+            head_committed_at=head.head_committed_date,
+            ci_definitive=ci_is_definitive(head),
         )
 
     async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck:
@@ -530,6 +535,15 @@ def pr_note(state: PrState, mergeable_state: str | None) -> str:
     return ""
 
 
+#: ``statusCheckRollup.state`` values that mean CI has concluded on the head.
+_CONCLUDED_ROLLUP_STATES = frozenset({"SUCCESS", "FAILURE", "ERROR"})
+
+
+def ci_is_definitive(head: HeadSummary) -> bool:
+    """CI concluded on the head: the aggregate state is a conclusion, not pending / absent."""
+    return head.rollup_state in _CONCLUDED_ROLLUP_STATES
+
+
 def build_pr_observation(
     *,
     pr: OpenPr,
@@ -537,7 +551,7 @@ def build_pr_observation(
     reviews: Iterable[ReviewInfo],
     mergeable_state: str | None,
     head_committed_at: datetime,
-    ci_rows_completed: list[bool],
+    ci_definitive: bool,
 ) -> UnitObservation:
     """Pure mapping from the GitHub reads to a :class:`UnitObservation` (see adapter doc)."""
     submitted: list[tuple[datetime, ReviewInfo]] = []
@@ -567,7 +581,7 @@ def build_pr_observation(
     classifier_input = ClassifierInput(
         is_externally_blocked=mergeable_state == "dirty",
         verdict_is_indefinite=verdict_state == "COMMENTED",
-        ci_became_definitive=bool(ci_rows_completed) and all(ci_rows_completed),
+        ci_became_definitive=ci_definitive,
     )
     return UnitObservation(
         unit=GitHubOpenPrAdapter.unit_for(pr.ref),
