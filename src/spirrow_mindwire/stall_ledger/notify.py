@@ -121,6 +121,8 @@ class OpenStop:
     since: datetime  # last participant motion
     next_token: str | None
     reason: str
+    #: How often a still-open stop is repeated; ``None`` = :data:`REMIND_EVERY`.
+    remind_every: timedelta | None = None
 
 
 def _parse(raw: object) -> datetime | None:
@@ -180,7 +182,14 @@ def _hours(delta: timedelta) -> str:
 
 def _unit_label(unit: str) -> str:
     kind, _, ident = unit.partition(":")
-    names = {"thread": "スレッド", "pr": "PR", "quarantine": "隔離", "conductor": "conductor"}
+    names = {
+        "thread": "スレッド",
+        "pr": "PR",
+        "quarantine": "隔離",
+        "conductor": "conductor",
+        "clone": "clone",
+        "hold": "hold",
+    }
     return f"{names.get(kind, kind)} `{ident}`"
 
 
@@ -254,7 +263,7 @@ def plan(
     for s in stops:
         entry = state.records.get(s.notice_id)
         last = _parse(entry.get("last_sent_at")) if entry else None
-        if last is not None and now - last >= REMIND_EVERY:
+        if last is not None and now - last >= (s.remind_every or REMIND_EVERY):
             reminders.append(s)
     resolved = [(nid, e) for nid, e in state.records.items() if nid not in open_ids]
 
@@ -360,13 +369,20 @@ def run_notify(
     now: datetime,
     log: LogFn,
     sender: Sender | None = None,
+    stops: Sequence[OpenStop] | None = None,
 ) -> Plan | None:
-    """One notify pass. Returns the plan (for tests and the log), ``None`` when ``off``."""
+    """One notify pass. Returns the plan (for tests and the log), ``None`` when ``off``.
+
+    ``stops``: the stops to notify, when the caller has already put them together (the tick adds
+    the standing ones, :mod:`~spirrow_mindwire.stall_ledger.standing`); else the ledger's own.
+    """
     if mode is Mode.OFF:
         return None
     path = state_dir / notice_state_filename(mode)
     state = NoticeState.load(path)
-    stops = open_stops(envelope, files=files, scope=scope, now=now)
+    if stops is None:
+        stops = open_stops(envelope, files=files, scope=scope, now=now)
+    stops = list(stops)
     plan_ = plan(stops, state=state, failing_sources=failing_sources, now=now)
     delivered: list[Message] = []
     failed = 0

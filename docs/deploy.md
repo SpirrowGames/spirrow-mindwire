@@ -1002,6 +1002,8 @@ moved for its `N`; the watchdog does not need to know why. What it watches:
 | `pr:` (every repository of `sweep.json` `clones`) | no gate verdict on the current head, REQUEST_CHANGES not fixed, a COMMENT (ci unknown) verdict, or APPROVE that cannot merge | 12h |
 | `quarantine:` | the entry exists | 0 |
 | `conductor:<host>` | no `tick elapsed=` line in `conductor-*.log` (the weekly reboot's fresh `conductor-stopped.txt` declares a planned stop; one older than 6h does not) | 90 min |
+| `clone:<repo>` | an entry in `dirty-clones.json` (a parked shared clone stops every role of the repository) | 0 (first tick) |
+| `hold:<project>` | the project's `loop_control` is `hold`. On the board from the start, with its age; notified past 3 days, then weekly (holds are often deliberate: a manual lane) | 3 days |
 
 Never a stop: `NEXT: human` (the human-waiting list owns it), `STOP: done`, `T-pr-review-*` ledger
 threads (their PRs are `pr:` units), and every thread of a project whose `loop_control` is `hold`
@@ -1023,7 +1025,9 @@ board with `PUT <MINDWIRE_DECISION_DASHBOARD_URL>/v1/stops/<host>` (direct to th
 through the notification proxy; `stale_after_seconds` = 2700, three ticks). The board runs on
 another machine and turns red when the puts stop arriving, which is how a whole-host outage of the
 loop host is seen (Takahito 2026-11-30, option (b)). A put that fails makes `board` a blind source,
-noticed after an hour like the others.
+noticed after an hour like the others. So is a project whose parked index (the human-waiting list,
+`state/board-parked-sync.json`, written by `deploy/lib/BoardParkedSync.ps1`) is failing: a thread
+the machine handed to a human is not a stop, and that list is how it stays visible.
 
 `MINDWIRE_STALL_NOTIFY` (User environment) selects the mode: `on` sends; `shadow` (the default,
 also for an unset or unknown value) writes each message as a `notify_shadow` line in the JSONL and

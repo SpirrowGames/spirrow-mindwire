@@ -618,6 +618,8 @@ class ProjectControl:
 
     held: bool
     run_since: datetime | None
+    #: When the project was put on hold (``desired_at`` of a held control); ``None`` if unknown.
+    held_since: datetime | None = None
 
 
 async def read_project_control(
@@ -635,7 +637,9 @@ async def read_project_control(
         return None
     held = payload["desired_state"] != "run"
     since = _parse_ts(payload.get("desired_at"))
-    return ProjectControl(held=held, run_since=None if held else since)
+    return ProjectControl(
+        held=held, run_since=None if held else since, held_since=since if held else None
+    )
 
 
 _THREAD_PAGE = 200
