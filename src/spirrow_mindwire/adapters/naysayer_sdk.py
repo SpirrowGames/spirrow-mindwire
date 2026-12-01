@@ -796,19 +796,18 @@ class NaysayerSdkAdapter:
         # and the daemon exits non-zero (verified by reading
         # ``loop_runner.run_conductor`` — the call is not wrapped).
         #
-        # That exit is DECLARED, not silent. ``deploy/run-conductor-scheduled.ps1``
-        # treats any non-zero exit as a candidate failure: it writes a quarantine
-        # record and pushes a Discord notification, then continues the sweep to
-        # the next candidate (``if ($code -ne 0)`` → ``New-QuarantineRecord``,
-        # re-read 2026-08-13; the wrapper gained this on 2026-08-11 in
-        # T-sweep-failure-isolation). So downstream threads do not starve behind
-        # a failing one, and a human learns about it without reading logs — which
-        # is what makes fail-loud the right choice here rather than a degradation
-        # that would let an un-attested naysayer post (Tier-C msg-970 §2).
-        #
-        # The quarantine holds until a human clears it (``Clear-Quarantine.ps1``);
-        # the next tick being only minutes away does not help, so a transient outage
-        # that resolves itself still needs that clear.
+        # That exit is DECLARED, not silent. The refusal below is a
+        # ``SpawnRefusedBeforeStart`` (nothing of the session exists yet), so the
+        # daemon exits 15 and ``deploy/run-conductor-scheduled.ps1`` treats the run
+        # as a launch deferral (Takahito 2026-12-02): the LAUNCH is reverted, the
+        # thread is NOT quarantined, and the candidate is retried after a growing
+        # delay (5, 10, then every 15 min). The stall-ledger notifies once per cause
+        # when the refusals have lasted an hour, and once on recovery. Downstream
+        # threads do not starve behind a failing one, a human still learns about it
+        # without reading logs, and an outage that resolves itself needs no clear.
+        # Fail-loud remains the right choice rather than a degradation that would
+        # let an un-attested naysayer post (Tier-C msg-970 §2 — whose "loud" was the
+        # quarantine + Discord notice until 2026-12-02 and is now the watchdog's).
         try:
             await self._run_preflight()  # dry-run: result deliberately discarded
         except Exception as exc:

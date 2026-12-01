@@ -16,12 +16,29 @@ The rule, all three conditions required (D-2'' — a missing one keeps exit 1, i
    chain;
 3. there is no adapter-error snapshot and no SDK error signal (either means a turn ran).
 
+A spawn attempt that timed out earlier in the run leaves its start state unknown (a process
+may exist whose handle never came back), so a later refusal is not recorded either (PR #626
+gate round 1, objection 1).
+
 Then ``loop_runner.main`` prints one :data:`SPAWN_REFUSED_PAYLOAD_PREFIX` row and exits
-:data:`SPAWN_REFUSED_BEFORE_START_EXIT_CODE`. The sweep reverts the LAUNCH and otherwise
-treats the run exactly as exit 1 — retry once, then quarantine and Discord, held until a
-human runs ``Clear-Quarantine`` (D-3'): the fail-loud handling of an unattested naysayer
-(Tier-C msg-970 §2, as summarised in ``adapters/naysayer_sdk.py``) is kept, and only the
-LAUNCH bookkeeping changes.
+:data:`SPAWN_REFUSED_BEFORE_START_EXIT_CODE`.
+
+**What the sweep does with it (Takahito, 2026-12-02).** A launch deferral, not a failure: the
+LAUNCH is reverted (not counted toward ``launches_same_head``), retry-pending is untouched, and
+the thread is **not quarantined**. The candidate is tried again after a growing delay (5 min,
+10 min, then every 15 min — the pre-start check calls the backend once, so not every tick),
+kept in ``state/spawn-refused.json``. The stall-ledger reads that file and, once refusals have
+lasted an hour, notifies **once per cause** (the role and the threads it holds up), and once
+more on recovery.
+
+This replaces, for this failure only, how Tier-C msg-970 §2 made the failure loud: msg-970 §2
+accepted the daemon's non-zero exit because the wrapper turned it into a quarantine and a
+Discord notice. The notice now comes from the watchdog instead of from quarantine — no role
+was started, so holding the thread for a human clear was heavier than the failure (on
+2026-12-01 a backend outage alone parked two threads, and the second stalled right after its
+clear). What msg-970 §2 protects is unchanged: an unattested naysayer still never posts, and
+the failure is still never silent. If the sweep cannot revert the LAUNCH, "not counted" is not
+established and the run keeps the generic exit-1 path (retry once, then quarantine).
 """
 
 from __future__ import annotations

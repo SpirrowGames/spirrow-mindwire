@@ -1965,8 +1965,9 @@ def main() -> None:
         # first spawn of the run was refused before anything started (the naysayer's pre-start
         # checks, or the dispatcher's two refusals) and no role was spawned before it. All of: the
         # conductor's record, the marker on the exception chain, no snapshot, no SDK signal — any
-        # one missing keeps the exit-1 path below ("unknown → counted"). Exit 15 only changes the
-        # sweep's LAUNCH accounting; it still retries, then quarantines and notifies.
+        # one missing keeps the exit-1 path below ("unknown → counted"). The sweep treats exit 15
+        # as a launch deferral (LAUNCH reverted, no quarantine, retried with a growing delay);
+        # the stall-ledger notifies once per cause after an hour (Takahito 2026-12-02).
         spawn_refused = stop_slot.spawn_refused
         if (
             spawn_refused is not None

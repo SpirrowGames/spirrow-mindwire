@@ -160,6 +160,11 @@ PLAYBOOK: dict[str, Play] = {
         Who.DIRECT,
         "state/head_skip.json の {terminal} と " + _LOG + " で駐機の理由を確かめる",
     ),
+    "spawn_refused_thread": Play(
+        "起動前チェックの拒否で起動を見送っている ({role}、{since} から。次の試行 {next_at})",
+        Who.LOOP,
+        "原因が直れば自動で起動する (5〜15 分おきに再試行)。原因は spawn-refused の行を見る",
+    ),
     "run_unfinished": Play(
         "role の実行が終わっていない ({started} 開始)",
         Who.DIRECT,
@@ -215,6 +220,14 @@ PLAYBOOK: dict[str, Play] = {
         "`git -C {where} status` で中身を見て、要る WIP は退避してから、"
         "デフォルトブランチの clean な状態に戻す。"
         "tree が clean な wrong_head なら次の tick に自動で戻る",
+    ),
+    "spawn_refused": Play(
+        "{role} の起動前チェックが拒否を続けている ({exc_type})。起動を見送っているスレッド "
+        "{count} 本: {threads}",
+        Who.DIRECT,
+        "state/spawn-refused.json の detail で拒否の理由を確かめる。naysayer なら Lexora の "
+        "naysayer 窓口 (codex) と sg-ai-server-01 の Lexora ログを確かめる。窓口が戻れば、"
+        "見送り中のスレッドは 15 分以内に自動で起動する (隔離はしていない)",
     ),
     "hold": Play(
         "loop_control が hold のまま (このプロジェクトのスレッドは監視の対象外。"

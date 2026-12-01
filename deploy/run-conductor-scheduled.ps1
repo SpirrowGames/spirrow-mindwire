@@ -195,14 +195,22 @@ $PreflightRefusedExitCode = 13
 # end did not record the work as saved (slot_continuation.SLOT_CONTINUE_REFUSED_EXIT_CODE). This
 # thread only is parked, on the MINDWIRE_SLOT_CONTINUE_REFUSED row; never the repo, never a retry.
 $SlotContinueRefusedExitCode = 14
-# T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-3'): the run's first
-# spawn was refused before anything of the role started (the naysayer's pre-start checks, or the
-# dispatcher's own refusals) and no role was spawned before it. Mirrors
+# T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-3'; Takahito ruling
+# 2026-12-02): the run's first spawn was refused before anything of the role started (the naysayer's
+# pre-start checks, or the dispatcher's own refusals) and no role was spawned before it. Mirrors
 # SPAWN_REFUSED_BEFORE_START_EXIT_CODE in src/spirrow_mindwire/conductor/spawn_refused.py (a pytest
-# pins the two). ONLY the LAUNCH is reverted (not counted toward backoff / launches_same_head); the
-# run then takes the generic non-zero path unchanged — retry once (the retry IS consumed), then
-# quarantine + Discord until Clear-Quarantine. The fail-loud handling is kept on purpose.
+# pins the two). A launch deferral, like exits 11 / 13: the LAUNCH is reverted (not counted toward
+# backoff / launches_same_head), retry-pending is untouched, NO quarantine and no per-thread notice.
+# The candidate is retried with a growing delay ($SpawnRefusedRetryBase, doubling, capped at
+# $SpawnRefusedRetryCap) recorded in state\spawn-refused.json; the stall-ledger reads that file and
+# notifies ONCE per cause after an hour (msg-970 §2's "loud" now comes from the watchdog, not from
+# quarantine). If the LAUNCH cannot be reverted, "not counted" is not established and the run keeps
+# the generic exit-1 path (retry, then quarantine) as before.
 $SpawnRefusedBeforeStartExitCode = 15
+# The pre-start check calls the naysayer backend once, so a refused candidate is not retried every
+# tick: 5 min, 10 min, then every 15 min (Takahito 2026-12-02: "上限は 15 分程度").
+$SpawnRefusedRetryBase = [TimeSpan]::FromMinutes(5)
+$SpawnRefusedRetryCap = [TimeSpan]::FromMinutes(15)
 # A preflight-deferral episode alerts again, once, when it has lasted this long (design v2 D-5b):
 # a permanent failure misclassified as transient must not stay silent.
 $PreflightDeferredEscalateAfter = [TimeSpan]::FromHours(2)
@@ -243,6 +251,10 @@ $dirtyClonesStatePath = Join-Path $dataDir "state\dirty-clones.json"
 # Preflight-deferral episodes per GitHub repo (T-preflight-transient-gh-failure-quarantines-threads
 # design v2 D-5b): { repo_key: { first_at, last_at, count, escalated, repo_dir } }. Sweep-only writer.
 $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
+# Candidates whose spawn was refused before start (exit $SpawnRefusedBeforeStartExitCode), each with
+# its backoff. Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py),
+# which notifies once per cause after an hour.
+$spawnRefusedStatePath = Join-Path $dataDir "state\spawn-refused.json"
 # PR-B (T-role-exit-leaves-clone-off-default-branch): one row per launch whose exit is not yet
 # confirmed. Written before each launch, its own row dropped after a confirmed exit; the sweep's
 # hold acknowledgement for a parked clone requires the project to have no row and no `*` sentinel.
@@ -3595,26 +3607,119 @@ function Get-PreflightRefusedPayload {
     return $null
 }
 
-# The one line the quarantine notice gains for an exit-$SpawnRefusedBeforeStartExitCode run (D-3'):
-# the role was never started, so the reader does not go looking for a turn that never ran. Reads
-# the MINDWIRE_SPAWN_REFUSED_PAYLOAD row; an unreadable or missing row still yields the line, with
-# the exception type 'unknown' — the exit code alone already says nothing was started.
-function Get-SpawnRefusedBeforeStartNote {
+# The MINDWIRE_SPAWN_REFUSED_PAYLOAD row of an exit-$SpawnRefusedBeforeStartExitCode run, as
+# @{ role; exc_type; detail }. An unreadable or missing row yields 'unknown' fields — the exit code
+# alone already says nothing was started.
+function Get-SpawnRefusedPayload {
     param($Output)
-    $excType = 'unknown'
-    $role = ''
+    $out = @{ role = ''; exc_type = 'unknown'; detail = '' }
     foreach ($line in @($Output)) {
         if ("$line" -match '^MINDWIRE_SPAWN_REFUSED_PAYLOAD\s+(.*)$') {
             try {
                 $p = $Matches[1] | ConvertFrom-Json -ErrorAction Stop
-                if ($p.exc_type) { $excType = "$($p.exc_type)" }
-                if ($p.role) { $role = "$($p.role)" }
+                if ($p.role) { $out.role = "$($p.role)" }
+                if ($p.exc_type) { $out.exc_type = "$($p.exc_type)" }
+                if ($p.detail) { $out.detail = "$($p.detail)" }
             } catch { }
             break
         }
     }
-    $roleText = if ($role) { " role=$role" } else { '' }
-    return "どの role も起動していません（spawn 前に拒否: $excType$roleText）。この run は launches_same_head に数えていません。"
+    return $out
+}
+
+# The one line the quarantine notice gains when an exit-$SpawnRefusedBeforeStartExitCode run falls
+# back to the generic path — which happens only when its LAUNCH could not be reverted. The line says
+# no role was started, and (PR #626 gate round 1, objection 2) never claims the run was left out of
+# launches_same_head: the failed revert means it was counted.
+function Get-SpawnRefusedBeforeStartNote {
+    param($Output, [string]$RevertError)
+    $p = Get-SpawnRefusedPayload -Output $Output
+    $roleText = if ($p.role) { " role=$($p.role)" } else { '' }
+    $line = "どの role も起動していません（spawn 前に拒否: $($p.exc_type)$roleText）。"
+    $why = if ($RevertError) { "（$RevertError）" } else { '' }
+    return $line + "LAUNCH の取り消しに失敗したため、この run は launches_same_head に数えられています$why。"
+}
+
+# The deferral state (state\spawn-refused.json), one entry per candidate key:
+# @{ first_at; last_at; attempts; next_at; role; exc_type; detail; project; thread_id }.
+function ConvertTo-SpawnRefusedState {
+    param($State)
+    $out = @{}
+    if ($null -eq $State) { return $out }
+    $pairs = if ($State -is [hashtable]) { $State.GetEnumerator() | ForEach-Object { @{ k = $_.Key; v = $_.Value } } }
+             else { $State.PSObject.Properties | ForEach-Object { @{ k = $_.Name; v = $_.Value } } }
+    foreach ($pair in $pairs) {
+        $v = $pair.v
+        if ($null -eq $v) { continue }
+        $get = { param($n) if ($v -is [hashtable]) { $v[$n] } else { $v.$n } }
+        $out[$pair.k] = @{
+            first_at  = ConvertTo-RetryIso (& $get 'first_at')
+            last_at   = ConvertTo-RetryIso (& $get 'last_at')
+            next_at   = ConvertTo-RetryIso (& $get 'next_at')
+            attempts  = [int](& $get 'attempts')
+            role      = "$(& $get 'role')"
+            exc_type  = "$(& $get 'exc_type')"
+            detail    = "$(& $get 'detail')"
+            project   = "$(& $get 'project')"
+            thread_id = "$(& $get 'thread_id')"
+        }
+    }
+    return $out
+}
+
+# Record one more refusal of $Key and schedule its next attempt: $Base after the first refusal,
+# doubling, never more than $Cap. Pure apart from mutating $State; the clock is a parameter.
+function Update-SpawnRefusedDeferral {
+    param([hashtable]$State, [string]$Key, [string]$Project, [string]$ThreadId, [hashtable]$Payload,
+          [datetime]$NowUtc, [TimeSpan]$Base = $SpawnRefusedRetryBase, [TimeSpan]$Cap = $SpawnRefusedRetryCap)
+    $now = $NowUtc.ToUniversalTime()
+    $prev = $State[$Key]
+    $attempts = if ($null -ne $prev) { [int]$prev.attempts + 1 } else { 1 }
+    $minutes = [Math]::Min($Cap.TotalMinutes, $Base.TotalMinutes * [Math]::Pow(2, [Math]::Min($attempts - 1, 10)))
+    $first = if ($null -ne $prev -and $prev.first_at) { "$($prev.first_at)" } else { $now.ToString('o') }
+    $rec = @{
+        first_at  = $first
+        last_at   = $now.ToString('o')
+        next_at   = $now.AddMinutes($minutes).ToString('o')
+        attempts  = $attempts
+        role      = "$($Payload.role)"
+        exc_type  = "$($Payload.exc_type)"
+        detail    = "$($Payload.detail)"
+        project   = $Project
+        thread_id = $ThreadId
+    }
+    $State[$Key] = $rec
+    return $rec
+}
+
+# Whether $Key is still inside its backoff (its next attempt is later than $NowUtc).
+function Test-SpawnRefusedWaiting {
+    param([hashtable]$State, [string]$Key, [datetime]$NowUtc)
+    if ($null -eq $State -or -not $State.ContainsKey($Key)) { return $false }
+    $next = $null
+    try { $next = ConvertTo-UtcInstant $State[$Key].next_at } catch { $next = $null }
+    if ($null -eq $next) { return $false }
+    return $NowUtc.ToUniversalTime() -lt $next
+}
+
+# Whether a run that ended with $ExitCode ends $Key's refusal episode: it must have got past the
+# spawn. Exits that stop before the spawn (clone guard, git-sync, ref snapshot, preflight) prove
+# nothing either way, and exit $SpawnRefusedBeforeStartExitCode is the refusal itself.
+function Test-SpawnRefusedEpisodeOver {
+    param([int]$ExitCode)
+    return ($ExitCode -ne $SpawnRefusedBeforeStartExitCode -and $ExitCode -ne $GitSyncDeferredExitCode -and
+            (Test-RefSnapshotEpisodeOver -ExitCode $ExitCode))
+}
+
+# Drop entries whose thread left the sweep (closed, unregistered): nothing will retry them, and the
+# watchdog would keep listing them. Returns the removed keys.
+function Remove-SpawnRefusedNotCandidates {
+    param([hashtable]$State, [string[]]$CandidateKeys)
+    $removed = @()
+    foreach ($k in @($State.Keys)) {
+        if (@($CandidateKeys) -notcontains $k) { [void]$State.Remove($k); $removed += $k }
+    }
+    return ,$removed
 }
 
 function Get-PreflightRefusedNoticeKey {
@@ -7550,6 +7655,12 @@ try {
     # that repo_dir's candidates are skipped this tick only (design v1 D-5); nothing is persisted.
     $preflightDeferredRepoDirs = @{}
     $preflightDeferredEpisodes = ConvertTo-PreflightDeferredEpisodes -State (Get-JsonState -Path $preflightDeferredStatePath)
+    $spawnRefusedState = ConvertTo-SpawnRefusedState -State (Get-JsonState -Path $spawnRefusedStatePath)
+    $spawnRefusedPruned = Remove-SpawnRefusedNotCandidates -State $spawnRefusedState -CandidateKeys @($candidates | ForEach-Object { $_.key })
+    if ($spawnRefusedPruned.Count -gt 0) {
+        Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+        Write-Log "spawn-refused: dropped $($spawnRefusedPruned.Count) entr(ies) no longer in the sweep: $($spawnRefusedPruned -join ', ')"
+    }
     # PR-B: projects whose unacknowledged HOLD met a parked clone this tick, and the projects a launch
     # Projects whose HOLD is not (freshly) acknowledged, each mapped to the `--why` the sweep's own
     # acknowledgement will carry, and the projects a launch was attempted for this tick. Both are per
@@ -7708,6 +7819,14 @@ try {
         if (Test-DirtyCloneSkip -RepoDir $cand.repo_dir -DirtyRepoDirs $preflightDeferredRepoDirs) {
             $dispositions[$cand.key] = 'preflight-deferred-skipped'
             Write-Log "preflight-deferred-skipped $($cand.key): repo_dir=$($cand.repo_dir) had its preflight deferred earlier this tick, not launching"
+            continue
+        }
+        # Spawn refused before start on an earlier tick, still inside its backoff (Takahito 2026-12-02):
+        # no LAUNCH commit, no daemon, so no backend call either. Retry-pending is not touched.
+        if (Test-SpawnRefusedWaiting -State $spawnRefusedState -Key $cand.key -NowUtc $nowUtc) {
+            $srRec = $spawnRefusedState[$cand.key]
+            $dispositions[$cand.key] = 'spawn-refused-wait'
+            Write-Log "spawn-refused-wait $($cand.key): $($srRec.attempts) refusal(s) before start since $($srRec.first_at); next attempt at $($srRec.next_at), not launching"
             continue
         }
 
@@ -8014,6 +8133,13 @@ try {
             (Clear-GitSyncDeferredNotice -State $notifyState -RepoDir $cand.repo_dir -CandidateKey $cand.key)) {
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "git-sync-deferred $($cand.key): episode over (exit=$code) — notice key cleared"
+        }
+        # A run that got past the spawn ends this candidate's spawn-refused episode (its thread drops
+        # out of the watchdog's per-cause notice; the last one out is the recovery notice).
+        if ((Test-SpawnRefusedEpisodeOver -ExitCode $code) -and $spawnRefusedState.ContainsKey($cand.key)) {
+            [void]$spawnRefusedState.Remove($cand.key)
+            Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+            Write-Log "spawn-refused $($cand.key): episode over (exit=$code) — spawned past the pre-start checks"
         }
         # Same for the ref-snapshot episode (see Test-RefSnapshotEpisodeOver).
         if ((Test-RefSnapshotEpisodeOver -ExitCode $code) -and
@@ -8370,18 +8496,35 @@ try {
         }
 
         # EXIT CODE $SpawnRefusedBeforeStartExitCode — the first spawn of the run was refused before
-        # anything started (T-naysayer-attestation-preflight-counts-toward-stall, design v2.1 D-3').
-        # MUST stay above the generic non-zero branch, and MUST NOT `continue`: only the LAUNCH is
-        # reverted here (no backoff, no launches_same_head — msg-9782 "the role went silent"), then
-        # the run falls through to the generic branch exactly like exit 1. Unlike exits 11 / 13 the
-        # retry IS consumed (no $retryLaunched--, retry-pending is written as for exit 1), so the
-        # second refusal reaches quarantine + Discord (fail-loud kept, Tier-C msg-970 §2).
+        # anything started (T-naysayer-attestation-preflight-counts-toward-stall, design v2.1 D-3';
+        # Takahito ruling 2026-12-02). MUST stay above the generic non-zero branch. A launch deferral,
+        # like exits 11 / 13: the LAUNCH is reverted (no backoff, no launches_same_head — msg-9782 "the
+        # role went silent"), retry-pending is untouched, NO quarantine and no per-thread notice; the
+        # next attempt waits out a growing delay (Update-SpawnRefusedDeferral). The stall-ledger
+        # notifies once per cause after an hour (msg-970 §2: loud, but no longer through quarantine).
+        # Only when the revert FAILED is "not counted" unestablished: then the run keeps the generic
+        # exit-1 path below (retry, then quarantine + Discord), and its notice says it WAS counted.
         $spawnRefusedNote = ''
         if ($code -eq $SpawnRefusedBeforeStartExitCode) {
             $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
-            if ($revert.ok) { Write-Log "spawn-refused-before-start $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head); retry / quarantine as for exit 1" }
-            else { Write-Log "WARN spawn-refused-before-start $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
-            $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $output
+            if ($revert.ok) {
+                $dispositions[$cand.key] = 'spawn-refused'
+                if ($retryState.pending.ContainsKey($cand.key)) {
+                    $retryLaunched--
+                    Write-Log "retry-launch $($cand.key): spawn refused before start (exit $code) — retry-pending kept, retry not consumed"
+                }
+                $srRec = Update-SpawnRefusedDeferral -State $spawnRefusedState -Key $cand.key -Project $cand.project `
+                    -ThreadId $cand.thread_id -Payload (Get-SpawnRefusedPayload -Output $output) -NowUtc ((Get-Date).ToUniversalTime())
+                Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+                Write-Log "spawn-refused-before-start $($cand.key): exit=$code role=$($srRec.role) exc_type=$($srRec.exc_type) — LAUNCH reverted (not counted), no quarantine, retry-pending untouched; refusal $($srRec.attempts) since $($srRec.first_at), next attempt at $($srRec.next_at); sweep CONTINUES"
+                continue
+            }
+            Write-Log "WARN spawn-refused-before-start $($cand.key): LAUNCH commit NOT reverted — $($revert.error); the run WAS counted, so it takes the generic exit-1 path (retry, then quarantine)"
+            if ($spawnRefusedState.ContainsKey($cand.key)) {
+                [void]$spawnRefusedState.Remove($cand.key)
+                Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+            }
+            $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $output -RevertError "$($revert.error)"
         }
 
         # NON-ZERO EXIT — retry once, then quarantine; notify; keep going. (T-retry-once-before-

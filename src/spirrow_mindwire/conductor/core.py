@@ -862,6 +862,10 @@ class Conductor:
         # ``_spawn`` gets a handle back; a relay post is not a spawn (Obj-1-2). Read by ``_spawn``
         # to decide whether a refusal-before-start means "this run started no role at all".
         self._any_role_spawned = False
+        # Whether a spawn attempt in this run timed out (PR #626 gate round 1, objection 1). A timed
+        # out attempt may have created a process whose handle never came back, so after one the
+        # run's start state is unknown and a later refusal can no longer prove "no role started".
+        self._spawn_start_unknown = False
         # T42 stall watchdog input, handed down by the sweep (``--launches-same-head`` /
         # ``--launch-head-msg-id``). The defaults (0 / None) never stall, so a bare Conductor
         # and every caller that predates T42 behave exactly as before.
@@ -4342,8 +4346,9 @@ class Conductor:
         msg-10333 v2.1 D-1''): a refusal carrying
         :class:`~spirrow_mindwire.exceptions.SpawnRefusedBeforeStart`, while no role has been
         spawned in this run, is recorded in the stop slot before it propagates unchanged — that is
-        what lets ``loop_runner.main`` exit 15 (launch not counted) instead of 1. Any other
-        exception, or a refusal after an earlier spawn, records nothing.
+        what lets ``loop_runner.main`` exit 15 (launch skipped, not counted) instead of 1. Any
+        other exception, a refusal after an earlier spawn, or a refusal after an earlier attempt
+        timed out (its process may exist: start state unknown) records nothing.
         """
         for attempt in range(1, SPAWN_ATTEMPTS + 1):
             try:
@@ -4352,10 +4357,15 @@ class Conductor:
                 self._any_role_spawned = True
                 return handle
             except SpawnRefusedBeforeStart as refused:
-                if not self._any_role_spawned and self._stop_slot is not None:
+                if (
+                    not self._any_role_spawned
+                    and not self._spawn_start_unknown
+                    and self._stop_slot is not None
+                ):
                     self._stop_slot.spawn_refused = spawn_refused_record(role.value, refused)
                 raise
             except AdapterSpawnTimeoutError as exc:
+                self._spawn_start_unknown = True
                 event = spawn_timeout_event(
                     adapter_id=exc.adapter_id,
                     instance_id=identity,

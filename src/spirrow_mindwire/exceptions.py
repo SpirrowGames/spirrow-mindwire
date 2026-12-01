@@ -80,8 +80,9 @@ class SpawnRefusedBeforeStart(Exception):  # noqa: N818 — a marker, not an err
     A spawn failure whose start state is unknown (a process may exist and the handle was simply
     not returned) must NOT carry this marker: it keeps the generic exit 1, which the sweep counts.
     ``loop_runner.main`` maps a run that ended on this marker, with no role spawned before it, to
-    exit 15 (``SPAWN_REFUSED_BEFORE_START_EXIT_CODE``); the sweep reverts the LAUNCH and then
-    retries / quarantines exactly as for exit 1.
+    exit 15 (``SPAWN_REFUSED_BEFORE_START_EXIT_CODE``); the sweep treats it as a launch deferral —
+    LAUNCH reverted, no quarantine, retried after a growing delay (Takahito 2026-12-02; see
+    :mod:`spirrow_mindwire.conductor.spawn_refused`).
 
     A mixin, not an :class:`AdapterError`: the dispatcher's own refusals are a ``LookupError`` and
     a ``ValueError`` and keep those bases.

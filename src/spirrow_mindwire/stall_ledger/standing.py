@@ -37,6 +37,12 @@ HOLD_REMIND_EVERY = timedelta(days=7)
 
 PARKED_SYNC_FILE = "board-parked-sync.json"
 
+#: Spawns refused before start are retried by the sweep (5, 10, then every 15 min); one that has
+#: kept being refused this long is a cause worth one notice (Takahito 2026-12-02: "1h 続いたら").
+SPAWN_REFUSED_NOTIFY_AFTER = timedelta(hours=1)
+#: Threads named in the one notice; the rest are counted.
+_SPAWN_REFUSED_LIST = 10
+
 
 def _parse(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
@@ -99,6 +105,52 @@ def hold_stops(controls: Mapping[str, ProjectControl | None], *, now: datetime) 
     return out
 
 
+def spawn_refused_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
+    """One stop per role whose spawns have been refused before start for an hour or more.
+
+    T-naysayer-attestation-preflight-counts-toward-stall (Takahito 2026-12-02): such a refusal is
+    a launch deferral, not a quarantine, so nothing per thread is notified. When a cause persists
+    (the naysayer backend down), the watchdog says so once, with the threads it holds up; the
+    stop's unit is the cause, so its end is one recovery notice. The thread stops themselves are
+    explained by the ``spawn_refused_thread`` reason.
+    """
+    groups: dict[str, list[tuple[str, dict[str, object]]]] = {}
+    for key, entry in files.spawn_refused.items():
+        if isinstance(entry, dict):
+            groups.setdefault(str(entry.get("role") or "?"), []).append((str(key), entry))
+    out: list[OpenStop] = []
+    for role, rows in sorted(groups.items()):
+        firsts = [t for t in (_parse(e.get("first_at")) for _, e in rows) if t is not None]
+        since = min(firsts) if firsts else now
+        if now - since < SPAWN_REFUSED_NOTIFY_AFTER:
+            continue
+        keys = sorted(k for k, _ in rows)
+        shown = ", ".join(keys[:_SPAWN_REFUSED_LIST])
+        if len(keys) > _SPAWN_REFUSED_LIST:
+            shown += f" ほか {len(keys) - _SPAWN_REFUSED_LIST} 本"
+        exc_types = sorted({str(e.get("exc_type") or "?") for _, e in rows})
+        diagnosis = one(
+            "spawn_refused",
+            role=role,
+            exc_type=", ".join(exc_types),
+            count=len(keys),
+            threads=shown,
+        )
+        unit = f"spawn-refused:{role}"
+        out.append(
+            OpenStop(
+                notice_id=unit,
+                unit=unit,
+                since=since,
+                next_token=None,
+                reason=diagnosis.reason,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
+            )
+        )
+    return out
+
+
 def hold_is_due(stop: OpenStop, *, now: datetime) -> bool:
     return now - stop.since >= HOLD_NOTIFY_AFTER
 
@@ -127,8 +179,10 @@ __all__ = [
     "HOLD_NOTIFY_AFTER",
     "HOLD_REMIND_EVERY",
     "PARKED_SYNC_FILE",
+    "SPAWN_REFUSED_NOTIFY_AFTER",
     "clone_stops",
     "hold_is_due",
     "hold_stops",
     "parked_sync_failures",
+    "spawn_refused_stops",
 ]
