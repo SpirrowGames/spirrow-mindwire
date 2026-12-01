@@ -510,6 +510,10 @@ class ImplementerSdkAdapter:
     capabilities: frozenset[Capability] = frozenset(
         {Capability.READ_THREAD, Capability.POST_REPLY, Capability.EXECUTE_CODE}
     )
+    #: ``halt`` reports ``HealthStatus.exit_confirmed`` from the Job's process count (design v8,
+    #: T-duplicate-dispatch-onto-one-thread-has-no-detector), so this adapter's sessions take
+    #: part in the session board. Read by ``Dispatcher.confirms_exit``.
+    confirms_exit: bool = True
 
     def __init__(
         self,

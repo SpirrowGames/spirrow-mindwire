@@ -79,7 +79,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..clone_guard import DirtyCloneError, DirtyCloneReason
 from ..clone_retreat_log import PendingNotice, load_pending_notice, mark_delivered
@@ -149,6 +149,7 @@ from ..value_objects import (
     ChatroomEvent,
     Event,
     EventType,
+    HealthStatus,
     NewMessagePayload,
     Role,
     SessionHandle,
@@ -220,6 +221,7 @@ from .human_identity import is_human_identity
 from .retry_notice import RetryOf, retry_notice_for
 from .roster import RoleResolutionError, derive_identity_by_role
 from .run_budget import RunPhase, enter_phase
+from .session_board import END_REASON_RUN_ENDED, SessionBoard, SessionClaim
 from .spawn_refused import SpawnRefusedRecord, spawn_refused_record
 from .spawn_timeout import (
     SPAWN_ATTEMPTS,
@@ -378,6 +380,29 @@ class ConductorDispatcher(Protocol):
     async def dispatch(self, handle: SessionHandle, event: ChatroomEvent) -> None: ...
 
 
+@runtime_checkable
+class BoardDispatcher(Protocol):
+    """What the session board needs on top of :class:`ConductorDispatcher` (design v8).
+
+    Required only when a ``session_board`` is wired; the real ``Dispatcher`` satisfies it.
+    """
+
+    def confirms_exit(self, role: Role) -> bool: ...
+
+    async def spawn_instance(
+        self,
+        thread_ref: ThreadRef,
+        role: Role,
+        instance_id: str,
+        *,
+        cc_session_uuid: str | None = None,
+    ) -> SessionHandle: ...
+
+    async def halt(self, handle: SessionHandle) -> None: ...
+
+    async def health(self, handle: SessionHandle) -> HealthStatus: ...
+
+
 class PrGate(Protocol):
     """The orchestrator slice the conductor fires for the Tier B PR-gate (PR-2b-2).
 
@@ -420,6 +445,14 @@ class PrStateSource(Protocol):
     """
 
     async def fetch_pr_state(self, pr: PrRef) -> PrState: ...
+
+
+@dataclass(frozen=True)
+class SpawnClaimRefused:
+    """``Conductor._spawn`` returned this instead of a handle: the session board claim did not
+    clear (duplicate, stale read, or a board fault), so nothing was spawned."""
+
+    claim: SessionClaim
 
 
 class StopReason(StrEnum):
@@ -687,6 +720,7 @@ class Conductor:
         conditional_proceed_notice: str | None = None,
         clone_retreat_log_path: Path | None = None,
         references_index_path: Path | None = None,
+        session_board: SessionBoard | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -900,6 +934,21 @@ class Conductor:
         # clears its record. The conductor reads and writes no file for this (I-SY3).
         self._resume_notice = resume_notice
         self._resume_notice_delivered = False
+        # Duplicate-dispatch detection (design v8, T-duplicate-dispatch-onto-one-thread-has-no-
+        # detector). ``None`` = not wired: nothing is declared and spawning is as before. Only a
+        # role whose adapter reports exit evidence takes part (``Dispatcher.confirms_exit``).
+        # ``_board_claims`` holds the claim each participating identity was spawned under in
+        # this run, for the ``run_ended`` declaration at the end of :meth:`run`.
+        self._session_board = session_board
+        self._board_claims: dict[str, SessionClaim] = {}
+        self._board_dispatcher: BoardDispatcher | None = None
+        if session_board is not None:
+            if not isinstance(dispatcher, BoardDispatcher):
+                raise ValueError(
+                    "session_board needs a dispatcher with confirms_exit / halt / health "
+                    "and a cc_session_uuid spawn"
+                )
+            self._board_dispatcher = dispatcher
         # D-4' G3 (veto form, msg-5219 / Bohr msg-5229 R3'): the Decider's veto answer for ONE
         # head, keyed by that head's msg id (``_prefetch_proceed_veto``) as
         # ``(head_id, vetoed, ask_score)``. ``_route`` is synchronous and the Decider is not, so
@@ -943,6 +992,20 @@ class Conductor:
     async def run(self) -> ConductorOutcome:
         """Drive the thread turn-by-turn until a stop condition; return the outcome.
 
+        The rounds are :meth:`_run_rounds`. When they return an outcome (any stop reason), each
+        session this run claimed on the session board is halted, and its row is ended with
+        ``run_ended`` only if the adapter then reports ``exit_confirmed is True`` (design v8
+        §2-2). When the rounds raise or are cancelled, nothing is ended: the rows stay open for a
+        person to check (design v4, Obj-10-1).
+        """
+        sessions: dict[str, SessionHandle] = {}
+        outcome = await self._run_rounds(sessions)
+        await self._end_board_sessions(sessions)
+        return outcome
+
+    async def _run_rounds(self, sessions: dict[str, SessionHandle]) -> ConductorOutcome:
+        """The rounds of :meth:`run`; ``sessions`` is filled with the identities spawned here.
+
         Each turn re-reads the thread (the prior turn's reply was posted synchronously by
         ``dispatch`` → gateway). **Precondition**: the gateway is read-your-writes consistent for a
         single thread (magickit/conclair is; the shipped ``ChatroomWatcher`` relies on the same), so
@@ -952,9 +1015,9 @@ class Conductor:
         One adapter session is kept per participant **identity** and reused across turns (so a
         participant accumulates context in its session); each identity is (re-)spawned lazily.
         """
-        # Keyed by identity, not role: two distinct personas sharing a role must each get their own
-        # session, else the second persona's turn is misrouted to the first (Tier B msg-526).
-        sessions: dict[str, SessionHandle] = {}
+        # ``sessions`` is keyed by identity, not role: two distinct personas sharing a role must
+        # each get their own session, else the second persona's turn is misrouted to the first
+        # (Tier B msg-526).
         processed_msg_id: str | None = None
         forced = 0
         forced_saveable = 0
@@ -1378,6 +1441,14 @@ class Conductor:
                     handle = sessions.get(author_identity)
                     if handle is None:
                         spawned = await self._spawn(author_role, author_identity)
+                        if isinstance(spawned, SpawnClaimRefused):
+                            return self._stop(
+                                round_index,
+                                StopReason.NO_PROGRESS,
+                                latest_msg_id,
+                                forced,
+                                forced_saveable,
+                            )
                         if isinstance(spawned, SpawnGaveUp):
                             return self._stop(
                                 round_index,
@@ -1496,6 +1567,14 @@ class Conductor:
             handle = sessions.get(target_identity)
             if handle is None:
                 spawned = await self._spawn(target_role, target_identity)
+                if isinstance(spawned, SpawnClaimRefused):
+                    return self._stop(
+                        round_index,
+                        StopReason.NO_PROGRESS,
+                        latest_msg_id,
+                        forced,
+                        forced_saveable,
+                    )
                 if isinstance(spawned, SpawnGaveUp):
                     return self._stop(
                         round_index,
@@ -4330,8 +4409,16 @@ class Conductor:
         round_number = len(posts) + 1
         return round_number, render_review_round_line(round_number, _msg_id(posts[-1]))
 
-    async def _spawn(self, role: Role, identity: str) -> SessionHandle | SpawnGaveUp:
+    async def _spawn(
+        self, role: Role, identity: str
+    ) -> SessionHandle | SpawnGaveUp | SpawnClaimRefused:
         """Spawn the session for ``identity``: the one spawn path (Bohr msg-5053 D-1..D-3).
+
+        Session board first (design v6/v8): when a board is wired and ``role``'s adapter reports
+        exit evidence, the session is declared and compared before any process exists. A claim
+        that does not clear returns :class:`SpawnClaimRefused` and spawns nothing; the caller
+        stops on ``StopReason.NO_PROGRESS`` and posts nothing to the thread (design v2 §2-2,
+        v5 §2-1). A clear claim's uuid is the one the CLI session starts on.
 
         Returns the handle, or :class:`~.spawn_timeout.SpawnGaveUp` when every attempt timed out
         and the notice saying so landed in the thread; the caller then stops on
@@ -4350,10 +4437,27 @@ class Conductor:
         other exception, a refusal after an earlier spawn, or a refusal after an earlier attempt
         timed out (its process may exist: start state unknown) records nothing.
         """
+        spawn_kwargs: dict[str, Any] = {}
+        board_dispatcher = self._board_dispatcher
+        if (
+            self._session_board is not None
+            and board_dispatcher is not None
+            and board_dispatcher.confirms_exit(role)
+        ):
+            claim = await self._session_board.claim(self._thread_ref.thread_id, identity)
+            if not claim.may_spawn:
+                return SpawnClaimRefused(claim=claim)
+            self._board_claims[identity] = claim
+            spawn_kwargs["cc_session_uuid"] = claim.cc_session_uuid
         for attempt in range(1, SPAWN_ATTEMPTS + 1):
             try:
                 with enter_phase(self._run_phase, f"{role.value}.spawn"):
-                    handle = await self._dispatcher.spawn_instance(self._thread_ref, role, identity)
+                    # One call site (tests/test_spawn_timeout_retry.py pins it). A board
+                    # participant passes its declared uuid; everyone else spawns exactly as
+                    # before, with no keyword at all.
+                    handle = await self._dispatcher.spawn_instance(
+                        self._thread_ref, role, identity, **spawn_kwargs
+                    )
                 self._any_role_spawned = True
                 return handle
             except SpawnRefusedBeforeStart as refused:
@@ -4405,6 +4509,58 @@ class Conductor:
                     raise
                 return SpawnGaveUp(notice_msg_id=posted_id)
         raise AssertionError("unreachable: the last attempt returns or raises")
+
+    async def _end_board_sessions(self, sessions: dict[str, SessionHandle]) -> None:
+        """End each claimed row whose session is confirmed gone (design v8 §2-2).
+
+        Per claim: halt the session (idempotent, so the daemon's later ``aclose`` halt is a
+        no-op), read its health, and declare ``run_ended`` only on ``exit_confirmed is True``.
+        A claim with no session (the spawn gave up or raised), a health read that raised, or
+        any other ``exit_confirmed`` leaves the row open and logs the uuid for a person to
+        check. Pinned by tests/test_conductor_session_board_wiring.py.
+        """
+        board = self._session_board
+        dispatcher = self._board_dispatcher
+        if board is None or dispatcher is None:
+            return
+        claims, self._board_claims = self._board_claims, {}
+        for identity, claim in claims.items():
+            handle = sessions.get(identity)
+            confirmed: bool | None = None
+            if handle is not None:
+                try:
+                    await dispatcher.halt(handle)
+                except Exception as exc:
+                    logger.warning(
+                        "session_board.halt_raised uuid=%s identity=%s (%s: %s) — reading "
+                        "exit evidence anyway",
+                        claim.cc_session_uuid,
+                        identity,
+                        type(exc).__name__,
+                        exc,
+                    )
+                try:
+                    confirmed = (await dispatcher.health(handle)).exit_confirmed
+                except Exception as exc:
+                    logger.warning(
+                        "session_board.health_raised uuid=%s identity=%s (%s: %s)",
+                        claim.cc_session_uuid,
+                        identity,
+                        type(exc).__name__,
+                        exc,
+                    )
+            if confirmed is True:
+                await board.end(claim, END_REASON_RUN_ENDED)
+                continue
+            logger.warning(
+                "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
+                "exit_confirmed=%s — needs a person to check",
+                claim.cc_session_uuid,
+                claim.thread_id,
+                identity,
+                handle is not None,
+                confirmed,
+            )
 
     async def _dispatch_recording(
         self,
@@ -4703,6 +4859,14 @@ class Conductor:
         handle = sessions.get(implementer_identity)
         if handle is None:
             spawned = await self._spawn(self._implementer_role, implementer_identity)
+            if isinstance(spawned, SpawnClaimRefused):
+                return self._stop(
+                    round_index,
+                    StopReason.NO_PROGRESS,
+                    _msg_id(trigger),
+                    forced,
+                    forced_saveable,
+                )
             if isinstance(spawned, SpawnGaveUp):
                 return self._stop(
                     round_index, StopReason.HUMAN, spawned.notice_msg_id, forced, forced_saveable
