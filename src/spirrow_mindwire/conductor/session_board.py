@@ -5,6 +5,15 @@ session for one identity on one thread, it declares that session on the T45 boar
 board back. Two lanes that both declare before they compare cannot both miss each other: the one
 whose declaration committed second reads the first one's row (design v2 §2, msg-10344 Obj-8-2).
 
+That holds under one assumption about ``session_list``: an answer is the board state after a
+PREFIX of the single commit order of writes — it may lag, but never shows a later write while
+hiding an earlier one. A lagging answer that misses our own row is ``STALE_READ``; one that holds
+our row also holds every start committed before it. Pinned by
+``tests/test_conductor_session_board_concurrency.py::test_every_interleaving_prefix_lagging_reads_at_most_one_clears``
+(two concurrent claims, every interleaving, every lag 0-3: at most one ``CLEAR``, refused claims
+end only their own rows); ``::test_non_prefix_read_breaks_the_guarantee`` shows the assumption is
+load-bearing.
+
 The order, per participating session (v6 msg-10353 §1, v7 msg-10356 §1):
 
 1. pick the Claude Code session uuid (the adapter starts the CLI on it, PR-A ``SpawnContext``);
