@@ -42,16 +42,64 @@ What it does NOT do (ADR-2026-05-23-07 §8 decision 3, msg-9299 §6). This narro
 ``gh`` writes so that the body of a write is a literal fixed in the command string. It does not
 close the path to GitHub: ``git push``, another program going out through the proxy, and the
 content of an allowed write itself are all untouched. It is not a guarantee that nothing leaves.
-For L-p2 two different things remain (msg-9823 §2):
+For L-p2, what an allowed operation carries by nature remains (msg-9823 §2): the PR / run number
+or name needed to perform it is sent to GitHub as long as the operation is allowed. R-d restricts
+the *form* of an argument (``owner/repo``, branch, tag, number shapes), not whether its value is
+safe. The two narrower restrictions msg-9823 §2 recorded as candidates are now taken (B below).
 
-* narrower restrictions not taken this time — limiting ``-R`` and an ``owner/repo`` positional to
-  the clone's ``origin``, and a branch to a ref that exists locally. Both need the hook to read
-  git state at call time; they are a separate design, recorded as candidates.
-* what an allowed operation carries by nature — the PR / run number or name needed to perform it
-  is sent to GitHub as long as the operation is allowed, and would be even with the narrower
-  restrictions above. R-d restricts the *form* of an argument (``owner/repo``, branch, tag, number
-  shapes), not whether its value is safe: ``gh repo view <any name-shaped text>`` passes R-d and
-  is sent.
+B: arguments bound to the clone's git state (thread ``T-gh-guard-args-bound-to-local-git-state``,
+msg-10299 as revised by msg-10301 and msg-10303, Einstein's go after msg-10303). Every literal
+``gh`` node is also judged against a :class:`GitSnapshot` the hook takes of the clone at its
+``cwd`` (:func:`git_needs`, :func:`read_git_snapshot`; :func:`decide` stays pure in
+``(cmd, snap)``):
+
+* B-1, the repository (``gh_repo_not_origin``). Every row but ``auth setup-git`` names it, written
+  with its host: ``-R github.com/<owner>/<repo>`` on every ``pr``/``issue`` write and every table
+  row (R-B1a); the one positional of ``repo view``/``clone``; for ``gh api``,
+  ``--hostname github.com`` and an endpoint that is, as a whole, ``repos/<owner>/<repo>(/seg)*``
+  with no ``.``/``..`` segment, no ``%``, ``?``, ``#``, backslash, ``{}`` or empty segment
+  (Obj-1-3). ``<owner>/<repo>`` must equal the clone's ``origin`` on github.com (R-B1b, case
+  ignored). A URL selector (``gh pr comment https://...``) names its own repository and is denied.
+  A ``gh`` node with an assignment prefix, and a call that sets or exports a ``GH_*`` / ``GIT_*``
+  variable, are denied (R-B1c / R-B1e). Outside a git clone whose ``origin`` is on github.com no
+  repository can be named, so ``gh repo clone`` works only for the clone's own repository, and
+  ``gh api`` outside ``repos/`` (``graphql``, ``user``) is denied (msg-10301 (a), (b)).
+* B-2, the branches (``gh_ref_not_local``). Every branch a call sends is written in it and exists
+  in the clone as ``refs/heads/<b>`` or ``refs/remotes/origin/<b>`` (``git show-ref --verify
+  --quiet``, exit status only): the selector of a ``pr`` row (``pr status``, which sends the
+  current branch, is no longer a row), ``ruleset check``'s branch, and ``pr create``'s ``--head``
+  and ``--base``, both required (R-B1d, Obj-2-1). Every other branch option (``pr list
+  --base/--head``, ``run list --branch``, ``workflow view --ref``) stays outside the table
+  (:data:`_BRANCH_OPTS`, Obj-1-4). Tags are not bound (``release view <tag>``).
+* ``pr create`` takes ``-R``, ``--head``, ``--base``, ``-t`` and a body (``--body`` or
+  ``--body-file -``); ``--fill*`` / ``--web`` and every unlisted option stay denied (Obj-2-2).
+
+Why the values are the clone's and not the caller's: gh 2.92.0, read at tag ``v2.92.0`` of
+``cli/cli`` (and ``cli/go-gh`` ``v2.13.0`` as pinned by its ``go.mod``), takes every value B checks
+from the command line once it is written there. The source places this rests on:
+
+* host precedence — ``internal/ghrepo/repo.go`` ``FromFullName`` → go-gh
+  ``pkg/repository/repository.go`` ``ParseWithHost``: a three-part ``HOST/OWNER/REPO`` uses its own
+  host, a two-part one the ``GH_HOST``-derived default; ``pkg/cmdutil/repo_override.go``
+  ``OverrideBaseRepoFunc``: ``GH_REPO`` is read only when ``-R`` is empty; ``pkg/cmd/api/api.go``
+  ``apiRun``: an explicit ``--hostname`` replaces the default host. ``repo view``
+  (``pkg/cmd/repo/view/view.go`` ``viewRun``) and ``repo clone`` (``pkg/cmd/repo/clone/clone.go``
+  ``cloneRun``) parse their argument with ``FromFullName``.
+* ``pr create`` (``pkg/cmd/pr/create/create.go``), with all four arguments and no TTY —
+  (i) no push: ``NewCreateContext`` returns ``skipPushRefs`` whenever ``--head`` is given, and
+  ``handlePush`` returns without pushing unless the refs are ``pushableRefs``; (ii) the values
+  sent: ``submitPR`` sends ``title``/``body`` from the flags (``createRun``: ``TitleProvided`` /
+  ``BodyProvided``; ``NewIssueState`` skips ``initDefaultTitleBody`` — the commit log — when both
+  are given), ``headRefName`` from ``--head`` and ``baseRefName`` from ``--base``
+  (``NewCreateContext``: ``branch.<head>.gh-merge-base`` and the default branch are used only when
+  ``--base`` is empty). gh still *reads* local git there — ``getRemotes`` (``git remote``) and
+  ``ReadBranchConfig`` for the head branch — but none of it enters what is sent; a failing read
+  only fails the command.
+
+What B does not cover: which clone ``gh pr checkout`` changes locally (not a send); the content
+of a branch, which ``git push`` sends and which stays untouched (above); a ``GH_*`` variable
+inherited from an earlier Bash call, which the written-out host and ``-R`` override for every
+value B checks.
 
 Launch boundary (msg-9817 §0 as corrected by Obj-25-3). With the launch procedures examined in the
 thread (direct launch, a preceding ``test``), a safe launch boundary has not been established:
@@ -81,8 +129,10 @@ ever put in the reason, logged, or written to stderr.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -288,7 +338,7 @@ def _is_branch_name(v: str | None) -> bool:
 
 
 ALLOW_API_OPTS = frozenset(
-    {"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header"}
+    {"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--hostname"}
 )
 
 # ------------------------------------------------------------------------- tree vocabulary
@@ -853,6 +903,13 @@ def classify_ex(cmd: str) -> tuple[str, bool, bool]:
                 if kind in seen or not (has and lit and _is_branch_name(v)):
                     return "other", True, rec
                 seen.add(kind)
+        if group == "pr" and sub == "create":
+            # msg-10303 Obj-2-2: a title and a body are required, so that gh 2.92.0 never fills
+            # them from the local git log (pkg/cmd/pr/create/create.go NewIssueState).
+            has_title = any(o[1] in ("-t", "--title") for o in opts)
+            has_body = heredoc_form or any(o[1] in ("-b", "--body") for o in opts)
+            if not (has_title and has_body):
+                return "other", True, rec
         rest_opts = [o for o in opts if o[1] not in ALLOW_PR_CREATE_REF_OPTS]
         if all(o[1] in ALLOW_PI_OPTS | stdin_opts for o in rest_opts) and len(pos_vals) <= 1:
             return allowed_cls, True, rec
@@ -924,12 +981,12 @@ GH_SUB_ALIASES: dict[tuple[str, str], str] = {
 
 #: msg-9821 §2: the allowed rows (R-a, R-b, and R-c's one exception ``auth setup-git``). A
 #: ``(group, sub)`` not here is denied. ``auth status`` is judged on its own (:func:`_judge_auth`).
+#: ``pr status`` is not a row any more (msg-10301 Obj-1-2 cut): it sends the current branch.
 _PR_ALLOW = (
     "list",
     "view",
     "diff",
     "checks",
-    "status",
     "checkout",
     "ready",
     "update-branch",
@@ -960,6 +1017,8 @@ L2_ALLOW: frozenset[tuple[str, str]] = frozenset(
 _L2_NUMBER = re.compile(r"[0-9]+")
 _L2_NAME = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 _L2_OWNER_REPO = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+#: msg-10301 Obj-1-1: a repository written with its host. Only the literal host ``github.com``.
+_HOST_REPO = re.compile(r"github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)")
 _L2_JSON_FIELDS = re.compile(r"[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*")
 _L2_STATES = frozenset({"open", "closed", "merged", "all"})
 
@@ -974,6 +1033,13 @@ def _l2_name(v: str) -> bool:
 
 def _l2_owner_repo(v: str) -> bool:
     return _L2_OWNER_REPO.fullmatch(v) is not None
+
+
+def _l2_repo_shape(v: str) -> bool:
+    """The *shape* of a ``-R`` value: ``owner/repo`` or ``github.com/owner/repo``. Whether it is
+    the clone's origin written with its host is the git-bound judgement's (``gh_repo_not_origin``),
+    so a host-less value gets that class rather than ``gh_not_in_table``."""
+    return _l2_owner_repo(v) or _HOST_REPO.fullmatch(v) is not None
 
 
 def _l2_json_fields(v: str) -> bool:
@@ -991,8 +1057,8 @@ def _l2_any(_v: str) -> bool:
 #: Value-taking options every allowed row accepts, with the shape of their value.
 #: ``--jq`` / ``--template`` only format the response locally, so any literal value is accepted.
 _L2_COMMON_VAL: dict[str, Callable[[str], bool]] = {
-    "-R": _l2_owner_repo,
-    "--repo": _l2_owner_repo,
+    "-R": _l2_repo_shape,
+    "--repo": _l2_repo_shape,
     "--json": _l2_json_fields,
     "--jq": _l2_any,
     "--template": _l2_any,
@@ -1022,6 +1088,63 @@ _L2_ROW_FLAGS: dict[tuple[str, str], frozenset[str]] = {
     ("run", "watch"): frozenset({"--watch", "--exit-status"}),
     ("run", "view"): frozenset({"--log-failed"}),
 }
+#: PR subcommands that take a selector (a number or a branch) and that use the current branch when
+#: it is omitted (msg-10301 Obj-1-2 R-B1d); the L-p ``pr`` writes ``comment|edit|review`` too.
+PR_SELECTOR_SUBS = frozenset(
+    {
+        "view",
+        "diff",
+        "checks",
+        "checkout",
+        "ready",
+        "update-branch",
+        "close",
+        "reopen",
+        "merge",
+        "comment",
+        "edit",
+        "review",
+    }
+)
+#: msg-10299 §2 ``_L2_POS_KIND``: the kind of the (at most one) positional argument of a row. A
+#: row not here takes none. ``rd`` keeps the R-d shape (a number or a name).
+_L2_POS_KIND: dict[tuple[str, str], str] = {
+    **{("pr", s): "selector" for s in _PR_ALLOW if s in PR_SELECTOR_SUBS},
+    ("issue", "view"): "number",
+    ("issue", "close"): "number",
+    ("issue", "reopen"): "number",
+    ("run", "view"): "rd",
+    ("run", "watch"): "rd",
+    ("run", "download"): "rd",
+    ("workflow", "view"): "rd",
+    ("release", "view"): "rd",
+    ("release", "download"): "rd",
+    ("ruleset", "view"): "number",
+    ("ruleset", "check"): "branch",
+    ("repo", "view"): "repo",
+    ("repo", "clone"): "repo",
+}
+
+
+def _pos_shape_ok(kind: str | None, v: str) -> bool:
+    if kind == "selector":
+        return _l2_number(v) or _is_branch_name(v)
+    if kind == "number":
+        return _l2_number(v)
+    if kind == "branch":
+        return _is_branch_name(v)
+    if kind == "repo":
+        return _HOST_REPO.fullmatch(v) is not None
+    if kind == "rd":
+        return _l2_number(v) or _l2_name(v)
+    return False
+
+
+#: msg-10301 Obj-1-4: every option name gh 2.92.0 reads a branch from on the groups the table
+#: covers. None of them may sit in a row's value table without the ref check; only ``pr create``
+#: takes them, through L-p (:data:`ALLOW_PR_CREATE_REF_OPTS`), and there they are ref-checked.
+_BRANCH_OPTS = frozenset({"-B", "--base", "-H", "--head", "-b", "--branch", "--ref"})
+
 #: Options that send search text (msg-9819 §3 puts ``--search`` under ``gh_search_text``).
 _L2_SEARCH_OPTS = frozenset({"-S", "--search"})
 #: ``auth status`` is allowed bare or with exactly these; anything else may print the token.
@@ -1050,14 +1173,21 @@ def _is_gh_name(word: str) -> bool:
     return word.replace("\\", "/").rsplit("/", 1)[-1].lower() in GH_NAMES
 
 
-def _row_args_ok(row: tuple[str, str], args: list[str]) -> str | None:
-    """``None`` when every argument of an allowed row has an accepted shape (R-d), otherwise the
-    denying class key. Nothing taken from ``args`` is ever returned."""
+def _l2_vals(row: tuple[str, str]) -> dict[str, Callable[[str], bool]]:
     vals = dict(_L2_COMMON_VAL)
     if row[1] == "list":
         vals.update(_L2_STATE_VAL)
     vals.update(_L2_ROW_VAL.get(row, {}))
+    return vals
+
+
+def _row_args_ok(row: tuple[str, str], args: list[str]) -> str | None:
+    """``None`` when every argument of an allowed row has an accepted shape (R-d, and the row's
+    positional kind :data:`_L2_POS_KIND`, at most one), otherwise the denying class key. Nothing
+    taken from ``args`` is ever returned."""
+    vals = _l2_vals(row)
     flags = _L2_ROW_FLAGS.get(row, frozenset())
+    npos = 0
     i = 0
     while i < len(args):
         a = args[i]
@@ -1082,8 +1212,10 @@ def _row_args_ok(row: tuple[str, str], args: list[str]) -> str | None:
                 att = args[i]
             if not check(att):
                 return "gh_not_in_table"
-        elif not (_l2_number(a) or _l2_name(a)):
-            return "gh_not_in_table"
+        else:
+            npos += 1
+            if npos > 1 or not _pos_shape_ok(_L2_POS_KIND.get(row), a):
+                return "gh_not_in_table"
         i += 1
     return None
 
@@ -1206,10 +1338,292 @@ def _opt_words(words: list[str], vals: frozenset[str]) -> list[tuple[str, str | 
     return out
 
 
-def _node_verdicts(cmd: str, write: bool, write_key: str | None) -> list[Verdict]:
+# ------------------------------------------------ B: arguments bound to the clone's git state
+#: Thread ``T-gh-guard-args-bound-to-local-git-state`` (msg-10299 as revised by msg-10301 and
+#: msg-10303; Einstein's go after msg-10303). The two classes this judgement adds.
+B_CLASSES: tuple[str, ...] = ("gh_repo_not_origin", "gh_ref_not_local")
+
+
+@dataclass(frozen=True)
+class GitSnapshot:
+    """The git state the judgement reads, taken once by the hook before :func:`decide` (msg-10301
+    Obj-1-5), so that ``decide(cmd, snap)`` is a pure function of its two arguments.
+
+    ``origin`` is the lower-cased ``(owner, repo)`` of the hook ``cwd`` clone's ``origin`` on
+    github.com, ``None`` when it could not be read. ``refs`` holds the branch names that exist
+    there as ``refs/heads/<b>`` or ``refs/remotes/origin/<b>``, out of the ones :func:`git_needs`
+    asked for. C-42: neither value ever leaves the guard; they are only compared."""
+
+    origin: tuple[str, str] | None = None
+    refs: frozenset[str] = frozenset()
+
+
+#: No git state at all: every call that names a repository or a branch is denied (fail-closed).
+NO_GIT = GitSnapshot()
+
+_OR = r"([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?"
+_ORIGIN_URL = (
+    re.compile(r"https://(?:[^@/\s]+@)?github\.com(?::443)?/" + _OR, re.IGNORECASE),
+    re.compile(r"ssh://(?:[^@/\s]+@)?github\.com(?::22)?/" + _OR, re.IGNORECASE),
+    re.compile(r"git@github\.com:" + _OR, re.IGNORECASE),
+)
+
+
+def parse_origin_url(url: str) -> tuple[str, str] | None:
+    """``(owner, repo)`` lower-cased from an origin URL on github.com (``https://``, ``ssh://`` or
+    ``git@github.com:``, a trailing ``.git`` dropped, any userinfo discarded), else ``None``."""
+    for rx in _ORIGIN_URL:
+        m = rx.fullmatch(url.strip())
+        if m:
+            return m.group(1).lower(), m.group(2).lower()
+    return None
+
+
+def _split_words(
+    words: list[str], vals: frozenset[str]
+) -> tuple[list[tuple[str, str | None]], list[str]]:
+    """``(options, positionals)`` of ``words`` read with :func:`_opt_words`'s boundaries; after
+    ``--`` every word is a positional."""
+    opts: list[tuple[str, str | None]] = []
+    pos: list[str] = []
+    i = 0
+    only_pos = False
+    while i < len(words):
+        v = words[i]
+        if only_pos or not v.startswith("-") or v == "-":
+            pos.append(v)
+        elif v == "--":
+            only_pos = True
+        elif v.startswith("--") and "=" in v:
+            k, a = v.split("=", 1)
+            opts.append((k, a))
+        elif v in vals:
+            opts.append((v, words[i + 1] if i + 1 < len(words) else None))
+            i += 1
+        elif not v.startswith("--") and len(v) > 2 and v[:2] in vals:
+            opts.append((v[:2], v[2:]))
+        else:
+            opts.append((v, None))
+        i += 1
+    return opts, pos
+
+
+def _is_origin(v: str | None, snap: GitSnapshot) -> bool:
+    """``v`` is ``github.com/<owner>/<repo>`` and names the snapshot's origin (case-insensitive)."""
+    if v is None or snap.origin is None:
+        return False
+    m = _HOST_REPO.fullmatch(v)
+    return m is not None and (m.group(1).lower(), m.group(2).lower()) == snap.origin
+
+
+#: msg-10301 Obj-1-3: the whole endpoint, not a prefix. A segment cannot start with ``.`` (so
+#: no ``.``/``..``); ``%``, ``?``, ``#``, backslash, ``{}``, ``:`` and empty segments never match.
+_API_ENDPOINT = re.compile(
+    r"/?repos/([A-Za-z0-9_-][A-Za-z0-9._-]*)/([A-Za-z0-9_-][A-Za-z0-9._-]*)"
+    r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*"
+)
+_REPO_OPTS = frozenset({"-R", "--repo"})
+#: ``issue`` subcommands whose selector may be a URL naming another repository.
+_ISSUE_SELECTOR_SUBS = frozenset({"comment", "edit", "close", "reopen", "view"})
+
+
+def _api_bound(words: list[str], snap: GitSnapshot) -> str | None:
+    """``gh api``: ``--hostname github.com`` (gh 2.92.0 pkg/cmd/api/api.go apiRun: an explicit
+    ``--hostname`` wins over ``GH_HOST``) and one endpoint, all of it ``repos/<origin>/...``."""
+    opts, pos = _split_words(words, API_VAL)
+    hosts = [v for k, v in opts if k == "--hostname"]
+    if not hosts or any(h != "github.com" for h in hosts) or len(pos) != 1:
+        return "gh_repo_not_origin"
+    m = _API_ENDPOINT.fullmatch(pos[0])
+    if m is None or snap.origin is None:
+        return "gh_repo_not_origin"
+    if (m.group(1).lower(), m.group(2).lower()) != snap.origin:
+        return "gh_repo_not_origin"
+    return None
+
+
+def _bound_key(argv: list[str], snap: GitSnapshot) -> str | None:
+    """B-1 / B-2 for one literal ``gh`` node (``argv[0] == "gh"``): ``None`` when every repository
+    it names is ``github.com/<origin>`` and every branch it sends is named and exists locally,
+    otherwise the denying class. Shapes the table or L-p deny are left to them."""
+    if len(argv) < 3:
+        return None
+    group = GH_GROUP_ALIASES.get(argv[1], argv[1])
+    if group.startswith("-"):
+        return None
+    if group == "api":
+        return _api_bound(argv[2:], snap)
+    sub = GH_SUB_ALIASES.get((group, argv[2]), argv[2])
+    row = (group, sub)
+    if group == "auth":
+        return None  # no repository: `auth setup-git` (the other auth rows are denied anyway)
+    write = gh_write(argv)
+    vals = _val_set(group, sub) if write else frozenset(_l2_vals(row))
+    opts, pos = _split_words(argv[3:], vals)
+    # ---- B-1: the repository (R-B1a -R required, R-B1b origin, Obj-1-1 host written out)
+    repos = [v for k, v in opts if k in _REPO_OPTS]
+    if row in (("repo", "view"), ("repo", "clone")):
+        if len(pos) != 1 or not _is_origin(pos[0], snap) or repos:
+            return "gh_repo_not_origin"
+    elif not repos or not all(_is_origin(v, snap) for v in repos):
+        return "gh_repo_not_origin"
+    # ---- B-2: the branches (R-B1d: none may be left to the current branch)
+    branches: list[str | None] = []
+    if group == "pr" and sub == "create":
+        heads = [v for k, v in opts if k in ("-H", "--head")]
+        bases = [v for k, v in opts if k in ("-B", "--base")]
+        if not heads or not bases:
+            return "gh_ref_not_local"
+        branches += heads + bases
+    elif group == "pr" and sub in PR_SELECTOR_SUBS:
+        if len(pos) != 1:
+            return "gh_ref_not_local"
+        if not _l2_number(pos[0]):
+            if not _is_branch_name(pos[0]):
+                return "gh_repo_not_origin"  # a URL selector names its own repository
+            branches.append(pos[0])
+    elif group == "issue" and sub in _ISSUE_SELECTOR_SUBS:
+        if len(pos) != 1 or not _l2_number(pos[0]):
+            return "gh_repo_not_origin"  # a URL selector names its own repository
+    elif row == ("ruleset", "check"):
+        if len(pos) != 1:
+            return "gh_ref_not_local"
+        branches.append(pos[0])
+    for b in branches:
+        if not _is_branch_name(b) or b not in snap.refs:
+            return "gh_ref_not_local"
+    return None
+
+
+_ENV_NAME = re.compile(r"(?:GH|GIT)_[A-Za-z0-9_]*")
+
+
+def _env_key(root: Node) -> str | None:
+    """msg-10299 R-B1c / msg-10301 R-B1e: in a command with a ``gh`` node, an assignment prefix
+    on any ``gh`` node, or setting / exporting a ``GH_*`` or ``GIT_*`` variable anywhere in the
+    same call, denies."""
+    has_gh = False
+    env = False
+    for n in walk(root):
+        if n.type == "command":
+            name = cmd_name(n)
+            if name is not None and _is_gh_name(value(name)):
+                has_gh = True
+                if any(c.type == "variable_assignment" for c in n.named_children):
+                    env = True
+        elif n.type == "variable_assignment":
+            vn = n.child_by_field_name("name")
+            if vn is not None and _ENV_NAME.match(_text(vn)):
+                env = True
+        elif n.type == "declaration_command":
+            for c in walk(n):
+                if c.type in ("variable_name", "word") and _ENV_NAME.match(_text(c)):
+                    env = True
+    return "gh_repo_not_origin" if has_gh and env else None
+
+
+#: Branch names looked up per call at most; a branch past this bound is not looked up and so is
+#: denied as not local (fail-closed).
+_MAX_REF_LOOKUPS = 8
+
+
+def git_needs(cmd: object) -> tuple[bool, frozenset[str]]:
+    """``(needs origin, branch names to look up)`` for ``cmd`` — what the hook reads from git
+    before :func:`decide` (msg-10301 Obj-1-5). Generous by design: a name looked up needlessly
+    costs one ``show-ref``; a name not looked up is denied. Never raises."""
+    try:
+        if not isinstance(cmd, str):
+            return False, frozenset()
+        src = cmd.encode("utf-8", "replace")
+        root = parse(src)
+        if root.has_error or not gap_scan(root, src)[0]:
+            return False, frozenset()
+        needs = False
+        names: list[str] = []
+        for n in walk(root):
+            if n.type != "command":
+                continue
+            name = cmd_name(n)
+            if name is None or not _is_gh_name(value(name)):
+                continue
+            needs = True
+            argv = [value(a) for a in n.children_by_field_name("argument")]
+            if not argv or GH_GROUP_ALIASES.get(argv[0], argv[0]) not in ("pr", "ruleset"):
+                continue
+            words = argv[2:]
+            for i, w in enumerate(words):
+                if w in _REPO_OPTS or w.startswith(("--repo=", "-R")):
+                    continue  # the repository, not a branch
+                if i and words[i - 1] in _REPO_OPTS:
+                    continue
+                cand = w
+                if w.startswith("--") and "=" in w:
+                    cand = w.split("=", 1)[1]
+                elif w.startswith("-") and not w.startswith("--"):
+                    cand = w[2:]
+                # A numeric word is looked up too: as a ``--head``/``--base`` value it is a branch
+                # name (``123`` is a valid one), and a number looked up needlessly costs one
+                # ``show-ref``. Pinned by
+                # tests/test_gh_guard_git_bound.py::test_hook_accepts_numeric_branches.
+                if _is_branch_name(cand) and cand not in names:
+                    names.append(cand)
+        return needs, frozenset(names[:_MAX_REF_LOOKUPS])
+    except Exception:
+        return False, frozenset()
+
+
+_GIT_TIMEOUT_S = 2.0
+
+
+def _git_run(cwd: str, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+    """``git -C <cwd> <args>`` without a shell, every byte of its output captured and kept inside
+    the guard (C-42 / C-8'), the hook's own ``GIT_*`` variables removed so that the clone at
+    ``cwd`` is the one read. ``None`` on any failure, the timeout included."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    try:
+        return subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=_GIT_TIMEOUT_S,
+            check=False,
+            env=env,
+        )
+    except Exception:
+        return None
+
+
+def read_git_snapshot(cwd: object, needs_origin: bool, branches: frozenset[str]) -> GitSnapshot:
+    """The :class:`GitSnapshot` of the clone at ``cwd`` (the hook input's ``cwd``). ``origin``
+    from ``git remote get-url origin`` (``insteadOf`` applied), each branch by the exit status of
+    ``git show-ref --verify --quiet`` alone. Anything unreadable is left out (fail-closed)."""
+    if not isinstance(cwd, str) or not cwd:
+        return NO_GIT
+    origin: tuple[str, str] | None = None
+    if needs_origin:
+        r = _git_run(cwd, "remote", "get-url", "origin")
+        if r is not None and r.returncode == 0:
+            origin = parse_origin_url(r.stdout.decode("utf-8", "replace"))
+    found: set[str] = set()
+    for b in sorted(branches):
+        if not _is_branch_name(b):
+            continue
+        for ref in (f"refs/heads/{b}", f"refs/remotes/origin/{b}"):
+            r = _git_run(cwd, "show-ref", "--verify", "--quiet", ref)
+            if r is not None and r.returncode == 0:
+                found.add(b)
+                break
+    return GitSnapshot(origin, frozenset(found))
+
+
+def _node_verdicts(
+    cmd: str, write: bool, write_key: str | None, snap: GitSnapshot = NO_GIT
+) -> list[Verdict]:
     """Every ``gh`` node's verdict, in order. A node inside the gh-write definition carries the
     L-p verdict of the whole command (``write_key``; ``None`` = allowed); every other node is
-    judged by the table. A gh write the tree cannot place (inside a wrapper shell) goes first."""
+    judged by the table. A gh write the tree cannot place (inside a wrapper shell) goes first.
+    Every literal ``gh`` node then gets the B judgement (:func:`_bound_key`) against ``snap``, and
+    the command as a whole the environment judgement (:func:`_env_key`), last."""
     old = Verdict(write_key is None, write_key)
     src = cmd.encode("utf-8", "replace")
     try:
@@ -1242,9 +1656,13 @@ def _node_verdicts(cmd: str, write: bool, write_key: str | None) -> list[Verdict
                     out.append(Verdict(False, over))
             elif not literal(name) or not all(literal(a) for a in arg_nodes):
                 out.append(Verdict(False, "gh_not_in_table"))
+                continue
             else:
                 key = judge_table(argv)
                 out.append(Verdict(key is None, key))
+            bound = _bound_key(argv, snap)
+            if bound is not None:
+                out.append(Verdict(False, bound))
             continue
         base = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
         if (base in WRAPPER_SHELLS and any(maybe_gh(a) for a in argv[1:])) or (
@@ -1253,6 +1671,9 @@ def _node_verdicts(cmd: str, write: bool, write_key: str | None) -> list[Verdict
             out.append(Verdict(False, "gh_not_in_table"))
     if write and not placed:
         out.insert(0, old)
+    env = _env_key(root)
+    if env is not None:
+        out.append(Verdict(False, env))
     return out
 
 
@@ -1266,11 +1687,12 @@ FAMILY_UNKNOWN = "unknown"
 _GUIDE_PR_ISSUE = (
     "Run the gh pr/issue write alone in its own Bash call, pass the body with "
     "`--body-file -` and a quoted heredoc (`<<'EOF'`), and name the repository with "
-    "`-R owner/repo` instead of `cd`."
+    "`-R github.com/owner/repo` instead of `cd`."
 )
 _GUIDE_API = (
     "Run the gh api write alone in its own Bash call with literal `-f`/`-F` values (no value "
-    "starting with `@`) and the owner/repo written into the endpoint."
+    "starting with `@`), `--hostname github.com`, and the owner/repo written into the "
+    "endpoint."
 )
 _GUIDE_UNSUPPORTED = (
     "gh gist create/edit and gh release create/upload are always denied; there is no allowed "
@@ -1324,6 +1746,21 @@ _L2_TEXTS: dict[str, str] = {
         "L-p denied this gh call [gh_not_in_table]: this gh call, or one of its arguments, is "
         "not in the allowed table. " + _L2_REQUEST
     ),
+    "gh_repo_not_origin": (
+        "L-p denied this gh call [gh_repo_not_origin]: the repository must be written out with "
+        "its host as `-R github.com/<owner>/<repo>` (for `gh repo view`/`clone`, as the argument; "
+        "for `gh api`, `--hostname github.com` and an endpoint `repos/<owner>/<repo>/...`), it "
+        "must be the repository this clone's `origin` points to, a selector may not be a URL, and "
+        "the call may not set or export `GH_*` or `GIT_*` variables. Outside a clone whose "
+        "`origin` is on github.com no repository can be named. " + _L2_REQUEST
+    ),
+    "gh_ref_not_local": (
+        "L-p denied this gh call [gh_ref_not_local]: every branch the call sends must be written "
+        "in the command (a PR number or branch argument; both `--head` and `--base` on "
+        "`gh pr create`) and must exist in this clone as `refs/heads/<branch>` or "
+        "`refs/remotes/origin/<branch>`. Create or fetch it first, in a separate Bash call. "
+        + _L2_REQUEST
+    ),
 }
 #: The deny text for an unexpected failure inside the guard (fail-closed).
 GUARD_ERROR_KEY = "guard_error"
@@ -1355,12 +1792,14 @@ def deny_text(key: str, family: str) -> str:
     return f"L-p denied this gh write [{key}]: {reason}. {guide}"
 
 
-def decide(cmd: object) -> tuple[bool, str | None]:
+def decide(cmd: object, snap: GitSnapshot = NO_GIT) -> tuple[bool, str | None]:
     """``(allowed, deny_text_or_None)`` for one Bash ``command`` value. Never raises.
 
     msg-9821 §1: every ``gh`` node is judged — a node inside the gh-write definition by the nine
-    L-p classes, any other by the L-p2 table — and :func:`combine` folds the verdicts; one deny
-    denies the whole command.
+    L-p classes, any other by the L-p2 table, and every one by the B judgement against ``snap``
+    (the git state the hook read, :func:`read_git_snapshot`) — and :func:`combine` folds the
+    verdicts; one deny denies the whole command. A pure function of ``(cmd, snap)``; without a
+    snapshot (:data:`NO_GIT`) every call naming a repository or a branch is denied.
     """
     try:
         if not isinstance(cmd, str):
@@ -1376,7 +1815,7 @@ def decide(cmd: object) -> tuple[bool, str | None]:
                 cls = "ts_parse_fail"
             write_key = None if cls in ALLOWED_CLASSES else cls
         try:
-            verdicts = _node_verdicts(cmd, write, write_key)
+            verdicts = _node_verdicts(cmd, write, write_key, snap)
         except Exception:
             verdicts = [Verdict(False, GUARD_ERROR_KEY)]
         v = combine(verdicts)
@@ -1393,7 +1832,8 @@ def decide(cmd: object) -> tuple[bool, str | None]:
 #: tests substitute before running the example through :func:`decide`.
 P1_PLACEHOLDERS: dict[str, tuple[str, str]] = {
     "{n}": ("<n>", "1"),
-    "{owner_repo}": ("owner/repo", "o/r"),
+    "{owner_repo}": ("github.com/owner/repo", "github.com/o/r"),
+    "{nwo}": ("owner/repo", "o/r"),
     "{branch}": ("<branch>", "feature-x"),
     "{text}": ("<text>", "foo"),
 }
@@ -1406,7 +1846,6 @@ P1_EXAMPLES_ALLOW: tuple[tuple[tuple[str, str], str], ...] = (
     (("pr", "view"), "gh pr view {n} -R {owner_repo}"),
     (("pr", "diff"), "gh pr diff {n} -R {owner_repo}"),
     (("pr", "checks"), "gh pr checks {n} -R {owner_repo}"),
-    (("pr", "status"), "gh pr status -R {owner_repo}"),
     (("pr", "checkout"), "gh pr checkout {n} -R {owner_repo}"),
     (("pr", "ready"), "gh pr ready {n} -R {owner_repo}"),
     (("pr", "update-branch"), "gh pr update-branch {n} -R {owner_repo}"),
@@ -1448,7 +1887,10 @@ P1_EXAMPLES_DENY: tuple[tuple[str, str], ...] = (
     ("env gh pr view {n}", "gh_not_in_table"),
     ("gh -R {owner_repo} pr view {n}", "gh_not_in_table"),
     ("gh --version", "gh_not_in_table"),
-    ("gh api repos/{owner_repo}/pulls/{n}", "gh_not_in_table"),
+    ("gh api repos/{nwo}/pulls/{n} --hostname github.com", "gh_not_in_table"),
+    ("gh pr view {n} -R {nwo}", "gh_repo_not_origin"),
+    ("GH_HOST={text} gh pr view {n} -R {owner_repo}", "gh_repo_not_origin"),
+    ("gh pr view -R {owner_repo}", "gh_ref_not_local"),
     ("gh auth token", "gh_auth_token"),
     ("gh variable list -R {owner_repo}", "gh_secret_value"),
 )
@@ -1498,13 +1940,18 @@ not list.
 run that one command alone in its own Bash call — never chain it with `cd`, \
 `git`, `|`, `;`, `&&` or a newline. Pass the body with `--body-file -` and a \
 heredoc whose delimiter is quoted (`<<'EOF'`). Name the repository with \
-`-R owner/repo` instead of `cd`; do `git push` and any other preparation in an \
-earlier, separate Bash call. `gh pr create` also accepts `--base`/`--head` \
-(a plain branch name only).
+`-R github.com/owner/repo` instead of `cd`; do `git push` and any other preparation in \
+an earlier, separate Bash call. `gh pr create` must also carry `--head` and `--base` \
+(a plain branch name each) and `-t` with the body; `gh pr comment|edit|review|merge` \
+a PR number or branch.
 (ii) `gh api`: for a write only (`-X`/`--method` other than GET). Alone in its \
-own Bash call, every value a literal `-f`/`-F` (no value starting with `@`), the \
-owner/repo written into the endpoint. This is on the allowlist but unproven in \
-practice. Do not use `gh api` to read: read with the subcommands in (iv).
+own Bash call, every value a literal `-f`/`-F` (no value starting with `@`), \
+`--hostname github.com`, and an endpoint `repos/<owner>/<repo>/...` written out in \
+full. This is on the allowlist but unproven in practice. Do not use `gh api` to \
+read: read with the subcommands in (iv).
+Every `-R` names the repository this clone's `origin` points to, written with its \
+host (`github.com/owner/repo`). Use only branches that exist in this clone (a local \
+branch or `origin/<branch>`); create or fetch one first, in a separate Bash call.
 (iii) `gh gist create|edit` and `gh release create|upload` are always denied and \
 have no allowed form. If one is needed, stop and say why in the thread.
 """ + _p1_reads_block()
@@ -1535,7 +1982,11 @@ async def gh_write_pretooluse(
             return {}
         tool_input = data.get("tool_input")
         cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
-        allowed, reason = decide(cmd)
+        needs_origin, branches = git_needs(cmd)
+        snap = NO_GIT
+        if needs_origin or branches:
+            snap = read_git_snapshot(data.get("cwd"), needs_origin, branches)
+        allowed, reason = decide(cmd, snap)
         if allowed:
             return {}
         return _deny_output(reason or deny_text(GUARD_ERROR_KEY, FAMILY_UNKNOWN))

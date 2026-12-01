@@ -20,6 +20,15 @@ from spirrow_mindwire.config import MindwireSettings, Stage3LoopConfig
 from spirrow_mindwire.loop_runner import _build_dispatcher
 from spirrow_mindwire.value_objects import Role
 
+#: Thread T-gh-guard-args-bound-to-local-git-state: the synthetic git state the allowed forms are
+#: judged against (origin ``o/r``; the branches below exist locally). Every value is synthetic.
+SNAP = g.GitSnapshot(
+    origin=("o", "r"), refs=frozenset({"main", "develop", "feature/x", "fix/y", "feature-x"})
+)
+R = "-R github.com/o/r"
+#: The ``cwd`` the hook tests hand in; :func:`_fake_git` answers it with :data:`SNAP`.
+FAKE_CWD = "synthetic-clone"
+
 #: A synthetic stand-in for a real value; it must never come back out of the guard.
 MARK = "ZZSYNTHMARKER" + "4c1a"
 H = "<<'EOF'\nbody " + MARK + "\nEOF"
@@ -205,7 +214,24 @@ def test_positional_file_commands_are_new_writes_only() -> None:
 
 # ---------------------------------------------------------------------------- the hook
 def _bash(cmd: object) -> dict[str, Any]:
-    return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}
+    return {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": cmd},
+        "cwd": FAKE_CWD,
+    }
+
+
+@pytest.fixture(autouse=True)
+def _fake_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hook reads no real git in this module: :data:`FAKE_CWD` is :data:`SNAP`."""
+
+    def fake(cwd: object, needs_origin: bool, branches: frozenset[str]) -> g.GitSnapshot:
+        if cwd != FAKE_CWD:
+            return g.NO_GIT
+        return g.GitSnapshot(SNAP.origin if needs_origin else None, SNAP.refs & branches)
+
+    monkeypatch.setattr(g, "read_git_snapshot", fake)
 
 
 def _run(data: Any) -> Any:
@@ -226,9 +252,9 @@ def _reason(out: Any) -> str:
     [
         "git status",
         "uv run pytest",
-        "gh pr view 1",
-        "gh pr comment 1 --body-file - " + H,
-        "gh pr comment 1 --body x",
+        "gh pr view 1 " + R,
+        "gh pr comment 1 " + R + " --body-file - " + H,
+        "gh pr comment 1 " + R + " --body x",
     ],
 )
 def test_hook_passes_non_writes_and_allowed_forms(cmd: str) -> None:
@@ -243,7 +269,8 @@ def test_hook_ignores_other_tools() -> None:
 #: they ran unjudged (msg-9306 §1); L-p2 (msg-9821 §2) judges them by the table instead.
 OUT_OF_DEFINITION = {
     "gh label create x": "gh_not_in_table",
-    "gh pr merge 1 --squash": None,
+    "gh pr merge 1 --squash": "gh_repo_not_origin",
+    "gh pr merge 1 --squash " + R: None,
     "gh variable set X --body v": "gh_secret_value",
     "gh secret set X": "gh_secret_value",
     "gh repo edit --description d": "gh_not_in_table",
@@ -467,15 +494,15 @@ def test_heredoc_form_validates_the_rest_of_the_command(cmd: str) -> None:
 @pytest.mark.parametrize(
     "cmd",
     [
-        'gh api repos/o/r/issues --input - -H "X-A: b" ' + H,
-        "gh pr comment 1 -R o/r --body-file - " + H,
-        "gh issue create -t x --body-file - " + H,
-        "gh pr review 3 --approve --body-file - " + H,
+        'gh api repos/o/r/issues --hostname github.com --input - -H "X-A: b" ' + H,
+        "gh pr comment 1 " + R + " --body-file - " + H,
+        "gh issue create " + R + " -t x --body-file - " + H,
+        "gh pr review 3 " + R + " --approve --body-file - " + H,
     ],
 )
 def test_heredoc_form_with_listed_literal_options_is_allowed(cmd: str) -> None:
     assert g.classify(cmd) == "a_prime_heredoc"
-    assert g.decide(cmd) == (True, None)
+    assert g.decide(cmd, SNAP) == (True, None)
 
 
 #: Objection 3: an unquoted word that Bash expands is not a literal.
@@ -620,7 +647,7 @@ def test_attached_values_of_other_options_are_not_body_options(cmd: str) -> None
 
 # ------------- T-lp-allowlist-lacks-base-head-so-develop-flow-repos-cannot-open-prs (D1)
 #: ``gh pr create`` takes ``-B/--base`` and ``-H/--head`` as a plain literal branch name, once each.
-_PRC = "gh pr create -R o/r "
+_PRC = "gh pr create " + R + " "
 
 
 @pytest.mark.parametrize(
@@ -628,14 +655,13 @@ _PRC = "gh pr create -R o/r "
     [
         _PRC + "--base develop --head feature/x --title t --body-file - " + H,
         _PRC + "-B main -H fix/y --title t --body-file - " + H,
-        _PRC + "--head feature/x --title t --body-file - " + H,
-        _PRC + "--base=develop --title t --body-file - " + H,
-        _PRC + "--base develop --title t --body x",
+        _PRC + "--head feature/x --base=develop --title t --body-file - " + H,
+        _PRC + "--base develop --head fix/y --title t --body x",
     ],
 )
 def test_pr_create_accepts_branch_name_base_and_head(cmd: str) -> None:
     assert g.classify(cmd) in g.ALLOWED_CLASSES
-    assert g.decide(cmd) == (True, None)
+    assert g.decide(cmd, SNAP) == (True, None)
 
 
 @pytest.mark.parametrize(
@@ -680,61 +706,61 @@ def test_api_header_is_not_the_pr_create_head_option() -> None:
 
 
 def test_p1_names_base_and_head_for_pr_create() -> None:
-    assert "`gh pr create` also accepts `--base`/`--head`" in g.P1_PROMPT_BLOCK
+    assert "`gh pr create` must also carry `--head` and `--base`" in g.P1_PROMPT_BLOCK
     assert "--draft" not in g.P1_PROMPT_BLOCK
 
 
 # ============================================================================ L-p2 (msg-9821)
-def _deny_key(cmd: str) -> str:
-    allowed, reason = g.decide(cmd)
+def _deny_key(cmd: str, snap: g.GitSnapshot = SNAP) -> str:
+    allowed, reason = g.decide(cmd, snap)
     assert not allowed, cmd
     assert reason is not None
-    m = [k for k in (*g.L2_CLASSES, *g.CLASSES) if f"[{k}]" in reason]
+    m = [k for k in (*g.L2_CLASSES, *g.B_CLASSES, *g.CLASSES) if f"[{k}]" in reason]
     assert len(m) == 1, (cmd, reason)
     return m[0]
 
 
 #: msg-9821 §2: at least one command per allowed row, aliases included (msg-9819 §4).
 L2_ALLOWED_CMDS = [
-    "gh pr list",
-    "gh pr ls -s open -L 20",
-    "gh pr view 12 -R o/r --json state",
-    "gh pr view 12 --json state,title --jq .state",
-    "gh pr diff 12",
-    "gh pr checks 12 --watch --exit-status",
-    "gh pr status",
-    "gh pr checkout 12",
-    "gh pr co 12",
-    "gh pr ready 12",
-    "gh pr update-branch 12",
-    "gh pr close 12",
-    "gh pr reopen 12",
-    "gh pr merge 12 --squash -d",
-    "gh pr merge 12 --merge --auto",
-    "gh issue list --state=closed",
-    "gh issue ls",
-    "gh issue view 3",
-    "gh issue status",
-    "gh issue close 3",
-    "gh issue reopen 3",
-    "gh run list -L 5",
-    "gh run ls",
-    "gh run view 99 --log-failed",
-    "gh run watch 99 --exit-status",
-    "gh run download 99 -n artifact-1",
-    "gh workflow list",
-    "gh workflow view ci.yml",
-    "gh repo view o/r",
-    "gh repo clone o/r",
-    "gh release list",
-    "gh release view v1.2.0",
-    "gh release download v1.2.0 -p dist.zip",
-    "gh label list",
-    "gh secret list",
-    "gh cache list",
-    "gh ruleset list",
-    "gh rs view 7",
-    "gh ruleset check main",
+    "gh pr list " + R,
+    "gh pr ls -s open -L 20 " + R,
+    "gh pr view 12 -R github.com/o/r --json state",
+    "gh pr view 12 --repo=github.com/O/R --json state,title --jq .state",
+    "gh pr view feature/x " + R,
+    "gh pr diff 12 " + R,
+    "gh pr checks 12 --watch --exit-status " + R,
+    "gh pr checkout 12 " + R,
+    "gh pr co 12 " + R,
+    "gh pr ready 12 " + R,
+    "gh pr update-branch 12 " + R,
+    "gh pr close 12 " + R,
+    "gh pr reopen 12 " + R,
+    "gh pr merge 12 --squash -d " + R,
+    "gh pr merge 12 --merge --auto " + R,
+    "gh issue list --state=closed " + R,
+    "gh issue ls " + R,
+    "gh issue view 3 " + R,
+    "gh issue status " + R,
+    "gh issue close 3 " + R,
+    "gh issue reopen 3 " + R,
+    "gh run list -L 5 " + R,
+    "gh run ls " + R,
+    "gh run view 99 --log-failed " + R,
+    "gh run watch 99 --exit-status " + R,
+    "gh run download 99 -n artifact-1 " + R,
+    "gh workflow list " + R,
+    "gh workflow view ci.yml " + R,
+    "gh repo view github.com/o/r",
+    "gh repo clone github.com/o/r",
+    "gh release list " + R,
+    "gh release view v1.2.0 " + R,
+    "gh release download v1.2.0 -p dist.zip " + R,
+    "gh label list " + R,
+    "gh secret list " + R,
+    "gh cache list " + R,
+    "gh ruleset list " + R,
+    "gh rs view 7 " + R,
+    "gh ruleset check main " + R,
     "gh auth setup-git",
     "gh auth status",
     "gh auth status -a",
@@ -745,7 +771,7 @@ L2_ALLOWED_CMDS = [
 @pytest.mark.parametrize("cmd", L2_ALLOWED_CMDS)
 def test_table_allowed_rows(cmd: str) -> None:
     assert not g.is_gh_write(cmd)
-    assert g.decide(cmd) == (True, None)
+    assert g.decide(cmd, SNAP) == (True, None)
     assert _run(_bash(cmd)) == {}
 
 
@@ -937,7 +963,7 @@ def test_decide_feeds_every_node_to_combine(monkeypatch: pytest.MonkeyPatch) -> 
         return real(vs)
 
     monkeypatch.setattr(g, "combine", spy)
-    g.decide("gh pr view 1 && gh pr checks 1 && gh auth token")
+    g.decide(f"gh pr view 1 {R} && gh pr checks 1 {R} && gh auth token", SNAP)
     assert seen == [[g.Verdict(True), g.Verdict(True), g.Verdict(False, "gh_auth_token")]]
 
 
@@ -958,7 +984,7 @@ def test_mixed_commands_are_denied_in_either_order(cmd: str) -> None:
 
 
 def test_reads_combined_with_reads_are_allowed() -> None:
-    assert g.decide("gh pr view 1 && gh pr checks 1") == (True, None)
+    assert g.decide(f"gh pr view 1 {R} && gh pr checks 1 {R}", SNAP) == (True, None)
 
 
 @pytest.mark.parametrize(
@@ -986,20 +1012,20 @@ def test_writes_the_lp_allowlist_admits_are_still_denied_overall(cmd: str, want:
 @pytest.mark.parametrize(
     "cmd",
     [
-        "gh api -X POST repos/o/r/issues -f title=x",
-        "gh pr merge 1 --body x",
-        "gh pr close 1 --comment x",
+        "gh api -X POST repos/o/r/issues --hostname github.com -f title=x",
+        "gh pr merge 1 " + R + " --body x",
+        "gh pr close 1 " + R + " --comment x",
         # PR-gate on #606: an option-looking string given as a value is a value, not an option
-        "gh pr merge 1 --body '--subject=x'",
-        "gh pr merge 1 --body --subject",
-        "gh pr merge 1 --body -t",
-        "gh api -X POST repos/o/r/issues -f '--method=GET'",
-        "gh api -X POST repos/o/r/issues -f -X -f GET",
-        "gh api --method POST repos/o/r/issues -H '--method=GET'",
+        "gh pr merge 1 " + R + " --body '--subject=x'",
+        "gh pr merge 1 " + R + " --body --subject",
+        "gh pr merge 1 " + R + " --body -t",
+        "gh api -X POST repos/o/r/issues --hostname github.com -f '--method=GET'",
+        "gh api -X POST repos/o/r/issues --hostname github.com -f -X -f GET",
+        "gh api --method POST repos/o/r/issues --hostname github.com -H '--method=GET'",
     ],
 )
 def test_lp_allowed_writes_without_the_overlay_shapes_still_pass(cmd: str) -> None:
-    assert g.decide(cmd) == (True, None)
+    assert g.decide(cmd, SNAP) == (True, None)
 
 
 # ================================================== P-1 prompt for L-p2 (msg-10010, msg-10012)
@@ -1010,6 +1036,7 @@ _P1_WRITE_SPANS = frozenset(
         "gh pr create|comment|edit|review|merge",
         "gh issue create|comment|edit",
         "gh pr create",
+        "gh pr comment|edit|review|merge",
         "gh api",
         "gh gist create|edit",
         "gh release create|upload",
@@ -1047,7 +1074,7 @@ def test_p1_allowed_example_is_allowed_and_names_its_row(
     assert "{" not in cmd and "<" not in cmd, cmd
     assert _gh_alias_row(cmd.split()) == row
     assert g.judge_table(cmd.split()) is None, cmd
-    assert g.decide(cmd) == (True, None), cmd
+    assert g.decide(cmd, SNAP) == (True, None), cmd
     assert f"`{g.p1_render(template)}`" in g.P1_PROMPT_BLOCK
 
 
