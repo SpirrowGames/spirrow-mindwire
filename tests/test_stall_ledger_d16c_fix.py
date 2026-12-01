@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.github.client import (
-    CheckRollup,
+    HeadSummary,
     OpenPr,
     OpenPrListing,
     PrRef,
@@ -66,16 +66,9 @@ class _RecordingGitHub:
         self.calls.append("fetch_pr_state")
         return PrState(ref=pr, resolution=PrResolution.OPEN, head_sha="s1", mergeable_state="clean")
 
-    async def fetch_check_rollup(self, pr: PrRef) -> CheckRollup:
-        self.calls.append("fetch_check_rollup")
-        return CheckRollup(
-            head_sha="s1",
-            head_committed_date=T0,
-            head_pushed_at=T0,
-            rows=(),
-            head_conflicting=False,
-            base_sha="",
-        )
+    async def fetch_head_summary(self, pr: PrRef) -> HeadSummary:
+        self.calls.append("fetch_head_summary")
+        return HeadSummary(head_sha="s1", head_committed_date=T0, rollup_state="SUCCESS")
 
     async def fetch_review_body(self, pr: PrRef, review_id: str) -> str | None:
         self.calls.append("fetch_review_body")
@@ -126,7 +119,7 @@ def test_with_credential_the_existing_path_runs() -> None:
     adapter = GitHubOpenPrAdapter(gh, "o", "r", credential_present=True)  # type: ignore[arg-type]
     result = asyncio.run(adapter.fetch())
     assert gh.calls[0] == "list_open_prs"
-    assert "fetch_check_rollup" in gh.calls
+    assert "fetch_head_summary" in gh.calls
     assert result.report.fetch_outcome == FetchOutcome.OK
     assert (result.report.examined, result.report.recognized) == (1, 1)
 
