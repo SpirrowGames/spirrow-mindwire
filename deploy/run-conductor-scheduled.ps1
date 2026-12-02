@@ -139,7 +139,26 @@ $SessionLogTailLines  = 50
 # budget" is the manufacturing process for this whole defect class (Bohr msg-2401 §3-2). The budget
 # is what the transport accepts, never what we wish to list; not fitting is the truncation ladder's
 # job, and it has one.
+#
+# T-daily-digest-over-discord-limit-drops-body (Bohr msg-10539 D-1, msg-10541 §1): this constant is
+# the SEND layer's budget — the length of ONE Discord message — and nothing else. Until that thread
+# it was also the RENDER budget, and the two-in-one is what dropped the 2026-12-01 digest: the
+# ladder bounds section ROWS only, the always-emitted lines (Summon, ⚠, header, the liveness block,
+# the stop-reason / N-3 / ledger-drift lines, ~10 section headers with their `+N 件` lines, footer)
+# are not on it, so once they alone passed 1950 the renderer emitted 2067 chars and Discord answered
+# 400 (conductor-2026-12-01.log 09:03:39). The digest is now rendered against the WHOLE-BODY budget
+# Get-DigestRenderBudget derives from this constant and $DigestMaxParts, then cut by
+# Split-DigestMessage into at most $DigestMaxParts messages of at most this many characters each.
 $DigestBudget = 1950
+# The cap on the number of messages one digest may take. Bohr msg-10555 set it to 8: the 12-01 load
+# (隔離 4 / 飢餓 12 / human 駐機 39, production row widths) renders 12,768 chars, measured by
+# tests/Test-SweepDigest.ps1 "12-01 reproduction" on 2026-12-02; 6 messages carry 11,483 and 7
+# carry 13,397 (about 2 parked threads of headroom), 8 leaves about 9. A constant, so the delivered
+# length is still bounded by a constant (MaxParts × $DigestBudget) and not by the queue (msg-2401
+# §3-2, as transcribed in the comment above). The cap applies to the splitter's FINAL output,
+# overhead included; what does not fit is dropped with a counted `+K 行省略` line, never sent.
+# Raising it to make a queue fit is the manufacturing process named above — do not.
+$DigestMaxParts = 8
 
 # T-digest-exceeds-discord-limit-and-is-dropped D-6 / §4 (msg-2106): the daily digest is period-gated,
 # not interval-gated. Runs once per LOCAL day at or after this wall-clock time — that is the promise
@@ -2058,8 +2077,13 @@ function Test-DigestFullSuccess {
 # so resending it next tick would duplicate it) but Test-DigestFullSuccess is false, so
 # last_full_success_period is not advanced and the ⚠ line reports the gap. The error names the
 # missing parts. No resend: the next period redraws digest and follow-ups from fresh facts.
+#
+# T-daily-digest-over-discord-limit-drops-body (msg-10539 D-3): the body's own parts 2..m are
+# follow-ups of the same kind and go through the same list, ahead of the liveness ones.
+# -FollowUpLabels names each entry in the error ("本文 2/3", "liveness 1/1"); without it the entries
+# are numbered k/n over the whole list.
 function Resolve-DigestSendResult {
-    param($FullResult, $DegradedResult = $null, [object[]]$FollowUpResults = @())
+    param($FullResult, $DegradedResult = $null, [object[]]$FollowUpResults = @(), [string[]]$FollowUpLabels = @())
     $result = $FullResult
     if ($null -ne $DegradedResult) {
         if ($DegradedResult -is [hashtable] -and $DegradedResult['status'] -eq 'sent') {
@@ -2076,12 +2100,208 @@ function Resolve-DigestSendResult {
         $r = $fu[$i]
         if (-not ($r -is [hashtable] -and $r['status'] -eq 'sent')) {
             $why = if ($r -is [hashtable] -and $r['error']) { "$($r['error'])" } else { 'not sent' }
-            $missing += "$($i + 1)/$($fu.Count) ($why)"
+            $label = if ($i -lt $FollowUpLabels.Count -and $FollowUpLabels[$i]) { $FollowUpLabels[$i] } else { "$($i + 1)/$($fu.Count)" }
+            $missing += "$label ($why)"
         }
     }
     if ($missing.Count -eq 0) { return $result }
     $httpStatus = if ($result.ContainsKey('http_status')) { $result['http_status'] } else { 200 }
-    return @{ status = 'degraded'; class = 'ok'; http_status = $httpStatus; error = "digest landed, liveness follow-up not delivered: $($missing -join ', ')" }
+    return @{ status = 'degraded'; class = 'ok'; http_status = $httpStatus; error = "digest landed, follow-up not delivered: $($missing -join ', ')" }
+}
+
+# ---- T-daily-digest-over-discord-limit-drops-body: render on the whole body, send per message ----
+# (Bohr msg-10539 D-1..D-4, revised by msg-10541 §1-§4 after Einstein msg-10540.)
+#
+# Two layers, two budgets:
+#   * render: New-DailyDigest is given Get-DigestRenderBudget's whole-body budget, so its ladder
+#     shapes the rows against what $DigestMaxParts messages can carry, not against one message.
+#   * send:   Split-DigestMessage cuts the rendered text into <= MaxParts messages of <= PartBudget
+#     chars each, fixed overhead included: what does not fit the last message is dropped and
+#     counted in one `+K 行省略（N 通の上限）` line. Both bounds are pinned for random and
+#     pathological inputs by tests/Test-SweepDigest.ps1 "split invariants" and
+#     "fixed overhead alone over the whole-body budget".
+
+# The fixed geometry of a split: the widest continuation header, the widest line a part can carry
+# after its body (the first part's `（続き N 通）` or the cap's `+K 行省略` line), and from them the
+# body capacity every part shares. One capacity for every part (msg-10541 §2): a line that fits it
+# fits wherever the packer puts it, so the long-line cut needs no per-part branch.
+function Get-DigestContinuationHeader { param([int]$Index, [int]$Count) return "日次ダイジェスト 続き ($Index/$Count)" }
+function Get-DigestFirstPartTail { param([int]$Remaining) return "（続き $Remaining 通）" }
+function Get-DigestCapLine { param([int]$Dropped, [int]$MaxParts) return "+$Dropped 行省略（$MaxParts 通の上限）" }
+function Get-DigestSplitGeometry {
+    param([int]$PartBudget, [int]$MaxParts, [int]$LineCount)
+    $headMax = (Get-DigestContinuationHeader -Index $MaxParts -Count $MaxParts).Length
+    $tailFirst = (Get-DigestFirstPartTail -Remaining ([math]::Max(1, $MaxParts - 1))).Length
+    $capLine = (Get-DigestCapLine -Dropped ([math]::Max(1, $LineCount)) -MaxParts $MaxParts).Length
+    $tailMax = [math]::Max($tailFirst, $capLine)
+    $bodyCap = $PartBudget - ($headMax + 1) - ($tailMax + 1)
+    return @{ HeadMax = $headMax; TailMax = $tailMax; BodyCap = $bodyCap }
+}
+
+# The whole-body budget the renderer is given: MaxParts bodies joined by newlines. K (the cap
+# line's count) is at most the line count, which is at most the character count, so sizing the
+# cap line for MaxParts × PartBudget lines is an upper bound. This is what the splitter could carry
+# with perfect packing; New-DailyDigestParts re-renders smaller when line-boundary packing loses
+# some of it.
+function Get-DigestRenderBudget {
+    param([int]$PartBudget, [int]$MaxParts)
+    $g = Get-DigestSplitGeometry -PartBudget $PartBudget -MaxParts $MaxParts -LineCount ($PartBudget * $MaxParts)
+    return $MaxParts * ($g.BodyCap + 1) - 1
+}
+
+# Cut a rendered digest into Discord messages (msg-10539 D-2, msg-10541 §1-§2). Returns
+# @{ Parts = string[]; Dropped = K lines; DroppedChars; Truncated = lines cut with …; LineMax }.
+#   * Cuts only at line boundaries, packing greedily; a line indented 4 spaces (repro-hint, Jev,
+#     取得失敗 rows) stays with the line above it unless that group alone exceeds one body.
+#   * Part 1 starts with the digest's own first line (Summon / ⚠ stay in the preview) and, when more
+#     parts follow, ends with `（続き m−1 通）`. Parts 2..m start with `日次ダイジェスト 続き (k/m)`.
+#   * A line longer than LineMax (the shared body capacity) becomes LineMax−1 chars + `…`.
+#   * More than MaxParts parts: the rest is dropped and the last part ends with
+#     `+K 行省略（MaxParts 通の上限）`, K = the dropped line count.
+# Afterwards every part is checked against PartBudget and the count against MaxParts; a breach
+# throws (a splitter bug, never expected), and the caller routes it to the degraded fallback.
+function Split-DigestMessage {
+    param([string]$Text, [int]$PartBudget, [int]$MaxParts)
+    if ($MaxParts -lt 1) { throw "Split-DigestMessage: MaxParts must be >= 1 (got $MaxParts)" }
+    $lines = @(([string]$Text) -split "`n")
+    $g = Get-DigestSplitGeometry -PartBudget $PartBudget -MaxParts $MaxParts -LineCount $lines.Count
+    $lineMax = $g.BodyCap
+    if ($lineMax -lt 2) { throw "Split-DigestMessage: PartBudget $PartBudget leaves no room for a body" }
+    $truncated = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].Length -gt $lineMax) { $lines[$i] = $lines[$i].Substring(0, $lineMax - 1) + '…'; $truncated++ }
+    }
+    # Group each line with the 4-space-indented lines that continue it.
+    $blocks = New-Object System.Collections.Generic.List[object]
+    foreach ($l in $lines) {
+        if ($blocks.Count -gt 0 -and $l.StartsWith('    ')) { $blocks[$blocks.Count - 1].Add($l) }
+        else { $b = New-Object System.Collections.Generic.List[string]; $b.Add($l); $blocks.Add($b) }
+    }
+    # Greedy packing. A block that fits one body moves whole; a block that does not is placed line
+    # by line (each line already fits, after the cut above).
+    $parts = New-Object System.Collections.Generic.List[object]
+    $cur = New-Object System.Collections.Generic.List[string]
+    $curLen = 0
+    foreach ($b in $blocks) {
+        $blockLen = $b.Count - 1
+        foreach ($l in $b) { $blockLen += $l.Length }
+        $units = New-Object System.Collections.Generic.List[object]
+        if ($blockLen -le $lineMax) { $units.Add([string[]]$b.ToArray()) }
+        else { foreach ($l in $b) { $units.Add([string[]]@($l)) } }
+        foreach ($u in $units) {
+            $uLen = @($u).Count - 1
+            foreach ($l in $u) { $uLen += $l.Length }
+            $need = if ($cur.Count -eq 0) { $uLen } else { $curLen + 1 + $uLen }
+            if ($cur.Count -gt 0 -and $need -gt $lineMax) {
+                $parts.Add($cur)
+                $cur = New-Object System.Collections.Generic.List[string]
+                $need = $uLen
+            }
+            foreach ($l in $u) { $cur.Add($l) }
+            $curLen = $need
+        }
+    }
+    if ($cur.Count -gt 0) { $parts.Add($cur) }
+    $dropped = 0
+    $droppedChars = 0
+    $kept = $parts.Count
+    if ($kept -gt $MaxParts) {
+        for ($i = $MaxParts; $i -lt $parts.Count; $i++) {
+            foreach ($l in $parts[$i]) { $dropped++; $droppedChars += $l.Length + 1 }
+        }
+        $kept = $MaxParts
+    }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($k = 0; $k -lt $kept; $k++) {
+        $body = (@($parts[$k]) -join "`n")
+        $text = if ($k -eq 0) { $body } else { (Get-DigestContinuationHeader -Index ($k + 1) -Count $kept) + "`n" + $body }
+        if ($k -eq 0 -and $kept -gt 1) { $text += "`n" + (Get-DigestFirstPartTail -Remaining ($kept - 1)) }
+        if ($k -eq $kept - 1 -and $dropped -gt 0) { $text += "`n" + (Get-DigestCapLine -Dropped $dropped -MaxParts $MaxParts) }
+        $out.Add($text)
+    }
+    if ($out.Count -gt $MaxParts) { throw "Split-DigestMessage: $($out.Count) parts exceed MaxParts $MaxParts" }
+    for ($k = 0; $k -lt $out.Count; $k++) {
+        if ($out[$k].Length -gt $PartBudget) { throw "Split-DigestMessage: part $($k + 1) is $($out[$k].Length) chars, over $PartBudget" }
+    }
+    return @{ Parts = [string[]]$out.ToArray(); Dropped = $dropped; DroppedChars = $droppedChars; Truncated = $truncated; LineMax = $lineMax }
+}
+
+# Render against the whole-body budget, split, and — when line-boundary packing left the split over
+# MaxParts although the render fitted the budget — re-render smaller, so the renderer's own `+N 件`
+# (true per-section counts) absorbs the excess instead of the splitter's blunter `+K 行省略`.
+# At most $MaxRenders renders; the last split is returned as is (its bounds hold for any text).
+# When the fixed overhead alone exceeds MaxParts messages, re-rendering cannot help and the cap
+# line stays. $Render: { param([int]$Budget) <digest string> }, pure over arguments the caller fixed.
+function New-DailyDigestParts {
+    param([scriptblock]$Render, [int]$PartBudget, [int]$MaxParts, [int]$MaxRenders = 4)
+    $renderBudget = Get-DigestRenderBudget -PartBudget $PartBudget -MaxParts $MaxParts
+    $budget = $renderBudget
+    $text = $null
+    $split = $null
+    $renders = 0
+    while ($true) {
+        $text = [string](& $Render $budget)
+        $renders++
+        $split = Split-DigestMessage -Text $text -PartBudget $PartBudget -MaxParts $MaxParts
+        if ($split.Dropped -eq 0 -or $renders -ge $MaxRenders) { break }
+        $next = [math]::Min($budget, $text.Length) - $split.DroppedChars - 1
+        if ($next -lt 1 -or $next -ge $budget) { break }
+        $budget = $next
+    }
+    return @{ Text = $text; Split = $split; RenderBudget = $renderBudget; FinalBudget = $budget; Renders = $renders }
+}
+
+# Send a split digest (msg-10539 D-3, msg-10541 §3). Returns
+# @{ Result; FullResult; DegradedResult; FollowUpResults; FollowUpLabels }.
+#   * Part 1 goes first. A deterministic-payload failure of it sends $DegradedMessage, exactly as
+#     before; $PreSendFailure (a split that threw) stands in for part 1's result and takes the same
+#     path without a POST.
+#   * Body parts 2..m, then the liveness follow-ups, are sent only when the ORIGINAL part 1 landed
+#     (Test-DigestFullSuccess on $FullResult; a landed degraded fallback does not count —
+#     msg-10540 objection 3). $Pause runs before each of them (500 ms in production).
+#   * The first follow-up that does not land stops the rest, which are recorded as not sent. Any
+#     missing follow-up turns the result into degraded/ok via Resolve-DigestSendResult.
+# Each of those three behaviours is pinned by tests/Test-SweepDigest.ps1 "digest delivery" block.
+function Invoke-DigestDelivery {
+    param(
+        [string[]]$Parts,
+        [string[]]$LivenessFollowUps = @(),
+        [string]$DegradedMessage,
+        [scriptblock]$Send,
+        [scriptblock]$Pause = { Start-Sleep -Milliseconds 500 },
+        $PreSendFailure = $null
+    )
+    $fullResult = if ($null -ne $PreSendFailure) { $PreSendFailure } else { & $Send $Parts[0] }
+    $result = $fullResult
+    $degradedResult = $null
+    if ($fullResult -is [hashtable] -and $fullResult['status'] -eq 'failed' -and $fullResult['class'] -eq 'deterministic-payload') {
+        Write-Log "digest full payload rejected (400/413) — attempting degraded fallback ($($DegradedMessage.Length) chars)"
+        $degradedResult = & $Send $DegradedMessage
+        $result = Resolve-DigestSendResult -FullResult $fullResult -DegradedResult $degradedResult
+    }
+    $queue = @()
+    $labels = @()
+    $bodyCount = @($Parts).Count
+    for ($k = 1; $k -lt $bodyCount; $k++) { $queue += , $Parts[$k]; $labels += "本文 $($k + 1)/$bodyCount" }
+    $liv = @($LivenessFollowUps)
+    for ($k = 0; $k -lt $liv.Count; $k++) { $queue += , $liv[$k]; $labels += "liveness $($k + 1)/$($liv.Count)" }
+    $followUpResults = @()
+    if ($queue.Count -gt 0 -and (Test-DigestFullSuccess -Result $fullResult)) {
+        $stopped = $false
+        foreach ($msg in $queue) {
+            if ($stopped) {
+                $followUpResults += , @{ status = 'skipped'; class = 'ok'; error = 'not sent (an earlier follow-up did not land)' }
+                continue
+            }
+            & $Pause
+            $r = & $Send $msg
+            $followUpResults += , $r
+            if (-not ($r -is [hashtable] -and $r['status'] -eq 'sent')) { $stopped = $true }
+        }
+        $result = Resolve-DigestSendResult -FullResult $result -FollowUpResults $followUpResults -FollowUpLabels $labels
+    }
+    return @{ Result = $result; FullResult = $fullResult; DegradedResult = $degradedResult
+              FollowUpResults = $followUpResults; FollowUpLabels = $labels }
 }
 
 # T-digest-exceeds-discord-limit-and-is-dropped D-6 (msg-2106 §3, msg-2104): the digest cadence
@@ -2260,8 +2480,12 @@ function New-DailyDigest {
         # 0 or omitted = unbounded (legacy callers). When > 0, per-section entry lists are truncated
         # (oldest-first is preserved) and a `+N 件` marker records the exact number dropped, so the
         # header count is always the true total. If the fixed overhead alone exceeds the budget,
-        # the digest is emitted anyway (its overhead is small and self-consistent); a caller that
-        # cannot afford even the overhead should call New-DegradedDigestMessage directly.
+        # the digest is emitted anyway, OVER the budget: the ladder bounds rows, not the always-
+        # emitted lines. T-daily-digest-over-discord-limit-drops-body: that is how the 2026-12-01
+        # digest rendered 2067 chars against 1950. The production caller therefore passes the
+        # whole-body budget (Get-DigestRenderBudget) and lets Split-DigestMessage hold every
+        # message to one Discord message's length and the count to $DigestMaxParts — this
+        # renderer's output is no longer what goes into a single POST.
         [int]$Budget = 0,
         # T-digest-exceeds-discord-limit-and-is-dropped D-6: the ⚠ line derived from
         # notify-health.json. Prepended above the header when set — non-null iff the last full
@@ -2326,8 +2550,10 @@ function New-DailyDigest {
         # to its own 400-char budget by the lib, and every row the lib cut goes out as a numbered
         # follow-up (R-12). Cutting rows again here would drop them without a follow-up, which is
         # the INV-VIS failure the follow-ups exist to prevent. The block is a fixed cost, like the
-        # header, so later sections' running length counts it. Empty (the default) leaves the
-        # digest exactly as it was.
+        # header, so later sections' running length counts it — and, like every fixed cost, it is
+        # outside the ladder: with the whole-body budget it fits with room to spare; what bounds
+        # the delivered messages is Split-DigestMessage. Empty (the default) leaves the digest
+        # exactly as it was.
         [string[]]$ProjectLivenessLines = @()
     )
 
@@ -2526,10 +2752,15 @@ function New-DailyDigest {
     #   computation would be the same double-bookkeeping this thread already closed once in E-2,
     #   where the test harness kept its own copy of $DigestBudget.
     #
-    #   The upper bound is unchanged and still absolute: $digest.Length ≤ $Budget. The floor is
-    #   satisfiable for every input where one row per non-empty section fits at all; when even
-    #   that does not fit, the renderer says so in the section instead of quietly printing none
-    #   (msg-2436 §4 item 4).
+    #   The upper bound $digest.Length ≤ $Budget holds only while the always-emitted lines fit
+    #   $Budget: the ladder bounds rows, and the headers, `+N 件` lines and other fixed lines are
+    #   emitted regardless (T-daily-digest-over-discord-limit-drops-body: 2067 chars against 1950
+    #   on 2026-12-01). The earlier wording here, "absolute", was false and is withdrawn. Two layers
+    #   now: this renderer is given the WHOLE-BODY budget (Get-DigestRenderBudget, $DigestMaxParts
+    #   messages), and Split-DigestMessage holds each message to $DigestBudget and the count to
+    #   $DigestMaxParts for every input. The floor is satisfiable for every input where one row
+    #   per non-empty section fits at all; when even that does not fit, the renderer says so in
+    #   the section instead of quietly printing none (msg-2436 §4 item 4).
 
     function _EntryLine {
         param($Entry)
@@ -8998,33 +9229,86 @@ try {
                 $livenessLines = @("プロジェクト liveness: ? — 描画失敗 ($($_.Exception.Message))")
                 $livenessChunks = @()
             }
-            $digest = New-DailyDigest -QuarantineState $quarantineState `
-                -EvaluatedState $evaluatedState `
-                -HeadsByProject $headsByProject -ControlByProject $controlByProject -Now $nowUtc `
-                -LiveKeys $liveKeys `
-                -HumanParked $humanParked -PendingDecisionsState $pendingDecisionsState `
-                -ParkedPollErrors $parkedPollErrors `
-                -Budget $DigestBudget `
-                -HealthWarning $healthWarning `
-                -RetryState $retryState `
-                -LaunchWaitStarved $launchWaitStarved -LaunchWaitThreshold $LaunchWaitStarvedThreshold `
-                -StaleHumanThreshold $StaleHumanThreshold `
-                -ParkedCloneLines (Get-DirtyCloneDigestLines -Parked $dirtyClonesParked) `
-                -StopClassLines (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines +
-                    @(Get-PreLoopBudgetDigestLines -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch)) `
-                -N3UnresolvedLines (Get-N3UnresolvedDigestLines -Counts (Get-JsonState -Path $n3UnresolvedStatePath)) `
-                -LedgerDriftLines (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
+            # T-daily-digest-over-discord-limit-drops-body (msg-10539 D-1 / msg-10541 §1): the
+            # arguments are evaluated ONCE (some of them run probes), then the digest is rendered
+            # against the whole-body budget and cut into <= $DigestMaxParts messages of
+            # <= $DigestBudget chars by New-DailyDigestParts. A split that breaks its own bounds
+            # throws; that is routed to the degraded fallback below as a deterministic-payload
+            # failure, without a POST.
+            $digestArgs = @{
+                QuarantineState       = $quarantineState
+                EvaluatedState        = $evaluatedState
+                HeadsByProject        = $headsByProject
+                ControlByProject      = $controlByProject
+                Now                   = $nowUtc
+                LiveKeys              = $liveKeys
+                HumanParked           = $humanParked
+                PendingDecisionsState = $pendingDecisionsState
+                ParkedPollErrors      = $parkedPollErrors
+                HealthWarning         = $healthWarning
+                RetryState            = $retryState
+                LaunchWaitStarved     = $launchWaitStarved
+                LaunchWaitThreshold   = $LaunchWaitStarvedThreshold
+                StaleHumanThreshold   = $StaleHumanThreshold
+                ParkedCloneLines      = (Get-DirtyCloneDigestLines -Parked $dirtyClonesParked)
+                StopClassLines        = (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines +
+                    @(Get-PreLoopBudgetDigestLines -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch))
+                N3UnresolvedLines     = (Get-N3UnresolvedDigestLines -Counts (Get-JsonState -Path $n3UnresolvedStatePath))
+                LedgerDriftLines      = (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
                     -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
-                    -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }) `
-                -MaterialMissingLines (@(Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) +
-                    @(Get-BoardParkedSyncDigestLines -State $boardParkedSyncState)) `
-                -UnregisteredIntake $unregisteredIntake `
-                -SummonLines (Get-SummonDigestLines -ControlByProject $controlByProject -SummonByKey $summonByKey `
-                    -Dispositions $dispositions -EvaluatedState $evaluatedState -Now $nowUtc) `
-                -ProjectLivenessLines $livenessLines
+                    -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l })
+                MaterialMissingLines  = (@(Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) +
+                    @(Get-BoardParkedSyncDigestLines -State $boardParkedSyncState))
+                UnregisteredIntake    = $unregisteredIntake
+                SummonLines           = (Get-SummonDigestLines -ControlByProject $controlByProject -SummonByKey $summonByKey `
+                    -Dispositions $dispositions -EvaluatedState $evaluatedState -Now $nowUtc)
+                ProjectLivenessLines  = $livenessLines
+            }
+            $digestRender = { param([int]$b) New-DailyDigest @digestArgs -Budget $b }
+            $splitFailure = $null
+            $digestParts = @()
+            $digest = ''
+            try {
+                $dp = New-DailyDigestParts -Render $digestRender -PartBudget $DigestBudget -MaxParts $DigestMaxParts
+                $digest = $dp.Text
+                $digestParts = @($dp.Split.Parts)
+                if ($digest.Length -gt $dp.RenderBudget) {
+                    # The ladder only bounds rows, so this is the always-emitted lines' doing; the
+                    # fixed cost is what the renderer emits with every row cut.
+                    $fixedLen = ([string](& $digestRender 1)).Length
+                    Write-Log "digest over budget by $($digest.Length - $dp.RenderBudget) (fixed $fixedLen chars, render budget $($dp.RenderBudget))"
+                }
+                if ($dp.Split.Dropped -gt 0) {
+                    Write-Log "digest capped: dropped $($dp.Split.Dropped) lines ($($dp.Split.DroppedChars) chars) at the $DigestMaxParts-message cap after $($dp.Renders) render(s)"
+                }
+                if ($dp.Split.Truncated -gt 0) { Write-Log "digest: $($dp.Split.Truncated) line(s) over $($dp.Split.LineMax) chars cut with …" }
+            }
+            catch {
+                $splitFailure = @{ status = 'failed'; class = 'deterministic-payload'; http_status = 0; error = "digest split failed: $($_.Exception.Message)" }
+                $digestParts = @('')
+            }
+            $degradedMessage = New-DegradedDigestMessage `
+                -WaitingCount ($humanParked.Count + $quarantineState.Count) `
+                -CurrentPeriod $currentPeriod
             Confirm-LogWorthKeeping
-            Write-Log "sending daily digest ($($quarantineState.Count) quarantined, $($starved.Count) starved, $($humanParked.Count) human-parked, payload=$($digest.Length) chars)"
-            $result = Send-Notification -Message $digest
+            $partLens = (@($digestParts) | ForEach-Object { $_.Length }) -join '/'
+            Write-Log "sending daily digest ($($quarantineState.Count) quarantined, $($starved.Count) starved, $($humanParked.Count) human-parked, payload=$($digest.Length) chars, parts=$(@($digestParts).Count) ($partLens))"
+            if ($null -ne $splitFailure) { Write-Log $splitFailure['error'] }
+            # Part 1, the degraded fallback on its deterministic-payload failure, then parts 2..m and
+            # the liveness follow-ups (R-12: the rows the liveness section cut, `続報 @HH:mmZ (k/n)`)
+            # only when the ORIGINAL part 1 landed. See Invoke-DigestDelivery.
+            #
+            # T-digest-exceeds-discord-limit-and-is-dropped D-2 (msg-2099), unchanged: on a
+            # deterministic-payload rejection, immediately try a fixed-length degraded message.
+            # NOT on deterministic-permanent (401/403/404 → the webhook is dead, a second POST
+            # will fail the same way — Test-DigestDelivered still advances cadence, no spam) and
+            # NOT on transient (429/5xx/network → the retry belongs to the next tick). Whatever the
+            # degraded attempt returns, its ACTUAL outcome drives the cadence decision (PR-gate
+            # review round 2, 2026-08-30) — see Resolve-DigestSendResult.
+            $delivery = Invoke-DigestDelivery -Parts $digestParts -LivenessFollowUps $livenessChunks `
+                -DegradedMessage $degradedMessage -PreSendFailure $splitFailure `
+                -Send { param($m) Send-Notification -Message $m }
+            $result = $delivery.Result
 
             # The lower bound the ⚠ predicate needs in order to distinguish "never succeeded" from
             # "first run" (Einstein msg-2396 E-4 / Bohr msg-2401 §5). Period-typed, so D-6's
@@ -9048,46 +9332,15 @@ try {
             # Diagnostic fields (D-6 predicate discipline: recorded but NEVER consulted by the ⚠
             # predicate). Written on every attempt regardless of outcome.
             $notifyHealth['last_attempt_at'] = $nowUtc.ToString("o")
-            if ($result -is [hashtable]) {
-                $notifyHealth['last_error'] = $result['error']
-                $notifyHealth['last_error_class'] = $result['class']
+            if ($delivery.FullResult -is [hashtable]) {
+                $notifyHealth['last_error'] = $delivery.FullResult['error']
+                $notifyHealth['last_error_class'] = $delivery.FullResult['class']
             }
 
-            # T-digest-exceeds-discord-limit-and-is-dropped D-2 (msg-2099): on a
-            # deterministic-payload rejection, immediately try a fixed-length degraded message.
-            # NOT on deterministic-permanent (401/403/404 → the webhook is dead, a second POST
-            # will fail the same way — Test-DigestDelivered still advances cadence, no spam) and
-            # NOT on transient (429/5xx/network → the retry belongs to the next tick).
-            #
-            # Whatever the degraded attempt returns, its ACTUAL outcome must drive the cadence
-            # decision — PR-gate review round 2 (2026-08-30) caught the earlier version dropping
-            # the degraded's failure CLASS: if degraded also failed but transiently (503, network
-            # flake), the earlier code preserved the ORIGINAL `deterministic-payload` result,
-            # which Test-DigestDelivered treats as non-retryable, silently advancing cadence and
-            # abandoning what was actually a retryable delivery. Now the whole `$result` is
-            # replaced by the degraded's real return, with only the success case renamed to
-            # `degraded/ok` so Test-DigestFullSuccess stays false (the human was not told the
-            # queue contents).
-            if ($result -is [hashtable] -and $result['status'] -eq 'failed' -and $result['class'] -eq 'deterministic-payload') {
-                $degradedMessage = New-DegradedDigestMessage `
-                    -WaitingCount ($humanParked.Count + $quarantineState.Count) `
-                    -CurrentPeriod $currentPeriod
-                Write-Log "digest full payload rejected (400/413) — attempting degraded fallback ($($degradedMessage.Length) chars)"
-                $degradedResult = Send-Notification -Message $degradedMessage
-                # Combine into the single result that drives cadence/health decisions below.
-                # See Resolve-DigestSendResult's docstring for the four combinations.
-                $result = Resolve-DigestSendResult -FullResult $result -DegradedResult $degradedResult
-            }
-
-            # Liveness follow-ups (R-12): the rows the section cut, numbered `続報 @HH:mmZ (k/n)`, sent
-            # only after the FULL digest landed — the degraded fallback does not carry the section,
-            # so there is nothing for a follow-up to complete. A follow-up that does not land turns
-            # the result into degraded/ok (cadence advances, ⚠ stays lit); no resend this period.
-            if ($livenessChunks.Count -gt 0 -and (Test-DigestFullSuccess -Result $result)) {
-                $followUpResults = @()
-                foreach ($chunk in $livenessChunks) { $followUpResults += , (Send-Notification -Message $chunk) }
-                Write-Log "project liveness: sent $($livenessChunks.Count) follow-up(s): $((@($followUpResults) | ForEach-Object { $_['status'] }) -join ', ')"
-                $result = Resolve-DigestSendResult -FullResult $result -FollowUpResults $followUpResults
+            # Follow-ups (body parts 2..m, then liveness): a follow-up that did not land turns the
+            # result into degraded/ok (cadence advances, ⚠ stays lit); no resend this period.
+            if (@($delivery.FollowUpResults).Count -gt 0) {
+                Write-Log "digest follow-ups: $((@(0..(@($delivery.FollowUpResults).Count - 1)) | ForEach-Object { "$($delivery.FollowUpLabels[$_])=$($delivery.FollowUpResults[$_]['status'])" }) -join ', ')"
                 if ($result['status'] -eq 'degraded') {
                     $notifyHealth['last_error'] = $result['error']
                     $notifyHealth['last_error_class'] = $result['class']

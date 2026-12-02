@@ -903,9 +903,16 @@ $summonArgsAssign = @($loop.Body.FindAll({ param($n) $n -is [System.Management.A
 Check "`$summonArgs is re-assigned on every candidate" ($summonArgsAssign.Count -eq 1)
 Check "the ordered list is built with the Summon dispositions" ($orderAssign.Count -eq 1 -and $orderAssign[0].Right.Extent.Text -match '-SummonByKey\s+\$summonByKey')
 $digestCall = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-DailyDigest' }, $true))
+# T-daily-digest-over-discord-limit-drops-body: the digest is rendered more than once (whole-body
+# budget, then smaller if the split overflows), so its arguments are evaluated once into
+# $digestArgs and splatted into the one New-DailyDigest call site. The pin follows them there.
+$digestArgsAssign = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$digestArgs' }, $true))
 Check "the daily digest is given the Summon lines from Get-SummonDigestLines (PR-3)" (
-    $digestCall.Count -eq 1 -and $digestCall[0].Extent.Text -match '-SummonLines\s+\(Get-SummonDigestLines ' -and
-    $digestCall[0].Extent.Text -match '-SummonByKey\s+\$summonByKey' -and $digestCall[0].Extent.Text -match '-Dispositions\s+\$dispositions')
+    $digestCall.Count -eq 1 -and @($digestCall[0].CommandElements | Where-Object { $_.Extent.Text -eq '@digestArgs' }).Count -eq 1 -and
+    $digestArgsAssign.Count -eq 1 -and
+    $digestArgsAssign[0].Right.Extent.Text -match 'SummonLines\s*=\s*\(Get-SummonDigestLines ' -and
+    $digestArgsAssign[0].Right.Extent.Text -match '-SummonByKey\s+\$summonByKey' -and $digestArgsAssign[0].Right.Extent.Text -match '-Dispositions\s+\$dispositions')
 Check "the wrapper never spells the resume flags itself (the lib decides)" (-not $wrapperText.Contains('--resume-notice-') -and -not $wrapperText.Contains('--summon-owner-project'))
 
 Write-Host ""
