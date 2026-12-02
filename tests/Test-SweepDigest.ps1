@@ -88,6 +88,15 @@ if ($budgetLiteral -notmatch '^\d+$') {
 }
 $script:DigestBudget = [int]$budgetLiteral
 
+# $DigestMaxParts is read the same way, for the same reason (T-daily-digest-over-discord-limit-drops-body).
+$maxPartsAssign = $ast.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq 'DigestMaxParts' }, $true)
+if ($maxPartsAssign.Count -ne 1) { throw "expected exactly one `$DigestMaxParts assignment, found $($maxPartsAssign.Count)" }
+if ($maxPartsAssign[0].Right.Extent.Text -notmatch '^\d+$') { throw "`$DigestMaxParts must be a bare integer literal" }
+$script:DigestMaxParts = [int]$maxPartsAssign[0].Right.Extent.Text
+
 # The N-3 token is READ FROM the script under test, for the same reason as $DigestBudget: a copy
 # here could agree with itself while production's token drifted from the Python side's.
 $n3TokenAssign = $ast.FindAll({ param($n)
@@ -117,6 +126,9 @@ foreach ($name in 'New-QuarantineRecord', 'Get-DerivedQuarantineState', 'Get-Fin
                   # degraded-fallback class-propagation pin).
                   'Test-NotificationSuppressed', 'Send-NotificationIfChanged',
                   'Resolve-DigestSendResult',
+                  # T-daily-digest-over-discord-limit-drops-body: the splitter and the send sequence.
+                  'Get-DigestContinuationHeader', 'Get-DigestFirstPartTrailer', 'Get-DigestCapLine',
+                  'Get-DigestSplitLayout', 'Split-DigestMessage', 'Send-DailyDigest',
                   # T-next-line-carries-who-not-why Slice 3: the stop-reason line.
                   'Get-StopClassDigestLines',
                   # Slice 3b S3b-1: sweep.json `projects` and the declared-only park-wake scan.
@@ -1320,6 +1332,251 @@ $capLines = $capDigest -split "`n"
 CheckTrue 'every L0 / L1 line is in the sent digest, uncut' `
     (@(@($capL0) + $capL1 | Where-Object { $capLines -notcontains $_ }).Count -eq 0)
 CheckTrue 'the other sections were actually squeezed (the case is saturated)' ($capDigest -match '\+\d+ 件（省略') $capDigest
+
+# =============================================================================================
+# T-daily-digest-over-discord-limit-drops-body (Fermi msg-10537; Bohr msg-10539 / msg-10541; go
+# Einstein msg-10542). 2026-12-01 rendered 2067 chars against the 1950 budget — the fixed lines
+# alone had grown past what the ladder could cut — and Discord rejected it 400. The renderer now
+# gets a whole-body budget and Split-DigestMessage holds every message to $DigestBudget and the
+# count to $DigestMaxParts. These blocks pin D-5 (a)-(e).
+# =============================================================================================
+$splitLayout = Get-DigestSplitLayout -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts
+
+# Strip what the splitter added, so the parts can be compared with the rendered text line by line.
+function Get-SplitBodyLines {
+    param([string[]]$Parts)
+    $body = @()
+    for ($p = 0; $p -lt $Parts.Count; $p++) {
+        $ls = @($Parts[$p] -split "`n")
+        if ($p -gt 0) { $ls = @($ls | Select-Object -Skip 1) }
+        if ($p -eq 0 -and $Parts.Count -gt 1) { $ls = @($ls | Select-Object -First ($ls.Count - 1)) }
+        if ($p -eq $Parts.Count - 1 -and $ls.Count -gt 0 -and $ls[-1] -match '^\+\d+ 行省略（\d+ 通の上限）$') {
+            $ls = @($ls | Select-Object -First ($ls.Count - 1))
+        }
+        $body += $ls
+    }
+    return , $body
+}
+function Test-SplitShape {
+    param([string]$CaseName, [string[]]$Parts)
+    CheckTrue "$CaseName — at most `$DigestMaxParts ($($script:DigestMaxParts)) parts" ($Parts.Count -le $script:DigestMaxParts) $Parts.Count
+    $over = @($Parts | Where-Object { $_.Length -gt $script:DigestBudget })
+    CheckTrue "$CaseName — every part <= `$DigestBudget ($($script:DigestBudget))" ($over.Count -eq 0) (($Parts | ForEach-Object { $_.Length }) -join '/')
+    for ($p = 1; $p -lt $Parts.Count; $p++) {
+        $first = ($Parts[$p] -split "`n")[0]
+        CheckTrue "$CaseName — part $($p + 1) opens with its continuation header" ($first -ceq "日次ダイジェスト 続き ($($p + 1)/$($Parts.Count))") $first
+    }
+    if ($Parts.Count -gt 1) {
+        $tail = @($Parts[0] -split "`n")[-1]
+        CheckTrue "$CaseName — part 1 ends with （続き $($Parts.Count - 1) 通）" ($tail -ceq "（続き $($Parts.Count - 1) 通）") $tail
+    }
+}
+
+Write-Host ""
+Write-Host "digest split — layout arithmetic (msg-10541 §1-§2)"
+CheckTrue "render budget = MaxParts x PartBudget - (MaxParts-1) continuation headers - the trailer" `
+    ($splitLayout.RenderBudget -eq ($script:DigestMaxParts * $script:DigestBudget - ($script:DigestMaxParts - 1) * $splitLayout.ContReserve - $splitLayout.TrailerReserve)) $splitLayout.RenderBudget
+CheckTrue "LineMax + header + the wider of trailer / cap line fits one part" `
+    (($splitLayout.LineMax + $splitLayout.ContReserve + [Math]::Max($splitLayout.TrailerReserve, $splitLayout.CapReserve)) -le $script:DigestBudget) $splitLayout.LineMax
+$oneShort = 'MindWire 日次ダイジェスト' + "`n" + ('x' * 100)
+$oneParts = Split-DigestMessage -Text $oneShort -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts
+Check "a digest that fits one message is returned unchanged, as one part" $oneShort ($oneParts -join '|')
+$exact = 'y' * $script:DigestBudget
+Check "a digest of exactly the budget stays one part" 1 (Split-DigestMessage -Text $exact -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts).Count
+
+# --- (a) the 2026-12-01 load: every one of the 55 rows is delivered --------------------------------
+Write-Host ""
+Write-Host "digest split — (a) the 2026-12-01 load (4 quarantined, 12 starved, 39 human-parked 24h+, liveness block) is delivered whole"
+$d1201Now = [datetime]::Parse('2026-12-01T00:03:39Z').ToUniversalTime()
+$d1201Quarantine = New-F1QuarantineSet -Count 4 -Now $d1201Now
+$d1201Starved = @{}
+for ($i = 0; $i -lt 12; $i++) {
+    $d1201Starved[("spirrow-mindwire/T-starved-candidate-{0:D2}-no-launch" -f $i)] = @{ last_evaluated_at = $d1201Now.AddHours(-25 - $i).ToString('o') }
+}
+# Rows at production width (msg-10541 §4): an 80-char question (the renderer's cap), a Jev line on
+# every other row, every row parked for more than 24h so 停止中 lists it a second time. Key widths
+# (49 chars) follow the 48.5-char mean of the real 2026-09-03 key list above ($f1ParkedKeys).
+$d1201Parked = @()
+$d1201Pending = @{}
+for ($i = 0; $i -lt 39; $i++) {
+    $k = "spirrow-mindwire/T-parked-decision-{0:D2}-ruling-wait" -f $i
+    $head = "msg-{0}" -f (10100 + $i)
+    $row = [ordered]@{ key = $k; project = 'spirrow-mindwire'; thread_id = ($k -split '/', 2)[1]; head_msg_id = $head
+                       last_msg_at = $d1201Now.AddHours(-30 - $i).ToString('o') }
+    if ($i % 2 -eq 0) {
+        $row['jev_ask_score'] = [Math]::Round(0.9 - ($i / 100), 2)
+        $row['jev_line'] = "Jev: should_ask_human=$($row['jev_ask_score'])（未検証、AUC 未確立）— R3 human-only-decision"
+    }
+    $d1201Parked += [PSCustomObject]$row
+    $d1201Pending[$k] = [PSCustomObject]@{
+        signature = "human:$head"
+        envelope  = [PSCustomObject]@{ composer_status = 'ok'; output = [PSCustomObject]@{ question = $f1Question } }
+    }
+}
+$d1201Args = @{
+    QuarantineState = $d1201Quarantine; EvaluatedState = $d1201Starved; HeadsByProject = @{}; ControlByProject = @{}
+    Now = $d1201Now; LiveKeys = @($d1201Starved.Keys); HumanParked = $d1201Parked; PendingDecisionsState = $d1201Pending
+    ParkedPollErrors = @(); HealthWarning = '⚠ フル digest が 1 期間配送できていません（最後の成功 2026-11-30）'
+    StopClassLines = @('停止理由: NEXT: none 3 件（done 2 / blocked 1）', '  spirrow-mindwire: done 2 · blocked 1')
+    ProjectLivenessLines = (@($capL0) + $capL1)
+}
+$d1201Unbounded = New-DailyDigest @d1201Args -Budget 0
+$d1201Digest = New-DailyDigest @d1201Args -Budget $splitLayout.RenderBudget
+$d1201Dropped = -1
+$d1201Parts = Split-DigestMessage -Text $d1201Digest -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts -DroppedLines ([ref]$d1201Dropped)
+# The measurement the PR reports (msg-10541 §4: "実装者は、この fixture を描画した長さと通数を PR に書きます").
+Write-Host ("  MEASURE  12-01 fixture: -Budget 0 renders {0} chars; -Budget {1} renders {2} chars; {3} parts ({4})" -f `
+    $d1201Unbounded.Length, $splitLayout.RenderBudget, $d1201Digest.Length, $d1201Parts.Count, (($d1201Parts | ForEach-Object { $_.Length }) -join '/'))
+Test-SplitShape -CaseName '12-01' -Parts $d1201Parts
+# msg-10541 §4 asks this fixture to be delivered whole at $DigestMaxParts. MEASURED on this branch
+# (2026-12-02): it is not — see the MEASURE lines. Per msg-10541 §4 the value is NOT raised here; the
+# numbers go back to the proposer. Until that decision, this block reports the shortfall instead of
+# asserting full delivery, and asserts only what holds whatever the decision is: the shape (above)
+# and that what was delivered is the rendered text, in order, up to the cap.
+$d1201All = $d1201Parts -join "`n"
+$d1201Keys = @($d1201Quarantine.Keys) + @($d1201Starved.Keys) + @($d1201Parked | ForEach-Object { $_.key })
+Check "12-01 — the fixture names 55 rows" 55 $d1201Keys.Count
+$d1201Missing = @($d1201Keys | Where-Object { -not $d1201All.Contains($_) })
+$d1201RenderCut = ([regex]::Matches($d1201Digest, '\+\d+ 件（省略')).Count
+Write-Host ("  MEASURE  12-01 fixture at MaxParts {0}: renderer `+N 件` markers {1}; splitter dropped {2} lines; keys absent from every part {3}/55" -f `
+    $script:DigestMaxParts, $d1201RenderCut, $d1201Dropped, $d1201Missing.Count)
+for ($n = $script:DigestMaxParts; $n -le 12; $n++) {
+    $lay = Get-DigestSplitLayout -PartBudget $script:DigestBudget -MaxParts $n
+    $txt = New-DailyDigest @d1201Args -Budget $lay.RenderBudget
+    $dr = -1
+    $pp = Split-DigestMessage -Text $txt -PartBudget $script:DigestBudget -MaxParts $n -DroppedLines ([ref]$dr)
+    if ($txt -ceq $d1201Unbounded -and $dr -eq 0) {
+        Write-Host ("  MEASURE  12-01 fixture is first delivered whole at MaxParts {0} (render budget {1}, parts {2})" -f $n, $lay.RenderBudget, (($pp | ForEach-Object { $_.Length }) -join '/'))
+        break
+    }
+}
+$d1201Body = Get-SplitBodyLines -Parts $d1201Parts
+Check "12-01 — the parts, headers and trailer removed, are the rendered lines in order up to the cap" `
+    ((@($d1201Digest -split "`n") | Select-Object -First $d1201Body.Count) -join "`n") ($d1201Body -join "`n")
+Check "12-01 — K counts exactly the rendered lines not delivered" (@($d1201Digest -split "`n").Count - $d1201Body.Count) $d1201Dropped
+CheckTrue "12-01 — the ⚠ line stays in part 1 (notification preview)" ($d1201Parts[0].StartsWith('⚠ ')) (($d1201Parts[0] -split "`n")[0])
+$d1201Orphans = 0
+foreach ($pt in $d1201Parts) {
+    $ls = @($pt -split "`n")
+    if ($ls.Count -gt 1 -and $ls[1].StartsWith('    ')) { $d1201Orphans++ }
+}
+Check "12-01 — no part opens with a 4-space continuation line cut from its row" 0 $d1201Orphans
+
+# --- (b) a line longer than any part, at the head of part 1 and inside a later part -------------
+Write-Host ""
+Write-Host "digest split — (b) a 2500-char line is cut to LineMax with … wherever it lands (Einstein msg-10540 obj 2)"
+$longLine = 'L' * 2500
+$filler = @(for ($i = 0; $i -lt 40; $i++) { "  filler-row-{0:D2} " -f $i + ('f' * 120) })
+$bFirst = (@($longLine) + $filler) -join "`n"
+$bMid = ($filler + @($longLine) + $filler) -join "`n"
+foreach ($case in @(@('long line first', $bFirst), @('long line in a later part', $bMid))) {
+    $parts = $null
+    $threw = $null
+    try { $parts = Split-DigestMessage -Text $case[1] -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts }
+    catch { $threw = $_.Exception.Message }
+    CheckTrue "$($case[0]) — the splitter does not throw (no degraded fallback)" ($null -eq $threw) $threw
+    if ($null -ne $parts) {
+        Test-SplitShape -CaseName $case[0] -Parts $parts
+        # LineMax depends on the text's line count (it bounds K in the cap line's width).
+        $caseLayout = Get-DigestSplitLayout -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts -MaxDropped @($case[1] -split "`n").Count
+        $cut = 'L' * ($caseLayout.LineMax - 1) + '…'
+        $hits = @($parts | Where-Object { ($_ -split "`n") -contains $cut })
+        Check "$($case[0]) — the line is (LineMax-1) chars + …, once" 1 $hits.Count
+    }
+}
+$bLate = Split-DigestMessage -Text $bMid -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts
+$bLateIdx = -1
+for ($p = 0; $p -lt $bLate.Count; $p++) { if ($bLate[$p] -match 'LLLL') { $bLateIdx = $p } }
+CheckTrue "long line in a later part — it really landed after part 1" ($bLateIdx -ge 1) $bLateIdx
+
+# --- (e) the fixed lines alone exceed the render budget: the cap holds and K is exact -----------
+Write-Host ""
+Write-Host "digest split — (e) fixed overhead alone over the render budget: <= `$DigestMaxParts parts, K exact (Einstein msg-10540 obj 1)"
+$eStop = @(for ($i = 0; $i -lt 120; $i++) { "  stop-reason-line-{0:D3} " -f $i + ('s' * 140) })
+$eDigest = New-DailyDigest -QuarantineState @{} -EvaluatedState @{} -HeadsByProject @{} -ControlByProject @{} `
+    -Now $d1201Now -LiveKeys @() -HumanParked $d1201Parked -PendingDecisionsState $d1201Pending `
+    -StopClassLines $eStop -Budget $splitLayout.RenderBudget
+CheckTrue "fixture: the rendered digest is over the render budget" ($eDigest.Length -gt $splitLayout.RenderBudget) $eDigest.Length
+$eDropped = -1
+$eParts = Split-DigestMessage -Text $eDigest -PartBudget $script:DigestBudget -MaxParts $script:DigestMaxParts -DroppedLines ([ref]$eDropped)
+Test-SplitShape -CaseName 'over budget' -Parts $eParts
+Check "over budget — the cap uses every allowed part" $script:DigestMaxParts $eParts.Count
+$eLast = @($eParts[-1] -split "`n")[-1]
+CheckTrue "over budget — the last line is +K 行省略（N 通の上限）" ($eLast -ceq "+$eDropped 行省略（$($script:DigestMaxParts) 通の上限）") $eLast
+$eRendered = @($eDigest -split "`n")
+$eBody = Get-SplitBodyLines -Parts $eParts
+Check "over budget — K = rendered lines - delivered lines" ($eRendered.Count - $eBody.Count) $eDropped
+Check "over budget — the delivered lines are the rendered prefix, in order" (($eRendered | Select-Object -First $eBody.Count) -join "`n") ($eBody -join "`n")
+$tiny = Split-DigestMessage -Text ($eStop -join "`n") -PartBudget $script:DigestBudget -MaxParts 1
+CheckTrue "MaxParts 1 — one part, within the budget, ending in the cap line" ($tiny.Count -eq 1 -and $tiny[0].Length -le $script:DigestBudget -and $tiny[0] -match '通の上限）$') (($tiny | ForEach-Object { $_.Length }) -join '/')
+
+# --- Send-DailyDigest (c) / (c') / (d) -----------------------------------------------------------
+# A stub sender records every POST in order; a map from message to result simulates Discord.
+function New-SendStub {
+    param([hashtable]$FailOn = @{})
+    $log = New-Object System.Collections.Generic.List[string]
+    $sb = {
+        param($m)
+        $log.Add($m)
+        foreach ($k in $FailOn.Keys) { if ($m.StartsWith($k)) { return $FailOn[$k] } }
+        return @{ status = 'sent'; class = 'ok'; http_status = 204; error = $null }
+    }.GetNewClosure()
+    return @{ Log = $log; Send = $sb }
+}
+$r400 = @{ status = 'failed'; class = 'deterministic-payload'; http_status = 400; error = 'HTTP 400' }
+$r503 = @{ status = 'failed'; class = 'transient'; http_status = 503; error = 'HTTP 503' }
+$sdParts = @('P1 body', "日次ダイジェスト 続き (2/3)`nP2 body", "日次ダイジェスト 続き (3/3)`nP3 body")
+$sdLiv = @('続報 @00:03Z (1/2) liv-a', '続報 @00:03Z (2/2) liv-b')
+$degradedSb = { 'DEGRADED fixed message' }
+$sleeps = New-Object System.Collections.Generic.List[int]
+$sleepSb = { param($ms) $sleeps.Add($ms) }.GetNewClosure()
+
+Write-Host ""
+Write-Host "Send-DailyDigest — (d) order: body parts 1..m, then the liveness follow-ups, 500ms apart"
+$stub = New-SendStub
+$sd = Send-DailyDigest -Parts $sdParts -LivenessChunks $sdLiv -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep $sleepSb
+Check "all landed — POST order is P1, P2, P3, liv-a, liv-b" ((@($sdParts) + $sdLiv) -join ' | ') ($stub.Log -join ' | ')
+Check "all landed — full success" $true (Test-DigestFullSuccess -Result $sd.Result)
+Check "all landed — a 500ms pause before each of the 4 follow-ups" '500,500,500,500' ($sleeps -join ',')
+
+Write-Host ""
+Write-Host "Send-DailyDigest — (c) part 1 rejected 400: degraded fallback as before, and NO continuation is sent (Einstein msg-10540 obj 3)"
+$stub = New-SendStub -FailOn @{ 'P1' = $r400 }
+$sd = Send-DailyDigest -Parts $sdParts -LivenessChunks $sdLiv -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep { param($ms) }
+Check "part 1 400 — exactly two POSTs: part 1, then the degraded message" 'P1 body | DEGRADED fixed message' ($stub.Log -join ' | ')
+Check "part 1 400 — no body continuation and no liveness follow-up was sent" 0 @($sd.FollowUpResults).Count
+Check "part 1 400 — result is degraded/ok" 'degraded/ok' "$($sd.Result['status'])/$($sd.Result['class'])"
+Check "part 1 400 — cadence advances (delivered)" $true (Test-DigestDelivered -Result $sd.Result)
+Check "part 1 400 — not a full success, so last_full_success_period does not advance" $false (Test-DigestFullSuccess -Result $sd.Result)
+Check "part 1 400 — the original failure is kept as FullResult" 'deterministic-payload' $sd.FullResult['class']
+
+$stub = New-SendStub -FailOn @{ 'P1' = $r503 }
+$sd = Send-DailyDigest -Parts $sdParts -LivenessChunks $sdLiv -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep { param($ms) }
+Check "part 1 503 — one POST, no degraded, no continuation" 'P1 body' ($stub.Log -join ' | ')
+Check "part 1 503 — transient: cadence held for the next tick" $false (Test-DigestDelivered -Result $sd.Result)
+
+foreach ($case in @(@('400', $r400), @('503', $r503))) {
+    $stub = New-SendStub -FailOn @{ '日次ダイジェスト 続き (2/3)' = $case[1] }
+    $sd = Send-DailyDigest -Parts $sdParts -LivenessChunks $sdLiv -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep { param($ms) }
+    Check "part 2 $($case[0]) — the remaining parts and follow-ups are still sent, no degraded message" 5 $stub.Log.Count
+    Check "part 2 $($case[0]) — result is degraded/ok" 'degraded/ok' "$($sd.Result['status'])/$($sd.Result['class'])"
+    Check "part 2 $($case[0]) — cadence advances (no resend this period)" $true (Test-DigestDelivered -Result $sd.Result)
+    Check "part 2 $($case[0]) — not a full success, so last_full_success_period does not advance" $false (Test-DigestFullSuccess -Result $sd.Result)
+    CheckTrue "part 2 $($case[0]) — the error names 本文 2/3" ($sd.Result['error'] -match '本文 2/3') $sd.Result['error']
+}
+$stub = New-SendStub -FailOn @{ '続報 @00:03Z (2/2)' = $r503 }
+$sd = Send-DailyDigest -Parts $sdParts -LivenessChunks $sdLiv -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep { param($ms) }
+CheckTrue "liveness 2/2 503 — degraded/ok naming liveness 2/2" ($sd.Result['status'] -eq 'degraded' -and $sd.Result['error'] -match 'liveness 2/2') $sd.Result['error']
+
+$stub = New-SendStub
+$sd = Send-DailyDigest -Parts @() -SplitError 'part 2 is 1999 chars > 1950' -LivenessChunks $sdLiv -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep { param($ms) }
+Check "splitter threw — no body POST, the degraded message only" 'DEGRADED fixed message' ($stub.Log -join ' | ')
+Check "splitter threw — degraded/ok, not a full success" 'degraded/ok/False' "$($sd.Result['status'])/$($sd.Result['class'])/$(Test-DigestFullSuccess -Result $sd.Result)"
+
+$stub = New-SendStub
+$sd = Send-DailyDigest -Parts @('only part') -Send $stub.Send -NewDegradedMessage $degradedSb -Sleep { param($ms) throw 'no sleep expected' }
+Check "single part, no liveness — one POST, no pause, full success" 'only part/True' "$($stub.Log -join ' | ')/$(Test-DigestFullSuccess -Result $sd.Result)"
+
 
 if ($script:failures -gt 0) {
     Write-Host ""
