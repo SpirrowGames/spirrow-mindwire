@@ -337,9 +337,17 @@ def test_an_unreadable_open_list_starts_over_without_logging(tmp_path: Path, raw
     ("detail", "words"),
     [
         ("none_stop_absent", "NEXT: none だけで、上に STOP: 行が無い"),
-        ("none_stop_malformed", "NEXT: none の上の STOP: 行が読めない (none_stop_malformed)"),
-        ("blocked_on_bad_wake", "BLOCKED-ON: 行が読めない (blocked_on_bad_wake)"),
-        ("something_new", "head の制御行が読めない (something_new)"),
+        (
+            "none_stop_malformed",
+            "NEXT: none の上の STOP: 行が読めない: "
+            "NEXT: none の上の STOP: 行の書式が誤っている (`none_stop_malformed`)",
+        ),
+        (
+            "blocked_on_bad_wake",
+            "BLOCKED-ON: 行が読めない: "
+            "BLOCKED-ON: の下の NEXT: が起こせる role ではない (`blocked_on_bad_wake`)",
+        ),
+        ("something_new", "head の制御行が読めない: something_new"),
     ],
 )
 def test_a_raw_head_detail_is_put_in_words(detail: str, words: str) -> None:
@@ -363,3 +371,40 @@ def test_a_heading_never_ends_a_message_alone() -> None:
     for message in p.messages:
         last_block = message.text.rsplit("\n\n", 1)[-1]
         assert "\n- " in last_block, message.text[-400:]
+
+
+def test_every_machine_value_that_reaches_a_reason_has_words() -> None:
+    """PR-2: the enums whose values reach a reason's fields are all in DETAIL_WORDS.
+
+    A value added to one of them later shows up raw in the notice; this test names it.
+    """
+    from spirrow_mindwire.clone_guard import DirtyCloneReason
+    from spirrow_mindwire.conductor.handoff import MalformedHandoff, StopStatus
+    from spirrow_mindwire.stall_ledger.playbook import DETAIL_WORDS
+
+    values = [m.value for m in MalformedHandoff]
+    values += [f"none_stop_{s.value}" for s in StopStatus if s not in (StopStatus.DONE,)]
+    values += [r.value for r in DirtyCloneReason]
+    missing = [v for v in values if v not in DETAIL_WORDS and v != "none_stop_absent"]
+    assert missing == []
+
+
+def test_quarantine_and_retry_words_keep_the_raw_value() -> None:
+    files = StateFiles(
+        quarantine={
+            "p/T": {
+                "failure_class": "conductor-timeout",
+                "stop_reason": "stalled_to_human",
+                "exit_code": 3,
+            }
+        },
+        retry_pending={"p/T": {"error_code": "adapter.turn_timeout"}},
+        dirty_clones={},
+        head_skip={},
+        inflight={},
+    )
+    got = explain_thread("p", "T", head=None, files=files, scope=SCOPE, now=NOW)
+    assert "conductor の時間切れ (`conductor-timeout`)" in got.reason
+    assert "同じ head で起動を繰り返したため人に渡した (`stalled_to_human`)" in got.reason
+    assert "exit=3" in got.reason
+    assert "異常終了して再試行待ち: 1 ターンの時間切れ (`adapter.turn_timeout`)" in got.reason

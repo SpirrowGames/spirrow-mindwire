@@ -26,7 +26,7 @@ from typing import Any
 
 from spirrow_mindwire.stall_ledger.adapters import ProjectControl
 from spirrow_mindwire.stall_ledger.notify import OpenStop
-from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, one
+from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, detail_words, one
 from spirrow_mindwire.stall_ledger.reasons import StateFiles
 
 #: A hold older than this is notified (the board shows every hold from the start).
@@ -59,17 +59,22 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
     for key, entry in files.dirty_clones.items():
         if not isinstance(entry, dict):
             continue
-        since = _parse(entry.get("since")) or now
+        parsed = _parse(entry.get("since"))
+        since = parsed or now
+        id_since = parsed.isoformat() if parsed else entry.get("since") or ""
         detail = entry.get("detail")
         diagnosis = one(
             "clone_dirty",
-            why=entry.get("reason") or "?",
+            why=detail_words(entry.get("reason")),
             detail=f": {detail}" if detail else "",
             where=entry.get("repo_dir") or key,
         )
         out.append(
             OpenStop(
-                notice_id=f"clone:{key}@{entry.get('since') or ''}",
+                # The parsed instant when there is one: the same ``since`` written in another
+                # form (the wrapper re-saves the row every tick) must stay the same stop. An
+                # unreadable one keeps its raw text, so the id does not move with ``now``.
+                notice_id=f"clone:{key}@{id_since}",
                 unit=f"clone:{key}",
                 since=since,
                 next_token=None,

@@ -29,6 +29,7 @@ $functions = $ast.FindAll(
     { param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($name in 'ConvertTo-DirtyCloneRepoKey', 'Test-DirtyCloneSkip', 'Get-DirtyCloneNotice',
                   'Test-NotificationSuppressed', 'Send-NotificationIfChanged', 'ConvertTo-DirtyCloneParking',
+                  'Test-StallLedgerNotifies', 'Send-StopNotificationIfChanged',
                   'Set-DirtyCloneParked', 'Update-DirtyCloneParking', 'Format-DurationDigest',
                   'ConvertFrom-AlertIso', 'Get-DirtyCloneAlertStage', 'Get-LaunchWaitAlertStage',
                   'Get-CandidateCountsByRepo', 'Get-LatestRetreatRecordForRepo', 'Read-LatestRetreatRecordsByRepo', 'Find-RetreatRecordForRepo', 'Format-RetreatRecordAlertLine',
@@ -286,7 +287,7 @@ try {
     Write-Host 'wiring in the real sweep'
     $scriptText = $ast.Extent.Text
     $upd = $functions | Where-Object { $_.Name -eq 'Update-DirtyCloneParking' } | Select-Object -First 1
-    $updSends = [regex]::Matches($upd.Extent.Text, 'Send-NotificationIfChanged[^\r\n]*')
+    $updSends = [regex]::Matches($upd.Extent.Text, 'Send-StopNotificationIfChanged[^\r\n]*')
     Check 'Update-DirtyCloneParking sends on two paths' 2 $updSends.Count
     Check 'every send in Update-DirtyCloneParking uses the staged signature' 2 @($updSends | Where-Object { $_.Value -match '-Signature \$staged\.signature -Message \$staged\.message' }).Count
     $updLoop = $upd.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] }, $true) | Select-Object -First 1

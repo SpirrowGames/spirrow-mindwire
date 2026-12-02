@@ -95,18 +95,18 @@ PLAYBOOK: dict[str, Play] = {
         "投稿し直す",
     ),
     "head_none_stop_unreadable": Play(
-        "NEXT: none の上の STOP: 行が読めない ({detail})",
+        "NEXT: none の上の STOP: 行が読めない: {detail}",
         Who.DIRECT,
         "終わったスレッドなら STOP: done、待ちなら BLOCKED-ON: <arm> <ref> + NEXT: <wake> で"
         "投稿し直す",
     ),
     "head_blocked_on_malformed": Play(
-        "BLOCKED-ON: 行が読めない ({detail})",
+        "BLOCKED-ON: 行が読めない: {detail}",
         Who.DIRECT,
         "BLOCKED-ON: <arm> <ref> の次の行に NEXT: <起こす role> を置いた形で投稿し直す",
     ),
     "head_unreadable": Play(
-        "head の制御行が読めない ({detail})",
+        "head の制御行が読めない: {detail}",
         Who.DIRECT,
         "スレッドの最後の msg の制御行を直して投稿し直す",
     ),
@@ -119,7 +119,7 @@ PLAYBOOK: dict[str, Play] = {
         "やめるならスレッドを close する",
     ),
     "retry_pending": Play(
-        "異常終了して再試行待ち ({error})",
+        "異常終了して再試行待ち: {error}",
         Who.LOOP,
         "次の tick で自動で再試行される。1h を過ぎても再試行されなければ、"
         "tomtebo の直接セッションが state/retry-pending.json と " + _LOG + " を確かめる",
@@ -156,7 +156,7 @@ PLAYBOOK: dict[str, Play] = {
         "制御行を正しい形で投稿し直す",
     ),
     "park_other": Play(
-        "conductor が駐機した ({terminal})",
+        "conductor が駐機した: {terminal}",
         Who.DIRECT,
         "state/head_skip.json の {terminal} と " + _LOG + " で駐機の理由を確かめる",
     ),
@@ -276,6 +276,72 @@ PLAYBOOK: dict[str, Play] = {
 }
 
 
+#: Raw machine values that reach a reason's fields (``{detail}`` / ``{error}`` / ``{words}`` /
+#: ``{terminal}`` / ``{why}``) -> the same thing in words. The value stays after the words (in
+#: backticks) so the reader can still search the logs for it. A value missing here is shown as it
+#: is.
+DETAIL_WORDS: dict[str, str] = {
+    # The line above a legacy ``NEXT: none`` (heads: ``none_stop_<status>``).
+    "none_stop_malformed": "NEXT: none の上の STOP: 行の書式が誤っている",
+    "none_stop_blocked_on": "NEXT: none の上に旧形式の STOP: blocked-on がある",
+    # The conductor's refusals of a terminal form (``conductor.handoff.MalformedHandoff``).
+    "new_form_not_accepted": "新しい制御行の形がまだ受け付けられていない",
+    "stop_not_done": "最後の制御行が STOP: done 以外の STOP: 行",
+    "stop_above_next": "STOP: 行の直下に人を指名する NEXT: がある (決着と指名が矛盾)",
+    "blocked_on_malformed": "BLOCKED-ON: 行が BLOCKED-ON: <arm> <ref> の形になっていない",
+    "blocked_on_self_unsupported": "BLOCKED-ON: self は監視する仕組みが無い",
+    "blocked_on_bad_wake": "BLOCKED-ON: の下の NEXT: が起こせる role ではない",
+    "field_conflict": "next_participant 欄が制御行と食い違う",
+    "indented_terminal_form": "制御行が字下げされている",
+    "legacy_none_after_cutoff": "受け付け終了後に書かれた旧形式の NEXT: none",
+    "operator_retired": "廃止された operator を指名している",
+    "fermi_outside_own_thread": "Fermi が起票したのではないスレッドで NEXT: Fermi",
+    "unexpected_terminal_form": "想定外の終端の形",
+    # The error of a failed run (``retry-pending.json`` ``error_code``).
+    "adapter.turn_timeout": "1 ターンの時間切れ",
+    "adapter.timeout": "時間切れ",
+    "adapter.delivery_failed": "role への送信に失敗",
+    "adapter.auth_failed": "認証に失敗",
+    "adapter.bg_session_lost": "バックグラウンドのセッションが失われた",
+    "adapter.halt_failed": "role の停止に失敗",
+    "adapter.on_reply_failed": "返信の処理に失敗",
+    "adapter.sdk_is_error": "SDK がエラーを返した",
+    "adapter.shutdown_failed": "終了処理に失敗",
+    # A quarantine's ``failure_class`` (``stall_ledger.failure_class``).
+    "thread-resolved-on-post": "投稿時にスレッドが close 済みだった",
+    "sdk-error-during-execution": "実行中に SDK のエラー",
+    "sdk-is-error-generic": "SDK がエラーを返した",
+    "conductor-timeout": "conductor の時間切れ",
+    "preflight-attestation-failed": "起動前の証明 (attestation) の確認に失敗",
+    "lease-conflict": "lease の競合",
+    # The conductor's stop reasons (``conductor.core.StopReason``).
+    "no_handoff_to_human": "指名が読めず人に渡した",
+    "no_progress_to_human": "role が何も投稿せず人に渡した",
+    "self_handoff_to_human": "自分自身を指名したため人に渡した",
+    "stalled_to_human": "同じ head で起動を繰り返したため人に渡した",
+    "preflight_refused": "起動前チェックで拒否",
+    "round_cap": "1 回の実行のラウンド上限に達した",
+    "empty_thread": "スレッドに msg が無い",
+    "ci_wait": "CI 待ち",
+    # Why a shared clone is parked (``clone_guard.DirtyCloneReason``).
+    "dirty_tree": "未 commit の変更がある",
+    "op_in_progress": "merge / rebase などの途中",
+    "clone_busy": "別のプロセスが使用中",
+    "wrong_head": "デフォルトブランチ以外を checkout している",
+    "git_unavailable": "git を実行できない",
+    "pin_not_ignored": ".mindwire/pin が ignore されていない",
+    "unpushed": "push されていない commit がある",
+    "parse-failed": "clone-check の結果を読めなかった",
+}
+
+
+def detail_words(raw: object) -> str:
+    """``raw`` in words, keeping the value itself in backticks; unknown values as they are."""
+    text = "" if raw is None else str(raw)
+    words = DETAIL_WORDS.get(text)
+    return f"{words} (`{text}`)" if words else (text or "?")
+
+
 @dataclass(frozen=True)
 class Finding:
     """One cause that holds for a stop: a :data:`PLAYBOOK` code and its template fields."""
@@ -374,6 +440,7 @@ def markdown_table() -> str:
 
 
 __all__ = [
+    "DETAIL_WORDS",
     "PLAYBOOK",
     "UNKNOWN_REASON",
     "UNKNOWN_STEP",
@@ -383,6 +450,7 @@ __all__ = [
     "Who",
     "blind_code",
     "blind_step",
+    "detail_words",
     "diagnose",
     "markdown_table",
     "one",

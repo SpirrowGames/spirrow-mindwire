@@ -36,6 +36,7 @@ from spirrow_mindwire.stall_ledger.playbook import (
     UNKNOWN_REASON,
     Diagnosis,
     Finding,
+    detail_words,
     diagnose,
 )
 from spirrow_mindwire.stall_ledger.scope import LoopScope
@@ -109,18 +110,18 @@ def _head_finding(detail: str) -> Finding:
     if detail == "none_stop_absent":
         return Finding("head_none_without_stop")
     if detail.startswith("none_stop_"):
-        return Finding("head_none_stop_unreadable", {"detail": detail})
+        return Finding("head_none_stop_unreadable", {"detail": detail_words(detail)})
     if detail.startswith("blocked_on_"):
-        return Finding("head_blocked_on_malformed", {"detail": detail})
-    return Finding("head_unreadable", {"detail": detail})
+        return Finding("head_blocked_on_malformed", {"detail": detail_words(detail)})
+    return Finding("head_unreadable", {"detail": detail_words(detail)})
 
 
 def _quarantine(entry: Mapping[str, Any]) -> Finding:
-    parts = [f"failure_class={entry.get('failure_class') or '?'}"]
+    parts = [detail_words(entry.get("failure_class"))]
+    if entry.get("stop_reason"):
+        parts.append(detail_words(entry.get("stop_reason")))
     if entry.get("exit_code") is not None:
         parts.append(f"exit={entry.get('exit_code')}")
-    if entry.get("stop_reason"):
-        parts.append(f"stop_reason={entry.get('stop_reason')}")
     return Finding("quarantined", {"words": ", ".join(parts)})
 
 
@@ -150,21 +151,25 @@ def explain_thread(
     retry = files.retry_pending.get(key)
     if isinstance(retry, dict):
         error = retry.get("error_code") or retry.get("stop_reason")
-        found.append(Finding("retry_pending", {"error": error}))
+        found.append(Finding("retry_pending", {"error": detail_words(error)}))
     clone = scope.clone_by_project.get(project)
     if clone is not None:
         for parked in files.dirty_clones.values():
             if isinstance(parked, dict) and _norm_dir(str(parked.get("repo_dir", ""))) == _norm_dir(
                 clone
             ):
-                params = {"why": parked.get("reason"), "since": parked.get("since")}
+                params = {"why": detail_words(parked.get("reason")), "since": parked.get("since")}
                 found.append(Finding("clone_dirty_for_thread", params))
     skip = files.head_skip.get(thread_id)
     if isinstance(skip, dict):
         terminal = str(skip.get("terminal_stop_reason") or "")
         if terminal:
             code = _TERMINAL.get(terminal)
-            found.append(Finding(code) if code else Finding("park_other", {"terminal": terminal}))
+            found.append(
+                Finding(code)
+                if code
+                else Finding("park_other", {"terminal": detail_words(terminal)})
+            )
     refused = files.spawn_refused.get(key)
     if isinstance(refused, dict):
         params = {
