@@ -3242,6 +3242,34 @@ function Send-NotificationIfChanged {
     $State[$Key] = $Signature
 }
 
+# --- stops the stall-ledger notifies (T-unified-stop-watchdog PR-2) ---
+# The stall-ledger tick (deploy/run-stall-ledger-tick.ps1) is the one watch over every stop, and
+# sends its own notices when MINDWIRE_STALL_NOTIFY is `on`. A stop it was shown to catch -- in the
+# parallel run of 2026-11-30..12-02 (both channels caught it), or by a reproduction test in
+# tests/test_unified_stop_watchdog_pr2.py -- is then not notified here as well: the call goes
+# through Send-StopNotificationIfChanged instead of Send-NotificationIfChanged. Any other value
+# (unset / shadow / off) leaves this wrapper's notice in place, so the switch and the merge of this
+# change are independent and no stop is ever notified by neither.
+# The value is read the way spirrow_mindwire.stall_ledger.notify.mode_from_env reads it.
+function Test-StallLedgerNotifies {
+    return ("$env:MINDWIRE_STALL_NOTIFY".Trim().ToLowerInvariant() -eq 'on')
+}
+
+# Send-NotificationIfChanged for a stop the stall-ledger also notifies. While the stall-ledger
+# notifies, the signature is still recorded (so turning it back off does not resend every open
+# stop at once) and the log says where the notice went.
+function Send-StopNotificationIfChanged {
+    param([hashtable]$State, [string]$Key, [string]$Signature, [string]$Message)
+    if (Test-StallLedgerNotifies) {
+        if (-not (Test-NotificationSuppressed -State $State -Key $Key -Signature $Signature)) {
+            Write-Log "notification left to the stall-ledger (MINDWIRE_STALL_NOTIFY=on): $Key = $Signature"
+        }
+        $State[$Key] = $Signature
+        return
+    }
+    Send-NotificationIfChanged -State $State -Key $Key -Signature $Signature -Message $Message
+}
+
 # --- dirty shared clone (T-timed-out-implementer-turn-leaves-dirty-shared-clone, design v4 D-2) ---
 # The daemon exits $DirtyCloneExitCode when its pre-dispatch guard refused to run any role on the
 # candidate's repo_dir. The clone is shared by every candidate with that repo_dir, so the rest of
@@ -3800,7 +3828,12 @@ function ConvertTo-DirtyCloneParking {
         $row = @{}
         foreach ($f in 'repo_dir', 'reason', 'head', 'detail', 'since', 'signature') {
             $val = if ($v -is [hashtable]) { $v[$f] } elseif ($v.PSObject.Properties.Name -contains $f) { $v.$f } else { $null }
-            $row[$f] = if ($null -ne $val) { "$val" } else { $null }
+            # Get-JsonState's ConvertFrom-Json turns an ISO `since` into a [datetime], and "$val"
+            # would write it back in the culture's short form ("12/02/2026 03:00:00"): the
+            # stall-ledger could no longer read it, and its notice id (which carries `since`)
+            # changed on the first re-save, so one parked clone was notified as cleared and new.
+            $row[$f] = if ($val -is [datetime]) { $val.ToUniversalTime().ToString('o') }
+                       elseif ($null -ne $val) { "$val" } else { $null }
         }
         if (-not $row.repo_dir) { continue }  # unprobeable without it; a fresh exit 8 re-adds it
         $out["$k"] = $row
@@ -4197,7 +4230,7 @@ function Update-DirtyCloneParking {
             Set-DirtyCloneParked -Parked $Parked -RepoDir $repoDir -Notice $notice -NowIso $NowIso
             $staged = Get-DirtyCloneStagedAlert -Signature $notice.signature -Message $notice.message -RepoDir $repoDir `
                 -SinceIso "$($Parked[$key].since)" -Now $nowDt -ParkedCount ([int]$ParkedCounts[$key]) -RecordsPath $RecordsPath -RecordsByRepo $recordsByRepo
-            Send-NotificationIfChanged -State $NotifyState -Key $notice.key -Signature $staged.signature -Message $staged.message
+            Send-StopNotificationIfChanged -State $NotifyState -Key $notice.key -Signature $staged.signature -Message $staged.message
             Write-Log "dirty-clone-parked ${repoDir}: clone-check exit 8 sig=$($staged.signature) (since $($Parked[$key].since))"
             continue
         }
@@ -4213,7 +4246,7 @@ function Update-DirtyCloneParking {
                  "clone: $repoDir`n$tailText")
         $staged = Get-DirtyCloneStagedAlert -Signature $sig -Message $body -RepoDir $repoDir `
             -SinceIso "$($rec.since)" -Now $nowDt -ParkedCount ([int]$ParkedCounts[$key]) -RecordsPath $RecordsPath -RecordsByRepo $recordsByRepo
-        Send-NotificationIfChanged -State $NotifyState -Key "__dirty_clone__/$key" -Signature $staged.signature -Message $staged.message
+        Send-StopNotificationIfChanged -State $NotifyState -Key "__dirty_clone__/$key" -Signature $staged.signature -Message $staged.message
         Write-Log "dirty-clone-probe-failed ${repoDir}: clone-check exit=$code — stays parked"
     }
     return , $released
@@ -7525,7 +7558,7 @@ try {
                 default     { $null }
             }
             if ($msg) {
-                Send-NotificationIfChanged -State $notifyState -Key "__quarantine_transition__/$k" `
+                Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine_transition__/$k" `
                     -Signature "${derived}:$($rec.first_failure_at)" -Message $msg
             }
         }
@@ -8386,7 +8419,7 @@ try {
             $stagedDirty = Get-DirtyCloneStagedAlert -Signature $notice.signature -Message $notice.message `
                 -RepoDir $cand.repo_dir -SinceIso "$($dirtyClonesParked[$notice.repo_key].since)" -Now $nowDirty `
                 -ParkedCount ([int]$candidateCountsByRepo[$notice.repo_key]) -RecordsPath $cloneRetreatRecordsPath -RecordsByRepo $recordsByRepoTick
-            Send-NotificationIfChanged -State $notifyState -Key $notice.key `
+            Send-StopNotificationIfChanged -State $notifyState -Key $notice.key `
                 -Signature $stagedDirty.signature -Message $stagedDirty.message
             # Same pairing as the re-judge block above: parking and its alert signature persist together.
             Save-JsonState -Path $notifyStatePath -State $notifyState
@@ -8621,7 +8654,7 @@ try {
             }
             if ($spawnRefusedNote) { $notificationBody += "`n$spawnRefusedNote" }
             if ($reproHint) { $notificationBody += "`n$reproHint" }
-            Send-NotificationIfChanged -State $notifyState -Key "__quarantine__/$($cand.key)" `
+            Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine__/$($cand.key)" `
                 -Signature "${nowIso}:${code}:${quarantineReason}:${probeHead}" `
                 -Message $notificationBody
         }

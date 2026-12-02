@@ -30,7 +30,8 @@ function Send-Notification { param([string]$Message) $script:sent += $Message; r
 $functions = $ast.FindAll(
     { param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($name in 'ConvertTo-DirtyCloneRepoKey', 'Test-DirtyCloneSkip', 'Get-DirtyCloneNotice',
-                  'Test-NotificationSuppressed', 'Send-NotificationIfChanged') {
+                  'Test-NotificationSuppressed', 'Send-NotificationIfChanged',
+                  'Test-StallLedgerNotifies', 'Send-StopNotificationIfChanged') {
     $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text

@@ -59,7 +59,9 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
     for key, entry in files.dirty_clones.items():
         if not isinstance(entry, dict):
             continue
-        since = _parse(entry.get("since")) or now
+        parsed = _parse(entry.get("since"))
+        since = parsed or now
+        id_since = parsed.isoformat() if parsed else entry.get("since") or ""
         detail = entry.get("detail")
         diagnosis = one(
             "clone_dirty",
@@ -69,7 +71,10 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
         )
         out.append(
             OpenStop(
-                notice_id=f"clone:{key}@{entry.get('since') or ''}",
+                # The parsed instant when there is one: the same ``since`` written in another
+                # form (the wrapper re-saves the row every tick) must stay the same stop. An
+                # unreadable one keeps its raw text, so the id does not move with ``now``.
+                notice_id=f"clone:{key}@{id_since}",
                 unit=f"clone:{key}",
                 since=since,
                 next_token=None,

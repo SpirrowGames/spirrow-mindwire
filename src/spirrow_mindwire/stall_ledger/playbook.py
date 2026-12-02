@@ -331,6 +331,7 @@ DETAIL_WORDS: dict[str, str] = {
     "git_unavailable": "git を実行できない",
     "pin_not_ignored": ".mindwire/pin が ignore されていない",
     "unpushed": "push されていない commit がある",
+    "parse-failed": "clone-check の結果を読めなかった",
 }
 
 
