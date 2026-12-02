@@ -104,6 +104,7 @@ from .conductor.run_budget import (
     run_with_budget,
     validate_budgets,
 )
+from .conductor.session_board import SessionBoard
 from .conductor.spawn_refused import (
     SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
     chain_has_spawn_refusal,
@@ -1340,6 +1341,10 @@ def build_conductor(
                 LoopControlReader(mcp, project=owner_project) if owner_project else None
             ),
             resume_notice=resume_notice,
+            # Duplicate-dispatch detection (design v8, T-duplicate-dispatch-onto-one-thread-has-
+            # no-detector): implementer sessions are declared on Conclair's session board through
+            # magickit's MCP tools before spawn. Keyed on this thread's own project.
+            session_board=SessionBoard(mcp, project=thread_ref.project_id),
         )
     except ValueError as exc:
         raise SystemExit(f"conductor misconfigured ([conductor] in mindwire.toml): {exc}") from exc
