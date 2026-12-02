@@ -91,7 +91,9 @@ try {
     Check 'wrapper dot-sources the lib' ($wrapper -match "\. \(Join-Path \`$PSScriptRoot 'lib/LedgerDrift\.ps1'\)")
     Check 'wrapper calls the tick once' (([regex]::Matches($wrapper, 'Invoke-LedgerDriftTick -Projects')).Count -eq 1)
     Check 'digest renderer emits the section' ($wrapper -match '\$lines \+= \$LedgerDriftLines')
-    Check 'digest call passes the section once' (([regex]::Matches($wrapper, '-LedgerDriftLines \(Get-LedgerDriftDigestLines')).Count -eq 1)
+    # The digest's arguments are collected once into $digestArgs and splatted (T-daily-digest-over-
+    # discord-limit-drops-body: the digest may be rendered more than once), so this is a hashtable key.
+    Check 'digest call passes the section once' (([regex]::Matches($wrapper, 'LedgerDriftLines\s*=\s*\(Get-LedgerDriftDigestLines')).Count -eq 1)
 }
 finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
