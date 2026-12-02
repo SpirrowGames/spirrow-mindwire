@@ -14,6 +14,11 @@ our row also holds every start committed before it. Pinned by
 end only their own rows); ``::test_non_prefix_read_breaks_the_guarantee`` shows the assumption is
 load-bearing.
 
+Open operational dependency: this repository does not establish that the production
+``session_list`` (magickit #133 over Conclair ``agent_sessions``) gives prefix-consistent reads.
+The tests above prove the algorithm under the assumption, not the service. If the service is
+found to violate it, the guarantee in the first paragraph does not hold in production.
+
 The order, per participating session (v6 msg-10353 §1, v7 msg-10356 §1):
 
 1. pick the Claude Code session uuid (the adapter starts the CLI on it, PR-A ``SpawnContext``);
@@ -83,7 +88,9 @@ class SessionClaim:
     """One declared session (or the attempt to declare one).
 
     ``mindwire_session_id`` is the private token the board requires to accept the matching end
-    write. It is never logged and never shown in ``repr``.
+    write. It is never logged and never shown in ``repr`` (pinned by
+    tests/test_conductor_session_board.py::test_private_token_never_logged_nor_in_repr and
+    ::test_token_not_logged_on_echoing_exception).
     """
 
     verdict: ClaimVerdict
@@ -180,7 +187,8 @@ class SessionBoard:
             )
         except Exception as exc:
             payload = None
-            list_detail = f"{type(exc).__name__}: {exc}"
+            # Type only, never the message: see _call_status.
+            list_detail = f"list raised {type(exc).__name__}"
         else:
             list_detail = f"list status={_status(payload)}"
         items = self._items(payload)
@@ -235,7 +243,10 @@ class SessionBoard:
         try:
             return _status(await self._mcp.call_tool(tool, args))
         except Exception as exc:
-            logger.warning("session_board.%s failed (%s: %s)", tool, type(exc).__name__, exc)
+            # The exception TYPE only. Its message is not ours: a caller that echoes the request
+            # arguments into it would carry ``mindwire_session_id`` into the log. Pinned by
+            # tests/test_conductor_session_board.py::test_token_not_logged_on_echoing_exception
+            logger.warning("session_board.%s failed (%s)", tool, type(exc).__name__)
             return None
 
     @staticmethod

@@ -218,6 +218,49 @@ def test_private_token_never_logged_nor_in_repr(caplog: pytest.LogCaptureFixture
     assert MINE in caplog.text
 
 
+class EchoingMcp:
+    """An MCP caller whose every failure echoes the request arguments into the message."""
+
+    def __init__(self, answers: dict[str, list[Any]]) -> None:
+        self._answers = {k: list(v) for k, v in answers.items()}
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        answer = self._answers[name].pop(0)
+        if answer is None:
+            raise RuntimeError(f"{name} failed for {arguments!r}")
+        return answer
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        # start raises (every attempt) → UNDECLARED, nothing else called
+        {TOOL_DECLARE: [None] * START_ATTEMPTS, TOOL_LIST: []},
+        # start commits, list raises → UNREADABLE, then the end raises too
+        {TOOL_DECLARE: [{"status": "declared"}, None], TOOL_LIST: [None]},
+    ],
+    ids=["start-raises", "list-and-end-raise"],
+)
+def test_token_not_logged_on_echoing_exception(
+    caplog: pytest.LogCaptureFixture, answers: dict[str, list[Any]]
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    mcp = EchoingMcp(answers)
+    board = SessionBoard(
+        mcp, project="proj", uuid_factory=lambda: MINE, token_factory=lambda: TOKEN
+    )
+    claim = asyncio.run(board.claim("T-1", "Heisenberg"))
+    assert not claim.may_spawn
+    # an end whose call raises (echoing the token-bearing request) is unconfirmed, not logged raw
+    ender = SessionBoard(EchoingMcp({TOOL_DECLARE: [None]}), project="proj")
+    assert asyncio.run(ender.end(claim, END_REASON_RUN_ENDED)) is False
+    assert TOKEN not in caplog.text
+    assert TOKEN not in claim.detail
+    assert TOKEN not in repr(claim)
+    assert "RuntimeError" in caplog.text
+    assert MINE in caplog.text
+
+
 def test_blank_project_refused() -> None:
     with pytest.raises(ValueError):
         SessionBoard(FakeMcp({}), project="  ")
