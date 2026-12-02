@@ -1426,8 +1426,12 @@ $r1Args = @{
 }
 $r1Unbounded = New-DailyDigest @r1Args -Budget 0
 $r1Single = New-DailyDigest @r1Args -Budget $sPB
-CheckTrue "negative control: the 12-01 load rendered into ONE message's budget exceeds it (the 2067-char defect class)" `
-    ($r1Single.Length -gt $sPB -or $r1Single -match '\+\d+ 件（省略') $r1Single.Length
+# Negative control, row side: one message's budget cannot carry the 12-01 rows — identifiers are
+# lost to section omission. (The oversized-payload side, fixed lines over the budget, is the
+# separate control in (e): the old single-message render must exceed the budget there.)
+$r1SingleMissing = @(@($r1Parked | ForEach-Object { $_.key }) + @($r1Starved.Keys) + @($r1Quar.Keys) | Where-Object { -not $r1Single.Contains($_) })
+CheckTrue "negative control: the 12-01 load rendered into ONE message's budget does not carry all 55 identifiers" `
+    ($r1SingleMissing.Count -gt 0) "len=$($r1Single.Length) missing=$($r1SingleMissing.Count)"
 $r1 = New-DailyDigestParts -Render { param([int]$b) New-DailyDigest @r1Args -Budget $b } -PartBudget $sPB -MaxParts $sMP
 $r1Parts = @($r1.Split.Parts)
 Write-Host ("  INFO  12-01 reproduction measured: -Budget 0 render = {0} chars; whole-body render = {1} chars (budget {2}); parts = {3} ({4}); renders = {5}" -f `
@@ -1475,12 +1479,48 @@ foreach ($case in @(
     }
 }
 
+# --- (b') the long-line cut never splits a UTF-16 surrogate pair (PR #638 gate, round 1) -----------
+# An emoji whose high surrogate sits exactly at the last kept code unit must not be cut in half:
+# the cut backs up one unit, so the line becomes LineMax−2 chars + … and stays well-formed.
+$emoji = [char]::ConvertFromUtf32(0x1F600)
+$sFiller = @(); for ($i = 0; $i -lt 60; $i++) { $sFiller += ("  filler row {0:D2} " -f $i) + ('f' * 60) }
+foreach ($case in @(@{ Name = 'first in part 1'; Pos = 'first' }, @{ Name = 'inside a later part'; Pos = 'mid' })) {
+    $n = 1 + $sFiller.Count + $(if ($case.Pos -eq 'mid') { $sFiller.Count } else { 0 })
+    $lm = (Get-DigestSplitGeometry -PartBudget $sPB -MaxParts $sMP -LineCount $n).BodyCap
+    $emojiLine = ('E' * ($lm - 2)) + $emoji + ('t' * 400)
+    CheckTrue "(b') $($case.Name) — fixture: the emoji's high surrogate is the last code unit a plain cut would keep" `
+        ([char]::IsHighSurrogate($emojiLine[$lm - 2])) ''
+    $txt = if ($case.Pos -eq 'first') { (@($emojiLine) + $sFiller) -join "`n" } else { ($sFiller + @($emojiLine) + $sFiller) -join "`n" }
+    $sp = $null; $threw = $null
+    try { $sp = Split-DigestMessage -Text $txt -PartBudget $sPB -MaxParts $sMP } catch { $threw = $_.Exception.Message }
+    CheckTrue "(b') $($case.Name) — no exception" ($null -eq $threw) $threw
+    if ($sp) {
+        Check "(b') $($case.Name) — LineMax matches the fixture's geometry" $lm $sp.LineMax
+        Test-SplitBounds -CaseName "(b') $($case.Name)" -Split $sp -PartBudget $sPB -MaxParts $sMP
+        $lone = $false
+        foreach ($p in @($sp.Parts)) {
+            for ($i = 0; $i -lt $p.Length; $i++) {
+                $hi = [char]::IsHighSurrogate($p[$i]); $lo = [char]::IsLowSurrogate($p[$i])
+                if ($hi -and ($i + 1 -ge $p.Length -or -not [char]::IsLowSurrogate($p[$i + 1]))) { $lone = $true }
+                if ($lo -and ($i -eq 0 -or -not [char]::IsHighSurrogate($p[$i - 1]))) { $lone = $true }
+            }
+        }
+        CheckTrue "(b') $($case.Name) — no part carries a lone surrogate" (-not $lone) ''
+        $cut = @((Get-SplitBodyLines -Parts $sp.Parts) | Where-Object { $_.StartsWith('EEEE') })
+        CheckTrue "(b') $($case.Name) — the line is cut before the emoji: LineMax−2 chars + …" `
+            ($cut.Count -eq 1 -and $cut[0] -eq (('E' * ($lm - 2)) + '…')) "len=$($cut[0].Length) lineMax=$lm"
+    }
+}
+
 # --- (e) the fixed overhead alone exceeds the whole-body budget ----------------------------------
 $fixedHeavy = @(); for ($i = 0; $i -lt 120; $i++) { $fixedHeavy += ("停止理由 {0:D3} " -f $i) + ('s' * 140) }
 $eArgs = @{ QuarantineState = $r1Quar; EvaluatedState = $r1Starved; HeadsByProject = @{}; ControlByProject = @{}
             Now = $r1Now; LiveKeys = @($r1Starved.Keys); HumanParked = $r1Parked; PendingDecisionsState = $r1Pending
             ParkedPollErrors = @(); StopClassLines = $fixedHeavy }
 $e1 = New-DailyDigestParts -Render { param([int]$b) New-DailyDigest @eArgs -Budget $b } -PartBudget $sPB -MaxParts $sMP
+$eSingle = New-DailyDigest @eArgs -Budget $sPB
+CheckTrue "(e) negative control: the old single-message render of fixed lines over the budget exceeds $sPB (the 2067-char payload class that drew HTTP 400)" `
+    ($eSingle.Length -gt $sPB) $eSingle.Length
 CheckTrue '(e) fixture: the fixed lines alone exceed the whole-body budget' ((($fixedHeavy | Measure-Object -Property Length -Sum).Sum) -gt $e1.RenderBudget) ''
 Test-SplitBounds -CaseName '(e) fixed overhead over the whole-body budget' -Split $e1.Split -PartBudget $sPB -MaxParts $sMP
 $eLast = @($e1.Split.Parts)[-1]

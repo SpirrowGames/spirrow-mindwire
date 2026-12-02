@@ -2169,7 +2169,13 @@ function Split-DigestMessage {
     if ($lineMax -lt 2) { throw "Split-DigestMessage: PartBudget $PartBudget leaves no room for a body" }
     $truncated = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i].Length -gt $lineMax) { $lines[$i] = $lines[$i].Substring(0, $lineMax - 1) + '…'; $truncated++ }
+        if ($lines[$i].Length -gt $lineMax) {
+            # .NET offsets count UTF-16 code units: never keep a high surrogate without its low half
+            # (an emoji straddling the cut). Pinned by tests/Test-SweepDigest.ps1 (surrogate-boundary case).
+            $cut = $lineMax - 1
+            if ([char]::IsHighSurrogate($lines[$i][$cut - 1])) { $cut-- }
+            $lines[$i] = $lines[$i].Substring(0, $cut) + '…'; $truncated++
+        }
     }
     # Group each line with the 4-space-indented lines that continue it.
     $blocks = New-Object System.Collections.Generic.List[object]
