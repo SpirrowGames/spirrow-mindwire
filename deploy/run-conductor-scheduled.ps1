@@ -143,8 +143,8 @@ $SessionLogTailLines  = 50
 # job, and it has one.
 $DigestBudget = 1950
 
-# T-daily-digest-over-discord-limit-drops-body (Bohr msg-10539 D-1 / msg-10541 §1, go Einstein
-# msg-10542): the digest is now budgeted in two layers, and the comment above describes the SEND layer
+# T-daily-digest-over-discord-limit-drops-body (Bohr msg-10539 D-1 / msg-10541 §1, go by Einstein
+# after msg-10541): the digest is now budgeted in two layers, and the comment above describes the SEND layer
 # only.
 #
 #   * Send layer: every Discord message the digest goes out as is ≤ $DigestBudget (the transport

@@ -1335,7 +1335,7 @@ CheckTrue 'the other sections were actually squeezed (the case is saturated)' ($
 
 # =============================================================================================
 # T-daily-digest-over-discord-limit-drops-body (Fermi msg-10537; Bohr msg-10539 / msg-10541; go
-# Einstein msg-10542). 2026-12-01 rendered 2067 chars against the 1950 budget — the fixed lines
+# by Einstein after msg-10541). 2026-12-01 rendered 2067 chars against the 1950 budget — the fixed lines
 # alone had grown past what the ladder could cut — and Discord rejected it 400. The renderer now
 # gets a whole-body budget and Split-DigestMessage holds every message to $DigestBudget and the
 # count to $DigestMaxParts. These blocks pin D-5 (a)-(e).
