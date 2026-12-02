@@ -285,8 +285,8 @@ def test_reason_names_every_cause_that_holds() -> None:
         now=LAST,
     )
     words = got.reason
-    assert "failure_class=turn_timeout" in words
-    assert "wrong_head" in words
+    assert "turn_timeout, exit=1" in words  # a class missing from the words table stays as is
+    assert "デフォルトブランチ以外を checkout している (`wrong_head`)" in words
     assert "何も投稿せずに終わり" in words
     assert got.causes == ("quarantined", "clone_dirty_for_thread", "park_no_progress")
     # One next step per cause, each naming who acts.
@@ -330,7 +330,8 @@ def test_incident_shared_clone_left_on_a_feature_branch(tmp_path: Path) -> None:
     )
     scope = _scope(clone_by_project={PROJECT: "C:/workspace/sandbox/voxelworld-impl"})
     (stop,) = open_stops(_envelope(tmp_path), files=files, scope=scope, now=LAST)
-    assert "共有 clone が汚れていて起動できない (wrong_head" in stop.reason
+    assert "共有 clone が汚れていて起動できない (" in stop.reason
+    assert "(`wrong_head`)" in stop.reason
     assert stop.next_token == "Heisenberg"
 
 

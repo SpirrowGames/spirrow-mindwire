@@ -26,7 +26,7 @@ from typing import Any
 
 from spirrow_mindwire.stall_ledger.adapters import ProjectControl
 from spirrow_mindwire.stall_ledger.notify import OpenStop
-from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, one
+from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, detail_words, one
 from spirrow_mindwire.stall_ledger.reasons import StateFiles
 
 #: A hold older than this is notified (the board shows every hold from the start).
@@ -63,7 +63,7 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
         detail = entry.get("detail")
         diagnosis = one(
             "clone_dirty",
-            why=entry.get("reason") or "?",
+            why=detail_words(entry.get("reason")),
             detail=f": {detail}" if detail else "",
             where=entry.get("repo_dir") or key,
         )
