@@ -83,6 +83,7 @@ from spirrow_mindwire.stall_ledger.standing import (
     hold_is_due,
     hold_stops,
     parked_sync_failures,
+    spawn_refused_stops,
 )
 from spirrow_mindwire.stall_ledger.store import (
     load_store_readonly,
@@ -296,8 +297,14 @@ def _notify(
         clones = clone_stops(files, now=now)
         holds = hold_stops(controls or {}, now=now)
         # The board shows every hold with its age; Discord hears of one past HOLD_NOTIFY_AFTER.
-        stops = ledger_stops + clones + holds
-        notify_stops = ledger_stops + clones + [h for h in holds if hold_is_due(h, now=now)]
+        # One per cause, already past its hour (the sweep defers such launches, never quarantines).
+        refused = spawn_refused_stops(
+            files, now=now, open_units=resolutions.open_units(paths.state_dir)
+        )
+        stops = ledger_stops + clones + holds + refused
+        notify_stops = (
+            ledger_stops + clones + [h for h in holds if hold_is_due(h, now=now)] + refused
+        )
         known = NoticeState.load(paths.state_dir / notice_state_filename(mode)).sources
         blind = {name: (outcome, _since(known.get(name), now)) for name, outcome in failing.items()}
         result = board.push(

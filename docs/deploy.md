@@ -842,6 +842,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
+| `<data_dir>/state/spawn-refused.json` | candidates whose first spawn was refused before start (exit 15): `first_at`, `attempts`, `next_at`, `role`, `exc_type`, `detail`. The sweep does not quarantine them (Takahito 2026-12-02); it skips each until `next_at` (5 min, 10 min, then every 15 min) and drops the entry when a run gets past the spawn. Read by the stall-ledger (`spawn-refused:<role>`). Single writer: the sweep |
 | `<data_dir>/state/retry-pending.json` | `{ pending, events }` — threads whose first failure is waiting for its one automatic retry, plus the retry events the next digest counts; see *Retry once before quarantine*. Single writer: the sweep |
 | `<data_dir>/state/evaluated.json` | `first_seen_at` + `last_evaluated_at` per **live** thread; the starvation metric pivots on the current sweep list and prunes ex-live keys |
 | `<data_dir>/state/digest.json` | `last_sent_at` of the daily digest — one send per 24h max |
@@ -1004,6 +1005,7 @@ moved for its `N`; the watchdog does not need to know why. What it watches:
 | `conductor:<host>` | no `tick elapsed=` line in `conductor-*.log` (the weekly reboot's fresh `conductor-stopped.txt` declares a planned stop; one older than 6h does not) | 90 min |
 | `clone:<repo>` | an entry in `dirty-clones.json` (a parked shared clone stops every role of the repository) | 0 (first tick) |
 | `hold:<project>` | the project's `loop_control` is `hold`. On the board from the start, with its age; notified past 3 days, then weekly (holds are often deliberate: a manual lane) | 3 days |
+| `spawn-refused:<role>` | entries in `spawn-refused.json`: spawns of that role refused before start (exit 15, e.g. the naysayer's attestation preflight), which the sweep defers instead of quarantining. One stop per role — the cause — naming the threads it holds up; its end is one recovery notice | 1h |
 
 Never a stop: `NEXT: human` (the human-waiting list owns it), `STOP: done`, `T-pr-review-*` ledger
 threads (their PRs are `pr:` units), and every thread of a project whose `loop_control` is `hold`

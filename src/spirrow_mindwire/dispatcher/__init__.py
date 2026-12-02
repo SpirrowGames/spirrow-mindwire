@@ -12,6 +12,7 @@ concrete magickit-MCP ChatroomGateway (runtime wiring).
 from __future__ import annotations
 
 from .core import (
+    BlankInstanceIdError,
     Dispatcher,
     EventSink,
     NoQualifiedAdapterError,
@@ -39,6 +40,7 @@ __all__ = [
     "TERMINAL_STATES",
     "AdapterAlreadyRegisteredError",
     "AdapterNotFoundError",
+    "BlankInstanceIdError",
     "ChatroomGateway",
     "Dispatcher",
     "EventDedup",

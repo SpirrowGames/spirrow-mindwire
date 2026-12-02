@@ -67,6 +67,35 @@ class AdapterSpawnTimeoutError(AdapterSpawnError):
         self.timeout_s = timeout_s
 
 
+class SpawnRefusedBeforeStart(Exception):  # noqa: N818 — a marker, not an error name
+    """Marker: a spawn was refused before anything of the role was started.
+
+    T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-1'', contract
+    wording per Einstein's go advisory). **Contract:** raise (a subclass of) this ONLY when the
+    refusal happens before a role session, a child process, or an SDK client was created for the
+    spawn — so that, when nothing else of the run started a role, the run provably started none.
+    It does not say whether the adapter's ``spawn`` method was entered: the naysayer SDK adapter
+    raises it from inside ``spawn`` (its pre-start checks), the dispatcher before calling it.
+
+    A spawn failure whose start state is unknown (a process may exist and the handle was simply
+    not returned) must NOT carry this marker: it keeps the generic exit 1, which the sweep counts.
+    ``loop_runner.main`` maps a run that ended on this marker, with no role spawned before it, to
+    exit 15 (``SPAWN_REFUSED_BEFORE_START_EXIT_CODE``); the sweep treats it as a launch deferral —
+    LAUNCH reverted, no quarantine, retried after a growing delay (Takahito 2026-12-02; see
+    :mod:`spirrow_mindwire.conductor.spawn_refused`).
+
+    A mixin, not an :class:`AdapterError`: the dispatcher's own refusals are a ``LookupError`` and
+    a ``ValueError`` and keep those bases.
+    """
+
+
+class AdapterSpawnRefusedError(AdapterSpawnError, SpawnRefusedBeforeStart):
+    """An adapter's ``spawn`` refused before creating any session, process or client.
+
+    See :class:`SpawnRefusedBeforeStart` for the contract an adapter accepts by raising this.
+    """
+
+
 class AdapterHaltError(AdapterError):
     """Raised by ``RoleAdapter.halt`` on a genuine halt failure (§3.4).
 
@@ -105,5 +134,7 @@ __all__ = [
     "AdapterHaltError",
     "AdapterHealthError",
     "AdapterSpawnError",
+    "AdapterSpawnRefusedError",
     "AdapterSpawnTimeoutError",
+    "SpawnRefusedBeforeStart",
 ]

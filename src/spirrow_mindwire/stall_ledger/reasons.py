@@ -16,6 +16,8 @@ Sources, all under ``<data-dir>/state`` (written by the conductor wrapper):
 * ``head_skip.json`` -- thread id -> the sweep's last decision (``terminal_stop_reason``,
   ``launches_same_head``, ``last_launch_at``).
 * ``conductor-inflight.json`` -- run id -> ``{key, started_at}`` of a role run in progress.
+* ``spawn-refused.json`` -- ``project/thread`` -> the launch deferral of a spawn refused before
+  start (``first_at``, ``next_at``, ``attempts``, ``role``, ``exc_type``, ``detail``).
 
 and the head cache of the ledger store (the head's group and detail), and the sweep scope.
 """
@@ -24,7 +26,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -71,6 +73,8 @@ class StateFiles:
     dirty_clones: Mapping[str, Any]
     head_skip: Mapping[str, Any]
     inflight: Mapping[str, Any]
+    #: ``state/spawn-refused.json`` (T-naysayer-attestation-preflight-counts-toward-stall).
+    spawn_refused: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _read(path: Path) -> Mapping[str, Any]:
@@ -90,6 +94,7 @@ def load_state_files(state_dir: Path) -> StateFiles:
         dirty_clones=_read(state_dir / "dirty-clones.json"),
         head_skip=_read(state_dir / "head_skip.json"),
         inflight=_read(state_dir / "conductor-inflight.json"),
+        spawn_refused=_read(state_dir / "spawn-refused.json"),
     )
 
 
@@ -160,6 +165,14 @@ def explain_thread(
         if terminal:
             code = _TERMINAL.get(terminal)
             found.append(Finding(code) if code else Finding("park_other", {"terminal": terminal}))
+    refused = files.spawn_refused.get(key)
+    if isinstance(refused, dict):
+        params = {
+            "role": refused.get("role") or "?",
+            "since": refused.get("first_at"),
+            "next_at": refused.get("next_at"),
+        }
+        found.append(Finding("spawn_refused_thread", params))
     for run in files.inflight.values():
         if isinstance(run, dict) and run.get("key") == key:
             found.append(Finding("run_unfinished", {"started": run.get("started_at")}))
