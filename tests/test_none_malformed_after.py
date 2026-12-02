@@ -48,6 +48,16 @@ from spirrow_mindwire.pr_event_advance.auto_gate.decide import AutoGateNoop, tai
 from spirrow_mindwire.pr_event_advance.decide import Post
 from spirrow_mindwire.tail_cache import SCHEMA_VERSION, CachedTail
 
+
+@pytest.fixture(autouse=True)
+def _pre_operator_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the reading of ``NEXT: operator`` from before the operator cutoff (PR-3,
+    Bohr msg-10484). Unset the cutoff so they keep pinning it; a test that exercises the cutoff
+    sets it by name, and the shipped value is pinned by
+    ``tests/test_retire_operator_pr1.py::test_the_operator_cutoff_is_set``."""
+    monkeypatch.setattr(handoff_mod, "OPERATOR_MALFORMED_AFTER", None)
+
+
 CUTOFF = datetime(2026, 11, 12, 0, 0, tzinfo=UTC)
 BEFORE = CUTOFF - timedelta(seconds=1)
 AFTER = CUTOFF + timedelta(hours=1)

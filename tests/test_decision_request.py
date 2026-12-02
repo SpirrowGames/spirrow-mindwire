@@ -1035,7 +1035,9 @@ class TestCliParkedLaneExtras:
     def test_long_operator_head_is_classified_on_the_pre_cap_body(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        # P-2 regression pin: the 3 operator lines sit past the 4000-char cap.
+        # P-2 regression pin: the 3 operator lines sit past the 4000-char cap. The head is read
+        # as it was before the operator cutoff (PR-3, msg-10484), so the cutoff is unset here.
+        monkeypatch.setattr("spirrow_mindwire.conductor.handoff.OPERATOR_MALFORMED_AFTER", None)
         body = "x" * 5000 + "\n\n" + _OPERATOR_TAIL
         extras = self._run(monkeypatch, capsys, _fetch_of(body))
         assert extras["tail_truncated"] == "true"
