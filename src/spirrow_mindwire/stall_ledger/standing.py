@@ -22,6 +22,10 @@ T-unified-stop-watchdog, design answers B-1..B-3 (2026-12-01):
   (:func:`early_thread_stops`), and a cause that holds the whole sweep back is a stop of its own
   (:func:`sweep_deferral_stops`). The early stop takes the thread's unit, so a thread is one stop:
   :func:`merge_early` keeps it in place of the ledger's own stop of that thread.
+* **A-2, a wait whose condition holds but nobody woke** (Takahito 2026-12-01): a ``BLOCKED-ON``
+  head is not a stop until its 72h ceiling. When its condition has held for an hour and the head
+  is still the waiting message, the park-wake tick has failed to end it; :func:`unwoken_stops`
+  makes that a thread stop (:mod:`~.unwoken`), merged like the early stops above.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from spirrow_mindwire.stall_ledger.reasons import (
     explain_thread,
 )
 from spirrow_mindwire.stall_ledger.scope import LoopScope
+from spirrow_mindwire.stall_ledger.unwoken import UNWOKEN_AFTER
 
 #: A hold older than this is notified (the board shows every hold from the start).
 HOLD_NOTIFY_AFTER = timedelta(days=3)
@@ -278,6 +283,47 @@ def early_thread_stops(
     return sorted(found.values(), key=lambda s: (s.since, s.unit))
 
 
+def unwoken_stops(
+    rows: Mapping[str, Any], heads: Mapping[str, Any], *, now: datetime
+) -> list[OpenStop]:
+    """A-2: one stop per wait whose condition has held :data:`~.unwoken.UNWOKEN_AFTER` unwoken.
+
+    ``rows`` are ``unwoken-waits.json``'s (:mod:`~.unwoken`). A row whose head is no longer the
+    thread's head is not a stop: the thread moved (the wake, or anyone's message).
+    """
+    out: list[OpenStop] = []
+    for unit, row in sorted(rows.items()):
+        if not isinstance(row, dict) or not str(unit).startswith("thread:"):
+            continue
+        head = heads.get(unit)
+        at = str(row.get("head") or "")
+        if not at or not isinstance(head, dict) or head.get("last_msg_id") != at:
+            continue
+        held_since = _parse(row.get("held_since"))
+        if held_since is None or now - held_since < UNWOKEN_AFTER:
+            continue
+        diagnosis = one(
+            "blocked_on_unwoken",
+            # As the head wrote it (``pr <ref>``), not as the row's key (``pr:<ref>``).
+            trigger=str(row.get("trigger") or "?").replace(":", " ", 1),
+            fact=row.get("fact") or "-",
+            held_since=held_since.isoformat(),
+            wake=row.get("wake") or "?",
+        )
+        out.append(
+            OpenStop(
+                notice_id=f"{unit}@unwoken:{at}",
+                unit=str(unit),
+                since=held_since,
+                next_token=None,
+                reason=diagnosis.reason,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
+            )
+        )
+    return out
+
+
 def sweep_deferral_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
     """One stop per cause that holds the whole sweep back (``host:<cause>`` rows)."""
     out: list[OpenStop] = []
@@ -350,4 +396,5 @@ __all__ = [
     "parked_sync_failures",
     "spawn_refused_stops",
     "sweep_deferral_stops",
+    "unwoken_stops",
 ]
