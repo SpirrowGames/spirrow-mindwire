@@ -29,9 +29,10 @@ after a base merge carries the base's own changes (spirrow-magickit PR #131). A 
 be built reviews the whole PR, and the verdict body says which way the round was scoped.
 
 **Rebase costs a full review (msg-7467 Obj-2).** When the previous head is no longer an ancestor
-(force-push or rebase), the PR gate reviews everything and records ``scope=full-fallback``. That is a cost accepted on purpose; take the base in with a merge
-commit to avoid it. If the D5 log shows this more than a few times a month, reconsider a
-``range-diff`` comparison (msg-7406 objection 2's minimal fix).
+(force-push or rebase), the PR gate reviews everything and records ``scope=full-fallback``. That
+is a cost accepted on purpose; take the base in with a merge commit to avoid it. If the D5 log
+shows this more than a few times a month, reconsider a ``range-diff`` comparison (msg-7406
+objection 2's minimal fix).
 """
 
 from __future__ import annotations
