@@ -38,6 +38,10 @@ foreach ($name in 'ConvertTo-DirtyCloneRepoKey', 'Test-DirtyCloneSkip', 'Get-Dir
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text
 }
+# The host's MINDWIRE_STALL_NOTIFY must not decide what these checks count (CI never sets it).
+# This runs in its own pwsh process, so clearing it here leaves the host and the loop untouched.
+# A check that wants the `on` path sets it itself.
+$env:MINDWIRE_STALL_NOTIFY = $null
 $assign = $ast.FindAll({ param($n)
         $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
         $n.Left.Extent.Text -eq '$DirtyCloneExitCode' }, $true) | Select-Object -First 1

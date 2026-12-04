@@ -36,6 +36,10 @@ foreach ($name in 'ConvertTo-DirtyCloneRepoKey', 'Test-DirtyCloneSkip', 'Get-Dir
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text
 }
+# The host's MINDWIRE_STALL_NOTIFY must not decide what these checks count (CI never sets it).
+# This runs in its own pwsh process, so clearing it here leaves the host and the loop untouched.
+# A check that wants the `on` path sets it itself.
+$env:MINDWIRE_STALL_NOTIFY = $null
 
 $script:failures = 0
 function Check {
@@ -268,6 +272,16 @@ Check 'probe-failed: exactly one notification over two ticks' 3 $script:sent.Cou
 Check 'probe-failed: signature names the exit' 'dirty-clone:probe-failed:1' $parked[$repoKeyP].signature
 Check 'probe-failed: notice carries the stderr tail' $true ($script:sent[-1] -like '*RuntimeError: boom*')
 Check 'probe-failed: since unchanged' $sinceBefore $parked[$repoKeyP].since
+
+Write-Host ''
+Write-Host 'MINDWIRE_STALL_NOTIFY=on: the stall-ledger notifies, this wrapper only records the signature'
+$env:MINDWIRE_STALL_NOTIFY = 'on'
+$onState = @{}
+$sentBefore = $script:sent.Count
+Send-StopNotificationIfChanged -State $onState -Key 'k-on' -Signature 'sig-on' -Message 'm-on'
+Check 'on: no notification sent by the wrapper' $sentBefore $script:sent.Count
+Check 'on: the signature is still recorded' 'sig-on' $onState['k-on']
+$env:MINDWIRE_STALL_NOTIFY = $null
 
 Write-Host ''
 Write-Host 'parking — unparseable clone-check payload stays parked (parse-failed)'

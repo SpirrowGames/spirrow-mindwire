@@ -99,6 +99,10 @@ foreach ($name in $needed) {
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text
 }
+# The host's MINDWIRE_STALL_NOTIFY must not decide what these checks count (CI never sets it).
+# This runs in its own pwsh process, so clearing it here leaves the host and the loop untouched.
+# A check that wants the `on` path sets it itself.
+$env:MINDWIRE_STALL_NOTIFY = $null
 # The real Get-JevMaterial, kept before the stub below replaces it (2e-2b-2 tests at the end).
 $script:realGetJevMaterial = ${function:Get-JevMaterial}
 
