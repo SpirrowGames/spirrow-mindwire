@@ -53,6 +53,13 @@ PLAYBOOK: dict[str, Play] = {
         "待ち先 {trigger} を確かめる。成り立っていれば NEXT の role を起こす。"
         "成り立つ見込みが無ければ、待ちの見直しをスレッドに書いて NEXT: human で Takahito に渡す",
     ),
+    "blocked_on_unwoken": Play(
+        "BLOCKED-ON: {trigger} の条件は成り立っている ({fact}、{held_since} から) のに、"
+        "待ちを終える NEXT: {wake} が投稿されていない",
+        Who.DIRECT,
+        "park-wake が止まっている理由を " + _LOG + " の park-wake 行で確かめる。"
+        "直してから NEXT: {wake} の msg を投稿してターンを起こす",
+    ),
     "head_no_next": Play(
         "head に NEXT: 行が無い",
         Who.DIRECT,

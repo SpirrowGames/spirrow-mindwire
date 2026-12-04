@@ -52,7 +52,8 @@ from pathlib import Path
 from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
-from spirrow_mindwire.stall_ledger import board, resolutions
+from spirrow_mindwire.magickit.read_only import ReadOnlyMcp
+from spirrow_mindwire.stall_ledger import board, resolutions, unwoken
 from spirrow_mindwire.stall_ledger.adapters import (
     DEFAULT_FETCH_TIMEOUT,
     Adapter,
@@ -87,6 +88,7 @@ from spirrow_mindwire.stall_ledger.standing import (
     parked_sync_failures,
     spawn_refused_stops,
     sweep_deferral_stops,
+    unwoken_stops,
 )
 from spirrow_mindwire.stall_ledger.store import (
     load_store_readonly,
@@ -186,6 +188,7 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
     adapters: list[Adapter] = []
     controls: dict[str, ProjectControl | None] = {}
     github = None
+    mcp = None
     scope: LoopScope | None = None
     if args.sweep_json is not None:
         # T-unified-stop-watchdog: every project and repository the loop serves, not just the
@@ -251,11 +254,60 @@ async def _tick(args: argparse.Namespace, paths: TickPaths) -> int:
             t_tick_max=timedelta(seconds=args.t_tick_max_seconds),
             fetch_timeout=fetch_timeout,
         )
+        await _refresh_unwoken(paths, scope, controls, mcp, github, fetch_timeout)
     finally:
         if github is not None:
             await github.aclose()
     _notify(args, paths, getattr(outcome, "lines", []), scope, controls)
     return 0
+
+
+async def _refresh_unwoken(
+    paths: TickPaths,
+    scope: LoopScope | None,
+    controls: Mapping[str, ProjectControl | None],
+    mcp: Any,
+    github: Any,
+    fetch_timeout: timedelta,
+) -> None:
+    """A-2: read the conditions of the declared waits in the head cache (:mod:`~.unwoken`).
+
+    Under the ledger lock, like every other write of the ledger's state. A failure is logged and
+    costs this tick's reads only: the rows stay as the last tick left them.
+    """
+    now = datetime.now(UTC)
+    lock = LedgerLock(paths.lock)
+    if not lock.acquire({"pid": os.getpid(), "started_at": now.isoformat(), "phase": "unwoken"}):
+        _print({"at": now.isoformat(), "kind": "unwoken_skipped", "reason": "locked"})
+        return
+    try:
+        try:
+            raw = json.loads(paths.store.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        heads = raw.get("thread_heads") if isinstance(raw, dict) else None
+        if not isinstance(heads, dict):
+            return  # an unreadable store: keep the rows as they are
+        reader = (
+            ReadOnlyMcp(mcp, unwoken.FACT_READ_TOOLS, label="stall ledger (unwoken)")
+            if mcp is not None
+            else None
+        )
+        rows = await unwoken.refresh(
+            paths.state_dir,
+            heads,
+            scope=scope if scope is not None else LoopScope((), ()),
+            held={p for p, c in controls.items() if c is not None and c.held},
+            mcp=reader,
+            gh=github,
+            timeout=fetch_timeout,
+            now=now,
+        )
+        _print({"at": now.isoformat(), "kind": "unwoken", "held": len(rows)})
+    except Exception as exc:  # never costs the tick or its notices
+        print(f"stall_ledger_tick: unwoken: {exc!r}", file=sys.stderr)
+    finally:
+        lock.release({"released_at": datetime.now(UTC).isoformat()})
 
 
 def _since(entry: object, now: datetime) -> datetime:
@@ -299,9 +351,16 @@ def _notify(
         # PR-2b: a thread the sweep's own state explains is a stop from the first tick, in place
         # of the ledger's stop of that thread (one stop per thread).
         heads = envelope.get("thread_heads")
-        early = early_thread_stops(
-            files, heads if isinstance(heads, dict) else {}, scope=loop_scope, now=now
-        )
+        head_map = heads if isinstance(heads, dict) else {}
+        early = early_thread_stops(files, head_map, scope=loop_scope, now=now)
+        # A-2: a wait whose condition holds but nobody woke. A thread the sweep's state already
+        # explains keeps that stop (one stop per thread).
+        early_units = {s.unit for s in early}
+        early += [
+            s
+            for s in unwoken_stops(unwoken.load_state(paths.state_dir), head_map, now=now)
+            if s.unit not in early_units
+        ]
         ledger_stops = merge_early(
             open_stops(envelope, files=files, scope=loop_scope, now=now), early
         ) + sweep_deferral_stops(files, now=now)
