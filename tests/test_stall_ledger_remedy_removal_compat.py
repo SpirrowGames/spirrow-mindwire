@@ -6,10 +6,17 @@ So both directions are pinned here:
 * forward -- this code loads a store written by the code before the removal (records with
   ``remedy_attempts``, ``origin_unknown``, ``evidence.marker_*``) as VALID, quarantines
   nothing, and writes the legacy values back unchanged;
-* rollback -- every record this code writes passes the record check of the code before the
-  removal (``store.record_from_json`` at ``origin/main`` 75e0c94), copied below as
-  :func:`_pre_removal_check`. That check REQUIRES ``remedy_attempts`` to be a list, which is
-  why :func:`~spirrow_mindwire.stall_ledger.store.new_record_json` still writes ``[]``.
+* rollback -- every record this code creates, and every legacy record the code before the
+  removal already accepted, still passes that code's record check (``store.record_from_json``
+  at ``origin/main`` 75e0c94), copied below as :func:`_pre_removal_check`. That check
+  REQUIRES ``remedy_attempts`` to be a list, which is why
+  :func:`~spirrow_mindwire.stall_ledger.store.new_record_json` still writes ``[]``.
+
+  This is narrower than "every record this code writes". The loader now also accepts a
+  record whose ``remedy_attempts`` is absent or not a list, since the field is ignored, and
+  writes such a record back unchanged. The code before the removal rejects it. Such a
+  record is never created here; it can only be carried over from input that the code before
+  the removal already rejected, so a rollback sees no record rejected that it accepted before.
 """
 
 from __future__ import annotations
