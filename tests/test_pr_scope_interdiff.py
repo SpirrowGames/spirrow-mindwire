@@ -154,8 +154,10 @@ def test_fingerprint_is_the_place_lines_included() -> None:
 # ── (2) through the driver ───────────────────────────────────────────────────────────────────
 
 
-def _element(cls: str, where: str, evidence: str = "it breaks") -> dict[str, Any]:
-    return {
+def _element(
+    cls: str, where: str, evidence: str = "it breaks", *, pre_existing: bool = True
+) -> dict[str, Any]:
+    element: dict[str, Any] = {
         "class": cls,
         "where": where,
         "evidence": evidence,
@@ -163,6 +165,9 @@ def _element(cls: str, where: str, evidence: str = "it breaks") -> dict[str, Any
         "fix_cut": "none: required",
         "fix_weight": "small",
     }
+    if pre_existing:
+        element["pre_existing"] = True
+    return element
 
 
 def _review(
@@ -606,3 +611,55 @@ def test_issue_listing_reads_every_page_and_refuses_a_partial_list() -> None:
     )
     with pytest.raises(GitHubHTTPError, match="partial"):
         asyncio.run(too_many.list_issue_bodies("o", "r", creator="me"))
+
+
+# ── option C (Takahito's ruling on PR #651 gate round 2): both conditions are required ───────
+
+
+def test_round_2_example_an_unmarked_caller_regression_still_blocks() -> None:
+    """The gate's round-2 counterexample: task.py now returns None and an untouched caller in
+    stops.py crashes. No field names a PR file. Unmarked, so it blocks and is not filed."""
+    element = _element(
+        _blocking_class(),
+        "src/magickit/web/stops.py:120",
+        evidence="When update_task returns None, this caller subscripts it and raises TypeError",
+        pre_existing=False,
+    )
+    element["fix_min"] = "Restore the previous return contract"
+    outcome, gh, posted = _review([element])
+    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
+    assert "I-out-of-scope" not in posted[-1]
+    assert not gh.created_issues
+
+
+def test_a_pre_existing_mark_on_a_pr_file_does_not_clear_it() -> None:
+    """The model's mark alone never sets aside a finding about a file the PR changes."""
+    outcome, gh, posted = _review(
+        [_element(_blocking_class(), "src/magickit/mcp/tools/task.py:update_task")]
+    )
+    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
+    assert "I-out-of-scope" not in posted[-1]
+    assert not gh.created_issues
+
+
+def test_an_unmarked_previous_objection_outside_the_pr_is_carried_over() -> None:
+    prior_block = json.dumps(
+        [_element(_blocking_class(), "src/magickit/web/stops.py:put_stops", pre_existing=False)]
+    )
+    prior = (
+        f"critique\n\n{_OBJECTIONS_SENTINEL}\n{prior_block}\n\nVERDICT: REQUEST_CHANGES\n\n"
+        f"<!-- mindwire:verdict head_sha={'8' * 40} event=REQUEST_CHANGES -->"
+    )
+    context = PrRoundContext(
+        3, "delta", prev_sha="8" * 40, delta="+d", prior_review=prior, pr_paths=PR_PATHS
+    )
+    rendered = context.render()
+    assert "not carried over by the driver" not in rendered
+    assert "put_stops" in rendered
+
+
+def test_the_prompt_names_both_conditions() -> None:
+    from spirrow_mindwire.naysayer.pr_review import _PR_REVIEW_SYSTEM_PROMPT
+
+    assert '"pre_existing": true' in _PR_REVIEW_SYSTEM_PROMPT
+    assert "AND its `where` names only" in _PR_REVIEW_SYSTEM_PROMPT

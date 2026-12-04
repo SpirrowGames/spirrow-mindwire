@@ -5,7 +5,9 @@ PR #131): after a base-sync merge, the gate kept REQUEST_CHANGES on ``web/stops.
 ``core/stop_ledger.py`` / ``config.py`` — files main had changed, which PR #131's own diff (three
 files) never touched. The model was handed the right PR diff and still objected outside it.
 
-The rule here is mechanical, and the model is never asked to apply it:
+The path check here is mechanical, and the model is never asked to apply it. It is one of two
+conditions: :func:`.pr_review.apply_pr_scope` sets an objection aside only when this check finds it
+outside the PR AND the model marked it ``"pre_existing": true`` (PR #651 gate round 2, option C).
 
 * the PR's file set is read from the ``diff --git`` sections of the PR diff the gate fetched (the
   same text ``gh pr diff`` prints), by :func:`pr_diff_paths`;
@@ -200,9 +202,10 @@ def render_out_of_scope_issue(
     where_code = neutralise(where, 300).replace("`", "'")
     lines = [
         "The PR gate raised this objection while reviewing "
-        f"{pr_slug} at `{head_sha[:12]}`. Its `where` names no file in that pull request's "
-        "diff, so the gate recorded it as pre-existing code (範囲外（既存コード）) and did not "  # noqa: RUF001
-        "count it toward the verdict. It is filed here so it is not lost.",
+        f"{pr_slug} at `{head_sha[:12]}`. The naysayer marked it pre-existing and its `where` "
+        "names no file in that pull request's diff, so the gate recorded it as existing code "
+        "(範囲外（既存コード）) and did not count it toward the verdict. It is filed here so it "  # noqa: RUF001
+        "is not lost.",
         "",
         f"- class: `{neutralise(objection_class, 80)}`",
         f"- where: `{where_code}`",

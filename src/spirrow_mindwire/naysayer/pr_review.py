@@ -594,12 +594,14 @@ Each element may also carry: """
     + OBJECTION_ELEMENT_KEYS
     + """.
 
-`where` locates the objection by file path. The driver compares it with the \
-files this pull request's diff changes: an objection whose `where` names only \
-files outside that diff is recorded as a finding about existing code, filed \
-separately, and does not count toward the verdict. So when a change in this \
-diff breaks code in a file the diff does not touch, put the changed line that \
-causes it in `where` (you may name the affected file as well).
+`where` locates the objection by file path. An element may also carry \
+"pre_existing": true. Set it only when the defect is in code this pull request \
+does not change AND the change neither causes nor exposes it. The driver sets an \
+objection aside from the verdict, as a finding about existing code filed \
+separately, only when it carries "pre_existing": true AND its `where` names only \
+files outside this pull request's diff; every other objection counts as usual. A \
+defect this change causes in a file it does not touch is not pre-existing: leave \
+the mark off and put the changed line that causes it in `where`.
 
 One element per objection you stated above, in the same order; `[]` if you \
 stated none. Every objection you made in prose must appear, and the block must \
@@ -903,6 +905,10 @@ class Objection:
     blocks: bool  # counts toward the derived REQUEST_CHANGES
     # T-naysayer-exhaustive-first-then-scoped D3. Measurement only: nothing here reaches a verdict.
     late: bool = False
+    # PR #651 (Takahito's ruling on gate round 2, option C): the model's own statement that the
+    # defect is in code this PR does not change and is not caused by it. Only an objection that
+    # carries it AND whose ``where`` the driver finds outside the PR diff leaves the verdict.
+    pre_existing: bool = False
     fix_min: str = ""
     fix_cut: str = ""
     fix_weight: str = ""
@@ -1211,6 +1217,7 @@ def _chains_another_block(rest: str) -> bool:
 
 class _RoundFields(TypedDict):
     late: bool
+    pre_existing: bool
     fix_min: str
     fix_cut: str
     fix_weight: str
@@ -1226,6 +1233,7 @@ def _round_fields(element: object) -> _RoundFields:
 
     return _RoundFields(
         late=source.get("late") is True,
+        pre_existing=source.get("pre_existing") is True,
         fix_min=text("fix_min"),
         fix_cut=text("fix_cut"),
         fix_weight=text("fix_weight"),
@@ -1623,9 +1631,12 @@ def decide_verdict(critique: str, *, view: DiffView, finish_reason: str | None) 
 def apply_pr_scope(decision: VerdictDecision, pr_paths: PrPaths) -> VerdictDecision:
     """Take objections on files outside this PR's diff out of the verdict (PR #131).
 
-    Mechanical, never the model's call (:mod:`.pr_scope`). An objection is out of scope only when
-    its ``where`` names files and none of them is in ``pr_paths``; an unreadable ``where``, an
-    unreadable PR file set, or an unreadable objection block changes nothing.
+    Two conditions, both required (Takahito's ruling on PR #651 gate round 2, option C): the
+    model marked the objection ``"pre_existing": true``, AND the driver's mechanical path check
+    (:mod:`.pr_scope`) finds it outside ``pr_paths``. Neither alone is enough: the path check
+    cannot tell an untouched caller the change broke from old code, and the model is never trusted
+    to say "not this PR" about a file the PR changes. An unreadable ``where``, an unreadable PR
+    file set, or an unreadable objection block changes nothing.
 
     The gate verdict moves in one direction only, and only when every condition holds: the model
     wrote REQUEST_CHANGES, the review is whole (not truncated, not length-cut), at least one
@@ -1638,7 +1649,8 @@ def apply_pr_scope(decision: VerdictDecision, pr_paths: PrPaths) -> VerdictDecis
     if report.status is ObjectionParse.MISSING or not pr_paths.usable:
         return decision
     flags = [
-        objection_in_scope(o.where, pr_paths, also=(o.evidence, o.fix_min, o.fix_cut))
+        not o.pre_existing
+        or objection_in_scope(o.where, pr_paths, also=(o.evidence, o.fix_min, o.fix_cut))
         for o in report.objections
     ]
     out = tuple(o for o, inside in zip(report.objections, flags, strict=True) if not inside)
@@ -1918,9 +1930,9 @@ def _out_of_scope_note(decision: VerdictDecision) -> list[str]:
         ">",
         f"> {_MARKER_I_OUT_OF_SCOPE}",
         f"> **範囲外（既存コード） — {len(out)} objection(s) not counted toward the verdict.** "  # noqa: RUF001
-        f"Each `where` below names only files outside this pull request's diff, so the driver "
-        f"(not the model) set it aside as a finding about existing code. A blocking one is "
-        f"filed as an issue instead.",
+        f"The naysayer marked each one below pre-existing, and the driver found that its "
+        f"`where` names only files outside this pull request's diff, so it is set aside as a "
+        f"finding about existing code. A blocking one is filed as an issue instead.",
     ]
     issues = decision.out_of_scope_issues or tuple("" for _ in out)
     for objection, issue in zip(out, issues, strict=True):
@@ -2253,7 +2265,12 @@ def _drop_out_of_scope_prior(block: str, pr_paths: PrPaths | None) -> tuple[str,
         where = element.get("where") if isinstance(element, dict) else None
         texts = [element.get(k) for k in _ALSO_KEYS] if isinstance(element, dict) else []
         also = tuple(t for t in texts if isinstance(t, str))
-        if isinstance(where, str) and not objection_in_scope(where, pr_paths, also=also):
+        flagged = isinstance(element, dict) and element.get("pre_existing") is True
+        if (
+            flagged
+            and isinstance(where, str)
+            and not objection_in_scope(where, pr_paths, also=also)
+        ):
             dropped.append(where)
         else:
             kept.append(element)
