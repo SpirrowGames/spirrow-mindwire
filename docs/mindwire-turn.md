@@ -8,9 +8,8 @@ they start.
 
 The corresponding autonomous path is
 [`src/spirrow_mindwire/dispatcher/core.py`](../src/spirrow_mindwire/dispatcher/core.py)
-and
-[`src/spirrow_mindwire/watcher/dispatcher.py`](../src/spirrow_mindwire/watcher/dispatcher.py);
-both of them write `.mindwire/pin` via
+(the Phase 0 watcher dispatcher that also did so was removed in
+T-unified-stop-watchdog PR-3); it writes `.mindwire/pin` via
 [`src/spirrow_mindwire/spec_pin.py`](../src/spirrow_mindwire/spec_pin.py)
 before every implementer / naysayer dispatch. The manual path has no
 dispatcher to write on the operator's behalf, so the operator has to.
