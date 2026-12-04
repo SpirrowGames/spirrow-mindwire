@@ -63,16 +63,19 @@ class FakeGitHub:
     def __init__(self, states: dict[int, tuple[PrResolution, bool]]):
         self.states = states
         self.calls = 0
+        self.read_keys: list[str] = []
 
     async def fetch_pr_state(self, pr: PrRef) -> PrState:
         self.calls += 1
+        self.read_keys.append(f"pr:{pr.owner}/{pr.repo}#{pr.number}")
         resolution, merged = self.states[pr.number]
         return PrState(ref=pr, resolution=resolution, merged=merged)
 
 
 def _read(heads: dict[str, Any], mcp: Any = None, gh: Any = None) -> dict[str, tuple[Fact, str]]:
     found = unwoken.waits(heads, scope=SCOPE)
-    return asyncio.run(unwoken.read_facts(found, mcp=mcp, gh=gh, timeout=TIMEOUT))
+    facts, _ = asyncio.run(unwoken.read_facts(found, mcp=mcp, gh=gh, timeout=TIMEOUT))
+    return facts
 
 
 # ─── Which waits are watched ─────────────────────────────────────────────────────────
@@ -170,9 +173,52 @@ def test_the_reads_per_tick_are_bounded() -> None:
     heads = {f"thread:p/T-{n}": _wait(trigger=f"pr o/r#{n}") for n in range(10)}
     gh = FakeGitHub(dict.fromkeys(range(10), (PrResolution.OPEN, False)))
     found = unwoken.waits(heads, scope=SCOPE)
-    facts = asyncio.run(unwoken.read_facts(found, mcp=None, gh=gh, timeout=TIMEOUT, limit=3))
+    facts, cursor = asyncio.run(
+        unwoken.read_facts(found, mcp=None, gh=gh, timeout=TIMEOUT, limit=3)
+    )
     assert len(facts) == 3
     assert gh.calls == 3
+    assert cursor == 3
+
+
+def test_a_capped_read_reaches_every_condition_over_the_ticks(tmp_path: Path) -> None:
+    """PR #641 gate round 1: the cap must not starve the waits past it, fired or not."""
+    n = unwoken.MAX_READS_PER_TICK + 1
+    heads = {f"thread:p/T-{i:02}": _wait(trigger=f"pr o/r#{i}") for i in range(n)}
+    last = n - 1  # sorts last: the one a fixed prefix would never read
+    gh = FakeGitHub(dict.fromkeys(range(n), (PrResolution.OPEN, False)))
+    gh.states[last] = (PrResolution.CLOSED, True)
+    seen: set[int] = set()
+    rows: dict[str, Any] = {}
+    for tick in range(3):
+        before = gh.calls
+        rows = asyncio.run(
+            unwoken.refresh(
+                tmp_path,
+                heads,
+                scope=SCOPE,
+                held=(),
+                mcp=None,
+                gh=gh,
+                timeout=TIMEOUT,
+                now=T0 + timedelta(minutes=15 * tick),
+            )
+        )
+        assert gh.calls - before == unwoken.MAX_READS_PER_TICK
+        seen |= {int(k.rsplit("#", 1)[1]) for k in gh.read_keys[before:]}
+    assert seen == set(range(n))
+    assert f"thread:p/T-{last:02}" in rows
+
+
+def test_a_cursor_past_the_end_wraps_round() -> None:
+    heads = {f"thread:p/T-{n}": _wait(trigger=f"pr o/r#{n}") for n in range(3)}
+    gh = FakeGitHub(dict.fromkeys(range(3), (PrResolution.OPEN, False)))
+    found = unwoken.waits(heads, scope=SCOPE)
+    facts, cursor = asyncio.run(
+        unwoken.read_facts(found, mcp=None, gh=gh, timeout=TIMEOUT, limit=2, start=7)
+    )
+    assert set(facts) == {"pr:o/r#1", "pr:o/r#2"}
+    assert cursor == 0
 
 
 def test_the_magickit_reads_are_reads_only() -> None:
@@ -225,10 +271,12 @@ def test_a_thread_that_no_longer_waits_drops_its_row() -> None:
 
 def test_the_rows_survive_a_save_and_a_load(tmp_path: Path) -> None:
     held = _rows({}, {"thread:p/T-a": _wait()}, Fact.FIRED, T0)
-    unwoken.save_state(tmp_path, held)
+    unwoken.save_state(tmp_path, held, cursor=5)
     assert unwoken.load_state(tmp_path) == held
+    assert unwoken.load_cursor(tmp_path) == 5
     (tmp_path / unwoken.STATE_FILE).write_text("{not json", encoding="utf-8")
     assert unwoken.load_state(tmp_path) == {}
+    assert unwoken.load_cursor(tmp_path) == 0
 
 
 def test_refresh_reads_and_saves_in_one_pass(tmp_path: Path) -> None:

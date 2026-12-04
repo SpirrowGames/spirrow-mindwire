@@ -57,7 +57,8 @@ WATCHED_ARMS = frozenset({TriggerArm.PR, TriggerArm.THREAD, TriggerArm.DEPLOY})
 
 STATE_FILE = "unwoken-waits.json"
 
-#: Reads per tick. Waits beyond it are read on a later tick (their rows are kept as they are).
+#: Reads per tick. Beyond it, reading resumes on the next tick where this one stopped (the cursor in
+#: the state file), so every condition is read in turn; an unread row is kept as it is.
 MAX_READS_PER_TICK = 40
 
 #: The read-only magickit tools the facts need.
@@ -128,8 +129,15 @@ async def read_facts(
     gh: PrStateSource | None,
     timeout: timedelta,
     limit: int = MAX_READS_PER_TICK,
-) -> dict[str, tuple[Fact, str]]:
-    """Each trigger key's fact, read once. A source not given, or a read that fails, is unknown."""
+    start: int = 0,
+) -> tuple[dict[str, tuple[Fact, str]], int]:
+    """Each trigger key's fact, read once, and the cursor for the next tick.
+
+    A source not given, or a read that fails, is unknown. At most ``limit`` keys are read, taken
+    in turn from position ``start`` of the distinct keys (wrapping round); the cursor returned is
+    the position after the last one taken, whatever the reads said, so a cap below the number of
+    keys still reads every key within a few ticks (PR #641 gate round 1).
+    """
     reader = FactReader(
         mcp=mcp if mcp is not None else _NoMcp(),
         gh=gh if gh is not None else _NoGitHub(),
@@ -138,13 +146,17 @@ async def read_facts(
         own_heads=[],
         own_heads_complete=False,
     )
-    facts: dict[str, tuple[Fact, str]] = {}
+    by_key: dict[str, Wait] = {}
     for wait in found:
-        key = wait.trigger.key
-        if key in facts:
-            continue
-        if len(facts) >= limit:
-            break
+        by_key.setdefault(wait.trigger.key, wait)
+    keys = list(by_key)
+    if not keys:
+        return {}, 0
+    first = start % len(keys)
+    taken = [keys[(first + i) % len(keys)] for i in range(min(limit, len(keys)))]
+    facts: dict[str, tuple[Fact, str]] = {}
+    for key in taken:
+        wait = by_key[key]
         if wait.trigger.arm is TriggerArm.PR and gh is None:
             facts[key] = (Fact.UNKNOWN, "no-github")
             continue
@@ -155,7 +167,7 @@ async def read_facts(
             facts[key] = await asyncio.wait_for(reader.fact(wait.trigger), timeout.total_seconds())
         except Exception as exc:  # one key's failure costs that key only
             facts[key] = (Fact.UNKNOWN, f"read-failed: {type(exc).__name__}")
-    return facts
+    return facts, (first + len(taken)) % len(keys)
 
 
 class _NoMcp:
@@ -200,7 +212,7 @@ def update(
     return out
 
 
-def load_state(state_dir: Path) -> dict[str, Any]:
+def _load(state_dir: Path) -> dict[str, Any]:
     try:
         data = json.loads((state_dir / STATE_FILE).read_text(encoding="utf-8-sig") or "{}")
     except (OSError, ValueError):
@@ -208,10 +220,25 @@ def load_state(state_dir: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def save_state(state_dir: Path, state: Mapping[str, Any]) -> None:
+def load_state(state_dir: Path) -> dict[str, Any]:
+    """The rows (``{"rows": {unit: row}, "cursor": n}`` on disk); ``{}`` when unreadable."""
+    rows = _load(state_dir).get("rows")
+    return rows if isinstance(rows, dict) else {}
+
+
+def load_cursor(state_dir: Path) -> int:
+    """Where the next tick starts reading (:func:`read_facts`); 0 when unreadable."""
+    cursor = _load(state_dir).get("cursor")
+    return cursor if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0 else 0
+
+
+def save_state(state_dir: Path, state: Mapping[str, Any], *, cursor: int = 0) -> None:
     path = state_dir / STATE_FILE
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=True, indent=1, sort_keys=True), encoding="utf-8")
+    text = json.dumps(
+        {"cursor": cursor, "rows": state}, ensure_ascii=True, indent=1, sort_keys=True
+    )
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
 
@@ -228,9 +255,11 @@ async def refresh(
 ) -> dict[str, Any]:
     """Read this tick's facts and save the rows. Returns the rows saved."""
     found = waits(heads, scope=scope, held=held)
-    facts = await read_facts(found, mcp=mcp, gh=gh, timeout=timeout)
+    facts, cursor = await read_facts(
+        found, mcp=mcp, gh=gh, timeout=timeout, start=load_cursor(state_dir)
+    )
     rows = update(load_state(state_dir), found, facts, now=now)
-    save_state(state_dir, rows)
+    save_state(state_dir, rows, cursor=cursor)
     return rows
 
 
@@ -241,6 +270,7 @@ __all__ = [
     "UNWOKEN_AFTER",
     "WATCHED_ARMS",
     "Wait",
+    "load_cursor",
     "load_state",
     "read_facts",
     "refresh",
