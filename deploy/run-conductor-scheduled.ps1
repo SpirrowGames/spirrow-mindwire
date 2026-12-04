@@ -7345,13 +7345,15 @@ function Get-AutoGateProjects {
     return @($out | Sort-Object -Unique)
 }
 
-# --- park wake: STOP: blocked-on threads wake when their trigger fires -------------------------
+# --- park wake: BLOCKED-ON: threads wake when their trigger fires ------------------------------
 # For each distinct project in the sweep list (and, since Slice 3b, each project sweep.json declares
 # under `projects` — see Invoke-DeclaredProjectsParkWake), run `python -m spirrow_mindwire.park_wake`
 # (T-next-line-carries-who-not-why Slice 3, D-7). It reads every open thread of the project,
-# classifies each `NEXT: none` head (done / blocked_on / unclassified / human_close — the counts the
-# digest shows), and for a `STOP: blocked-on <trigger> wake:<persona>` head whose trigger has fired
-# writes ONE message ending in `NEXT: <persona>`. The conductor routes that like any handoff.
+# classifies each stopped head (done / blocked_on / unclassified / human_close — the counts the
+# digest shows), and for a `BLOCKED-ON: <arm> <ref>` head above `NEXT: <persona>` whose trigger has
+# fired writes ONE message ending in `NEXT: <persona>`. The conductor routes that like any handoff.
+# (The legacy `STOP: blocked-on <arm>:<ref> wake:<persona>` line above `NEXT: none` is no longer
+# read: it is MALFORMED, so it never parks.)
 #
 # Same placement and fail direction as 1b: after the HOLD check (a held project gets no writes),
 # before the head probe (a thread it woke has a moved head and is launched this tick), and

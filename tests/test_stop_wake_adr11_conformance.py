@@ -1,6 +1,7 @@
 """S3b-3 (Bohr msg-6523 §2): mindwire's wake lookup reaches magickit's conclusion (ADR-11).
 
-The gateway sends a parsed ``STOP: blocked-on … wake:<w>`` to magickit as ``disposition.wake``,
+The gateway sends a parsed ``BLOCKED-ON: <arm> <ref>`` + ``NEXT: <w>`` to magickit as
+``disposition.wake`` (the legacy ``STOP: blocked-on … wake:<w>`` line is no longer read),
 and magickit refuses a wake that is not a registered identity (``DispositionWakeUnknownError``).
 magickit's rule, copied below from the source, is: look the wake up as given; if the registry
 says "not registered", look it up again by its ADR-11 key. If mindwire resolved a different set
@@ -8,8 +9,8 @@ of spellings, one of two things would go wrong silently:
 
 * mindwire accepts a spelling magickit refuses → a refused disposition (the gateway then re-posts
   without it, PR #455, so the stop is recorded with no disposition);
-* magickit accepts a spelling mindwire refuses → the line reads MALFORMED and nothing is sent for
-  a stop magickit would have recorded.
+* magickit accepts a spelling mindwire refuses → the wait is refused (MALFORMED) and nothing is
+  sent for a stop magickit would have recorded.
 
 Sources, both read at spirrow-magickit ``eda77a8ba1dcb5be331970d62f4be3762b286e53``
 (main, 2026-10-04):
@@ -27,7 +28,7 @@ its text — only against magickit's code and tests named above.
 
 What is compared is *existence* (is the wake a registered identity?). The two further rules
 mindwire applies on top — no ``human`` wake (B-5) and no implementer wake (S3b-2) — are
-mindwire's own and are pinned in ``test_conductor_stop_line.py`` /
+mindwire's own and are pinned in ``test_terminal_forms.py`` /
 ``test_stop_disposition_slice3b.py``.
 """
 
@@ -37,14 +38,15 @@ import json
 from pathlib import Path
 
 import pytest
-from legacy_none_time import PRE_CUTOFF
 
 from spirrow_mindwire.conductor.disposition import disposition_payload
 from spirrow_mindwire.conductor.handoff import (
     HUMAN_TOKEN,
     NONE_TOKEN,
+    MalformedHandoff,
     StopStatus,
     _wake_lookup,
+    parse_next_token,
     resolve_handoff,
 )
 from spirrow_mindwire.identity import normalize_identity_key
@@ -91,24 +93,25 @@ def test_wake_existence_matches_magickits_tests(wake: str, registered: bool) -> 
 @pytest.mark.parametrize(("wake", "registered"), _MAGICKIT_WAKE_VECTORS)
 def test_the_wake_mindwire_sends_is_one_magickit_finds(wake: str, registered: bool) -> None:
     """Whatever mindwire sends is the roster's canonical spelling, which magickit finds as is."""
-    stop = resolve_handoff(
-        f"x\n\nSTOP: blocked-on thread:T-a wake:{wake}\nNEXT: none",
-        _roster(_MAGICKIT_AGENT_REGISTRY),
-        posted_at=PRE_CUTOFF,  # the legacy wait form: a pre-cutoff head
-    ).stop_line
+    handoff = resolve_handoff(
+        f"x\n\nBLOCKED-ON: thread T-a\nNEXT: {wake}", _roster(_MAGICKIT_AGENT_REGISTRY)
+    )
+    if not registered:
+        # Refused, so there is no stop line and nothing to send.
+        assert handoff.malformed is MalformedHandoff.BLOCKED_ON_BAD_WAKE
+        assert handoff.stop_line is None
+        return
+    stop = handoff.stop_line
     assert stop is not None
     payload = disposition_payload(stop)
-    if not registered:
-        assert stop.status is StopStatus.MALFORMED and payload is None
-        return
     assert payload is not None
     sent = payload["wake"]
     assert _magickit_lookup_wake(frozenset(_MAGICKIT_AGENT_REGISTRY), sent) == sent
 
 
-def _spelling_vectors() -> list[tuple[str, str]]:
-    """ADR-11 vectors usable as a wake: no whitespace (the STOP grammar's ``wake:\\S+``), a
-    non-empty key, and not a reserved token (MALFORMED by B-5 before any lookup)."""
+def _all_spelling_vectors() -> list[tuple[str, str]]:
+    """ADR-11 vectors usable as a wake: no whitespace (a wake is one token), a non-empty key, and
+    not a reserved token (MALFORMED by B-5 before any lookup)."""
     data = json.loads(_VECTORS.read_text(encoding="utf-8"))
     return [
         (raw, key)
@@ -118,6 +121,19 @@ def _spelling_vectors() -> list[tuple[str, str]]:
         and key
         and key not in (HUMAN_TOKEN, NONE_TOKEN)
     ]
+
+
+def _next_carries(raw: str) -> bool:
+    """Can ``raw`` be written as a ``NEXT:`` name at all? The wake is read off ``NEXT: <wake>``."""
+    return parse_next_token(f"NEXT: {raw}") == raw
+
+
+def _spelling_vectors() -> list[tuple[str, str]]:
+    return [(raw, key) for raw, key in _all_spelling_vectors() if _next_carries(raw)]
+
+
+def _spellings_next_cannot_carry() -> list[tuple[str, str]]:
+    return [(raw, key) for raw, key in _all_spelling_vectors() if not _next_carries(raw)]
 
 
 def test_spelling_vectors_are_not_empty() -> None:
@@ -130,10 +146,19 @@ def test_every_spelling_magickit_resolves_by_key_resolves_here(raw: str, key: st
     through its ADR-11 key, so mindwire must resolve it too, to that same record."""
     registry = frozenset({key})
     assert _magickit_lookup_wake(registry, raw) == key
-    stop = resolve_handoff(
-        f"x\n\nSTOP: blocked-on thread:T-a wake:{raw}\nNEXT: none",
-        _roster([key]),
-        posted_at=PRE_CUTOFF,
-    ).stop_line
+    stop = resolve_handoff(f"x\n\nBLOCKED-ON: thread T-a\nNEXT: {raw}", _roster([key])).stop_line
     assert stop is not None and stop.status is StopStatus.BLOCKED_ON
     assert stop.wake == key
+
+
+@pytest.mark.parametrize(("raw", "key"), _spellings_next_cannot_carry())
+def test_a_spelling_next_cannot_carry_is_refused_loudly(raw: str, key: str) -> None:
+    """The legacy ``wake:\\S+`` took any token; the ``NEXT:`` name grammar does not (``claude.ai``,
+    ``Straße``, ``_lead`` …), for a wake exactly as for a plain handoff. magickit would find such
+    a spelling by its key, but mindwire never sends it: the wait is refused (a MALFORMED notice,
+    ``NEXT: human``) rather than accepted with a wake nobody can resolve. Pinned so the gap is
+    seen, not silently dropped from the vectors above."""
+    assert _magickit_lookup_wake(frozenset({key}), raw) == key
+    handoff = resolve_handoff(f"x\n\nBLOCKED-ON: thread T-a\nNEXT: {raw}", _roster([key]))
+    assert handoff.malformed is MalformedHandoff.BLOCKED_ON_BAD_WAKE
+    assert handoff.stop_line is None

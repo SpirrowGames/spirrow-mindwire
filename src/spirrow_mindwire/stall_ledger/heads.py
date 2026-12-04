@@ -22,9 +22,9 @@ last_activity_at)``) and msg-8480 (the eviction rule).
   ``NEXT: operator`` is C since the operator identity was retired (T-unified-stop-watchdog).
 
 The parse is :mod:`spirrow_mindwire.conductor.handoff`'s, read without a roster (the ledger has
-none, like head_skip). One consequence is stated rather than hidden: a LEGACY ``STOP: blocked-on
-... wake:<x>`` line above ``NEXT: none`` needs a roster to resolve its wake, so it reads here as
-C, not D -- the loud side. The terminal ``BLOCKED-ON:`` form needs no roster and reads as D.
+none, like head_skip). The terminal ``BLOCKED-ON:`` form needs no roster and reads as D. The
+legacy ``STOP: blocked-on ... wake:<x>`` line above ``NEXT: none`` is no longer read by the
+parser at all: it is MALFORMED, so such a head is C (``none_stop_malformed``) -- the loud side.
 
 **What a group changes.** :func:`apply_head` turns a group into the observation's ``N`` and
 ``needs_actor`` (msg-8368 ① table): A and C open after 6h; B does not open; D uses its wait
@@ -175,9 +175,9 @@ def classify_head(
             return HeadClass(
                 HeadGroup.UNEXPLAINED, MalformedHandoff.LEGACY_NONE_AFTER_CUTOFF.value, token
             )
-        # The legacy STOP line above NEXT: none. Read roster-free: DONE needs no roster; a
-        # blocked-on line's wake does, so it comes back MALFORMED and lands in C (docstring).
-        stop = _stop_line_above_last_next(body, {})
+        # The legacy STOP line above NEXT: none: only ``STOP: done`` is read (DONE); anything
+        # else, the retired ``STOP: blocked-on`` included, is MALFORMED and lands in C.
+        stop = _stop_line_above_last_next(body)
         if stop.status is StopStatus.DONE:
             return HeadClass(HeadGroup.DONE, STOP_DONE_LEGACY, token)
         return HeadClass(HeadGroup.UNEXPLAINED, f"none_stop_{stop.status.value}", token)

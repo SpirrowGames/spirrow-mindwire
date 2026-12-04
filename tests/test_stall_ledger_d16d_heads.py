@@ -91,7 +91,7 @@ def test_c_refused_terminal_form() -> None:
         "NEXT:",
         "NEXT: ???",
         "```\nNEXT: Bohr\n```",
-        "STOP: blocked-on pr:o/r#1 wake:Bohr\nNEXT: none",  # legacy blocked-on: no roster -> C
+        "STOP: blocked-on pr:o/r#1 wake:Bohr\nNEXT: none",  # legacy blocked-on: no longer read -> C
         "x\n\nNEXT: operator",  # operator without its 3-line form
     ],
 )

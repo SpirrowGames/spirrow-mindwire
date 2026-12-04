@@ -1144,8 +1144,8 @@ tick. Only a failed read is retried: a thread read in full whose head message is
 text body is cached as C (`head_missing` / `head_malformed`) under the same key, so it is not
 fetched again until a new post changes the key. A cache entry is dropped when the listing shows the thread `resolved`, or when the thread is
 missing from a listing that was read in full on a tick with no failing source. A failed or partial
-listing drops nothing. A legacy `STOP: blocked-on … wake:<x>` line above `NEXT: none` needs the
-roster to check its wake, which the tick does not have, so it reads as C.
+listing drops nothing. A legacy `STOP: blocked-on … wake:<x>` line above `NEXT: none` is no
+longer read (it is MALFORMED), so it reads as C; a wait is written as `BLOCKED-ON: <arm> <ref>`.
 
 **`--report` (D-16d-1).** `uv run python scripts/stall_ledger_tick.py --data-dir <dir> --report`
 prints one JSON line built from the store alone. It makes no chatroom or GitHub call, takes no

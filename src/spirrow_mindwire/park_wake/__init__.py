@@ -1,4 +1,4 @@
-"""D-7 — wake a ``STOP: blocked-on`` thread when its trigger fires, and classify every stop.
+"""D-7 — wake a ``BLOCKED-ON:`` thread when its trigger fires, and classify every stop.
 
 T-next-line-carries-who-not-why Slice 3 (Bohr msg-5175 §3; classification per magickit
 msg-1015 v11 §1). Pure decision in :mod:`.decide`, thin I/O in :mod:`.runner`, CLI in

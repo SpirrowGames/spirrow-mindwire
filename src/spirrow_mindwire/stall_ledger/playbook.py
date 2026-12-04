@@ -347,6 +347,8 @@ PLAYBOOK: dict[str, Play] = {
 DETAIL_WORDS: dict[str, str] = {
     # The line above a legacy ``NEXT: none`` (heads: ``none_stop_<status>``).
     "none_stop_malformed": "NEXT: none の上の STOP: 行の書式が誤っている",
+    # No longer produced: the legacy ``STOP: blocked-on`` line reads MALFORMED. Kept because
+    # tests/test_unified_stop_watchdog_next_step.py requires a word for every StopStatus.
     "none_stop_blocked_on": "NEXT: none の上に旧形式の STOP: blocked-on がある",
     # The conductor's refusals of a terminal form (``conductor.handoff.MalformedHandoff``).
     "new_form_not_accepted": "新しい制御行の形がまだ受け付けられていない",

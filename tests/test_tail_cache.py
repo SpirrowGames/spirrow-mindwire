@@ -296,12 +296,12 @@ async def test_1b_posted_heads_is_blank_when_the_id_is_unknown_or_the_post_faile
 # --------------------------------------------------------------------------- park-wake
 
 
-def _park(content_trigger: str = "thread:T-target") -> str:
-    return f"waiting\n\nSTOP: blocked-on {content_trigger} wake:Bohr\nNEXT: none"
+def _park(content_trigger: str = "thread T-target") -> str:
+    return f"waiting\n\nBLOCKED-ON: {content_trigger}\nNEXT: Bohr"
 
 
 def _park_msg() -> dict[str, Any]:
-    """The legacy wait as a chatroom message, posted before the boundary-5 cutoff."""
+    """The wait (``BLOCKED-ON:`` above ``NEXT: Bohr``) as a chatroom message."""
     return {
         "msg_id": "msg-1",
         "author": "Bohr",
