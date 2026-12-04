@@ -40,7 +40,11 @@ from spirrow_mindwire.github.client import (
     PrRef,
     ReviewEvent,
 )
-from spirrow_mindwire.naysayer.interdiff import build_interdiff, unified_file_diff
+from spirrow_mindwire.naysayer.interdiff import (
+    build_interdiff,
+    special_changes_differ,
+    unified_file_diff,
+)
 from spirrow_mindwire.naysayer.pr_review import (
     _OBJECTIONS_SENTINEL,
     ModelVerdict,
@@ -138,12 +142,11 @@ def test_objection_in_scope(where: str, inside: bool) -> None:
     assert objection_in_scope(where, PR_PATHS) is inside
 
 
-def test_fingerprint_ignores_line_numbers_and_case_but_not_the_place() -> None:
+def test_fingerprint_is_the_place_lines_included() -> None:
     a = objection_fingerprint("o/r", "correctness", "src/x.py:120 put_stops")
-    assert a == objection_fingerprint("O/R", "Correctness", "src/x.py:123  put_stops")
-    assert objection_fingerprint("o/r", "c", "src/x.py:put_stops") == objection_fingerprint(
-        "o/r", "c", "src/x.py:130 put_stops"
-    )
+    assert a == objection_fingerprint("O/R", "Correctness", "src/x.py:120  put_stops")
+    # PR #651 gate round 1, Obj 2: two lines of one file are two places.
+    assert a != objection_fingerprint("o/r", "correctness", "src/x.py:240 put_stops")
     assert a != objection_fingerprint("o/r", "correctness", "src/y.py:120 put_stops")
     assert a != objection_fingerprint("o/r", "edge-case", "src/x.py:120 put_stops")
 
@@ -207,11 +210,38 @@ def test_msg_1938_shape_out_of_scope_only_is_approve_and_each_is_filed_once() ->
     # No D note: the derived verdict is taken over the in-scope objections, like the gate's.
     assert "<!-- mindwire:note D-divergence -->" not in body
 
-    # Next round, same findings (line numbers moved): no new issue, the note names the old one.
-    moved = [dict(e, where=e["where"].replace(":put_stops", ":130 put_stops")) for e in elements]
-    _outcome, gh2, posted2 = _review(moved, github=gh)
+    # Next round, the same findings: no new issue, no comment; the note names the issues.
+    _outcome, gh2, posted2 = _review(elements, github=gh)
     assert len(gh2.created_issues or []) == 2
+    assert not gh2.issue_comments
+    assert "already filed as spirrowgames/spirrow-mindwire#100" in posted2[-1]
     assert "already filed as spirrowgames/spirrow-mindwire#101" in posted2[-1]
+
+    # Same place, a different finding (Obj 2): added to the issue once, never reported as filed.
+    other = [dict(elements[0], evidence="a different defect at the same place")]
+    _outcome, gh3, posted3 = _review(other, github=gh)
+    assert len(gh3.created_issues or []) == 2
+    assert "added to spirrowgames/spirrow-mindwire#100" in posted3[-1]
+    assert len((gh3.issue_comments or {})[100]) == 1
+    _outcome, gh4, posted4 = _review(other, github=gh)
+    assert len((gh4.issue_comments or {})[100]) == 1
+    assert "already filed as spirrowgames/spirrow-mindwire#100" in posted4[-1]
+
+
+def test_a_finding_whose_evidence_names_a_pr_file_stays_in_scope() -> None:
+    """PR #651 gate round 1, Obj 1: the caller is unchanged, but the evidence says the PR's
+    change broke it. That is the PR's regression, so it blocks."""
+    element = _element(
+        _blocking_class(),
+        "src/magickit/web/stops.py:put_stops",
+        evidence="src/magickit/mcp/tools/task.py now returns None and this caller crashes",
+    )
+    outcome, gh, posted = _review([element])
+    assert outcome.verdict is ReviewEvent.REQUEST_CHANGES
+    assert "I-out-of-scope" not in posted[-1]
+    assert not gh.created_issues
+    fixed = dict(element, evidence="crashes", fix_min="restore the return in mcp/tools/task.py")
+    assert _review([fixed])[0].verdict is ReviewEvent.REQUEST_CHANGES
 
 
 def test_an_in_scope_blocking_objection_still_blocks_and_the_rest_is_still_filed() -> None:
@@ -295,9 +325,9 @@ def test_previous_objections_outside_the_pr_are_not_carried_over() -> None:
     )
     rendered = context.render()
     assert "update_task" in rendered
-    assert "withdrawn by the driver" in rendered
-    # The withdrawn one survives only inside the withdrawal note, never in the objections block.
-    block = rendered.split("withdrawn by the driver", 1)[1]
+    assert "not carried over by the driver" in rendered
+    # The withdrawn one survives only inside the note, never in the objections block.
+    block = rendered.split("not carried over by the driver", 1)[1]
     assert "put_stops" not in block.split("]", 1)[1]
 
 
@@ -347,6 +377,9 @@ class _RepoGitHub:
             check=False,
         )
         return shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+
+    async def fetch_compare_diff(self, owner: str, repo: str, base: str, head: str) -> str:
+        return _git(self.repo, "diff", f"{base}...{head}")
 
 
 def _round3_context(repo: Path, prev: str, head: str) -> PrRoundContext:
@@ -505,11 +538,71 @@ def test_too_many_files_falls_back() -> None:
 
 
 def test_unified_file_diff_marks_added_and_deleted_files() -> None:
-    assert "new file mode" in unified_file_diff("n.py", None, "a\n")
-    assert "deleted file mode" in unified_file_diff("n.py", "a\n", None)
+    added, deleted = unified_file_diff("n.py", None, "a\n"), unified_file_diff("n.py", "a\n", None)
+    assert "--- /dev/null" in added and "+++ b/n.py" in added
+    assert "--- a/n.py" in deleted and "+++ /dev/null" in deleted
+    # Contents carry no mode, so no mode line is invented (Obj 4).
+    assert "mode" not in added + deleted
     assert unified_file_diff("n.py", "a\n", "a\n") == ""
     assert pr_diff_paths(unified_file_diff("d/n.py", "a\n", "b\n")).paths == frozenset({"d/n.py"})
 
 
 def test_pr_paths_type_is_shared() -> None:
     assert isinstance(PR_PATHS, PrPaths)
+
+
+def test_a_mode_change_since_the_previous_review_reviews_the_whole_pr(
+    pr131: dict[str, Any],
+) -> None:
+    """PR #651 gate round 1, Obj 4: the round drops an executable bit and edits another file.
+    Contents alone would show only the edit, so the round reviews the whole PR."""
+    repo: Path = pr131["repo"]
+    _git(repo, "update-index", "--chmod=+x", PR_FILES[1])
+    _git(repo, "commit", "-q", "-m", "make it executable")
+    prev = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-index", "--chmod=-x", PR_FILES[1])
+    head = _commit(repo, {PR_FILES[0]: "edited\n"}, "drop the bit, edit another file")
+    context = _round3_context(repo, prev, head)
+    assert context.scope == "full-fallback"
+    assert context.fallback_reason.startswith("file mode, type or binary change")
+    assert PR_FILES[1] in context.fallback_reason
+
+
+def test_special_changes_differ_ignores_plain_files_and_identical_metadata() -> None:
+    plain = "diff --git a/a.py b/a.py\nindex 1..2 100644\n"
+    added = "diff --git a/n.py b/n.py\nnew file mode 100644\nindex 0..1\n"
+    script = "diff --git a/s.sh b/s.sh\nindex 1..2 100755\n"
+    assert special_changes_differ(plain, plain + added) == ()
+    assert special_changes_differ(script, script) == ()
+    assert special_changes_differ(script, "") == ("s.sh",)
+    binary = (
+        "diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n"
+    )
+    assert special_changes_differ("", binary) == ("i.png",)
+
+
+def test_issue_listing_reads_every_page_and_refuses_a_partial_list() -> None:
+    """PR #651 gate round 1, Obj 3: a fingerprint on page 11 must still be found, and a list the
+    client cannot finish is an error (the filer then files nothing), never a short list."""
+    import httpx
+
+    from spirrow_mindwire.github.client import ISSUE_LIST_PAGE_LIMIT, GitHubClient
+
+    def pages(total: int) -> Any:
+        def handler(request: httpx.Request) -> httpx.Response:
+            page = int(request.url.params["page"])
+            start = (page - 1) * 100
+            rows = [{"number": n, "body": f"b{n}"} for n in range(start, min(start + 100, total))]
+            return httpx.Response(200, json=rows)
+
+        return handler
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(pages(1050)))
+    rows = asyncio.run(client.list_issue_bodies("o", "r", creator="me"))
+    assert len(rows) == 1050 and rows[-1] == (1049, "b1049")
+
+    too_many = GitHubClient(
+        "tok", transport=httpx.MockTransport(pages(100 * ISSUE_LIST_PAGE_LIMIT + 5))
+    )
+    with pytest.raises(GitHubHTTPError, match="partial"):
+        asyncio.run(too_many.list_issue_bodies("o", "r", creator="me"))

@@ -10,10 +10,12 @@ The rule here is mechanical, and the model is never asked to apply it:
 * the PR's file set is read from the ``diff --git`` sections of the PR diff the gate fetched (the
   same text ``gh pr diff`` prints), by :func:`pr_diff_paths`;
 * each objection's ``where`` is searched for path-shaped tokens (:func:`where_paths`);
-* an objection is **out of scope** only when at least one path was found in ``where`` and none of
-  them is a file of the PR. Anything the driver cannot read — no path in ``where``, or a PR diff
-  section whose header could not be parsed — is in scope. That is the fail-closed direction: the
-  gate stays shut rather than waving an objection through on a guess.
+* an objection is **out of scope** only when at least one path was found in ``where``, none of
+  them is a file of the PR, and its other text (``evidence``, ``fix_min``, ``fix_cut``) names no
+  file of the PR either: a finding that mentions a changed file anywhere may be about what the
+  change broke, so it stays in scope. Anything the driver cannot read — no path in ``where``, or
+  a PR diff section whose header could not be parsed — is in scope. That is the fail-closed
+  direction: the gate stays shut rather than waving an objection through on a guess.
 
 What being out of scope does is decided in :mod:`.pr_review`; the issue text that records it is
 rendered here, so the fingerprint that de-duplicates issues has one spelling.
@@ -39,15 +41,16 @@ _FILE_EXTENSIONS = frozenset(
     }
 )  # fmt: skip
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-/]+")
-# Line references and anchors drop out of the fingerprint: the same defect is cited at :120 in one
-# round and :123 in the next once the file above it moves.
-_LINE_REF_RE = re.compile(r"(?::\d+(?:-\d+)?|(?<![A-Za-z0-9_])#?L\d+(?:-L?\d+)?)\b")
 _WS_RE = re.compile(r"\s+")
 _SEPARATOR_RE = re.compile(r"[\s:]+")
 
 OUT_OF_SCOPE_ISSUE_MARKER = "<!-- mindwire:out-of-scope-objection fp="
 OUT_OF_SCOPE_ISSUE_LABEL = "naysayer:out-of-scope"
 _FP_RE = re.compile(re.escape(OUT_OF_SCOPE_ISSUE_MARKER) + r"(?P<fp>[0-9a-f]{16}) -->")
+# The evidence an issue (or a comment on it) already records, so a second finding at the same
+# place is added to that issue once instead of being reported as filed and lost.
+OUT_OF_SCOPE_EVIDENCE_MARKER = "<!-- mindwire:out-of-scope-evidence h="
+_EH_RE = re.compile(re.escape(OUT_OF_SCOPE_EVIDENCE_MARKER) + r"(?P<eh>[0-9a-f]{16}) -->")
 
 
 @dataclass(frozen=True)
@@ -106,32 +109,61 @@ def _path_matches(cited: str, pr_path: str) -> bool:
     return cited == pr_path or pr_path.endswith("/" + cited) or cited.endswith("/" + pr_path)
 
 
-def objection_in_scope(where: str, pr: PrPaths) -> bool:
-    """``False`` only when ``where`` names files and none of them is in the PR (fail-closed)."""
+def _names_a_pr_file(text: str, pr: PrPaths) -> bool:
+    return any(_path_matches(c, p) for c in where_paths(text) for p in pr.paths)
+
+
+def objection_in_scope(where: str, pr: PrPaths, *, also: Iterable[str] = ()) -> bool:
+    """``False`` only when ``where`` names files, none is in the PR, and no text in ``also`` (the
+    objection's evidence and fix options) names a PR file either. Everything else is in scope."""
     if not pr.usable:
         return True
-    cited = where_paths(where)
-    if not cited:
+    if not where_paths(where):
         return True
-    return any(_path_matches(c, p) for c in cited for p in pr.paths)
+    return _names_a_pr_file(where, pr) or any(_names_a_pr_file(t, pr) for t in also)
 
 
 # ── issue text ──────────────────────────────────────────────────────────────────────────────
 
 
 def _normalise_where(where: str) -> str:
-    """Line references dropped; ``:`` and whitespace runs read as one separator; lower case."""
-    return _SEPARATOR_RE.sub(" ", _LINE_REF_RE.sub(" ", where)).strip().lower()
+    """``:`` and whitespace runs read as one separator; lower case. Line numbers are kept: two
+    defects at different lines of one file are two issues (PR #651 gate round 1, Obj 2)."""
+    return _SEPARATOR_RE.sub(" ", where).strip().lower()
 
 
 def objection_fingerprint(repo_slug: str, objection_class: str, where: str) -> str:
-    """16 hex chars over (repo, class, ``where`` without line numbers). The de-dup key."""
+    """16 hex chars over (repo, class, normalised ``where``): the place. The issue key."""
     key = "\n".join((repo_slug.lower(), objection_class.strip().lower(), _normalise_where(where)))
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
 def fingerprints_in(bodies: Iterable[str]) -> frozenset[str]:
     return frozenset(m.group("fp") for body in bodies for m in _FP_RE.finditer(body or ""))
+
+
+def evidence_hash(evidence: str) -> str:
+    """16 hex chars over the evidence with whitespace and case folded: the finding at a place."""
+    folded = _WS_RE.sub(" ", evidence).strip().lower()
+    return hashlib.sha256(folded.encode("utf-8")).hexdigest()[:16]
+
+
+def evidence_hashes_in(bodies: Iterable[str]) -> frozenset[str]:
+    return frozenset(m.group("eh") for body in bodies for m in _EH_RE.finditer(body or ""))
+
+
+def render_evidence_comment(*, pr_slug: str, head_sha: str, evidence: str, fix_min: str) -> str:
+    """A further finding at an already-filed place, added as a comment. Fixed form."""
+    lines = [
+        f"The PR gate raised another objection at this place while reviewing {pr_slug} at "
+        f"`{head_sha[:12]}`.",
+        "",
+        f"- evidence: {neutralise(evidence, 2000) or '(none given)'}",
+    ]
+    if fix_min.strip():
+        lines.append(f"- smallest fix suggested: {neutralise(fix_min, 1000)}")
+    lines += ["", f"{OUT_OF_SCOPE_EVIDENCE_MARKER}{evidence_hash(evidence)} -->"]
+    return "\n".join(lines)
 
 
 def neutralise(text: str, limit: int) -> str:
@@ -141,7 +173,7 @@ def neutralise(text: str, limit: int) -> str:
     no line breaks (they could start a column-zero ``VERDICT:`` line), bounded length.
     """
     text = _WS_RE.sub(" ", text).strip()
-    text = text.replace("<!--", "&lt;!--").replace("-->", "--&gt;").replace("@", "@​")
+    text = text.replace("<!--", "&lt;!--").replace("-->", "--&gt;").replace("@", "@\u200b")
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -184,20 +216,25 @@ def render_out_of_scope_issue(
         "defect against the code before acting on it.",
         "",
         f"{OUT_OF_SCOPE_ISSUE_MARKER}{fp} -->",
+        f"{OUT_OF_SCOPE_EVIDENCE_MARKER}{evidence_hash(evidence)} -->",
     ]
     return OutOfScopeIssue(fingerprint=fp, title=title, body="\n".join(lines))
 
 
 __all__ = [
+    "OUT_OF_SCOPE_EVIDENCE_MARKER",
     "OUT_OF_SCOPE_ISSUE_LABEL",
     "OUT_OF_SCOPE_ISSUE_MARKER",
     "OutOfScopeIssue",
     "PrPaths",
+    "evidence_hash",
+    "evidence_hashes_in",
     "fingerprints_in",
     "neutralise",
     "objection_fingerprint",
     "objection_in_scope",
     "pr_diff_paths",
+    "render_evidence_comment",
     "render_out_of_scope_issue",
     "where_paths",
 ]

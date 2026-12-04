@@ -262,6 +262,12 @@ class _FakeLexora:
 
 
 class _FakeGitHub:
+    async def list_issue_comments(self, pr: Any) -> list[Any]:
+        return []
+
+    async def post_issue_comment(self, pr: Any, body: str) -> None:
+        raise NotImplementedError
+
     async def fetch_compare_facts(self, owner: str, repo: str, base_ref: str, head_sha: str) -> Any:
         raise NotImplementedError
 

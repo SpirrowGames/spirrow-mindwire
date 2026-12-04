@@ -467,6 +467,9 @@ class _Compare:
     async def fetch_file_at(self, pr: Any, *, path: str, ref: str) -> str | None:
         return self.files.get((path, ref))
 
+    async def fetch_compare_diff(self, owner: str, repo: str, base: str, head: str) -> str:
+        return "diff --git a/x.py b/x.py\nindex 1111111..2222222 100644\n"
+
 
 def _context(
     posts: list[str] | Exception, compare: _Compare | None = None

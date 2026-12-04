@@ -18,19 +18,29 @@ For a file the previous PR diff touched, the previous PR's version is carried on
   the new base. A conflict, or a side where the file is absent, means the patch does not apply.
 
 A file only one of the two PR diffs touched contributes its own side; a file neither touched is
-not read. Anything that cannot be built returns ``None`` with a reason, and the caller reviews the
-whole PR instead (never a narrower scope on a guess).
+not read.
+
+File contents carry no mode and no file type. :func:`special_changes_differ` compares the two PR
+diffs' per-file metadata (mode lines, the mode on ``index`` lines, binary markers); when a file
+that is not a plain ``100644`` text file reads differently in the two, the interdiff could not
+show that change, and the caller reviews the whole PR (PR #651 gate round 1, Obj 4).
+
+Anything that cannot be built returns ``None`` with a reason, and the caller reviews the whole PR
+instead (never a narrower scope on a guess).
 """
 
 from __future__ import annotations
 
 import asyncio
 import difflib
+import re
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+from .naysayer_ignore import split_diff_by_file
 
 # Reading a file at a ref is one API call; four refs per file at most. Past this many files the
 # interdiff is not worth its calls, and the whole PR is reviewed instead.
@@ -70,12 +80,54 @@ def unified_file_diff(path: str, before: str | None, after: str | None) -> str:
             n=3,
         )
     )
-    header = f"diff --git a/{path} b/{path}\n"
-    if before is None:
-        header += "new file mode 100644\n"
-    elif after is None:
-        header += "deleted file mode 100644\n"
-    return header + body
+    # No mode lines: the contents read here carry no mode, and :func:`special_changes_differ`
+    # sends any mode change to a whole review instead.
+    return f"diff --git a/{path} b/{path}\n" + body
+
+
+_INDEX_MODE_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+ (?P<mode>\d{6})$")
+_MODE_LINE_PREFIXES = ("old mode ", "new mode ", "new file mode ", "deleted file mode ")
+_PLAIN_MODE = "100644"
+
+
+def _metadata(diff: str) -> dict[str, tuple[str, ...]]:
+    """Per path: the section's mode facts and binary markers, blob hashes left out."""
+    out: dict[str, tuple[str, ...]] = {}
+    for section in split_diff_by_file(diff):
+        if not section.text.startswith("diff --git ") or not section.paths:
+            continue
+        facts: list[str] = []
+        for line in section.text.splitlines()[1:]:
+            if line.startswith("@@"):
+                break
+            if line.startswith(_MODE_LINE_PREFIXES):
+                facts.append(line)
+            elif (m := _INDEX_MODE_RE.match(line)) is not None:
+                facts.append(f"mode {m.group('mode')}")
+            elif line.startswith("Binary files") or line == "GIT binary patch":
+                facts.append("binary")
+        for path in section.paths:
+            out[path] = tuple(facts)
+    return out
+
+
+def _is_special(facts: tuple[str, ...]) -> bool:
+    return any(
+        fact == "binary" or fact.startswith(("old mode ", "new mode ")) or _PLAIN_MODE not in fact
+        for fact in facts
+    )
+
+
+def special_changes_differ(prev_pr_diff: str, now_pr_diff: str) -> tuple[str, ...]:
+    """Paths whose mode / type / binary facts differ between the two PR diffs and are not all
+    plain ``100644`` text. Empty means the interdiff of contents can stand for the change."""
+    then, now = _metadata(prev_pr_diff), _metadata(now_pr_diff)
+    differing = []
+    for path in sorted(set(then) | set(now)):
+        a, b = then.get(path, ()), now.get(path, ())
+        if a != b and (_is_special(a) or _is_special(b)):
+            differing.append(path)
+    return tuple(differing)
 
 
 def _merge3_sync(base: str, ours: str, theirs: str) -> str | None:
@@ -157,5 +209,6 @@ __all__ = [
     "Interdiff",
     "build_interdiff",
     "merge3",
+    "special_changes_differ",
     "unified_file_diff",
 ]

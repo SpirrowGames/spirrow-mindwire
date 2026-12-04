@@ -102,7 +102,7 @@ from .gate_input.capacity import (
     require_within_capacity,
 )
 from .gate_input.syntax_client import SyntaxUnitsClient
-from .interdiff import build_interdiff
+from .interdiff import build_interdiff, special_changes_differ
 from .n3_routing import (
     N3Request,
     TierDecision,
@@ -141,10 +141,13 @@ from .pr_review_adr_pointers import (
 from .pr_scope import (
     OUT_OF_SCOPE_ISSUE_LABEL,
     PrPaths,
+    evidence_hash,
+    evidence_hashes_in,
     fingerprints_in,
     neutralise,
     objection_in_scope,
     pr_diff_paths,
+    render_evidence_comment,
     render_out_of_scope_issue,
 )
 from .preflight import TRACE_READ_LIMIT, TurnRowReader, attest_turn
@@ -1634,7 +1637,10 @@ def apply_pr_scope(decision: VerdictDecision, pr_paths: PrPaths) -> VerdictDecis
     report = decision.objections
     if report.status is ObjectionParse.MISSING or not pr_paths.usable:
         return decision
-    flags = [objection_in_scope(o.where, pr_paths) for o in report.objections]
+    flags = [
+        objection_in_scope(o.where, pr_paths, also=(o.evidence, o.fix_min, o.fix_cut))
+        for o in report.objections
+    ]
     out = tuple(o for o, inside in zip(report.objections, flags, strict=True) if not inside)
     if not out:
         return decision
@@ -2225,6 +2231,10 @@ def _split_objections_block(body: str) -> tuple[str, str]:
     return body[start:stop], prose
 
 
+# The objection keys besides ``where`` whose naming of a PR file keeps an objection in scope.
+_ALSO_KEYS = ("evidence", "fix_min", "fix_cut")
+
+
 def _drop_out_of_scope_prior(block: str, pr_paths: PrPaths | None) -> tuple[str, tuple[str, ...]]:
     """The previous objections block without the ones on files outside this PR's diff.
 
@@ -2241,7 +2251,9 @@ def _drop_out_of_scope_prior(block: str, pr_paths: PrPaths | None) -> tuple[str,
     dropped: list[str] = []
     for element in parsed.elements:
         where = element.get("where") if isinstance(element, dict) else None
-        if isinstance(where, str) and not objection_in_scope(where, pr_paths):
+        texts = [element.get(k) for k in _ALSO_KEYS] if isinstance(element, dict) else []
+        also = tuple(t for t in texts if isinstance(t, str))
+        if isinstance(where, str) and not objection_in_scope(where, pr_paths, also=also):
             dropped.append(where)
         else:
             kept.append(element)
@@ -2251,9 +2263,10 @@ def _drop_out_of_scope_prior(block: str, pr_paths: PrPaths | None) -> tuple[str,
 
 
 _PRIOR_DROPPED_NOTE = (
-    "[{n} previous objection(s) withdrawn by the driver, not carried over: their `where` names "
-    "only files outside this pull request's diff ({wheres}). Do not raise them again; the gate "
-    "files such findings as issues about existing code.]"
+    "[{n} previous objection(s) not carried over by the driver: they name only files outside "
+    "this pull request's diff ({wheres}), and the gate filed them as findings about existing "
+    "code. If one is in fact caused by a change in this diff, raise it again with that changed "
+    "line in `where`.]"
 )
 
 
@@ -3134,7 +3147,9 @@ class NaysayerPrReviewDriver:
         does not touch the verdict, which the objection no longer counts toward either way.
         """
         results: list[str] = []
-        existing: dict[str, int] | None = None
+        # fingerprint -> (issue number, evidence hashes it already records). Read once per review.
+        existing: dict[str, tuple[int, set[str]]] | None = None
+        comments_read: set[int] = set()
         repo_slug = f"{pr.owner}/{pr.repo}"
         for objection in objections:
             if not objection.blocks:
@@ -3149,6 +3164,7 @@ class NaysayerPrReviewDriver:
                 evidence=objection.evidence,
                 fix_min=objection.fix_min,
             )
+            found = evidence_hash(objection.evidence)
             try:
                 if existing is None:
                     rows = await self._github.list_issue_bodies(
@@ -3157,9 +3173,34 @@ class NaysayerPrReviewDriver:
                     existing = {}
                     for number, body in sorted(rows):
                         for fp in fingerprints_in([body]):
-                            existing.setdefault(fp, number)
-                if issue.fingerprint in existing:
-                    results.append(f"already filed as {repo_slug}#{existing[issue.fingerprint]}")
+                            entry = existing.setdefault(fp, (number, set()))
+                            if entry[0] == number:
+                                entry[1].update(evidence_hashes_in([body]))
+                hit = existing.get(issue.fingerprint)
+                if hit is not None:
+                    number, known = hit
+                    if number not in comments_read:
+                        comments = await self._github.list_issue_comments(
+                            PrRef(pr.owner, pr.repo, number)
+                        )
+                        known.update(evidence_hashes_in(c.body for c in comments))
+                        comments_read.add(number)
+                    if found in known:
+                        results.append(f"already filed as {repo_slug}#{number}")
+                        continue
+                    # Same place, a different finding: add it to that issue, never drop it
+                    # (PR #651 gate round 1, Obj 2).
+                    await self._github.post_issue_comment(
+                        PrRef(pr.owner, pr.repo, number),
+                        render_evidence_comment(
+                            pr_slug=pr.slug,
+                            head_sha=head_sha,
+                            evidence=objection.evidence,
+                            fix_min=objection.fix_min,
+                        ),
+                    )
+                    known.add(found)
+                    results.append(f"added to {repo_slug}#{number}")
                     continue
                 number = await self._github.create_issue(
                     pr.owner,
@@ -3177,7 +3218,8 @@ class NaysayerPrReviewDriver:
                 )
                 results.append("issue not filed (error)")
                 continue
-            existing[issue.fingerprint] = number
+            existing[issue.fingerprint] = (number, {found})
+            comments_read.add(number)
             logger.info("out-of-scope issue for %s filed: %s#%d", pr.slug, repo_slug, number)
             results.append(f"filed as {repo_slug}#{number}")
         return tuple(results)
@@ -3344,6 +3386,17 @@ class NaysayerPrReviewDriver:
             return fallback("compare unreadable")
         if not (now.complete and then.complete):
             return fallback("changed-file list cut off")
+        # Contents carry no mode or file type: a mode / type / binary change the two PR diffs
+        # record differently cannot be shown by the interdiff (PR #651 gate round 1, Obj 4).
+        try:
+            then_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, prev_sha)
+            now_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, head_sha)
+        except GitHubHTTPError as exc:
+            logger.warning("naysayer round: PR diffs unreadable for %s (%s)", pr.slug, exc)
+            return fallback("compare unreadable")
+        special = special_changes_differ(then_diff, now_diff)
+        if special:
+            return fallback(f"file mode, type or binary change ({', '.join(special[:3])})")
 
         async def read_at(path: str, ref: str) -> str | None:
             return await self._github.fetch_file_at(pr, path=path, ref=ref)

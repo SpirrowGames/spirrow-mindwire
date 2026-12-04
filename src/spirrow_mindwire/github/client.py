@@ -724,6 +724,9 @@ class PrFileList:
 # response will include a comparison of up to 300 files"). Reaching it means the list may be cut.
 COMPARE_FILES_CAP = 300
 
+# :meth:`GitHubClient.list_issue_bodies` reads at most this many pages of 100 and raises past it.
+ISSUE_LIST_PAGE_LIMIT = 50
+
 
 @dataclass(frozen=True)
 class CompareFacts:
@@ -776,6 +779,10 @@ class GitHubReviewClient(Protocol):
     async def create_issue(
         self, owner: str, repo: str, *, title: str, body: str, labels: tuple[str, ...] = ()
     ) -> int: ...
+
+    async def list_issue_comments(self, pr: PrRef) -> list[IssueCommentInfo]: ...
+
+    async def post_issue_comment(self, pr: PrRef, body: str) -> None: ...
 
     async def fetch_ci_status(self, pr: PrRef) -> CiStatus: ...
 
@@ -1171,13 +1178,19 @@ class GitHubClient:
     ) -> list[tuple[int, str]]:
         """``(number, body)`` of every issue (any state) ``creator`` opened in the repo, fail-loud.
 
-        Pull requests are left out. Read in pages of 100, at most 10 pages: the out-of-scope
-        issue filer only needs to find its own fingerprints, and a creator past 1,000 issues is
-        a reason to look at the filer, not to read further.
+        Pull requests are left out. Every page is read: the out-of-scope issue filer decides
+        "not filed yet" from this list, so a list cut short would file duplicates (PR #651 gate
+        round 1, Obj 3). Past :data:`ISSUE_LIST_PAGE_LIMIT` pages this raises instead of
+        returning a partial list, and the filer then files nothing.
         """
         path = f"/repos/{owner}/{repo}/issues"
         bodies: list[tuple[int, str]] = []
-        for page in range(1, 11):
+        for page in range(1, ISSUE_LIST_PAGE_LIMIT + 2):
+            if page > ISSUE_LIST_PAGE_LIMIT:
+                raise GitHubHTTPError(
+                    f"GET {path}: more than {ISSUE_LIST_PAGE_LIMIT} pages of issues by "
+                    f"{creator}; the list would be partial"
+                )
             params: dict[str, str | int] = {
                 "state": "all",
                 "creator": creator,
@@ -3099,6 +3112,7 @@ class TargetTerminalError(GitHubHTTPError):
 
 __all__ = [
     "COMPARE_FILES_CAP",
+    "ISSUE_LIST_PAGE_LIMIT",
     "PR_FILES_LIST_CAP",
     "CiState",
     "CiStatus",

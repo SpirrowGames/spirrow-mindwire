@@ -150,6 +150,23 @@ class _FakeGitHub:
     ) -> list[tuple[int, str]]:
         return list(self.issues or [])
 
+    # Issue comments by issue number (PR #651 gate round 1, Obj 2: a further finding at a filed
+    # place is added to that issue as a comment).
+    issue_comments: dict[int, list[str]] | None = None
+
+    async def list_issue_comments(self, pr: PrRef) -> list[Any]:
+        from spirrow_mindwire.github.client import IssueCommentInfo
+
+        return [
+            IssueCommentInfo(body=b, author_login="spirrowgames-ops", created_at=None)
+            for b in (self.issue_comments or {}).get(pr.number, [])
+        ]
+
+    async def post_issue_comment(self, pr: PrRef, body: str) -> None:
+        if self.issue_comments is None:
+            self.issue_comments = {}
+        self.issue_comments.setdefault(pr.number, []).append(body)
+
     async def create_issue(
         self, owner: str, repo: str, *, title: str, body: str, labels: tuple[str, ...] = ()
     ) -> int:
