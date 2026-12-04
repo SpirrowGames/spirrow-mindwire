@@ -141,6 +141,19 @@ class _FakeLexora:
 
 
 class _FakeGitHub:
+    async def fetch_compare_facts(self, owner: str, repo: str, base_ref: str, head_sha: str) -> Any:
+        raise NotImplementedError
+
+    async def list_issue_bodies(
+        self, owner: str, repo: str, *, creator: str
+    ) -> list[tuple[int, str]]:
+        return []
+
+    async def create_issue(
+        self, owner: str, repo: str, *, title: str, body: str, labels: tuple[str, ...] = ()
+    ) -> int:
+        raise NotImplementedError
+
     async def fetch_compare_status(
         self, owner: str, repo: str, base_sha: str, head_sha: str
     ) -> str:
