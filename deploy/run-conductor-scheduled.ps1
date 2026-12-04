@@ -274,6 +274,9 @@ $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
 # its backoff. Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py),
 # which notifies once per cause after an hour.
 $spawnRefusedStatePath = Join-Path $dataDir "state\spawn-refused.json"
+# Launches the sweep holds back, by thread and for the whole sweep (Update-LaunchDeferredThreads).
+# Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py).
+$launchDeferredStatePath = Join-Path $dataDir "state\launch-deferred.json"
 # PR-B (T-role-exit-leaves-clone-off-default-branch): one row per launch whose exit is not yet
 # confirmed. Written before each launch, its own row dropped after a confirmed exit; the sweep's
 # hold acknowledgement for a parked clone requires the project to have no row and no `*` sentinel.
@@ -3507,6 +3510,160 @@ function Send-StopNotificationIfChanged {
     Send-NotificationIfChanged -State $State -Key $Key -Signature $Signature -Message $Message
 }
 
+# --- launches this sweep held back, for the stall-ledger (T-unified-stop-watchdog PR-2b) ---
+# A thread this sweep keeps not launching for a machine cause is stopped, but the stall-ledger's
+# per-thread threshold sees that only after 6h, and as 理由不明. So the sweep writes each such cause
+# to $launchDeferredStatePath and the ledger reports it from its next tick (stall_ledger/standing.py,
+# Takahito 2026-12-04). One flat map:
+#   "thread:<project>/<thread>" -> { cause, since, last_at, detail, head }  a candidate held back
+#   "host:<cause>"              -> { cause, since, last_at, detail }        the whole sweep held back
+# The thread part is the candidate key (Read-SweepConfig: "<project>/<thread_id>"), which is the
+# stall-ledger's own thread key. `head` is the thread's head msg id when it was held back. `since`
+# is when the cause began and is kept while the cause and the head hold; a thread row goes when the
+# thread gets any other outcome, when its head moves, or when it leaves the candidate list; a host
+# row goes when its cause clears.
+# Candidate disposition -> the cause the stall-ledger names (stall_ledger/playbook.py `deferred_*`),
+# '' for an outcome that clears the row, $null for one that says nothing new (the row stays).
+# Functions, not script variables, so the AST-lift tests see the same table.
+function Get-LaunchDeferredCause {
+    param([string]$Disposition)
+    switch ($Disposition) {
+        'git-sync-deferred'          { return 'git_sync' }
+        'ref-snapshot-unrecorded'    { return 'ref_snapshot' }
+        'preflight-deferred'         { return 'preflight_deferred' }
+        'preflight-deferred-skipped' { return 'preflight_deferred' }
+        'preflight-refused'          { return 'preflight_refused' }
+        'env-terminal'               { return 'credential' }
+        'slot-waiting'               { return 'slot_wait' }
+    }
+    $keep = @('not-reached', 'held', 'head-deferred', 'quarantined-skipped', 'dirty-clone-skip',
+              'dirty-clone-parked', 'spawn-refused', 'spawn-refused-wait')
+    if ($keep -contains $Disposition) { return $null }
+    return ''
+}
+
+# Read the state file back into plain rows. Get-JsonState turns ISO strings into [datetime], so
+# every value is written back as ISO here (the dirty-clone `since` bug, PR-2).
+function ConvertTo-LaunchDeferred {
+    param([hashtable]$State)
+    $out = @{}
+    if ($null -eq $State) { return $out }
+    foreach ($k in @($State.Keys)) {
+        $v = $State[$k]
+        if ($null -eq $v -or -not ("$k".StartsWith('thread:') -or "$k".StartsWith('host:'))) { continue }
+        $row = @{}
+        foreach ($f in 'cause', 'since', 'last_at', 'detail', 'head') {
+            $val = if ($v -is [hashtable]) { $v[$f] } elseif ($v.PSObject.Properties.Name -contains $f) { $v.$f } else { $null }
+            $row[$f] = if ($val -is [datetime]) { $val.ToUniversalTime().ToString('o') }
+                       elseif ($null -ne $val) { "$val" } else { $null }
+        }
+        if (-not $row.cause) { continue }
+        $out["$k"] = $row
+    }
+    return $out
+}
+
+# Set (or keep) one row. `since` stays while the cause is the same; -Since overrides it when the
+# cause carries its own start (a slot wait's waiting_since).
+# A start the sweep read from JSON arrives as a [datetime] (ConvertFrom-Json); "$value" would be
+# the culture's short form, which the stall-ledger cannot read. ISO either way.
+function ConvertTo-LaunchDeferredIso {
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('o') }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime.ToString('o') }
+    if ($null -eq $Value) { return '' }
+    return "$Value"
+}
+
+function Set-LaunchDeferredRow {
+    param([hashtable]$State, [string]$Unit, [string]$Cause, [string]$Detail = '', [string]$NowIso,
+          $Since = '', [string]$Head = '')
+    $Since = ConvertTo-LaunchDeferredIso $Since
+    $prev = $State[$Unit]
+    $same = $null -ne $prev -and $prev.cause -eq $Cause -and "$($prev.head)" -eq $Head
+    $start = if ($Since) { $Since }
+             elseif ($same -and $prev.since) { $prev.since }
+             else { $NowIso }
+    $row = @{ cause = $Cause; since = $start; last_at = $NowIso; detail = $Detail }
+    if ($Head) { $row.head = $Head }
+    $State[$Unit] = $row
+}
+
+# Fold one sweep's candidate outcomes into the thread rows.
+#   $Details / $Since : candidate key -> the cause's detail / start, where the sweep had one
+#   $Heads            : candidate key -> the head msg id this sweep read ('' / absent = not read)
+function Update-LaunchDeferredThreads {
+    param([hashtable]$State, [hashtable]$Dispositions, [string[]]$CandidateKeys, [string]$NowIso,
+          [hashtable]$Details = @{}, [hashtable]$Since = @{}, [hashtable]$Heads = @{})
+    $live = @{}
+    foreach ($k in @($CandidateKeys)) { if ($k) { $live["thread:$k"] = $true } }
+    foreach ($unit in @($State.Keys)) {
+        if ("$unit".StartsWith('thread:') -and -not $live.ContainsKey("$unit")) { $State.Remove($unit) }
+    }
+    foreach ($key in @($Dispositions.Keys)) {
+        $unit = "thread:$key"
+        $disposition = "$($Dispositions[$key])"
+        $cause = Get-LaunchDeferredCause -Disposition $disposition
+        $head = "$($Heads[$key])"
+        if ($cause) {
+            Set-LaunchDeferredRow -State $State -Unit $unit -Cause $cause -Detail "$($Details[$key])" `
+                -NowIso $NowIso -Since $Since[$key] -Head $head
+        }
+        elseif ($null -ne $cause) { $State.Remove($unit) }
+        elseif ($head -and $State.ContainsKey($unit) -and $State[$unit].head -and "$($State[$unit].head)" -ne $head) {
+            # Not launched this tick, but the thread moved on: the reason it was held back is old.
+            $State.Remove($unit)
+        }
+    }
+}
+
+# Set or clear one whole-sweep cause.
+function Update-LaunchDeferredHost {
+    param([hashtable]$State, [string]$Cause, [bool]$Active, [string]$NowIso, [string]$Detail = '',
+          $Since = '')
+    $unit = "host:$Cause"
+    if ($Active) { Set-LaunchDeferredRow -State $State -Unit $unit -Cause $Cause -Detail $Detail -NowIso $NowIso -Since $Since }
+    elseif ($State.ContainsKey($unit)) { $State.Remove($unit) }
+}
+
+# The end-of-sweep write: the whole-sweep causes, then the thread rows, then the file.
+#   $Starved     : Get-LaunchWaitStarved's rows ({ key; age })
+#   $SystemicHit : the K-budget hit of this sweep in words, '' when it was not hit. A wave stays
+#                  open until a sweep runs a role to the end without hitting K again.
+function Save-LaunchDeferred {
+    param([hashtable]$State, [string]$Path, [datetime]$NowUtc, [hashtable]$Dispositions, $Candidates,
+          [hashtable]$Details = @{}, [hashtable]$Since = @{}, $Starved = @(), [string]$SystemicHit = '',
+          [hashtable]$Heads = @{})
+    $nowIso = $NowUtc.ToString('o')
+    $rows = @($Starved | Where-Object { $null -ne $_ })
+    $starvedSince = ''
+    if ($rows.Count -gt 0) {
+        $oldest = ($rows | ForEach-Object { ([timespan]$_.age).TotalSeconds } | Measure-Object -Maximum).Maximum
+        $starvedSince = $NowUtc.AddSeconds(-[double]$oldest).ToString('o')
+    }
+    Update-LaunchDeferredHost -State $State -Cause 'launch_wait_starved' -Active ($rows.Count -gt 0) `
+        -NowIso $nowIso -Since $starvedSince -Detail (($rows | ForEach-Object { "$($_.key)" }) -join ', ')
+    if ($SystemicHit) {
+        Update-LaunchDeferredHost -State $State -Cause 'systemic' -Active $true -NowIso $nowIso -Detail $SystemicHit
+    }
+    elseif (@($Dispositions.Values | Where-Object { $_ -in @('worked', 'no-work') }).Count -gt 0) {
+        Update-LaunchDeferredHost -State $State -Cause 'systemic' -Active $false -NowIso $nowIso
+    }
+    Update-LaunchDeferredThreads -State $State -Dispositions $Dispositions `
+        -CandidateKeys @($Candidates | Where-Object { $null -ne $_ } | ForEach-Object { "$($_.key)" }) `
+        -NowIso $nowIso -Details $Details -Since $Since -Heads $Heads
+    Save-JsonState -Path $Path -State $State
+}
+
+# A machine-caused park (head_skip's terminal stop reasons): the stall-ledger reads it from
+# head_skip.json itself, so its notice is the ledger's while the ledger notifies. A park a human
+# asked for is not a stop, and stays here.
+function Test-MachineParkReason {
+    param([string]$StopReason)
+    return $StopReason -in @('malformed_handoff', 'no_handoff_to_human', 'no_progress_to_human',
+                             'self_handoff_to_human', 'stalled_to_human')
+}
+
 # --- dirty shared clone (T-timed-out-implementer-turn-leaves-dirty-shared-clone, design v4 D-2) ---
 # The daemon exits $DirtyCloneExitCode when its pre-dispatch guard refused to run any role on the
 # candidate's repo_dir. The clone is shared by every candidate with that repo_dir, so the rest of
@@ -4288,10 +4445,16 @@ function Close-OpenSlot {
 }
 
 # Send each notice of a slot decision through the sweep's dedup (key + signature).
+# A slot wait is a held-back launch the stall-ledger reports (PR-2b, launch-deferred.json `slot_wait`);
+# the slot pool's other notices (kept, retained, rescue failed, park) stay here.
 function Send-SlotNotices {
     param([hashtable]$NotifyState, [object[]]$Notices)
     foreach ($n in @($Notices)) {
         if ($null -eq $n) { continue }
+        if ("$($n.key)".StartsWith('__slot_wait__/')) {
+            Send-StopNotificationIfChanged -State $NotifyState -Key $n.key -Signature $n.signature -Message $n.message
+            continue
+        }
         Send-NotificationIfChanged -State $NotifyState -Key $n.key -Signature $n.signature -Message $n.message
     }
 }
@@ -4687,7 +4850,7 @@ function Update-LaunchWaitStarvedAlert {
         return $false
     }
     if (Test-NotificationSuppressed -State $NotifyState -Key $alert.key -Signature $alert.signature) { return $false }
-    Send-NotificationIfChanged -State $NotifyState -Key $alert.key -Signature $alert.signature -Message $alert.message
+    Send-StopNotificationIfChanged -State $NotifyState -Key $alert.key -Signature $alert.signature -Message $alert.message
     return $true
 }
 
@@ -6179,6 +6342,12 @@ function Send-HumanParkAlert {
     $message = if ($enriched) { $enriched } else { $RawFallback }
     if ($warning) { $message = "$warning`n$message" }
 
+    # PR-2b: a machine-caused park is a stop the stall-ledger reads from head_skip.json itself.
+    if (Test-MachineParkReason -StopReason $StopReason) {
+        Send-StopNotificationIfChanged -State $NotifyState -Key $Key `
+            -Signature $Signature -Message $message
+        return
+    }
     Send-NotificationIfChanged -State $NotifyState -Key $Key `
         -Signature $Signature -Message $message
 }
@@ -7894,10 +8063,20 @@ try {
     $preLoopBudgetState = ConvertTo-PreLoopBudgetState -Raw (Get-JsonState -Path $preLoopBudgetStatePath)
     Add-PreLoopBudgetSample -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch -PreLoopSeconds $preLoopSeconds -Level $preLoopLevel
     $preLoopAlert = Step-PreLoopBudgetState -State $preLoopBudgetState -Level $preLoopLevel -NowEpoch $preLoopNowEpoch
+    # PR-2b: what this sweep holds back, for the stall-ledger. Saved once, after the candidate loop.
+    $launchDeferred = ConvertTo-LaunchDeferred -State (Get-JsonState -Path $launchDeferredStatePath)
+    $deferralDetail = @{}   # candidate key -> the held-back cause's detail
+    $deferralSince = @{}    # candidate key -> the cause's own start, where it has one
+    $preLoopActive = $preLoopBudgetState.notified_level -in @('near', 'over')
+    $preLoopSince = if ($preLoopActive -and $null -ne $preLoopBudgetState.streak_started_at) {
+        [DateTimeOffset]::FromUnixTimeSeconds([long]$preLoopBudgetState.streak_started_at).UtcDateTime.ToString('o') } else { '' }
+    Update-LaunchDeferredHost -State $launchDeferred -Cause 'pre_loop_budget' -Active $preLoopActive `
+        -NowIso $loopStartUtc.ToString('o') -Since $preLoopSince `
+        -Detail ("{0}: pre-loop={1:N1}s launch budget={2}s" -f $preLoopBudgetState.notified_level, $preLoopSeconds, $sweepBudgets.launch)
     if ($null -ne $preLoopAlert) {
         Confirm-LogWorthKeeping
         Write-Log "pre-loop budget alert: $($preLoopAlert.kind) (level=$preLoopLevel, signature=$($preLoopAlert.signature))"
-        Send-NotificationIfChanged -State $notifyState -Key $script:PreLoopNotifyKey -Signature $preLoopAlert.signature `
+        Send-StopNotificationIfChanged -State $notifyState -Key $script:PreLoopNotifyKey -Signature $preLoopAlert.signature `
             -Message (Format-PreLoopBudgetMessage -Alert $preLoopAlert -PreLoopSeconds $preLoopSeconds `
                 -BudgetSeconds $sweepBudgets.launch -PhasesLine $preLoopPhasesLine)
     }
@@ -7923,6 +8102,7 @@ try {
     $sweepSignature = @()
     $dispositions = @{}        # key -> "worked" | "no-work" | "head-skipped" | "quarantined-skipped" | "held" | "not-reached"
     $breakReason = $null       # human-readable reason for a mid-sweep break, or $null if it ran to end
+    $systemicHit = ''          # PR-2b: the K-budget hit of this sweep, in words ('' = not hit)
     # repo keys (ConvertTo-DirtyCloneRepoKey) whose clone the daemon refused this tick (exit
     # $DirtyCloneExitCode). Per tick only; the persistent record is $dirtyClonesParked below.
     $dirtyRepoDirs = @{}
@@ -8230,6 +8410,8 @@ try {
             if ($slotDecision.action -eq 'wait') {
                 Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'slot-waiting'
                 $dispositions[$cand.key] = 'slot-waiting'
+                $deferralDetail[$cand.key] = "$($slotDecision.detail)"
+                if ($null -ne $prepRow -and $prepRow.waiting_since) { $deferralSince[$cand.key] = $prepRow.waiting_since }
                 Write-Log "slot-waiting $($cand.key): $($slotDecision.detail) — not launched, not parked (launch_wait_since kept)"
                 continue
             }
@@ -8585,7 +8767,8 @@ try {
             } else {
                 $envBody += "`n(payload parse failed; alerting on global credential key)"
             }
-            Send-NotificationIfChanged -State $notifyState -Key $envKey `
+            $deferralDetail[$cand.key] = "$envSig"
+            Send-StopNotificationIfChanged -State $notifyState -Key $envKey `
                 -Signature $envSig `
                 -Message $envBody
             Write-Log "env-terminal $($cand.key): exit=2 key=$envKey — sweep CONTINUES, no quarantine"
@@ -8675,7 +8858,8 @@ try {
             $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
             if ($revert.ok) { Write-Log "git-sync-deferred $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head)" }
             else { Write-Log "WARN git-sync-deferred $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
-            Send-NotificationIfChanged -State $notifyState -Key $notice.key `
+            $deferralDetail[$cand.key] = "$($notice.signature)"
+            Send-StopNotificationIfChanged -State $notifyState -Key $notice.key `
                 -Signature $notice.signature -Message $notice.message
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "git-sync-deferred $($cand.key): exit=$code key=$($notice.key) sig=$($notice.signature) — no quarantine, no park; sweep CONTINUES"
@@ -8694,7 +8878,8 @@ try {
             $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
             if ($revert.ok) { Write-Log "ref-snapshot-unrecorded $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head)" }
             else { Write-Log "WARN ref-snapshot-unrecorded $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
-            Send-NotificationIfChanged -State $notifyState -Key $notice.key `
+            $deferralDetail[$cand.key] = "$($notice.signature)"
+            Send-StopNotificationIfChanged -State $notifyState -Key $notice.key `
                 -Signature $notice.signature -Message $notice.message
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "ref-snapshot-unrecorded $($cand.key): exit=$code key=$($notice.key) sig=$($notice.signature) — no quarantine, no park; sweep CONTINUES"
@@ -8744,10 +8929,11 @@ try {
             $pfTransition = Update-PreflightDeferredEpisode -Episodes $preflightDeferredEpisodes -RepoKey $pfRepoKey `
                 -RepoDir $cand.repo_dir -NowUtc ((Get-Date).ToUniversalTime())
             Save-JsonState -Path $preflightDeferredStatePath -State $preflightDeferredEpisodes
+            $deferralDetail[$cand.key] = "$pfRepoKey"
             if ($pfTransition.action -ne 'quiet') {
                 $pfNotice = Get-PreflightDeferredNotice -RepoKey $pfRepoKey -Transition $pfTransition -CandidateKey $cand.key `
                     -RepoDir $cand.repo_dir -Payload $pfPayload -ExitCode $code
-                Send-NotificationIfChanged -State $notifyState -Key $pfNotice.key -Signature $pfNotice.signature -Message $pfNotice.message
+                Send-StopNotificationIfChanged -State $notifyState -Key $pfNotice.key -Signature $pfNotice.signature -Message $pfNotice.message
                 Save-JsonState -Path $notifyStatePath -State $notifyState
             }
             Write-Log "preflight-deferred $($cand.key): exit=$code repo=$pfRepoKey episode=$($pfTransition.action) count=$($pfTransition.record.count) — no quarantine, retry-pending untouched; other candidates on this repo_dir skipped this tick, other repos CONTINUE"
@@ -8770,7 +8956,8 @@ try {
                 Write-Log "retry-launch $($cand.key): preflight refused (exit $code) — retry-pending kept, retry not consumed"
             }
             $prNotice = Get-PreflightRefusedNotice -CandidateKey $cand.key -RepoDir $cand.repo_dir -Output $output -ExitCode $code
-            Send-NotificationIfChanged -State $notifyState -Key $prNotice.key -Signature $prNotice.signature -Message $prNotice.message
+            $deferralDetail[$cand.key] = "$($prNotice.check)"
+            Send-StopNotificationIfChanged -State $notifyState -Key $prNotice.key -Signature $prNotice.signature -Message $prNotice.message
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "preflight-refused $($cand.key): exit=$code check=$($prNotice.check) sig=$($prNotice.signature) — role NOT started; no quarantine, retry-pending untouched, no repo skip; sweep CONTINUES"
             continue
@@ -8926,7 +9113,8 @@ try {
                 # an ongoing systemic wave, then silence. A tick-level timestamp here spammed on
                 # every tick — exactly the "retraining the channel into noise" mode this file avoids
                 # elsewhere.
-                Send-NotificationIfChanged -State $notifyState -Key "__quarantine_systemic__" `
+                $systemicHit = "failures=$sweepFailures quarantined=$newlyQuarantined retry=$retryScheduled"
+                Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine_systemic__" `
                     -Signature (Get-SystemicAlertSignature -Now $nowUtc -Count $sweepFailures) `
                     -Message ("MindWire: 同一 sweep で K=$QuarantineFailureBudget 件の失敗が発生しました " +
                               "(隔離 $newlyQuarantined / 再試行待ち $retryScheduled)。" +
@@ -9126,6 +9314,20 @@ try {
     foreach ($c in @($candidates)) { if ($null -ne $c -and $c.key) { $repoDirByKey["$($c.key)"] = "$($c.repo_dir)" } }
     $null = Update-LaunchWaitStarvedAlert -NotifyState $notifyState -Starved $launchWaitStarved `
         -Parked $dirtyClonesParked -RepoDirByKey $repoDirByKey
+    # PR-2b: this sweep's held-back launches, for the stall-ledger. A throw here must not sink the
+    # rest of the sweep; the next tick writes the file again.
+    try {
+        $deferralHeads = @{}
+        foreach ($c in @($candidates)) {
+            if ($null -eq $c) { continue }
+            $h = $headsByProject[$c.project]
+            if ($null -ne $h -and $h.ContainsKey($c.thread_id)) { $deferralHeads["$($c.key)"] = "$($h[$c.thread_id])" }
+        }
+        Save-LaunchDeferred -State $launchDeferred -Path $launchDeferredStatePath -NowUtc $nowUtc `
+            -Dispositions $dispositions -Candidates $candidates -Details $deferralDetail -Since $deferralSince `
+            -Starved $launchWaitStarved -SystemicHit $systemicHit -Heads $deferralHeads
+    }
+    catch { Write-Log "WARN launch-deferred: not written this tick — $($_.Exception.Message)" }
     # PR-3 (msg-7863 §1): alert the discards the launches above (or earlier ticks) recorded. After
     # the candidate loop so this tick's discards go out this tick. A throw here must not sink the
     # rest of the sweep; the cursor has not moved past anything undelivered, so the next tick retries.

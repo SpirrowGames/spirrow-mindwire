@@ -80,10 +80,13 @@ from spirrow_mindwire.stall_ledger.report import report_from_path
 from spirrow_mindwire.stall_ledger.scope import LoopScope, load_scope
 from spirrow_mindwire.stall_ledger.standing import (
     clone_stops,
+    early_thread_stops,
     hold_is_due,
     hold_stops,
+    merge_early,
     parked_sync_failures,
     spawn_refused_stops,
+    sweep_deferral_stops,
 )
 from spirrow_mindwire.stall_ledger.store import (
     load_store_readonly,
@@ -293,7 +296,15 @@ def _notify(
         failing.update(parked_sync_failures(paths.state_dir))
         # The board first: a board that cannot be reached is a blind source like any other, and
         # the notices below then say so (T-unified-stop-watchdog, Takahito 2026-11-30).
-        ledger_stops = open_stops(envelope, files=files, scope=loop_scope, now=now)
+        # PR-2b: a thread the sweep's own state explains is a stop from the first tick, in place
+        # of the ledger's stop of that thread (one stop per thread).
+        heads = envelope.get("thread_heads")
+        early = early_thread_stops(
+            files, heads if isinstance(heads, dict) else {}, scope=loop_scope, now=now
+        )
+        ledger_stops = merge_early(
+            open_stops(envelope, files=files, scope=loop_scope, now=now), early
+        ) + sweep_deferral_stops(files, now=now)
         clones = clone_stops(files, now=now)
         holds = hold_stops(controls or {}, now=now)
         # The board shows every hold with its age; Discord hears of one past HOLD_NOTIFY_AFTER.

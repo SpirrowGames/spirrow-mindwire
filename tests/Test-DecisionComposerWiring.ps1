@@ -81,6 +81,10 @@ $needed = @(
     'Push-DecisionMaterial',
     'Test-NotificationSuppressed',
     'Send-NotificationIfChanged',
+    # T-unified-stop-watchdog PR-2b: a machine-caused park goes through the stall-ledger switch.
+    'Test-StallLedgerNotifies',
+    'Send-StopNotificationIfChanged',
+    'Test-MachineParkReason',
     'Send-HumanParkAlert',
     # T-composer-entrypoint-missing-drops-decision-cards D-1' / D-3.
     'Get-ComposerCliArguments',

@@ -110,7 +110,7 @@ Check 'deferral branch found' $true ($null -ne $branch)
 $branchText = $branch.Clauses[0].Item2.Extent.Text
 Check 'branch ends in continue' $true ($branchText -match '(?m)^\s*continue\s*$')
 Check 'branch reverts the LAUNCH commit' $true ($branchText -match 'Invoke-HeadSkipRevertLaunch')
-Check 'branch notifies through Send-NotificationIfChanged' $true ($branchText -match 'Send-NotificationIfChanged')
+Check 'branch notifies through Send-(Stop)NotificationIfChanged' $true ($branchText -match 'Send-(Stop)?NotificationIfChanged')
 Check 'branch never quarantines' $false ($branchText -match 'quarantineState|New-QuarantineRecord')
 Check 'branch never parks the repo' $false ($branchText -match 'Set-DirtyCloneParked|dirtyRepoDirs')
 Check 'branch never puts the thread on retry-pending' $false ($branchText -match 'retryPending|Set-RetryPending')

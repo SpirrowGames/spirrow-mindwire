@@ -14,6 +14,14 @@ T-unified-stop-watchdog, design answers B-1..B-3 (2026-12-01):
   notice ending ``NEXT: human``) is not a stop: it reaches the board through the parked index
   (``deploy/lib/BoardParkedSync.ps1``). A project whose parked index is not reaching the board is
   therefore a blind source here, so it is noticed by the same path as any other unread input.
+* **PR-2b, the sweep's own reasons, at once** (Takahito 2026-12-04). A thread the sweep keeps not
+  launching for a machine cause, or one the conductor parked on a machine cause, used to show here
+  only past the per-thread threshold (6h), often as 理由不明, while the wrapper notified it at once.
+  The sweep now writes what it holds back to ``launch-deferred.json``, and head_skip already holds
+  the machine-caused park; both open a thread stop from the first tick that reads them
+  (:func:`early_thread_stops`), and a cause that holds the whole sweep back is a stop of its own
+  (:func:`sweep_deferral_stops`). The early stop takes the thread's unit, so a thread is one stop:
+  :func:`merge_early` keeps it in place of the ledger's own stop of that thread.
 """
 
 from __future__ import annotations
@@ -27,7 +35,13 @@ from typing import Any
 from spirrow_mindwire.stall_ledger.adapters import ProjectControl
 from spirrow_mindwire.stall_ledger.notify import OpenStop
 from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, detail_words, one
-from spirrow_mindwire.stall_ledger.reasons import StateFiles
+from spirrow_mindwire.stall_ledger.reasons import (
+    StateFiles,
+    deferral_applies,
+    deferred_finding,
+    explain_thread,
+)
+from spirrow_mindwire.stall_ledger.scope import LoopScope
 
 #: A hold older than this is notified (the board shows every hold from the start).
 HOLD_NOTIFY_AFTER = timedelta(days=3)
@@ -164,6 +178,139 @@ def spawn_refused_stops(
     return out
 
 
+#: head_skip's terminal stop reasons: the conductor parked the thread on a machine cause (it is the
+#: conductor, not a person, that wrote ``NEXT: human``). Mirrors ``conductor.head_skip``.
+MACHINE_PARKS = frozenset(
+    {
+        "malformed_handoff",
+        "no_handoff_to_human",
+        "no_progress_to_human",
+        "self_handoff_to_human",
+        "stalled_to_human",
+    }
+)
+
+#: A slot wait is notified after this long, as the wrapper's own notice was (the slot pool's
+#: ``wait_notice``); every other held-back launch from the first tick.
+DEFERRED_OPEN_AFTER: dict[str, timedelta] = {"slot_wait": timedelta(minutes=30)}
+
+
+def _open_after(cause: str) -> timedelta:
+    return DEFERRED_OPEN_AFTER.get(cause, timedelta(0))
+
+
+def early_thread_stops(
+    files: StateFiles,
+    heads: Mapping[str, Any],
+    *,
+    scope: LoopScope,
+    now: datetime,
+) -> list[OpenStop]:
+    """Thread stops the sweep's own state explains, from the first tick that reads them.
+
+    * a row ``thread:<project>/<thread>`` of ``launch-deferred.json`` (the sweep keeps holding its
+      launch back) whose ``head``, when it has one, is still the thread's head: a reason recorded
+      on an older head no longer explains the thread (PR #640 gate round 1, objection 3);
+    * a head_skip terminal stop in :data:`MACHINE_PARKS` whose head is still the head the run ended
+      on (any later message, a person's included, ends it).
+    """
+    found: dict[str, OpenStop] = {}
+    for unit, row in files.launch_deferred.items():
+        if not isinstance(row, dict) or not str(unit).startswith("thread:"):
+            continue
+        cause = str(row.get("cause") or "")
+        since = _parse(row.get("since")) or now
+        if now - since < _open_after(cause):
+            continue
+        key = str(unit).removeprefix("thread:")
+        project, _, thread_id = key.partition("/")
+        if not project or not thread_id:
+            continue  # not a "<project>/<thread>" key: it names no thread the ledger knows
+        head = heads.get(unit)
+        if not deferral_applies(row, head if isinstance(head, dict) else None):
+            continue
+        diagnosis = explain_thread(
+            project,
+            thread_id,
+            head=head if isinstance(head, dict) else None,
+            files=files,
+            scope=scope,
+            now=now,
+        )
+        found[str(unit)] = OpenStop(
+            notice_id=f"{unit}@deferred:{cause}:{since.isoformat()}",
+            unit=str(unit),
+            since=since,
+            next_token=None,
+            reason=diagnosis.reason,
+            next_action=diagnosis.next_action,
+            causes=diagnosis.causes,
+        )
+    by_thread: dict[str, list[str]] = {}
+    for unit in heads:
+        if str(unit).startswith("thread:"):
+            by_thread.setdefault(str(unit).rsplit("/", 1)[-1], []).append(str(unit))
+    for thread_id, record in files.head_skip.items():
+        if not isinstance(record, dict):
+            continue
+        reason = str(record.get("terminal_stop_reason") or "")
+        at = str(record.get("terminal_head_msg_id") or "")
+        if reason not in MACHINE_PARKS or not at:
+            continue
+        for unit in by_thread.get(str(thread_id), []):
+            head = heads.get(unit)
+            if unit in found or not isinstance(head, dict) or head.get("last_msg_id") != at:
+                continue
+            project = unit.removeprefix("thread:").partition("/")[0]
+            since = _parse(head.get("posted_at") or head.get("last_activity_at")) or now
+            diagnosis = explain_thread(
+                project, str(thread_id), head=head, files=files, scope=scope, now=now
+            )
+            found[unit] = OpenStop(
+                notice_id=f"{unit}@park:{at}",
+                unit=unit,
+                since=since,
+                next_token=None,
+                reason=diagnosis.reason,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
+            )
+    return sorted(found.values(), key=lambda s: (s.since, s.unit))
+
+
+def sweep_deferral_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
+    """One stop per cause that holds the whole sweep back (``host:<cause>`` rows)."""
+    out: list[OpenStop] = []
+    for unit, row in sorted(files.launch_deferred.items()):
+        if not isinstance(row, dict) or not str(unit).startswith("host:"):
+            continue
+        cause = str(row.get("cause") or "")
+        since = _parse(row.get("since")) or now
+        if now - since < _open_after(cause):
+            continue
+        play = deferred_finding(row)
+        diagnosis = one(play.code, **dict(play.params))
+        name = f"deferred:{cause}"
+        out.append(
+            OpenStop(
+                notice_id=f"{name}@{since.isoformat()}",
+                unit=name,
+                since=since,
+                next_token=None,
+                reason=diagnosis.reason,
+                next_action=diagnosis.next_action,
+                causes=diagnosis.causes,
+            )
+        )
+    return out
+
+
+def merge_early(ledger: list[OpenStop], early: list[OpenStop]) -> list[OpenStop]:
+    """The ledger's stops with each thread an early stop covers replaced by that early stop."""
+    covered = {s.unit for s in early}
+    return [s for s in ledger if s.unit not in covered] + early
+
+
 def hold_is_due(stop: OpenStop, *, now: datetime) -> bool:
     return now - stop.since >= HOLD_NOTIFY_AFTER
 
@@ -189,13 +336,18 @@ def parked_sync_failures(state_dir: Path) -> dict[str, str]:
 
 
 __all__ = [
+    "DEFERRED_OPEN_AFTER",
     "HOLD_NOTIFY_AFTER",
     "HOLD_REMIND_EVERY",
+    "MACHINE_PARKS",
     "PARKED_SYNC_FILE",
     "SPAWN_REFUSED_NOTIFY_AFTER",
     "clone_stops",
+    "early_thread_stops",
     "hold_is_due",
     "hold_stops",
+    "merge_early",
     "parked_sync_failures",
     "spawn_refused_stops",
+    "sweep_deferral_stops",
 ]

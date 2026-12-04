@@ -165,6 +165,44 @@ PLAYBOOK: dict[str, Play] = {
         Who.LOOP,
         "原因が直れば自動で起動する (5〜15 分おきに再試行)。原因は spawn-refused の行を見る",
     ),
+    # The sweep holds the launch back (state/launch-deferred.json, T-unified-stop-watchdog PR-2b).
+    "deferred_git_sync": Play(
+        "GitHub との同期 (git-sync) が一時的に失敗し、起動を見送っている ({detail}、{since} から)",
+        Who.LOOP,
+        "次の tick で自動で再試行される。続くなら GitHub の応答と " + _LOG + " を確かめる",
+    ),
+    "deferred_ref_snapshot": Play(
+        "implementer の ref snapshot を記録できず、起動を見送っている ({detail}、{since} から)",
+        Who.DIRECT,
+        _LOG + " の ref-snapshot-unrecorded の行で、読めない・書けないファイルを確かめて直す",
+    ),
+    "deferred_preflight_deferred": Play(
+        "起動前の GitHub 確認 (preflight) が一時的に失敗し、起動を見送っている "
+        "(repo {detail}、{since} から)",
+        Who.LOOP,
+        "次の tick で自動で再試行される。続くなら state/preflight-deferred.json と "
+        "GitHub の応答を確かめる",
+    ),
+    "deferred_preflight_refused": Play(
+        "起動前チェック (preflight) が起動を拒否している ({detail}、{since} から)",
+        Who.DIRECT,
+        _LOG + " の preflight-refused の行で拒否の理由を確かめて直す",
+    ),
+    "deferred_credential": Play(
+        "GitHub の認証または権限の失敗で起動できない ({detail}、{since} から)",
+        Who.TAKAHITO,
+        "PAT の期限と、その repo への権限を確かめる",
+    ),
+    "deferred_slot_wait": Play(
+        "空いた clone slot を待っていて起動できない ({detail}、{since} から)",
+        Who.DIRECT,
+        "slot-leases.json で slot が返却されない理由を確かめる",
+    ),
+    "deferred_other": Play(
+        "起動を見送っている: {cause} ({detail}、{since} から)",
+        Who.DIRECT,
+        "state/launch-deferred.json と " + _LOG + " で見送りの理由を確かめる",
+    ),
     "run_unfinished": Play(
         "role の実行が終わっていない ({started} 開始)",
         Who.DIRECT,
@@ -205,6 +243,25 @@ PLAYBOOK: dict[str, Play] = {
         "スレッドの implementer が conflict または落ちた CI を直して push し、gate を撃ち直す",
     ),
     # ── the other units ───────────────────────────────────────────────────────────────
+    "deferred_launch_wait_starved": Play(
+        "LAUNCH と判定されたのに起動されていないスレッドがある ({since} から): {detail}",
+        Who.DIRECT,
+        _LOG + " の candidate の行で、起動されない理由 (予算・slot・lane) を確かめる",
+    ),
+    "deferred_pre_loop_budget": Play(
+        "起動前の処理の時間が launch 予算に近づいている (near) か超えている (over): "
+        "{detail}、{since} から。超えた tick は何も起動できない",
+        Who.DIRECT,
+        _LOG + " の pre-loop の行で遅い段を確かめて直す。"
+        "予算の見直しなら MINDWIRE_SWEEP_LAUNCH_BUDGET_SEC",
+    ),
+    "deferred_systemic": Play(
+        "同じ sweep で失敗が K 件に達し、tick を打ち切っている ({detail}、{since} から)",
+        Who.DIRECT,
+        "state/retry-pending.json と state/quarantine.json の失敗に共通する原因を "
+        + _LOG
+        + " で確かめる",
+    ),
     "conductor_silent": Play(
         "conductor の tick が完了していない (タスクの停止・tick 中の例外・ホストの停止など)"
         "{running}",
