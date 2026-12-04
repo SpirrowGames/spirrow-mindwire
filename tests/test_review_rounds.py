@@ -433,11 +433,25 @@ def _review_post(sha: str, event: str = "REQUEST_CHANGES", extra: str = "") -> s
 
 
 class _Compare:
+    """GitHub, as ``_round_context`` reads it: ancestry, compare facts, and file contents.
+
+    Default PR: one file ``x.py``; base ``mb`` (unchanged between rounds) holds ``a``; the
+    previous head holds ``b``; the head holds ``head_text`` (``c``). The interdiff is ``b`` → ``c``.
+    """
+
     def __init__(
-        self, status: str = "ahead", delta: str = "+delta", exc: Exception | None = None
+        self,
+        status: str = "ahead",
+        head_text: str = "c\n",
+        exc: Exception | None = None,
     ) -> None:
-        self.status, self.delta, self.exc = status, delta, exc
+        self.status, self.exc = status, exc
         self.compared: list[tuple[str, str]] = []
+        self.files: dict[tuple[str, str], str | None] = {
+            ("x.py", "mb"): "a\n",
+            ("x.py", A_SHA): "b\n",
+            ("x.py", "head"): head_text,
+        }
 
     async def fetch_compare_status(self, owner: str, repo: str, base: str, head: str) -> str:
         self.compared.append((base, head))
@@ -445,8 +459,16 @@ class _Compare:
             raise self.exc
         return self.status
 
+    async def fetch_compare_facts(self, owner: str, repo: str, base: str, head: str) -> Any:
+        from spirrow_mindwire.github.client import CompareFacts
+
+        return CompareFacts(status="ahead", merge_base_sha="mb", paths=("x.py",), complete=True)
+
+    async def fetch_file_at(self, pr: Any, *, path: str, ref: str) -> str | None:
+        return self.files.get((path, ref))
+
     async def fetch_compare_diff(self, owner: str, repo: str, base: str, head: str) -> str:
-        return self.delta
+        return "diff --git a/x.py b/x.py\nindex 1111111..2222222 100644\n"
 
 
 def _context(
@@ -461,7 +483,7 @@ def _context(
 
     driver = NaysayerPrReviewDriver.__new__(NaysayerPrReviewDriver)
     driver._github = compare or _Compare()  # type: ignore[assignment]
-    return asyncio.run(driver._round_context(PR, "head", read))
+    return asyncio.run(driver._round_context(PR, "head", read, base_ref="main"))
 
 
 def test_first_review_is_round_one_full() -> None:
@@ -475,9 +497,10 @@ def test_second_review_scopes_to_the_previous_sha() -> None:
     context = _context([_review_post(A_SHA)], compare)
     assert (context.round_number, context.scope, context.prev_sha) == (2, "delta", A_SHA)
     assert compare.compared == [(A_SHA, "head")]
+    assert context.method == "interdiff"
     rendered = context.render()
     assert "REVIEW ROUND: 2" in rendered
-    assert "+delta" in rendered
+    assert "-b\n+c" in rendered
     assert f"critique of {A_SHA}" in rendered
 
 
@@ -491,8 +514,8 @@ def test_non_ancestor_previous_sha_falls_back_to_full() -> None:
     "compare",
     [
         _Compare(exc=GitHubHTTPError("down")),
-        _Compare(delta="   "),  # same head re-reviewed: an empty delta must not narrow
-        _Compare(delta="x" * 500_000),
+        _Compare(head_text="b\n"),  # PR diff unchanged: an empty delta must not narrow
+        _Compare(head_text="x\n" * 250_000),
     ],
 )
 def test_no_usable_delta_falls_back_to_full(compare: _Compare) -> None:

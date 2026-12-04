@@ -720,6 +720,29 @@ class PrFileList:
     entries: int
 
 
+# ``GET /compare/{base}...{head}`` lists at most this many changed files (REST docs: "the
+# response will include a comparison of up to 300 files"). Reaching it means the list may be cut.
+COMPARE_FILES_CAP = 300
+
+# :meth:`GitHubClient.list_issue_bodies` reads at most this many pages of 100 and raises past it.
+ISSUE_LIST_PAGE_LIMIT = 50
+
+
+@dataclass(frozen=True)
+class CompareFacts:
+    """What one three-dot compare says about ``base...head``, beyond its diff text.
+
+    ``merge_base_sha`` is the commit the three-dot diff is taken from. ``paths`` holds every
+    ``filename`` and ``previous_filename`` of the listed files. ``complete`` is ``False`` when the
+    listing reached :data:`COMPARE_FILES_CAP`, so a caller never takes a cut list for the whole.
+    """
+
+    status: str
+    merge_base_sha: str
+    paths: tuple[str, ...]
+    complete: bool
+
+
 class PrHeadListingShapeError(GitHubError):
     """The head-filtered PR listing answered 2xx with a body this client cannot read.
 
@@ -744,6 +767,22 @@ class GitHubReviewClient(Protocol):
     async def fetch_compare_status(
         self, owner: str, repo: str, base_sha: str, head_sha: str
     ) -> str: ...
+
+    async def fetch_compare_facts(
+        self, owner: str, repo: str, base_ref: str, head_sha: str
+    ) -> CompareFacts: ...
+
+    async def list_issue_bodies(
+        self, owner: str, repo: str, *, creator: str
+    ) -> list[tuple[int, str]]: ...
+
+    async def create_issue(
+        self, owner: str, repo: str, *, title: str, body: str, labels: tuple[str, ...] = ()
+    ) -> int: ...
+
+    async def list_issue_comments(self, pr: PrRef) -> list[IssueCommentInfo]: ...
+
+    async def post_issue_comment(self, pr: PrRef, body: str) -> None: ...
 
     async def fetch_ci_status(self, pr: PrRef) -> CiStatus: ...
 
@@ -1085,6 +1124,127 @@ class GitHubClient:
         if not isinstance(status, str):
             raise GitHubHTTPError(f"GET {path}: no status in the response")
         return status
+
+    async def fetch_compare_facts(
+        self, owner: str, repo: str, base_ref: str, head_sha: str
+    ) -> CompareFacts:
+        """``GET /compare/{base}...{head}`` as JSON: status, merge base and changed paths.
+
+        Fail-loud like :meth:`fetch_compare_status`: a non-2xx, or a body without a string
+        ``status`` / ``merge_base_commit.sha``, raises :class:`GitHubHTTPError`. ``base_ref`` is
+        encoded the same way :meth:`fetch_compare_diff` encodes it (a branch name may hold ``/``).
+        """
+        base_seg, head_seg = quote(base_ref, safe=""), quote(head_sha, safe="")
+        path = f"/repos/{owner}/{repo}/compare/{base_seg}...{head_seg}"
+        try:
+            resp = await self._client.get(path)
+        except httpx.RequestError as exc:
+            raise GitHubHTTPError(f"GET {path}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise GitHubHTTPError(
+                f"GET {path} returned {resp.status_code}: {_error_detail(resp)}",
+                status_code=resp.status_code,
+            )
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise GitHubHTTPError(f"GET {path}: unreadable body: {exc}") from exc
+        if not isinstance(data, dict):
+            raise GitHubHTTPError(f"GET {path}: body is not an object")
+        status = data.get("status")
+        base_commit = data.get("merge_base_commit")
+        merge_base = base_commit.get("sha") if isinstance(base_commit, dict) else None
+        files = data.get("files")
+        if not isinstance(status, str) or not isinstance(merge_base, str) or not merge_base:
+            raise GitHubHTTPError(f"GET {path}: no status / merge_base_commit in the response")
+        rows = files if isinstance(files, list) else []
+        paths: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("filename", "previous_filename"):
+                value = row.get(key)
+                if isinstance(value, str) and value:
+                    paths.append(value)
+        return CompareFacts(
+            status=status,
+            merge_base_sha=merge_base,
+            paths=tuple(dict.fromkeys(paths)),
+            complete=isinstance(files, list) and len(rows) < COMPARE_FILES_CAP,
+        )
+
+    async def list_issue_bodies(
+        self, owner: str, repo: str, *, creator: str
+    ) -> list[tuple[int, str]]:
+        """``(number, body)`` of every issue (any state) ``creator`` opened in the repo, fail-loud.
+
+        Pull requests are left out. Every page is read: the out-of-scope issue filer decides
+        "not filed yet" from this list, so a list cut short would file duplicates (PR #651 gate
+        round 1, Obj 3). Past :data:`ISSUE_LIST_PAGE_LIMIT` pages this raises instead of
+        returning a partial list, and the filer then files nothing.
+        """
+        path = f"/repos/{owner}/{repo}/issues"
+        bodies: list[tuple[int, str]] = []
+        for page in range(1, ISSUE_LIST_PAGE_LIMIT + 2):
+            if page > ISSUE_LIST_PAGE_LIMIT:
+                raise GitHubHTTPError(
+                    f"GET {path}: more than {ISSUE_LIST_PAGE_LIMIT} pages of issues by "
+                    f"{creator}; the list would be partial"
+                )
+            params: dict[str, str | int] = {
+                "state": "all",
+                "creator": creator,
+                "per_page": 100,
+                "page": page,
+            }
+            try:
+                resp = await self._client.get(path, params=params)
+            except httpx.RequestError as exc:
+                raise GitHubHTTPError(f"GET {path}: {exc}") from exc
+            if resp.status_code >= 400:
+                raise GitHubHTTPError(
+                    f"GET {path} returned {resp.status_code}: {_error_detail(resp)}",
+                    status_code=resp.status_code,
+                )
+            try:
+                rows = resp.json()
+            except ValueError as exc:
+                raise GitHubHTTPError(f"GET {path}: unreadable body: {exc}") from exc
+            if not isinstance(rows, list):
+                raise GitHubHTTPError(f"GET {path}: body is not a list")
+            for row in rows:
+                if isinstance(row, dict) and "pull_request" not in row:
+                    number, body = row.get("number"), row.get("body")
+                    if isinstance(number, int):
+                        bodies.append((number, body if isinstance(body, str) else ""))
+            if len(rows) < 100:
+                break
+        return bodies
+
+    async def create_issue(
+        self, owner: str, repo: str, *, title: str, body: str, labels: tuple[str, ...] = ()
+    ) -> int:
+        """``POST /repos/{owner}/{repo}/issues`` once; the new issue's number. Fail-loud."""
+        path = f"/repos/{owner}/{repo}/issues"
+        payload: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            payload["labels"] = list(labels)
+        try:
+            resp = await self._client.post(path, json=payload)
+        except httpx.RequestError as exc:
+            raise GitHubHTTPError(f"POST {path}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise GitHubHTTPError(
+                f"POST {path} returned {resp.status_code}: {_error_detail(resp)}",
+                status_code=resp.status_code,
+            )
+        try:
+            number = resp.json().get("number")
+        except (ValueError, AttributeError) as exc:
+            raise GitHubHTTPError(f"POST {path}: unreadable body: {exc}") from exc
+        if not isinstance(number, int):
+            raise GitHubHTTPError(f"POST {path}: no issue number in the response")
+        return number
 
     async def fetch_ci_status(self, pr: PrRef) -> CiStatus:
         """Aggregate CI state for the PR head SHA — REST first, GraphQL as fallback.
@@ -2951,9 +3111,12 @@ class TargetTerminalError(GitHubHTTPError):
 
 
 __all__ = [
+    "COMPARE_FILES_CAP",
+    "ISSUE_LIST_PAGE_LIMIT",
     "PR_FILES_LIST_CAP",
     "CiState",
     "CiStatus",
+    "CompareFacts",
     "CrossPrApproveCoverage",
     "EnvironmentTerminalError",
     "GateRequestReadError",
