@@ -147,6 +147,7 @@ def test_broken_forms_are_malformed_whether_or_not_accepted(
     "body",
     [
         "x\n\nSTOP: done\nNEXT: none",
+        # The retired legacy park line: no longer read, MALFORMED on either switch.
         "x\n\nSTOP: blocked-on thread:T-a wake:Einstein\nNEXT: none",
         "x\n\nNEXT: none",
         "x\n\nNEXT: Bohr",

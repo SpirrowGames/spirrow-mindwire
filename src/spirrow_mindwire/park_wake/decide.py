@@ -4,15 +4,17 @@ T-next-line-carries-who-not-why Slice 3 — D-7, the sweeper's trigger evaluator
 D-7, narrowed to the four agent-writable arms by msg-4716 §2; scheduled into Slice 3 by msg-5175
 §3). A thread "parks" by ending in::
 
-    STOP: blocked-on <arm>:<ref> wake:<persona>
-    NEXT: none
+    BLOCKED-ON: <arm> <ref>
+    NEXT: <wake>
 
-The head-skip sweep never launches a ``NEXT: none`` head (Stage 1, :mod:`~..conductor.head_skip`),
-so an unfired park already costs nothing. This module decides the other half — when the trigger
-has fired, the park becomes the handoff it was deferring: one message ending in ``NEXT: <wake>``
-is posted into the thread, and from there the conductor routes it like any other handoff,
-**including guard (i)**. A park therefore cannot launder a handoff the conductor would gate if it
-were written directly (the same reasoning as B-5, msg-4716 §2).
+(The legacy ``STOP: blocked-on <arm>:<ref> wake:<persona>`` line above ``NEXT: none`` is no
+longer read: it is MALFORMED, so it never parks.) The head-skip sweep never launches a
+``BLOCKED-ON:`` head (:mod:`~..conductor.head_skip`), so an unfired park already costs nothing.
+This module decides the other half — when the trigger has fired, the park becomes the handoff it
+was deferring: one message ending in ``NEXT: <wake>`` is posted into the thread, and from there
+the conductor routes it like any other handoff, **including guard (i)**. A park therefore cannot
+launder a handoff the conductor would gate if it were written directly (the same reasoning as
+B-5, msg-4716 §2).
 
 Arms (msg-2140 D-3 / msg-2142 D-7). Each declares whether it is monotonic, as D-7 requires of
 every arm ("新 arm 追加時に必ずどちらかを宣言する"):
@@ -145,7 +147,7 @@ def parse_trigger(arm: str, ref: str, *, project: str) -> Trigger | None:
 
 @dataclass(frozen=True)
 class Park:
-    """One parked thread: its head said ``STOP: blocked-on …`` above ``NEXT: none``."""
+    """One parked thread: its head said ``BLOCKED-ON: <arm> <ref>`` above ``NEXT: <wake>``."""
 
     thread_id: str
     head_msg_id: str

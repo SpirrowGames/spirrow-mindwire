@@ -65,6 +65,8 @@ NAIVE = datetime(2026, 11, 13, 0, 0)  # the timezone-less cell
 
 BARE_NONE = "x\n\nNEXT: none"
 STOP_NONE = "x\n\nSTOP: done\nNEXT: none"
+# The retired legacy park line (no longer read: MALFORMED). Still a ``NEXT: none`` body, so the
+# cutoff refuses it like the other two.
 BLOCKED_NONE = "x\n\nSTOP: blocked-on pr:a/b#1 wake:Bohr\nNEXT: none"
 LEGACY_BODIES = [BARE_NONE, STOP_NONE, BLOCKED_NONE]
 
@@ -348,26 +350,31 @@ def test_the_gateway_sends_no_disposition_for_a_refused_legacy_none() -> None:
 
 @pytest.mark.usefixtures("cut")
 def test_stop_line_of_keeps_history() -> None:
+    stop = stop_line_of(STOP_NONE, _ROSTER, posted_at=BEFORE)
+    assert stop is not None and stop.status is StopStatus.DONE
+    assert stop_line_of(STOP_NONE, _ROSTER, posted_at=AFTER) is None
+    # The legacy park line is no longer read, even on a pre-cutoff head (T-unified-stop-watchdog
+    # PR-3): it is MALFORMED, never BLOCKED_ON.
     stop = stop_line_of(BLOCKED_NONE, _ROSTER, posted_at=BEFORE)
-    assert stop is not None and stop.status is StopStatus.BLOCKED_ON
+    assert stop is not None and stop.status is StopStatus.MALFORMED
     assert stop_line_of(BLOCKED_NONE, _ROSTER, posted_at=AFTER) is None
 
 
 @pytest.mark.anyio
 @pytest.mark.usefixtures("cut")
 async def test_park_wake_reads_the_tail_timestamp() -> None:
-    # A pre-cutoff legacy wait is still woken; a post-cutoff one is neither woken nor answered by
-    # the tick (head_skip LAUNCHes it and the conductor posts the notice: said once).
-    for stamp, wakes in (("2026-11-11T00:00:00Z", True), ("2026-11-12T01:00:00Z", False)):
+    # A pre-cutoff legacy ``STOP: done`` + ``NEXT: none`` is still classified done; a post-cutoff
+    # one is neither classified nor answered by the tick (head_skip LAUNCHes it and the conductor
+    # posts the notice: said once).
+    for stamp, read in (("2026-11-11T00:00:00Z", True), ("2026-11-12T01:00:00Z", False)):
         tick = _TickMcp()
-        tick.thread("p", "T-a", status="resolved")
-        tick.thread("p", "T-x", content="w\n\nSTOP: blocked-on thread:T-a wake:Bohr\nNEXT: none")
+        tick.thread("p", "T-x", content=STOP_NONE)
         tick.threads[("p", "T-x")]["messages"][0]["timestamp"] = stamp
         report = (await run_tick(mcp=tick, gh=_Gh({}), project="p", roster=_ROSTER)).as_dict()
-        woken = [w["thread_id"] for w in report["woken"]]
-        assert (woken == ["T-x"]) is wakes, stamp
-        assert report["notices"] == []
-        if not wakes:
+        assert (report["counts"]["done"] == 1) is read, stamp
+        assert report["notices"] == [] and report["woken"] == []
+        if not read:
+            assert sum(report["counts"].values()) == 0
             assert tick.posts == []
 
 

@@ -10,7 +10,7 @@ crash). Nothing is written in the ``1`` case. The wrapper is fail-open on this p
 park-wake tick must not stop the main sweep.
 
 The roster is required, unlike 1b's: without it every wake would read as an unknown name, so
-every ``blocked-on`` line would classify as unclassified and no park could wake. A tick that
+every ``BLOCKED-ON:`` wake would classify as unclassified and no park could wake. A tick that
 cannot load it refuses to run rather than report that.
 """
 

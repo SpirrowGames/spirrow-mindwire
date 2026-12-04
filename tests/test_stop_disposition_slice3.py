@@ -79,7 +79,7 @@ def _line(body: str) -> StopLine:
 
 def test_payload_for_done_and_blocked_on() -> None:
     assert disposition_payload(_line("x\n\nSTOP: done\nNEXT: none")) == {"kind": "done"}
-    stop = _line("x\n\nSTOP: blocked-on pr:acme/widgets#7 wake:einstein\nNEXT: none")
+    stop = _line("x\n\nBLOCKED-ON: pr acme/widgets#7\nNEXT: einstein")
     assert disposition_payload(stop) == {
         "kind": "blocked_on",
         "trigger": {"arm": "pr", "ref": "acme/widgets#7"},
@@ -93,7 +93,7 @@ def test_payload_for_done_and_blocked_on() -> None:
         "x\n\nNEXT: none",
         "x\n\nstop: done\nNEXT: none",
         "x\n\nSTOP: blocked-on human wake:human\nNEXT: none",
-        "x\n\nSTOP: blocked-on thread:T-a wake:Nobody\nNEXT: none",
+        "x\n\nBLOCKED-ON: thread T-a\nNEXT: Nobody",
         "x\n\nSTOP: done\nNEXT: Bohr",
         "x\n\nSTOP: done\nNEXT: human",
         "no next line at all",
@@ -227,7 +227,7 @@ async def test_a_refused_disposition_never_stalls_the_post(
     Dropping it would leave the head unmoved and replay the same mistake on every tick.
     """
     mcp = _PostMcp(fail_with=error_type)
-    body = "x\n\nSTOP: blocked-on thread:T-1 wake:Einstein\nNEXT: none"
+    body = "x\n\nBLOCKED-ON: thread T-1\nNEXT: Einstein"
     with caplog.at_level(logging.ERROR, logger="spirrow_mindwire.magickit.gateway"):
         msg_id = await _post(MagickitChatroomGateway(mcp, roster=_ROSTER), body)
     assert msg_id == "msg-2"
@@ -267,7 +267,7 @@ def _stopped_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
         ("Bohr", "x\n\nSTOP: done\nNEXT: none", "stop_class=done"),
         (
             "Bohr",
-            "x\n\nSTOP: blocked-on thread:T-a wake:Einstein\nNEXT: none",
+            "x\n\nBLOCKED-ON: thread T-a\nNEXT: Einstein",
             "stop_class=blocked_on",
         ),
         ("human", "close it\n\nNEXT: none", "stop_class=human_close"),
@@ -331,7 +331,7 @@ def test_operands() -> None:
 def _park(thread_id: str, msg: str, arm: str, ref: str, wake: str = "Bohr") -> Park:
     trigger = parse_trigger(arm, ref, project="p")
     assert trigger is not None
-    return Park(thread_id, msg, trigger, wake, f"STOP: blocked-on {arm}:{ref} wake:{wake}")
+    return Park(thread_id, msg, trigger, wake, f"BLOCKED-ON: {arm} {ref}")
 
 
 def test_monotonic_arms_wake_everyone_fired() -> None:
@@ -516,12 +516,12 @@ async def test_tick_wakes_fired_parks_and_holds_the_rest() -> None:
         "p",
         "T-1",
         msg_id="msg-5",
-        content="w\n\nSTOP: blocked-on thread:T-a wake:Einstein\nNEXT: none",
+        content="w\n\nBLOCKED-ON: thread T-a\nNEXT: Einstein",
     )
-    mcp.thread("p", "T-2", content="w\n\nSTOP: blocked-on thread:T-b wake:Bohr\nNEXT: none")
-    mcp.thread("p", "T-3", content="w\n\nSTOP: blocked-on pr:acme/w#1 wake:Bohr\nNEXT: none")
-    mcp.thread("p", "T-4", content="w\n\nSTOP: blocked-on deploy:r-1 wake:Bohr\nNEXT: none")
-    mcp.thread("p", "T-5", content="w\n\nSTOP: blocked-on thread:q/T-missing wake:Bohr\nNEXT: none")
+    mcp.thread("p", "T-2", content="w\n\nBLOCKED-ON: thread T-b\nNEXT: Bohr")
+    mcp.thread("p", "T-3", content="w\n\nBLOCKED-ON: pr acme/w#1\nNEXT: Bohr")
+    mcp.thread("p", "T-4", content="w\n\nBLOCKED-ON: deploy r-1\nNEXT: Bohr")
+    mcp.thread("p", "T-5", content="w\n\nBLOCKED-ON: thread q/T-missing\nNEXT: Bohr")
     mcp.deploys["r-1"] = "running"
     gh = _Gh({"acme/w#1": _pr(PrResolution.CLOSED, merged=True)})
     report = (
@@ -542,11 +542,11 @@ async def test_tick_wakes_fired_parks_and_holds_the_rest() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("operand", ["thread:not_a_thread", "pr:not-a-pr", "queue-empty:p:nope"])
+@pytest.mark.parametrize("operand", ["thread not_a_thread", "pr not-a-pr", "queue-empty p:nope"])
 async def test_an_unreadable_trigger_is_unclassified_not_parked(operand: str) -> None:
     """PR #455 advisory: a park that can never wake is not counted as waiting on a condition."""
     mcp = _TickMcp()
-    content = f"w\n\nSTOP: blocked-on {operand} wake:Bohr\nNEXT: none"
+    content = f"w\n\nBLOCKED-ON: {operand}\nNEXT: Bohr"
     mcp.thread("p", "T-1", content=content)
     report = (await run_tick(mcp=mcp, gh=_Gh({}), project="p", roster=_ROSTER)).as_dict()
     assert report["counts"] == {"done": 0, "blocked_on": 0, "unclassified": 1, "human_close": 0}
@@ -561,7 +561,7 @@ async def test_an_unreadable_trigger_is_unclassified_not_parked(operand: str) ->
 async def test_a_terminal_deploy_fires_the_park(status: str) -> None:
     """The deploy arm's FIRED branch (PR #455 advisory: only ``running`` was covered)."""
     mcp = _TickMcp()
-    mcp.thread("p", "T-4", content="w\n\nSTOP: blocked-on deploy:r-1 wake:Bohr\nNEXT: none")
+    mcp.thread("p", "T-4", content="w\n\nBLOCKED-ON: deploy r-1\nNEXT: Bohr")
     mcp.deploys["r-1"] = status
     report = (await run_tick(mcp=mcp, gh=_Gh({}), project="p", roster=_ROSTER)).as_dict()
     (woken,) = report["woken"]
@@ -574,7 +574,7 @@ async def test_a_terminal_deploy_fires_the_park(status: str) -> None:
 async def test_a_woken_park_is_not_woken_again() -> None:
     mcp = _TickMcp()
     mcp.thread("p", "T-a", status="resolved")
-    mcp.thread("p", "T-1", content="w\n\nSTOP: blocked-on thread:T-a wake:Bohr\nNEXT: none")
+    mcp.thread("p", "T-1", content="w\n\nBLOCKED-ON: thread T-a\nNEXT: Bohr")
     await run_tick(mcp=mcp, gh=_Gh({}), project="p", roster=_ROSTER)
     (post,) = mcp.posts
     mcp.threads[("p", "T-1")]["messages"].append(
@@ -593,11 +593,9 @@ async def test_queue_empty_reads_the_committed_state_and_wakes_one() -> None:
             "p",
             tid,
             msg_id=msg,
-            content="w\n\nSTOP: blocked-on queue-empty:p:proposer wake:Einstein\nNEXT: none",
+            content="w\n\nBLOCKED-ON: queue-empty p:proposer\nNEXT: Einstein",
         )
-    mcp.thread(
-        "p", "T-3", content="w\n\nSTOP: blocked-on queue-empty:p:implementer wake:Bohr\nNEXT: none"
-    )
+    mcp.thread("p", "T-3", content="w\n\nBLOCKED-ON: queue-empty p:implementer\nNEXT: Bohr")
     report = (await run_tick(mcp=mcp, gh=_Gh({}), project="p", roster=_ROSTER)).as_dict()
     # No thread hands to the proposer → fired, but only the earliest park (msg-10) wakes.
     assert [w["thread_id"] for w in report["woken"]] == ["T-2"]
@@ -610,7 +608,7 @@ async def test_queue_empty_reads_the_committed_state_and_wakes_one() -> None:
 async def test_a_resolved_target_thread_drops_the_wake_into_the_report() -> None:
     mcp = _TickMcp()
     mcp.thread("p", "T-a", status="resolved")
-    mcp.thread("p", "T-1", content="w\n\nSTOP: blocked-on thread:T-a wake:Bohr\nNEXT: none")
+    mcp.thread("p", "T-1", content="w\n\nBLOCKED-ON: thread T-a\nNEXT: Bohr")
     mcp.resolved_on_post.add("T-1")
     report = (await run_tick(mcp=mcp, gh=_Gh({}), project="p", roster=_ROSTER)).as_dict()
     (woken,) = report["woken"]

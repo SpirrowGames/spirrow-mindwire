@@ -365,21 +365,20 @@ _TIER_C_LABEL_RE = re.compile(
 
 
 # ---- STOP: disposition line (T-next-line-carries-who-not-why, Slice 1 — Bohr msg-4718 §1) ---- #
-# `NEXT:` says WHO acts next; it cannot say WHY nobody does. `NEXT: none` today collapses four
+# `NEXT:` says WHO acts next; it cannot say WHY nobody does. `NEXT: none` collapsed four
 # situations (msg-2014 §1: done / awaiting a decision / waiting on a condition / forgot to
-# nominate). The design keeps the `NEXT:` grammar untouched (D-1) and carries the "why" on a
-# sibling line immediately above the final `NEXT: none`:
+# nominate). Slice 1 carried the "why" on a sibling line immediately above the final `NEXT: none`;
+# the terminal forms below (boundary 2-3) replaced that with lines that say what they mean:
 #
-#     STOP: done
-#     STOP: blocked-on <thread:|pr:|deploy:|queue-empty:><operand> wake:<agent>
+#     STOP: done                        <- the final control line
+#     BLOCKED-ON: <arm> <ref>           <- a wait: directly above the final `NEXT: <wake>`
 #
-# Slice 1 (#363) was a DARK LAUNCH (msg-4718 §1): this module PARSES the line into a typed value
-# and the conductor LOGS it. Slice 3 (msg-5175 §3) ships the prompt together with the mechanism
-# that keeps its promise, as msg-4718 §2 requires: `_HANDOFF_PROTOCOL_CORE` now teaches the two
-# forms, the gateway sends the parse as magickit's `disposition`
-# (:mod:`.disposition`), and the park-wake tick (:mod:`spirrow_mindwire.park_wake`) wakes a
-# `blocked-on` thread when its trigger fires. Routing itself is still unchanged: a `NEXT: none`
-# settles whatever its STOP line says.
+# Above a legacy `NEXT: none` posted before :data:`NONE_MALFORMED_AFTER`, only `STOP: done` is
+# still read (DONE). The legacy park line `STOP: blocked-on <arm>:<operand> wake:<agent>` is no
+# longer read: it is MALFORMED like any other STOP line that is not `STOP: done`
+# (T-unified-stop-watchdog PR-3; no thread head used it any more). A wait is written only as
+# `BLOCKED-ON:`, which the gateway sends as magickit's `disposition` (:mod:`.disposition`) and the
+# park-wake tick (:mod:`spirrow_mindwire.park_wake`) wakes when its trigger fires.
 #
 # The form is FIXED and read strictly (msg-4718 §1-1: "崩れた行は寛容に読まず malformed"). The
 # `STOP:` keyword itself is detected loosely (case, leading decoration, whitespace after the
@@ -391,6 +390,9 @@ _TIER_C_LABEL_RE = re.compile(
 # `human` as a trigger or a wake is MALFORMED (B-5, msg-4716 §2): an agent's only route to stop
 # on a human is `NEXT: human`, which is the Decider's entry. `parked(human, human)` is reserved
 # for the mechanism's own D-8 ③ fallback and is never read off an author's line.
+#
+# The trigger arms and wake roles below are shared by the `BLOCKED-ON:` form, park-wake and the
+# protocol prompt.
 STOP_TRIGGER_ARMS: tuple[str, ...] = ("thread", "pr", "deploy", "queue-empty")
 
 # Slice 3b S3b-2 (Bohr msg-6523 §2 / msg-6525): a wake may name only these roles. A fired park is
@@ -408,11 +410,6 @@ STOP_WAKE_ROLES: tuple[Role, ...] = (Role.PROPOSER, Role.NAYSAYER)
 # only — a non-empty `gap` makes the line MALFORMED, it is never accepted.
 _STOP_KEYWORD_RE = re.compile(
     r"\A[\s*_`>]*(?P<keyword>STOP)(?P<gap>[\s*_`>]*):\s*(?P<rest>.*?)\s*\Z", re.IGNORECASE
-)
-_STOP_BLOCKED_ON_RE = re.compile(
-    r"\Ablocked-on (?P<arm>"
-    + "|".join(re.escape(arm) for arm in STOP_TRIGGER_ARMS)
-    + r"):(?P<operand>\S+) wake:(?P<wake>\S+)\Z"
 )
 
 
@@ -799,15 +796,15 @@ def _line_above_last_next(body: str) -> str | None:
     return body[prev_line_start:prev_line_end]
 
 
-def _stop_line_above_last_next(body: str, roster: Mapping[str, Role]) -> StopLine:
+def _stop_line_above_last_next(body: str) -> StopLine:
     """Parse the ``STOP:`` disposition on the line above the last ``NEXT:`` (Slice 1, msg-4718 §1).
 
     Never raises and never returns ``None``: the caller only asks on a ``NEXT: none`` terminal,
-    where "no STOP line" is itself the measurement (``StopStatus.ABSENT``). ``wake`` must resolve
-    on the roster (a registered agent of this thread); ``human`` / ``none`` / an unknown name is
-    ``MALFORMED``. There is no ``human`` trigger arm, so ``blocked-on human`` is ``MALFORMED`` too.
-    A wake whose roster role is not in :data:`STOP_WAKE_ROLES` (the implementer) is ``MALFORMED``
-    as well (S3b-2), whoever wrote the line.
+    where "no STOP line" is itself the measurement (``StopStatus.ABSENT``). Exactly ``STOP: done``
+    is ``DONE``; every other ``STOP:`` line is ``MALFORMED`` -- including the legacy park line
+    ``STOP: blocked-on <arm>:<operand> wake:<agent>``, which is no longer read
+    (T-unified-stop-watchdog PR-3). A wait is written as ``BLOCKED-ON: <arm> <ref>`` above
+    ``NEXT: <wake>`` (:func:`_terminal_form`), so this never returns ``BLOCKED_ON``.
     """
     line = _line_above_last_next(body)
     if line is None:
@@ -815,30 +812,12 @@ def _stop_line_above_last_next(body: str, roster: Mapping[str, Role]) -> StopLin
     keyword = _STOP_KEYWORD_RE.match(line)
     if keyword is None:
         return StopLine(StopStatus.ABSENT)
-    rest = keyword.group("rest")
     raw = line.strip()
-    if keyword.group("keyword") != "STOP" or keyword.group("gap"):
-        # Detected (so not ABSENT) but not the fixed spelling: `stop: done`, `**STOP**: done` and
-        # `STOP : done` are MALFORMED.
-        return StopLine(StopStatus.MALFORMED, raw=raw)
-    if rest == "done":
+    if _is_stop_done(keyword):
         return StopLine(StopStatus.DONE, raw=raw)
-    blocked = _STOP_BLOCKED_ON_RE.match(rest)
-    if blocked is None:
-        return StopLine(StopStatus.MALFORMED, raw=raw)
-    wake = blocked.group("wake")
-    if wake.casefold() in (HUMAN_TOKEN, NONE_TOKEN):
-        return StopLine(StopStatus.MALFORMED, raw=raw)
-    resolved = _wake_lookup(roster, wake)
-    if resolved is None or resolved[1] not in STOP_WAKE_ROLES:
-        return StopLine(StopStatus.MALFORMED, raw=raw)
-    return StopLine(
-        StopStatus.BLOCKED_ON,
-        trigger_arm=blocked.group("arm"),
-        trigger_operand=blocked.group("operand"),
-        wake=resolved[0],
-        raw=raw,
-    )
+    # Detected (so not ABSENT) but not exactly ``STOP: done``: ``stop: done``, ``**STOP**: done``,
+    # ``STOP : done`` and the retired ``STOP: blocked-on …`` are MALFORMED.
+    return StopLine(StopStatus.MALFORMED, raw=raw)
 
 
 def _last_meaningful_line(body: str) -> tuple[int, str] | None:
@@ -1637,7 +1616,7 @@ def resolve_handoff(
                 token=resolved.token,
                 malformed=MalformedHandoff.LEGACY_NONE_AFTER_CUTOFF,
             )
-        resolved = replace(resolved, stop_line=_stop_line_above_last_next(body, roster))
+        resolved = replace(resolved, stop_line=_stop_line_above_last_next(body))
     return resolved
 
 

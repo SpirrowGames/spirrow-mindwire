@@ -63,7 +63,7 @@ def disposition_payload(stop: StopLine) -> dict[str, Any] | None:
     if stop.status is StopStatus.DONE:
         return {"kind": "done"}
     if stop.status is StopStatus.BLOCKED_ON:
-        # The parser sets all three on BLOCKED_ON (handoff._stop_line_above_last_next).
+        # The parser sets all three on BLOCKED_ON (handoff._terminal_form, the BLOCKED-ON: form).
         assert stop.trigger_arm is not None
         assert stop.trigger_operand is not None
         assert stop.wake is not None
