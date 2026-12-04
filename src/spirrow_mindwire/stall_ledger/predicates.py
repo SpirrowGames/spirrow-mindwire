@@ -1,7 +1,7 @@
 """``needs_actor`` and ``stalled`` — the two state predicates the ledger runs (§3-1/§3-4).
 
-Both predicates are author-blind and origin-blind. Only the clock (via
-``last_participant_motion_at``) knows about origin, and only INV-1' entitles it to.
+Both predicates are author-blind and origin-blind: every motion event a source lists
+advances ``last_participant_motion_at`` (INV-1').
 
 The ``needs_actor`` table is the settled form from msg-2470 §3-4 with the msg-2470
 carve-out preserved: an APPROVE-only-awaiting-human-merge PR is NOT ``needs_actor``,
@@ -113,9 +113,9 @@ def stalled(
     here — the tests use ``N_THRESHOLDS`` and the spec's ``N`` throughout, so the two
     conventions coexist across the boundary.
 
-    The ``last_participant_motion_at`` parameter is what INV-1' says it must be —
-    advanced ONLY by ``origin=participant`` events, never by loop remedies. The caller
-    is responsible for the advance; this function is the pure predicate.
+    The ``last_participant_motion_at`` parameter is the newest motion event the source
+    listed, floored at the unit's baseline (INV-1'). The caller computes it; this
+    function is the pure predicate.
     """
 
     del kind  # signature keeps ``kind`` for readability at the call site; unused here

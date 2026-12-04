@@ -33,13 +33,15 @@ corrupt; it is just read again.
 Preservation (msg-4687 §3-1): every record is kept as the dict it was read. D-16ab
 changes only ``klass`` / ``class_history`` on a record that stays open (and
 ``evidence.note``, T-unified-stop-watchdog); it adds new records and removes closed ones.
-Unknown record keys and unknown top-level keys survive untouched, and so do
-``remedy_attempts`` and ``ladder_stage``.
+Unknown record keys and unknown top-level keys survive untouched, and so does
+``ladder_stage``.
 
-Legacy marker fields (T-unified-stop-watchdog msg-10651). The remedy-marker read side is
-gone: the ``origin_unknown`` flag and ``evidence.marker_pending`` / ``evidence.marker_reason``.
-A stored record may still carry them. The loader ignores those evidence keys and keeps them,
-and the flag, in the record dict untouched. ``flags`` is still read (``epoch_unknown``).
+Legacy remedy fields (T-unified-stop-watchdog msg-10651). The remedy machinery is gone:
+``remedy_attempts`` (never written with an entry), the ``origin_unknown`` flag and
+``evidence.marker_pending`` / ``evidence.marker_reason``. A stored record may still carry
+any of them. The loader ignores ``remedy_attempts`` (whatever its value) and those evidence
+keys, and keeps them in the record dict untouched. ``flags`` is still read
+(``epoch_unknown``).
 
 Writes are temp file + ``os.replace`` (atomic rename). The single-writer rule (msg-4703
 §4) is enforced by the caller holding :mod:`~spirrow_mindwire.stall_ledger.lock`; the
@@ -61,9 +63,6 @@ from typing import Any
 
 from spirrow_mindwire.stall_ledger.model import (
     ClassEntry,
-    EmittedEventIds,
-    RemedyAttempt,
-    RemedyState,
     StallRecord,
     Unit,
     UnitKind,
@@ -140,36 +139,6 @@ def _str_list(value: object, name: str) -> list[str]:
     return list(value)
 
 
-def _parse_attempt(raw: object) -> RemedyAttempt:
-    """A stored remedy attempt, read only far enough for ``origin()`` (msg-4687 §3-2).
-
-    D-16ab never writes attempts; their format is the one the (never wired, now removed) refire
-    unit was to write. The fields
-    ``origin()`` reads (``at``, ``state``, ``emitted_event_ids``) are required; the rest
-    fall back to neutral values, since D-16ab never interprets them.
-    """
-    if not isinstance(raw, dict):
-        raise RecordInvalidError("wrong_type:remedy_attempts")
-    at = _parse_iso(raw.get("at"), "remedy_attempts")
-    state_raw = raw.get("state")
-    if not isinstance(state_raw, str) or state_raw not in {s.value for s in RemedyState}:
-        raise RecordInvalidError("wrong_type:remedy_attempts")
-    state = RemedyState(state_raw)
-    ids = raw.get("emitted_event_ids")
-    if not isinstance(ids, dict):
-        raise RecordInvalidError("wrong_type:remedy_attempts")
-    github_ids = _str_list(ids.get("github_review_ids", []), "remedy_attempts")
-    chatroom_ids = _str_list(ids.get("chatroom_msg_ids", []), "remedy_attempts")
-    head_sha = raw.get("head_sha")
-    return RemedyAttempt(
-        at=at,
-        kind="gate-refire",
-        head_sha=head_sha if isinstance(head_sha, str) else "",
-        state=state,
-        emitted_event_ids=EmittedEventIds(tuple(github_ids), tuple(chatroom_ids)),
-    )
-
-
 def record_from_json(key: str, raw: object) -> StallRecord:
     """5b + 5c: parse one stored record or raise :class:`RecordInvalidError`."""
     if not isinstance(raw, dict):
@@ -200,7 +169,7 @@ def record_from_json(key: str, raw: object) -> StallRecord:
         history.append(
             ClassEntry(at=_parse_iso(entry.get("at"), "class_history"), klass=entry["klass"])
         )
-    attempts = [_parse_attempt(a) for a in _require(raw, "remedy_attempts", list)]
+    # ``remedy_attempts`` is not read: a legacy key, see the module docstring.
     ladder_stage = _require(raw, "ladder_stage", str)
     flags = _str_list(_require(raw, "flags", list), "flags")
     evidence = _require(raw, "evidence", dict)
@@ -215,7 +184,6 @@ def record_from_json(key: str, raw: object) -> StallRecord:
         condition_first_seen_at=condition_first_seen_at,
         klass=klass,
         class_history=history,
-        remedy_attempts=attempts,
         ladder_stage=ladder_stage,
         flags=flags,
         evidence=dict(evidence),
@@ -234,6 +202,11 @@ def new_record_json(
     """The JSON of a record D-16ab opens (msg-4685 §4-2).
 
     ``evidence`` adds keys next to ``motion_at_open`` (``note``).
+
+    ``remedy_attempts`` is always written as an empty list although nothing reads it any
+    more. Rollback safety: the loader before T-unified-stop-watchdog msg-10651 REQUIRES the
+    key (``_require(raw, "remedy_attempts", list)``) and would quarantine a record without
+    it. Keep writing it until no deployable sha has that loader.
     """
     return {
         "unit": {"kind": unit.kind.value, "identifier": unit.identifier},

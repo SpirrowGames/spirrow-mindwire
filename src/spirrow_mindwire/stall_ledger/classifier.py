@@ -10,8 +10,8 @@ amendments):
     resumable         — ``next_participant`` is populated and every external prereq
                         holds. Phase 2 auto-wake territory. v1 lists only.
     refireable        — a gate verdict was recorded with an indefinite input (e.g.
-                        ``ci=pending``) and CI has since become definitive. The single
-                        automatic action v1 permits (D-5').
+                        ``ci=pending``) and CI has since become definitive. Listed
+                        only: the D-5' auto-refire was never wired and has been removed.
     externally-blocked — a prerequisite the loop cannot satisfy is missing (M-3's
                         ``DIRTY`` PR, preflight failure, ...). Listed with the
                         specific missing action named; the ledger does NOT auto-fix.

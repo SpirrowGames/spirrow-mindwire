@@ -222,41 +222,6 @@ def test_quarantined_unit_reopens_epoch_unknown(tmp_path: Path) -> None:
 # ── msg-4687 §5: rollback case ────────────────────────────────────────────────────────
 
 
-def test_rollback_store_with_remedy_attempts_does_not_false_close(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    state.mkdir()
-    epoch = DAY1
-    review_x = epoch + timedelta(days=14)
-    rec = new_record_json(
-        unit=Unit(UnitKind.PR, "o/r#1"),
-        now=epoch,
-        klass="unclassified",
-        flags=[],
-        motion_at_open=epoch - N * 2,
-    )
-    rec["remedy_attempts"] = [
-        {
-            "at": (review_x - timedelta(minutes=1)).isoformat(),
-            "kind": "gate-refire",
-            "head_sha": "abc",
-            "state": "completed",
-            "emitted_event_ids": {"github_review_ids": ["review-X"], "chatroom_msg_ids": []},
-            "outcome": "no-state-change",
-            "flags": [],
-        }
-    ]
-    rec["ladder_stage"] = "second"
-    (state / "stall-ledger.json").write_text(
-        json.dumps({"schema_version": "1.0", "records": {"pr:o/r#1": rec}}), encoding="utf-8"
-    )
-    a = FakeAdapter(units={"o/r#1": (True, (_review("review-X", review_x),), epoch - N * 3)})
-    out = _tick(tmp_path, [a], review_x + timedelta(hours=1))
-    assert _lines(out, "close") == []
-    written = _store(tmp_path)["records"]["pr:o/r#1"]
-    assert written["remedy_attempts"] == rec["remedy_attempts"]
-    assert written["ladder_stage"] == "second"
-
-
 def _pre_removal_record(epoch: datetime) -> dict[str, Any]:
     """A record in the exact shape the pre-removal code wrote (empty ``remedy_attempts``)."""
     return new_record_json(
@@ -271,8 +236,9 @@ def _pre_removal_record(epoch: datetime) -> dict[str, Any]:
 def test_legacy_remedy_fields_load_and_survive(tmp_path: Path) -> None:
     """A record written by the remedy-marker code loads VALID and keeps its legacy keys.
 
-    ``origin_unknown`` and ``evidence.marker_*`` are ignored: the record is not quarantined,
-    the stored values are written back unchanged, and motion still closes it.
+    ``remedy_attempts`` (even non-empty), ``origin_unknown`` and ``evidence.marker_*`` are
+    ignored, not validated: the record is not quarantined, and the stored values are written
+    back unchanged. The attempts no longer hide motion, so the review closes the record.
     """
     state = tmp_path / "state"
     state.mkdir()
@@ -285,6 +251,17 @@ def test_legacy_remedy_fields_load_and_survive(tmp_path: Path) -> None:
         motion_at_open=epoch - N * 2,
         evidence={"marker_pending": True, "marker_reason": "budget"},
     )
+    rec["remedy_attempts"] = [
+        {
+            "at": epoch.isoformat(),
+            "kind": "gate-refire",
+            "head_sha": "abc",
+            "state": "completed",
+            "emitted_event_ids": {"github_review_ids": ["review-X"], "chatroom_msg_ids": []},
+            "outcome": "no-state-change",
+            "flags": [],
+        }
+    ]
     rec["ladder_stage"] = "second"
     (state / "stall-ledger.json").write_text(
         json.dumps(

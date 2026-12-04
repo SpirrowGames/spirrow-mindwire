@@ -8,8 +8,8 @@ So both directions are pinned here:
   nothing, and writes the legacy values back unchanged;
 * rollback -- every record this code writes passes the record check of the code before the
   removal (``store.record_from_json`` at ``origin/main`` 75e0c94), copied below as
-  :func:`_pre_removal_check`. That check REQUIRES ``remedy_attempts`` to be a list, so
-  :func:`~spirrow_mindwire.stall_ledger.store.new_record_json` must keep writing ``[]``.
+  :func:`_pre_removal_check`. That check REQUIRES ``remedy_attempts`` to be a list, which is
+  why :func:`~spirrow_mindwire.stall_ledger.store.new_record_json` still writes ``[]``.
 """
 
 from __future__ import annotations
@@ -271,3 +271,20 @@ def test_pre_removal_store_loads_valid_and_keeps_legacy_fields(tmp_path: Path) -
     assert loaded.envelope is not None
     save_store(path, loaded.envelope)
     assert json.loads(path.read_text(encoding="utf-8")) == before
+
+
+@pytest.mark.parametrize("value", [None, "x", {"a": 1}, [1, 2]], ids=str)
+def test_remedy_attempts_is_not_validated_any_more(tmp_path: Path, value: object) -> None:
+    """Nothing reads ``remedy_attempts``, so no value of it (or its absence) can quarantine
+    a record and push it back to an untrusted re-open."""
+    path = tmp_path / "stall-ledger.json"
+    rec = _legacy_record("o/r#1", remedy_attempts=value)
+    if value is None:
+        del rec["remedy_attempts"]
+    path.write_text(
+        json.dumps({"schema_version": "1.0", "records": {"pr:o/r#1": rec}}), encoding="utf-8"
+    )
+    loaded = load_store(path, NOW)
+    assert loaded.status == StoreStatus.VALID
+    assert loaded.quarantine_events == []
+    assert list(loaded.records) == ["pr:o/r#1"]
