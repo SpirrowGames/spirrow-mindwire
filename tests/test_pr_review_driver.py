@@ -21,6 +21,7 @@ import pytest
 from spirrow_mindwire.github.client import (
     CiState,
     CiStatus,
+    CompareFacts,
     CoverageLookup,
     CrossPrApproveCoverage,
     GitHubClient,
@@ -131,6 +132,53 @@ class _FakeLexora:
 
 
 class _FakeGitHub:
+    # PR #131 scope filter and interdiff. ``compare_facts`` maps a compared head to its facts;
+    # unset → the compare raises. ``issues`` is every (number, body) the fake repo holds.
+    compare_facts: dict[str, CompareFacts] | None = None
+    issues: list[tuple[int, str]] | None = None
+    created_issues: list[tuple[str, str, tuple[str, ...]]] | None = None
+
+    async def fetch_compare_facts(
+        self, owner: str, repo: str, base_ref: str, head_sha: str
+    ) -> CompareFacts:
+        if self.compare_facts is None or head_sha not in self.compare_facts:
+            raise GitHubHTTPError("compare facts not configured", status_code=404)
+        return self.compare_facts[head_sha]
+
+    async def list_issue_bodies(
+        self, owner: str, repo: str, *, creator: str
+    ) -> list[tuple[int, str]]:
+        return list(self.issues or [])
+
+    # Issue comments by issue number (PR #651 gate round 1, Obj 2: a further finding at a filed
+    # place is added to that issue as a comment).
+    issue_comments: dict[int, list[str]] | None = None
+
+    async def list_issue_comments(self, pr: PrRef) -> list[Any]:
+        from spirrow_mindwire.github.client import IssueCommentInfo
+
+        return [
+            IssueCommentInfo(body=b, author_login="spirrowgames-ops", created_at=None)
+            for b in (self.issue_comments or {}).get(pr.number, [])
+        ]
+
+    async def post_issue_comment(self, pr: PrRef, body: str) -> None:
+        if self.issue_comments is None:
+            self.issue_comments = {}
+        self.issue_comments.setdefault(pr.number, []).append(body)
+
+    async def create_issue(
+        self, owner: str, repo: str, *, title: str, body: str, labels: tuple[str, ...] = ()
+    ) -> int:
+        if self.issues is None:
+            self.issues = []
+        if self.created_issues is None:
+            self.created_issues = []
+        number = 100 + len(self.issues)
+        self.issues.append((number, body))
+        self.created_issues.append((title, body, labels))
+        return number
+
     async def fetch_compare_status(
         self, owner: str, repo: str, base_sha: str, head_sha: str
     ) -> str:
@@ -4604,6 +4652,8 @@ async def test_ac_r_1_79_round_3_miscount_claim_stays_blocking_and_rc() -> None:
     lines = ["some content"] * 290
     lines[286] = "   "
     github = _FakeGitHub(
+        # The cited file is in the PR diff, so the objection is in scope (PR #131 filter).
+        diff="diff --git a/Docs/T07.md b/Docs/T07.md\n+added",
         ci=CiStatus(CiState.SUCCESS, "sha-r-1", []),
         files={("Docs/T07.md", "sha-r-1"): "\n".join(lines) + "\n"},
     )
