@@ -1,4 +1,4 @@
-"""D-16ab driver, codec and tick flow (T-stalled-pr-has-no-detector msg-4685 §4-§7 + amendments)."""
+"""D-16ab driver and tick flow (T-stalled-pr-has-no-detector msg-4685 §4-§7 + amendments)."""
 
 from __future__ import annotations
 
@@ -15,22 +15,14 @@ import pytest
 
 from spirrow_mindwire.stall_ledger.adapters import (
     ADAPTER_FORMAT_VERSION,
-    MARKER_CHECK_VARIANTS,
-    UNVERIFIABLE_REASONS,
-    Marked,
-    MarkerCheck,
     MotionEvent,
-    RemedyMarkerCodec,
     SourceResult,
     UnitObservation,
-    Unmarked,
-    Unverifiable,
 )
 from spirrow_mindwire.stall_ledger.classifier import ClassifierInput
 from spirrow_mindwire.stall_ledger.driver import (
     TickOutcome,
     TickPaths,
-    marker_flags,
     run_tick,
 )
 from spirrow_mindwire.stall_ledger.heartbeat import FetchOutcome, SourceReport
@@ -39,76 +31,6 @@ from spirrow_mindwire.stall_ledger.store import new_record_json, write_clear_req
 
 DAY1 = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
 N = timedelta(hours=12)
-
-
-# ── codec (msg-4685 §7-5) ─────────────────────────────────────────────────────────────
-
-
-def test_codec_round_trip() -> None:
-    for attempt_id in ("a1", "01J9Z-X.y:z_"):
-        body = RemedyMarkerCodec.encode(attempt_id) + "\nrest of the body"
-        assert RemedyMarkerCodec.decode(body) == Marked(attempt_id)
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "> " + RemedyMarkerCodec.encode("a1"),
-        " " + RemedyMarkerCodec.encode("a1"),
-        "```\n" + RemedyMarkerCodec.encode("a1") + "\n```",
-        "first line\n" + RemedyMarkerCodec.encode("a1"),
-        "",
-        "plain body",
-    ],
-    ids=["quote", "leading-space", "code-fence", "line-2", "empty", "plain"],
-)
-def test_codec_does_not_match_outside_line_one_column_zero(body: str) -> None:
-    assert RemedyMarkerCodec.decode(body) == Unmarked()
-
-
-@pytest.mark.parametrize(
-    "first_line",
-    [
-        "<!-- stall-ledger-remedy:v1 attempt= -->",
-        "<!-- stall-ledger-remedy:v1 attempt=a b -->",
-        "<!-- stall-ledger-remedy:v2 attempt=a1 -->",
-        "<!-- stall-ledger-remedy:v1 attempt=a1 --> trailing",
-        "<!-- stall-ledger-remedy",
-    ],
-)
-def test_codec_malformed_marker_is_unverifiable(first_line: str) -> None:
-    assert RemedyMarkerCodec.decode(first_line + "\nx") == Unverifiable("malformed_marker")
-
-
-def test_codec_crlf_first_line() -> None:
-    assert RemedyMarkerCodec.decode(RemedyMarkerCodec.encode("a1") + "\r\nx") == Marked("a1")
-
-
-# ── E table exhaustiveness (msg-4685 §7-3, msg-4683 §2) ───────────────────────────────
-
-
-def _instances() -> list[MarkerCheck]:
-    return [Marked("a"), Unmarked(), *(Unverifiable(r) for r in UNVERIFIABLE_REASONS)]
-
-
-def test_every_marker_check_variant_is_handled() -> None:
-    seen = {type(x) for x in _instances()}
-    assert seen == set(MARKER_CHECK_VARIANTS)
-    for result in _instances():
-        flags, reason = marker_flags(result)
-        if isinstance(result, Unmarked):
-            assert flags == [] and reason is None
-        else:
-            assert flags == ["origin_unknown"]
-
-
-def test_an_unknown_variant_is_not_trusted() -> None:
-    @dataclass(frozen=True)
-    class Future:
-        pass
-
-    with pytest.raises(AssertionError):
-        marker_flags(Future())  # type: ignore[arg-type]
 
 
 # ── fakes ──────────────────────────────────────────────────────────────────────────────
@@ -121,10 +43,8 @@ class FakeAdapter:
     name: str = "fake"
     kind: UnitKind = UnitKind.PR
     units: dict[str, tuple[bool, tuple[MotionEvent, ...], datetime]] = field(default_factory=dict)
-    marker: MarkerCheck = field(default_factory=Unmarked)
     outcome: FetchOutcome = FetchOutcome.OK
     unobservable: frozenset[str] = frozenset()
-    checks: list[tuple[str, str]] = field(default_factory=list)
     on_fetch: Callable[[], object] | None = None
     klass_input: ClassifierInput = field(default_factory=ClassifierInput)
 
@@ -164,12 +84,7 @@ class FakeAdapter:
             unobservable=self.unobservable,
             complete=ok,
             scope=self.scope,
-            checker=self,
         )
-
-    async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck:
-        self.checks.append((unit.key, event.id))
-        return self.marker
 
 
 def _tick(
@@ -256,83 +171,32 @@ def test_failed_or_unobservable_source_closes_nothing(tmp_path: Path) -> None:
     assert sorted(_store(tmp_path)["records"]) == ["pr:o/r#1", "pr:o/r#2"]
 
 
-# ── msg-4685 §7-3: E table ────────────────────────────────────────────────────────────
+# ── T-unified-stop-watchdog msg-10651: an untrusted open fetches nothing ─────────────
 
 
-@pytest.mark.parametrize(
-    ("marker", "flags", "reason"),
-    [
-        (Marked("x"), ["epoch_unknown", "origin_unknown"], None),
-        (Unmarked(), ["epoch_unknown"], None),
-        (Unverifiable("fetch_failed"), ["epoch_unknown", "origin_unknown"], "fetch_failed"),
-        (Unverifiable("deleted"), ["epoch_unknown", "origin_unknown"], "deleted"),
-        (Unverifiable("malformed_marker"), ["epoch_unknown", "origin_unknown"], "malformed_marker"),
-    ],
-)
-def test_e_table_review(
-    tmp_path: Path, marker: MarkerCheck, flags: list[str], reason: str | None
-) -> None:
-    a = FakeAdapter(units={"o/r#1": (True, (_review("r1", DAY1),), DAY1)}, marker=marker)
+def test_untrusted_open_is_epoch_unknown_only(tmp_path: Path) -> None:
+    """Store absent: every open is ``epoch_unknown`` and nothing more (no remedy marker read)."""
+    motion = (
+        _review("r1", DAY1),
+        MotionEvent("chatroom_msg", "msg-9", DAY1 + timedelta(minutes=1)),
+        MotionEvent("label", "l1", DAY1 + timedelta(minutes=2)),
+    )
+    a = FakeAdapter(units={"o/r#1": (True, motion, DAY1)})
     out = _tick(tmp_path, [a], DAY1 + timedelta(days=1))
     [line] = _lines(out, "open")
-    assert line["flags"] == flags
-    assert line.get("marker_reason") == reason
-    assert a.checks == [("pr:o/r#1", "r1")]
-
-
-def test_e_table_chatroom_msg_is_checked(tmp_path: Path) -> None:
-    a = FakeAdapter(
-        kind=UnitKind.THREAD,
-        units={"p/T-x": (True, (MotionEvent("chatroom_msg", "msg-9", DAY1),), DAY1)},
-        marker=Marked("a"),
-    )
-    out = _tick(tmp_path, [a], DAY1 + timedelta(days=1))
-    assert _lines(out, "open")[0]["flags"] == ["epoch_unknown", "origin_unknown"]
-
-
-def test_e_table_head_push_is_not_checked(tmp_path: Path) -> None:
-    motion = (_review("r1", DAY1), MotionEvent("head_push", "sha", DAY1 + timedelta(hours=1)))
-    a = FakeAdapter(units={"o/r#1": (True, motion, DAY1)}, marker=Marked("x"))
-    out = _tick(tmp_path, [a], DAY1 + timedelta(days=1))
-    assert _lines(out, "open")[0]["flags"] == ["epoch_unknown"]
-    assert a.checks == []
-
-
-def test_e_table_unknown_type(tmp_path: Path) -> None:
-    a = FakeAdapter(units={"o/r#1": (True, (MotionEvent("label", "l1", DAY1),), DAY1)})
-    out = _tick(tmp_path, [a], DAY1 + timedelta(days=1))
-    assert _lines(out, "open")[0]["flags"] == ["epoch_unknown", "origin_unknown"]
-    assert _lines(out, "unknown_motion_type") == [
-        {
-            "at": _lines(out, "open")[0]["at"],
-            "kind": "unknown_motion_type",
-            "unit": "pr:o/r#1",
-            "type": "label",
-        }
-    ]
-    assert a.checks == []
-
-
-# ── msg-4685 §7-4 / msg-4695 §4: fetch count ──────────────────────────────────────────
-
-
-def test_fetch_count_absent_at_most_n_present_zero(tmp_path: Path) -> None:
-    units: dict[str, tuple[bool, tuple[MotionEvent, ...], datetime]] = {
-        f"o/r#{i}": (True, (_review(f"r{i}", DAY1),), DAY1) for i in range(5)
-    }
-    a = FakeAdapter(units=units)
-    out = _tick(tmp_path, [a], DAY1 + timedelta(days=1))
-    assert len(_lines(out, "open")) == 5
-    assert out.counters.body_fetches == len(a.checks) <= 5
-    a.checks.clear()
-    units.update({f"o/r#{i}": (True, (_review(f"r{i}", DAY1),), DAY1) for i in range(5, 8)})
+    assert line["flags"] == ["epoch_unknown"]
+    assert "marker_reason" not in line and "marker_pending" not in line
+    assert line["motion_at_open"] == (DAY1 + timedelta(minutes=2)).isoformat()
+    [rec] = _store(tmp_path)["records"].values()
+    assert set(rec["evidence"]) == {"motion_at_open"}
+    assert rec["remedy_attempts"] == []
+    a.units = {f"o/r#{i}": (True, (_review(f"r{i}", DAY1),), DAY1) for i in range(2, 5)}
     out = _tick(tmp_path, [a], DAY1 + timedelta(days=2))
     assert len(_lines(out, "open")) == 3
-    assert a.checks == []  # store present, no quarantine -> 0 fetches
-    assert all(line["flags"] == [] for line in _lines(out, "open"))
+    assert all(line["flags"] == [] for line in _lines(out, "open"))  # store present
 
 
-def test_quarantined_unit_reopens_epoch_unknown_with_one_fetch(tmp_path: Path) -> None:
+def test_quarantined_unit_reopens_epoch_unknown(tmp_path: Path) -> None:
     state = tmp_path / "state"
     state.mkdir()
     bad = new_record_json(
@@ -349,8 +213,7 @@ def test_quarantined_unit_reopens_epoch_unknown_with_one_fetch(tmp_path: Path) -
     out = _tick(tmp_path, [a], DAY1 + timedelta(days=2))
     assert [q["reason"] for q in _lines(out, "record_quarantined")] == ["key_mismatch"]
     [line] = _lines(out, "open")
-    assert "epoch_unknown" in line["flags"]
-    assert a.checks == [("pr:o/r#1", "r1")]
+    assert line["flags"] == ["epoch_unknown"]
     [hb] = _lines(out, "heartbeat")
     assert hb["quarantined_records"] == 1
     assert _store(tmp_path)["quarantined_records"]["pr:o/r#1"]["count"] == 1
@@ -394,6 +257,62 @@ def test_rollback_store_with_remedy_attempts_does_not_false_close(tmp_path: Path
     assert written["ladder_stage"] == "second"
 
 
+def _pre_removal_record(epoch: datetime) -> dict[str, Any]:
+    """A record in the exact shape the pre-removal code wrote (empty ``remedy_attempts``)."""
+    return new_record_json(
+        unit=Unit(UnitKind.PR, "o/r#2"),
+        now=epoch,
+        klass="unclassified",
+        flags=[],
+        motion_at_open=epoch - N * 2,
+    )
+
+
+def test_legacy_remedy_fields_load_and_survive(tmp_path: Path) -> None:
+    """A record written by the remedy-marker code loads VALID and keeps its legacy keys.
+
+    ``origin_unknown`` and ``evidence.marker_*`` are ignored: the record is not quarantined,
+    the stored values are written back unchanged, and motion still closes it.
+    """
+    state = tmp_path / "state"
+    state.mkdir()
+    epoch = DAY1
+    rec = new_record_json(
+        unit=Unit(UnitKind.PR, "o/r#1"),
+        now=epoch,
+        klass="unclassified",
+        flags=["epoch_unknown", "origin_unknown"],
+        motion_at_open=epoch - N * 2,
+        evidence={"marker_pending": True, "marker_reason": "budget"},
+    )
+    rec["ladder_stage"] = "second"
+    (state / "stall-ledger.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "records": {"pr:o/r#1": rec, "pr:o/r#2": _pre_removal_record(epoch)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    a = FakeAdapter(units={"o/r#1": (True, (), epoch - N * 3), "o/r#2": (True, (), epoch - N * 3)})
+    out = _tick(tmp_path, [a], epoch + timedelta(hours=1))
+    [hb] = _lines(out, "heartbeat")
+    assert hb["store"] == "valid"
+    assert hb["quarantined_records"] == 0
+    assert _lines(out, "record_quarantined") == [] and _lines(out, "close") == []
+    written = _store(tmp_path)["records"]["pr:o/r#1"]
+    assert written["remedy_attempts"] == rec["remedy_attempts"]
+    assert written["flags"] == ["epoch_unknown", "origin_unknown"]
+    assert written["evidence"]["marker_pending"] is True
+    assert written["evidence"]["marker_reason"] == "budget"
+    assert written["ladder_stage"] == "second"
+
+    a.units["o/r#1"] = (True, (_review("review-X", epoch + timedelta(hours=2)),), epoch - N * 3)
+    out = _tick(tmp_path, [a], epoch + timedelta(hours=3))
+    assert [c["record_id"].split("@")[0] for c in _lines(out, "close")] == ["pr:o/r#1"]
+
+
 # ── msg-4689 §2-4 / msg-4691: halted evaluation ───────────────────────────────────────
 
 
@@ -434,6 +353,9 @@ def test_heartbeat_line_fields(tmp_path: Path) -> None:
     assert hb["quarantined_records"] == 0
     assert hb["quarantine_repeats"] == 0
     assert hb["sources"][0]["name"] == "fake"
+    # Removed with the remedy marker (T-unified-stop-watchdog msg-10651): nothing read them.
+    assert "pending_markers" not in hb and "deferred_fetches" not in hb
+    assert hb["budget_exhausted"] is False
     assert _lines(out, "store_absent")
     # second tick: store valid, no store_absent line
     out = _tick(tmp_path, [a], DAY1 + timedelta(days=1, hours=1))

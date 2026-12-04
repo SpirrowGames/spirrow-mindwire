@@ -479,8 +479,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--report", action="store_true")
     parser.add_argument("--requested-by", default=None)
     args = parser.parse_args(argv)
-    # An override that leaves no room for one body fetch would stop owed fetches from
-    # ever draining (msg-5747 advisory); refuse it rather than run a tick that can't
+    # An override that leaves no room for one head read would leave unread thread heads
+    # unread forever (msg-5747 advisory); refuse it rather than run a tick that can't
     # make progress.
     problem = check_timing(
         t_tick_max=timedelta(seconds=args.t_tick_max_seconds),

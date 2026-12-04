@@ -35,13 +35,9 @@ from spirrow_mindwire.github.client import (
 from spirrow_mindwire.stall_ledger.adapters import (
     ADAPTER_FORMAT_VERSION,
     GitHubOpenPrAdapter,
-    MotionEvent,
-    MotionType,
-    Unverifiable,
     github_credential_present,
 )
 from spirrow_mindwire.stall_ledger.heartbeat import FetchOutcome
-from spirrow_mindwire.stall_ledger.model import Unit, UnitKind
 
 REPO = Path(__file__).resolve().parents[1]
 T0 = datetime(2026, 10, 3, 12, 0, tzinfo=UTC)
@@ -69,10 +65,6 @@ class _RecordingGitHub:
     async def fetch_head_summary(self, pr: PrRef) -> HeadSummary:
         self.calls.append("fetch_head_summary")
         return HeadSummary(head_sha="s1", head_committed_date=T0, rollup_state="SUCCESS")
-
-    async def fetch_review_body(self, pr: PrRef, review_id: str) -> str | None:
-        self.calls.append("fetch_review_body")
-        return None
 
 
 # ── the credential predicate (Einstein's advisory: blank must count as missing) ──────
@@ -103,15 +95,6 @@ def test_no_credential_fails_auth_missing_and_makes_no_request() -> None:
     assert result.complete is False
     # ingest_failure: the cause is on the source line, not inferred from counts.
     assert report.is_failure(ADAPTER_FORMAT_VERSION) is True
-
-
-def test_no_credential_marker_check_makes_no_request() -> None:
-    gh = _RecordingGitHub()
-    adapter = GitHubOpenPrAdapter(gh, "o", "r", credential_present=False)  # type: ignore[arg-type]
-    event = MotionEvent(type=MotionType.REVIEW, id="123", at=T0)
-    check = asyncio.run(adapter.check_marker(Unit(UnitKind.PR, "o/r#1"), event))
-    assert isinstance(check, Unverifiable)
-    assert gh.calls == []
 
 
 def test_with_credential_the_existing_path_runs() -> None:

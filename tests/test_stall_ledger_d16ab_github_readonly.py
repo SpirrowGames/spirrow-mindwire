@@ -1,4 +1,4 @@
-"""D-16ab foundation: the open-PR listing / review-body / additive fields in
+"""D-16ab foundation: the open-PR listing / additive fields in
 ``github.client`` and the shared ``ReadOnlyMcp`` (T-stalled-pr-has-no-detector
 msg-4685 §1, §7-7, §7-8)."""
 
@@ -16,7 +16,6 @@ import pytest
 
 from spirrow_mindwire.github.client import (
     GitHubClient,
-    GitHubHTTPError,
     OpenPrListingError,
     PrRef,
 )
@@ -73,17 +72,6 @@ def test_open_pr_listing_failure_is_loud(status: int, outcome: str) -> None:
         asyncio.run(client.list_open_prs("o", "r"))
     assert info.value.outcome == outcome
     FetchOutcome(info.value.outcome)  # every outcome is a FetchOutcome value
-
-
-def test_review_body_404_is_none_and_errors_raise() -> None:
-    ref = PrRef("o", "r", 1)
-    assert asyncio.run(_gh(lambda r: httpx.Response(404)).fetch_review_body(ref, "9")) is None
-    body = asyncio.run(
-        _gh(lambda r: httpx.Response(200, json={"body": "hi"})).fetch_review_body(ref, "9")
-    )
-    assert body == "hi"
-    with pytest.raises(GitHubHTTPError):
-        asyncio.run(_gh(lambda r: httpx.Response(502)).fetch_review_body(ref, "9"))
 
 
 def test_review_id_and_mergeable_state_are_read() -> None:
