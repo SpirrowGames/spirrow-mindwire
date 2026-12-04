@@ -8,8 +8,8 @@ and msg-4703 §3 / msg-4705 §3 (the lock).
 On each heartbeat: take the lock -> load the store -> apply clear requests -> fetch the
 sources -> predicates + classifier -> update the open-record store -> write JSON log lines
 to stdout. **No remedies, no digest output, no alerts** (§0). Nothing here writes to the
-digest, Discord, the chatroom or GitHub; ``remedy_attempts`` and ``ladder_stage`` are
-never added to or changed (msg-4687 §3-3).
+digest, Discord, the chatroom or GitHub; ``ladder_stage`` is never changed (msg-4687
+§3-3), and ``remedy_attempts`` is written only as the empty list a new record carries.
 
 Every log line is one JSON object with a ``kind``. The heartbeat level line is written
 on every heartbeat, including one that did not evaluate (``evaluated=false``) -- a stop
@@ -52,15 +52,7 @@ from spirrow_mindwire.stall_ledger.heads import (
 )
 from spirrow_mindwire.stall_ledger.heartbeat import HeartbeatRecord, derive_state
 from spirrow_mindwire.stall_ledger.lock import LOCK_FILENAME, LedgerLock
-from spirrow_mindwire.stall_ledger.model import (
-    Event,
-    OriginKind,
-    RemedyAttempt,
-    StallRecord,
-    Unit,
-    UnitKind,
-)
-from spirrow_mindwire.stall_ledger.origin import origin
+from spirrow_mindwire.stall_ledger.model import StallRecord, Unit, UnitKind
 from spirrow_mindwire.stall_ledger.predicates import stalled
 from spirrow_mindwire.stall_ledger.store import (
     REQUESTS_DIRNAME,
@@ -101,25 +93,9 @@ def _hours(delta: timedelta) -> float:
 # ─── Pure evaluation ───────────────────────────────────────────────────────────────────
 
 
-def last_participant_motion_at(obs: UnitObservation, attempts: Sequence[RemedyAttempt]) -> datetime:
-    """Newest motion ``origin()`` calls participant, floored at the unit's baseline.
-
-    ``attempts`` are the STORED ``remedy_attempts`` of the unit's record (msg-4687 §3-2);
-    empty for a unit with no record. The existing ``origin()`` does the filtering -- this
-    function adds no rule of its own.
-    """
-    probe = StallRecord(
-        unit=obs.unit,
-        stall_epoch_start=obs.baseline_at,
-        condition_first_seen_at=obs.baseline_at,
-        klass="",
-        remedy_attempts=list(attempts),
-    )
-    newest = obs.baseline_at
-    for event in obs.motion:
-        if origin(Event(id=event.id, at=event.at), probe) == OriginKind.PARTICIPANT:
-            newest = max(newest, event.at)
-    return newest
+def last_participant_motion_at(obs: UnitObservation) -> datetime:
+    """Newest motion event of the unit, floored at its baseline (INV-1')."""
+    return max((obs.baseline_at, *(event.at for event in obs.motion)))
 
 
 @dataclass
@@ -289,8 +265,7 @@ async def evaluate(
             key = obs.unit.key
             observed.add(key)
             record = store.records.get(key)
-            attempts = record.remedy_attempts if record is not None else []
-            lpm = last_participant_motion_at(obs, attempts)
+            lpm = last_participant_motion_at(obs)
             if record is None:
                 if stalled(obs.unit.kind, lpm, now, obs.needs_actor, obs.n):
                     to_open.append((obs, lpm))

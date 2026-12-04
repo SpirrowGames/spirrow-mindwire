@@ -21,7 +21,10 @@ another fails the build instead of the schedule.
 
 Required order: ``FETCH_TIMEOUT <= T_TICK_MAX - FETCH_MARGIN`` and
 ``T_TICK_MAX < T_LOCK_STALE < HEARTBEAT_INTERVAL``. The first keeps the fetch window
-able to hold one fetch, so unread thread heads always get read (msg-5747). The second means an
+able to hold at least one fetch, so a tick is never structurally unable to read any
+thread head (msg-5747). It does not promise that every unread head is read: a tick reads
+only what fits in its window, and a head left unread waits for a later tick, which may be
+cut short in the same way. The second means an
 on-time tick is never killed, a hung tick is killed before the next one fires, and
 ticks never queue behind the lock.
 """
