@@ -238,6 +238,9 @@ The unattended layer is not a console script — it is invoked by the scheduler,
 | [`docs/feature-3-design.md`](docs/feature-3-design.md) | Feature 3-A: schema v2 + write MCP server + race monitoring + read tools |
 | [`docs/dogfooding.md`](docs/dogfooding.md) | operator runbook (setup / API key persistence / triage flow / connector rename) |
 | [`docs/deploy.md`](docs/deploy.md) | running the conductor unattended (Task Scheduler wiring, the head-probed sweep, cost levers, handoff notifications, egress + clock prerequisites) |
+| [`docs/onboarding-a-project.md`](docs/onboarding-a-project.md) | putting a new repository under the loop: GitHub rulesets, the implementer clone and its secret guard, repo-root files, the `sweep.json` entry, first-tick checks |
+| [`docs/clone-slot-enable.md`](docs/clone-slot-enable.md) | turning per-turn clone slots on and off |
+| [`docs/naysayer-ignore.md`](docs/naysayer-ignore.md) | `.naysayer-ignore`: data files the PR-gate names instead of reading |
 | [`docs/logging-design.md`](docs/logging-design.md) | `events.jsonl` event types + audit-trail design |
 | [`docs/chain-merge-pattern.md`](docs/chain-merge-pattern.md) | sub-PR chain-merge contract-integration checklist (general meta-process) |
 | [`spec/NAYSAYER_PRINCIPLES.md`](spec/NAYSAYER_PRINCIPLES.md) | the canonical, versioned 5 principles the naysayer reviews under (the SOT) |

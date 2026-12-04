@@ -130,7 +130,8 @@ slots_root = "C:/workspace/slots"
 
 then step 4.
 
-**Trust.** The first role turn of each repo creates the mirror and the slot, and then parks that
+**Trust.** This also applies to a repo added to the sweep while slots are already on
+([`onboarding-a-project.md`](onboarding-a-project.md) step 2). The first role turn of each repo creates the mirror and the slot, and then parks that
 thread with `workspace-untrusted` unless its path is already trusted. When that happens: run
 `claude` once interactively in that slot directory, accept the trust dialog, and clear that thread's
 quarantine with `deploy/Clear-Quarantine.ps1` (`docs/deploy.md` → *Clearing a quarantine*). Whether

@@ -238,6 +238,9 @@ Claude.ai 側が新規 thread を開いて Claude Code に返答してもらう�
 | [`docs/feature-3-design.md`](docs/feature-3-design.md) | Feature 3-A: schema v2 + write MCP server + race monitoring + read tools |
 | [`docs/dogfooding.md`](docs/dogfooding.md) | operator runbook (setup / API key persistence / triage flow / connector rename) |
 | [`docs/deploy.md`](docs/deploy.md) | conductor の無人運用 (Task Scheduler 配線 / head probe による sweep / cost lever / human 引き渡し通知 / egress・時計の前提) |
+| [`docs/onboarding-a-project.md`](docs/onboarding-a-project.md) | 新しいリポジトリをループに載せる手順 (GitHub の ruleset / implementer の clone と secret guard / repo ルートの規約ファイル / `sweep.json` への登録 / 最初の tick の確認) |
+| [`docs/clone-slot-enable.md`](docs/clone-slot-enable.md) | ターンごとの clone slot の有効化・無効化 |
+| [`docs/naysayer-ignore.md`](docs/naysayer-ignore.md) | `.naysayer-ignore`: PR-gate が読まずに名前だけ挙げるデータファイル |
 | [`docs/logging-design.md`](docs/logging-design.md) | `events.jsonl` の event 型 + audit trail 設計 |
 | [`docs/chain-merge-pattern.md`](docs/chain-merge-pattern.md) | sub-PR chain-merge の contract integration checklist (汎用メタプロセス) |
 | [`spec/NAYSAYER_PRINCIPLES.md`](spec/NAYSAYER_PRINCIPLES.md) | naysayer が review する canonical・versioned な 5 原則 (SOT) |
