@@ -30,7 +30,8 @@ function Send-Notification { param([string]$Message) $script:sent += $Message; r
 $functions = $ast.FindAll(
     { param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($name in 'ConvertTo-DirtyCloneRepoKey', 'Test-DirtyCloneSkip', 'Get-DirtyCloneNotice',
-                  'Test-NotificationSuppressed', 'Send-NotificationIfChanged') {
+                  'Test-NotificationSuppressed', 'Send-NotificationIfChanged',
+                  'Test-StallLedgerNotifies', 'Send-StopNotificationIfChanged') {
     $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text
@@ -375,7 +376,9 @@ Check 're-judge block persists the parking' $true ($rejudgeText -match 'Save-Jso
 Check 're-judge block persists notified.json with it (a release must stick)' $true ($rejudgeText -match 'Save-JsonState -Path \$notifyStatePath -State \$notifyState')
 Check 'exit-8 branch persists notified.json with the parking' $true ($branchText -match 'Save-JsonState -Path \$notifyStatePath -State \$notifyState')
 Check 're-judge probes with Invoke-CloneCheck' $true ($scriptText -match 'Probe \{ param\(\$d\) Invoke-CloneCheck -RepoDir \$d \}')
-Check 'digest receives the parked rows' $true ($scriptText -match '-ParkedCloneLines \(Get-DirtyCloneDigestLines -Parked \$dirtyClonesParked\)')
+# The digest's arguments are collected once into $digestArgs and splatted (T-daily-digest-over-
+# discord-limit-drops-body: the digest may be rendered more than once), so the entry is a hashtable key.
+Check 'digest receives the parked rows' $true ($scriptText -match '(?m)^\s*ParkedCloneLines\s*=\s*\(Get-DirtyCloneDigestLines -Parked \$dirtyClonesParked\)')
 $cc = $functions | Where-Object { $_.Name -eq 'Invoke-CloneCheck' } | Select-Object -First 1
 Check 'Invoke-CloneCheck runs the clone-check subcommand' $true ($cc.Extent.Text -match "'spirrow_mindwire\.cli', 'clone-check', '--repo-dir'")
 

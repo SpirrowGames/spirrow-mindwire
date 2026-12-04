@@ -139,7 +139,8 @@ def _str_list(value: object, name: str) -> list[str]:
 def _parse_attempt(raw: object) -> RemedyAttempt:
     """A stored remedy attempt, read only far enough for ``origin()`` (msg-4687 §3-2).
 
-    D-16ab never writes attempts; the refire unit owns their format. The fields
+    D-16ab never writes attempts; their format is the one the (never wired, now removed) refire
+    unit was to write. The fields
     ``origin()`` reads (``at``, ``state``, ``emitted_event_ids``) are required; the rest
     fall back to neutral values, since D-16ab never interprets them.
     """
@@ -316,6 +317,14 @@ class LoadedStore:
         else:
             evidence["marker_reason"] = marker_reason
         self.records[key] = record_from_json(key, raw)
+
+    def set_note(self, key: str, note: str) -> None:
+        """Set or remove ``evidence.note`` (T-unified-stop-watchdog). Changes nothing else."""
+        for evidence in (self.records_raw[key]["evidence"], self.records[key].evidence):
+            if note:
+                evidence["note"] = note
+            else:
+                evidence.pop("note", None)
 
     def close_record(self, key: str) -> None:
         del self.records_raw[key]

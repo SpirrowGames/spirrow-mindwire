@@ -91,6 +91,7 @@ from ..exceptions import (
     AdapterHaltError,
     AdapterHealthError,
     AdapterSpawnError,
+    AdapterSpawnRefusedError,
 )
 from ..lexora.client import LexoraClient
 from ..naysayer.adr_index import adr_manifest_path, build_adr_index_block
@@ -148,6 +149,7 @@ from ..value_objects import (
 )
 from ._command_line import check_command_line, system_prompt_file
 from ._connect_budget import DEFAULT_CONNECT_TIMEOUT_SECONDS, connect_bounded
+from ._env_scrub import scrubbed_secret_env
 from ._sdk_result import (
     SdkIsErrorSignal,
     capture_is_error_detail,
@@ -216,6 +218,17 @@ def design_time_tier_decision() -> TierDecision:
 
 class NaysayerSdkSpawnError(AdapterSpawnError):
     """``spawn`` failure for the naysayer SDK agent (§3.4)."""
+
+
+class NaysayerSdkSpawnRefusedError(NaysayerSdkSpawnError, AdapterSpawnRefusedError):
+    """The naysayer's pre-start checks refused the spawn (Bohr msg-10333 v2.1 D-1'').
+
+    Raised only from the three checks at the top of :meth:`NaysayerSdkAdapter.spawn` — no base URL,
+    the attestation preflight, ``check_command_line`` — all of which run before this adapter
+    creates a session, a process or an SDK client (the client is built per turn inside
+    ``deliver_event``). A subclass of :class:`NaysayerSdkSpawnError`, so every existing
+    ``except`` still catches it.
+    """
 
 
 class NaysayerSdkDeliveryError(AdapterDeliveryError):
@@ -707,7 +720,12 @@ class NaysayerSdkAdapter:
         return replace(options, env=env)
 
     def _make_options(self) -> ClaudeAgentOptions:
-        env = {"ANTHROPIC_BASE_URL": self._inference_base_url, **self._extra_env}
+        # I-4 (T-gate-records-submitted-review-id msg-9923): blank MINDWIRE_*_TOKEN first.
+        env = {
+            **scrubbed_secret_env(),
+            "ANTHROPIC_BASE_URL": self._inference_base_url,
+            **self._extra_env,
+        }
         kwargs: dict[str, Any] = {
             "cwd": self._cwd,
             # Through a file, not ``--system-prompt``: the ADR index and the obligations ride in
@@ -732,7 +750,7 @@ class NaysayerSdkAdapter:
         ctx: SpawnContext,
     ) -> SessionHandle:
         if not self._inference_base_url:
-            raise NaysayerSdkSpawnError(
+            raise NaysayerSdkSpawnRefusedError(
                 f"no inference base URL configured (set inference_base_url or {_ENV_BASE_URL}): "
                 "the naysayer must route inference via the Lexora Gemini tier, never "
                 "api.anthropic.com directly (ADR-05 §5 independence)"
@@ -778,23 +796,22 @@ class NaysayerSdkAdapter:
         # and the daemon exits non-zero (verified by reading
         # ``loop_runner.run_conductor`` — the call is not wrapped).
         #
-        # That exit is DECLARED, not silent. ``deploy/run-conductor-scheduled.ps1``
-        # treats any non-zero exit as a candidate failure: it writes a quarantine
-        # record and pushes a Discord notification, then continues the sweep to
-        # the next candidate (``if ($code -ne 0)`` → ``New-QuarantineRecord``,
-        # re-read 2026-08-13; the wrapper gained this on 2026-08-11 in
-        # T-sweep-failure-isolation). So downstream threads do not starve behind
-        # a failing one, and a human learns about it without reading logs — which
-        # is what makes fail-loud the right choice here rather than a degradation
-        # that would let an un-attested naysayer post (Tier-C msg-970 §2).
-        #
-        # The quarantine holds until a human clears it (``Clear-Quarantine.ps1``);
-        # the next tick being only minutes away does not help, so a transient outage
-        # that resolves itself still needs that clear.
+        # That exit is DECLARED, not silent. The refusal below is a
+        # ``SpawnRefusedBeforeStart`` (nothing of the session exists yet), so the
+        # daemon exits 15 and ``deploy/run-conductor-scheduled.ps1`` treats the run
+        # as a launch deferral (Takahito 2026-12-02): the LAUNCH is reverted, the
+        # thread is NOT quarantined, and the candidate is retried after a growing
+        # delay (5, 10, then every 15 min). The stall-ledger notifies once per cause
+        # when the refusals have lasted an hour, and once on recovery. Downstream
+        # threads do not starve behind a failing one, a human still learns about it
+        # without reading logs, and an outage that resolves itself needs no clear.
+        # Fail-loud remains the right choice rather than a degradation that would
+        # let an un-attested naysayer post (Tier-C msg-970 §2 — whose "loud" was the
+        # quarantine + Discord notice until 2026-12-02 and is now the watchdog's).
         try:
             await self._run_preflight()  # dry-run: result deliberately discarded
         except Exception as exc:
-            raise NaysayerSdkSpawnError(
+            raise NaysayerSdkSpawnRefusedError(
                 f"preflight attestation failed for role {role.value} on thread "
                 f"{thread_ref.thread_id}; refusing to spawn an unattested naysayer "
                 f"session: {exc}"
@@ -805,7 +822,7 @@ class NaysayerSdkAdapter:
         try:
             check_command_line(options)
         except Exception as exc:
-            raise NaysayerSdkSpawnError(
+            raise NaysayerSdkSpawnRefusedError(
                 f"spawn failed for role {role.value} on thread {thread_ref.thread_id}: {exc}"
             ) from exc
 
@@ -1369,5 +1386,6 @@ __all__ = [
     "NaysayerSdkHaltError",
     "NaysayerSdkHealthError",
     "NaysayerSdkSpawnError",
+    "NaysayerSdkSpawnRefusedError",
     "build_naysayer_system_prompt",
 ]

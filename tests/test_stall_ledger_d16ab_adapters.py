@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.github.client import (
-    CheckRollup,
+    HeadSummary,
     OpenPr,
     OpenPrListingError,
     PrRef,
@@ -53,7 +53,7 @@ T0 = datetime(2026, 9, 1, tzinfo=UTC)
 # ── GitHub mapping ────────────────────────────────────────────────────────────────────
 
 
-def _obs(reviews: list[ReviewInfo], mergeable: str | None, ci: list[bool] | None = None) -> Any:
+def _obs(reviews: list[ReviewInfo], mergeable: str | None, ci: bool = False) -> Any:
     pr = OpenPr(ref=PrRef("o", "r", 1), draft=False, head_sha="H", created_at=T0)
     return build_pr_observation(
         pr=pr,
@@ -61,7 +61,7 @@ def _obs(reviews: list[ReviewInfo], mergeable: str | None, ci: list[bool] | None
         reviews=reviews,
         mergeable_state=mergeable,
         head_committed_at=T0 + timedelta(hours=1),
-        ci_rows_completed=ci or [],
+        ci_definitive=ci,
     )
 
 
@@ -85,7 +85,7 @@ def test_pr_request_changes_needs_actor() -> None:
 
 
 def test_pr_comment_verdict_is_indefinite_and_refireable_when_ci_definitive() -> None:
-    obs = _obs([_rv("COMMENTED")], "clean", ci=[True, True])
+    obs = _obs([_rv("COMMENTED")], "clean", ci=True)
     assert obs.needs_actor is True
     assert obs.classifier_input.verdict_is_indefinite
     assert obs.classifier_input.ci_became_definitive
@@ -225,15 +225,8 @@ class _FakeGitHub:
             mergeable_state=self.mergeable.get(pr.number, "clean"),
         )
 
-    async def fetch_check_rollup(self, pr: PrRef) -> CheckRollup:
-        return CheckRollup(
-            head_sha="s",
-            head_committed_date=T0,
-            head_pushed_at=T0,
-            rows=(),
-            head_conflicting=False,
-            base_sha="",
-        )
+    async def fetch_head_summary(self, pr: PrRef) -> HeadSummary:
+        return HeadSummary(head_sha="s", head_committed_date=T0, rollup_state=None)
 
     async def fetch_review_body(self, pr: PrRef, review_id: str) -> str | None:
         from spirrow_mindwire.github.client import GitHubHTTPError

@@ -54,7 +54,6 @@ class ThreadState:
     """The subset of a thread's state the ``needs_actor`` predicate reads (§3-4)."""
 
     status: str  # "open" / "resolved" / "human" / ...
-    dormant_until_expired: bool  # True iff no dormant-until pin OR its pin has expired
 
 
 @dataclass(frozen=True)
@@ -92,11 +91,7 @@ def needs_actor_pr(state: PrState) -> bool:
 def needs_actor_thread(state: ThreadState) -> bool:
     """§3-4 thread row."""
 
-    if state.status == "resolved":
-        return False
-    # An active dormant-until pin was the participant's own act; treat the pin as
-    # motion for the ledger's purposes so we don't flag intentionally-parked threads.
-    return state.dormant_until_expired
+    return state.status != "resolved"
 
 
 def needs_actor_quarantine(state: QuarantineState) -> bool:

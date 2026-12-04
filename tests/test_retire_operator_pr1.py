@@ -7,10 +7,11 @@ Fermi msg-8871 (Takahito 承認済み 2026-11-10). What is pinned here:
 
 - the new form ``HUMAN-TASK: <work>`` / ``TIER-C-CHECK: none`` / ``NEXT: human``: accepted as
   operator work, refused (conflict / no task / no check) exactly as the operator form was;
-- ``OPERATOR_MALFORMED_AFTER`` ships ``None`` and changes no reader; with a cutoff set, a
-  ``NEXT: operator`` (body or field-only) is ``operator_retired`` from the cutoff on and keeps its
-  old reading before it, decided ahead of ``NO_TASK`` (msg-8941 §2), and only for the retired
-  ``operator`` token -- never for ``HUMAN-TASK:`` or a plain ``NEXT: human`` (msg-8943 §2);
+- ``OPERATOR_MALFORMED_AFTER`` shipped ``None`` in PR-1 and is set by PR-3 (msg-10484); unset, it
+  changes no reader; with a cutoff set, a ``NEXT: operator`` (body or field-only) is
+  ``operator_retired`` from the cutoff on and keeps its old reading before it, decided ahead of
+  ``NO_TASK`` (msg-8941 §2), and only for the retired ``operator`` token -- never for
+  ``HUMAN-TASK:`` or a plain ``NEXT: human`` (msg-8943 §2);
 - head_skip switches on the same constant, and the two-tick path launches a retired head once,
   the conductor posts one notice, and the next tick parks on it (msg-8941 §3);
 - ``NEXT: Fermi`` only on a thread whose owner is Fermi (D2): otherwise -- including an owner
@@ -55,6 +56,18 @@ from spirrow_mindwire.conductor.head_skip import (
 from spirrow_mindwire.pr_event_advance.auto_gate.decide import AutoGateNoop, tail_decision
 from spirrow_mindwire.pr_event_advance.decide import Post, operator_handoff
 from spirrow_mindwire.value_objects import Role
+
+_shipped_operator_cutoff = handoff_mod.OPERATOR_MALFORMED_AFTER
+
+
+@pytest.fixture(autouse=True)
+def _pre_operator_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the reading of ``NEXT: operator`` from before the operator cutoff (PR-3,
+    Bohr msg-10484). Unset the cutoff so they keep pinning it; a test that exercises the cutoff
+    sets it by name, and the shipped value is pinned by
+    ``tests/test_retire_operator_pr1.py::test_the_operator_cutoff_is_set``."""
+    monkeypatch.setattr(handoff_mod, "OPERATOR_MALFORMED_AFTER", None)
+
 
 CUTOFF = datetime(2026, 11, 12, 0, 0, tzinfo=UTC)
 JUST_BEFORE = CUTOFF - timedelta(microseconds=1)
@@ -195,8 +208,12 @@ def test_the_prompt_teaches_the_new_form_and_retires_operator() -> None:
 # --------------------------------------------------------------------------- the operator cutoff
 
 
-def test_the_operator_cutoff_ships_unset() -> None:
-    assert handoff_mod.OPERATOR_MALFORMED_AFTER is None
+def test_the_operator_cutoff_is_set() -> None:
+    # PR-3 (Bohr msg-10484): the shipped instant, timezone-aware UTC. Read through the module's
+    # import-time binding, which the autouse fixture above does not reach.
+    assert _shipped_operator_cutoff is not None
+    assert _shipped_operator_cutoff == datetime(2026, 12, 8, 0, 0, tzinfo=UTC)
+    assert _shipped_operator_cutoff.utcoffset() == timedelta(0)
 
 
 @pytest.mark.parametrize("body", [BODY_OPERATOR, BARE_OPERATOR, HUMAN_TASK, PLAIN_HUMAN])

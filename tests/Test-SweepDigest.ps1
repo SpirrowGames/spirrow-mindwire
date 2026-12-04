@@ -88,6 +88,17 @@ if ($budgetLiteral -notmatch '^\d+$') {
 }
 $script:DigestBudget = [int]$budgetLiteral
 
+# $DigestMaxParts is read from the script under test for the same reason as $DigestBudget, and is
+# held to the same bare-integer-literal requirement.
+$maxPartsAssign = $ast.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq 'DigestMaxParts' }, $true)
+if ($maxPartsAssign.Count -ne 1) { throw "expected exactly one `$DigestMaxParts assignment, found $($maxPartsAssign.Count)" }
+$maxPartsLiteral = $maxPartsAssign[0].Right.Extent.Text.Trim()
+if ($maxPartsLiteral -notmatch '^\d+$') { throw "tests/Test-SweepDigest.ps1 requires `$DigestMaxParts to be a bare integer literal, got '$maxPartsLiteral'" }
+$script:DigestMaxParts = [int]$maxPartsLiteral
+
 # The N-3 token is READ FROM the script under test, for the same reason as $DigestBudget: a copy
 # here could agree with itself while production's token drifted from the Python side's.
 $n3TokenAssign = $ast.FindAll({ param($n)
@@ -126,7 +137,11 @@ foreach ($name in 'New-QuarantineRecord', 'Get-DerivedQuarantineState', 'Get-Fin
                   # T-D8-codex-backend-adr14-15-amendment msg-6582 gap 1: the N-3 fail-safe line.
                   'Get-N3UnresolvedCount', 'Add-N3UnresolvedCount', 'Get-N3UnresolvedDigestLines',
                   # T-gate-fires-on-pr-open: 1c also scans clones no candidate names.
-                  'Get-AutoGateProjects') {
+                  'Get-AutoGateProjects',
+                  # T-daily-digest-over-discord-limit-drops-body: render on the whole body, send per message.
+                  'Get-DigestContinuationHeader', 'Get-DigestFirstPartTail', 'Get-DigestCapLine',
+                  'Get-DigestSplitGeometry', 'Get-DigestRenderBudget', 'Split-DigestMessage',
+                  'New-DailyDigestParts', 'Invoke-DigestDelivery') {
     $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text
@@ -1320,6 +1335,271 @@ $capLines = $capDigest -split "`n"
 CheckTrue 'every L0 / L1 line is in the sent digest, uncut' `
     (@(@($capL0) + $capL1 | Where-Object { $capLines -notcontains $_ }).Count -eq 0)
 CheckTrue 'the other sections were actually squeezed (the case is saturated)' ($capDigest -match '\+\d+ 件（省略') $capDigest
+
+
+# =============================================================================================
+# T-daily-digest-over-discord-limit-drops-body (Fermi msg-10537; Bohr msg-10539 / msg-10541;
+# Einstein msg-10540 / go). conductor-2026-12-01.log 09:03:39: the digest rendered 2067 chars against
+# the 1950 budget (the ladder bounds rows, not the always-emitted lines), Discord answered 400, and
+# only the 78-char degraded message arrived. Now: render on the whole-body budget, then cut into
+# <= $DigestMaxParts messages of <= $DigestBudget chars each.
+# =============================================================================================
+Write-Host ""
+Write-Host "Daily digest split — render on the whole body, send per message (T-daily-digest-over-discord-limit-drops-body)"
+
+function Get-SplitBodyLines {
+    # The rendered lines a split carries, with the splitter's own additions removed: the
+    # continuation header of parts 2..m, the first part's `（続き N 通）` tail and the cap line.
+    param([string[]]$Parts)
+    $out = @()
+    $m = $Parts.Count
+    for ($k = 0; $k -lt $m; $k++) {
+        $ls = @($Parts[$k] -split "`n")
+        $from = 0; $to = $ls.Count - 1
+        if ($k -gt 0) { $from = 1 }
+        if ($k -eq 0 -and $m -gt 1) { $to-- }
+        if ($k -eq $m - 1 -and $ls[$to] -match '^\+\d+ 行省略（\d+ 通の上限）$') { $to-- }
+        for ($i = $from; $i -le $to; $i++) { $out += , $ls[$i] }
+    }
+    return , $out
+}
+function Test-SplitBounds {
+    param([string]$CaseName, $Split, [int]$PartBudget, [int]$MaxParts)
+    $parts = @($Split.Parts)
+    CheckTrue "$CaseName — $($parts.Count) part(s), <= $MaxParts" ($parts.Count -ge 1 -and $parts.Count -le $MaxParts) $parts.Count
+    $over = @($parts | Where-Object { $_.Length -gt $PartBudget })
+    CheckTrue "$CaseName — every part <= $PartBudget chars" ($over.Count -eq 0) (($parts | ForEach-Object { $_.Length }) -join '/')
+}
+
+$sPB = $script:DigestBudget
+$sMP = $script:DigestMaxParts
+CheckTrue "shipped `$DigestMaxParts is 8 (Bohr msg-10555)" ($sMP -eq 8) $sMP
+$sGeo = Get-DigestSplitGeometry -PartBudget $sPB -MaxParts $sMP -LineCount 100
+$sRB = Get-DigestRenderBudget -PartBudget $sPB -MaxParts $sMP
+CheckTrue "whole-body render budget ($sRB) = MaxParts × (body cap $($sGeo.BodyCap) + 1) − 1, every splitter addition deducted" `
+    ($sRB -eq ($sMP * ((Get-DigestSplitGeometry -PartBudget $sPB -MaxParts $sMP -LineCount ($sPB * $sMP)).BodyCap + 1) - 1)) $sRB
+CheckTrue "body cap leaves room for the widest header and tail in one message" `
+    (($sGeo.BodyCap + 1 + $sGeo.HeadMax + 1 + $sGeo.TailMax) -le $sPB) "cap=$($sGeo.BodyCap) head=$($sGeo.HeadMax) tail=$($sGeo.TailMax)"
+
+# --- (a) the 2026-12-01 load: 隔離 4 / 飢餓 12 / human 駐機 39 (all >= 24h) / liveness block -------
+$r1Now = [datetime]::Parse('2026-12-01T00:03:39Z').ToUniversalTime()
+$r1Question = 'Should the digest be split across messages or should the renderer cap the queue fi'
+# Row widths follow production (state/pending-decisions.json read on 2026-12-02, 265 rows): thread
+# keys average 53 chars, every composed question reaches the 80-char cap. The Jev line is the
+# spirrow_mindwire.decider.annotation wording.
+$r1Jev = 'Jev: should_ask_human=0.42（未検証、AUC 未確立）— R3'
+$r1Parked = @()
+$r1Pending = @{}
+for ($i = 0; $i -lt 39; $i++) {
+    $k = "spirrow-mindwire/T-1201-parked-thread-{0:D2}-waiting-human" -f $i
+    $head = "msg-{0}" -f (10000 + $i)
+    $row = [ordered]@{ key = $k; project = 'spirrow-mindwire'; thread_id = ($k -split '/', 2)[1]; head_msg_id = $head
+                       token = 'human'; lane = 'decision'; operator_task = ''; protocol_violation = $false
+                       last_msg_at = $r1Now.AddHours(-25 - $i).ToString('o') }
+    if ($i % 2 -eq 0) { $row['jev_ask_score'] = 0.9 - ($i / 100.0); $row['jev_line'] = $r1Jev }
+    $r1Parked += [PSCustomObject]$row
+    $r1Pending[$k] = [PSCustomObject]@{
+        signature = "human:$head"
+        envelope  = [PSCustomObject]@{ composer_status = 'ok'; output = [PSCustomObject]@{ question = $r1Question } }
+    }
+}
+$r1Starved = @{}
+for ($i = 0; $i -lt 12; $i++) {
+    $r1Starved["spirrow-mindwire/T-1201-starved-candidate-{0:D2}" -f $i] = @{ last_evaluated_at = $r1Now.AddHours(-25 - $i).ToString('o') }
+}
+$r1Quar = New-F1QuarantineSet -Count 4 -Now $r1Now
+$r1L0 = ('L0 ' + ('x' * 137))
+$r1L1 = @('プロジェクト liveness（日数は last_activity_at の投稿者申告値に依存）')
+$r1L1Cost = $r1L1[0].Length + 1
+$k = 0
+while ($r1L1Cost -lt 400) {
+    $room = 400 - $r1L1Cost - 1
+    $line = ("p{0:d2} STALLED · stale " -f $k) + ('y' * [math]::Max(0, [math]::Min(80, $room - 18)))
+    if ($line.Length -gt $room) { $line = $line.Substring(0, $room) }
+    $r1L1 += $line; $r1L1Cost += $line.Length + 1; $k++
+}
+$r1Args = @{
+    QuarantineState = $r1Quar; EvaluatedState = $r1Starved; HeadsByProject = @{}; ControlByProject = @{}
+    Now = $r1Now; LiveKeys = @($r1Starved.Keys); HumanParked = $r1Parked; PendingDecisionsState = $r1Pending
+    ParkedPollErrors = @(); HealthWarning = '⚠ フル digest が 1 期間配送できていません（最後の成功 2026-11-30）'
+    ProjectLivenessLines = (@($r1L0) + $r1L1)
+}
+$r1Unbounded = New-DailyDigest @r1Args -Budget 0
+$r1Single = New-DailyDigest @r1Args -Budget $sPB
+# Negative control, row side: one message's budget cannot carry the 12-01 rows — identifiers are
+# lost to section omission. (The oversized-payload side, fixed lines over the budget, is the
+# separate control in (e): the old single-message render must exceed the budget there.)
+$r1SingleMissing = @(@($r1Parked | ForEach-Object { $_.key }) + @($r1Starved.Keys) + @($r1Quar.Keys) | Where-Object { -not $r1Single.Contains($_) })
+CheckTrue "negative control: the 12-01 load rendered into ONE message's budget does not carry all 55 identifiers" `
+    ($r1SingleMissing.Count -gt 0) "len=$($r1Single.Length) missing=$($r1SingleMissing.Count)"
+$r1 = New-DailyDigestParts -Render { param([int]$b) New-DailyDigest @r1Args -Budget $b } -PartBudget $sPB -MaxParts $sMP
+$r1Parts = @($r1.Split.Parts)
+Write-Host ("  INFO  12-01 reproduction measured: -Budget 0 render = {0} chars; whole-body render = {1} chars (budget {2}); parts = {3} ({4}); renders = {5}" -f `
+    $r1Unbounded.Length, $r1.Text.Length, $r1.RenderBudget, $r1Parts.Count, (($r1Parts | ForEach-Object { $_.Length }) -join '/'), $r1.Renders)
+Test-SplitBounds -CaseName '12-01 reproduction' -Split $r1.Split -PartBudget $sPB -MaxParts $sMP
+CheckTrue '12-01 reproduction — the unbounded render fits the whole-body budget (no section is cut)' ($r1Unbounded.Length -le $r1.RenderBudget) $r1Unbounded.Length
+CheckTrue '12-01 reproduction — it does need more than one message' ($r1Parts.Count -gt 1) $r1Parts.Count
+$r1All = $r1Parts -join "`n"
+$r1Keys = @($r1Parked | ForEach-Object { $_.key }) + @($r1Starved.Keys) + @($r1Quar.Keys)
+CheckTrue '12-01 reproduction — 55 identifiers in the fixture' ($r1Keys.Count -eq 55) $r1Keys.Count
+$r1Missing = @($r1Keys | Where-Object { -not $r1All.Contains($_) })
+CheckTrue '12-01 reproduction — every one of the 55 identifiers reaches some part' ($r1Missing.Count -eq 0) ($r1Missing -join ', ')
+CheckTrue '12-01 reproduction — no section count-omission line (`+N 件（省略`)' (-not ($r1All -match '\+\d+ 件（省略')) ''
+CheckTrue '12-01 reproduction — no message-cap omission line (`通の上限`)' (-not ($r1All -match '通の上限')) ''
+CheckTrue '12-01 reproduction — Summon/⚠ preview line stays the first line of part 1' ($r1Parts[0].StartsWith('⚠ フル digest')) ($r1Parts[0] -split "`n")[0]
+CheckTrue '12-01 reproduction — part 1 ends with the continuation count' ($r1Parts[0].EndsWith("（続き $($r1Parts.Count - 1) 通）")) ''
+$hdrOk = $true
+for ($i = 1; $i -lt $r1Parts.Count; $i++) {
+    if (-not $r1Parts[$i].StartsWith("日次ダイジェスト 続き ($($i + 1)/$($r1Parts.Count))`n")) { $hdrOk = $false }
+}
+CheckTrue '12-01 reproduction — parts 2..m start with `日次ダイジェスト 続き (k/m)`' $hdrOk ''
+$r1Body = Get-SplitBodyLines -Parts $r1Parts
+CheckTrue '12-01 reproduction — the parts, splitter additions removed, are the rendered lines in order' `
+    (($r1Body -join "`n") -eq $r1.Text) ''
+# A Jev line (indented 4) stays in the same part as its row.
+$jevOrphan = $false
+foreach ($p in $r1Parts) { $pl = @($p -split "`n"); if ($pl.Count -gt 1 -and $pl[1].StartsWith('    Jev:')) { $jevOrphan = $true } }
+CheckTrue '12-01 reproduction — no part opens on a Jev continuation line' (-not $jevOrphan) ''
+
+# --- (b) a line longer than one message, first in part 1 and in the middle of a later part -------
+$longLine = 'L' * 2500
+$filler = @(); for ($i = 0; $i -lt 60; $i++) { $filler += ("  filler row {0:D2} " -f $i) + ('f' * 60) }
+foreach ($case in @(
+        @{ Name = 'long line first in part 1'; Text = (@($longLine) + $filler) -join "`n" },
+        @{ Name = 'long line inside a later part'; Text = ($filler + @($longLine) + $filler) -join "`n" })) {
+    $sp = $null; $threw = $null
+    try { $sp = Split-DigestMessage -Text $case.Text -PartBudget $sPB -MaxParts $sMP } catch { $threw = $_.Exception.Message }
+    CheckTrue "(b) $($case.Name) — no exception (no degraded fallback)" ($null -eq $threw) $threw
+    if ($sp) {
+        Test-SplitBounds -CaseName "(b) $($case.Name)" -Split $sp -PartBudget $sPB -MaxParts $sMP
+        $cut = @((Get-SplitBodyLines -Parts $sp.Parts) | Where-Object { $_.StartsWith('LLLL') })
+        CheckTrue "(b) $($case.Name) — the long line is cut to LineMax−1 chars + …" `
+            ($cut.Count -eq 1 -and $cut[0].Length -eq $sp.LineMax -and $cut[0].EndsWith('…')) "len=$($cut[0].Length) lineMax=$($sp.LineMax)"
+        Check "(b) $($case.Name) — Truncated count" 1 $sp.Truncated
+    }
+}
+
+# --- (b') the long-line cut never splits a UTF-16 surrogate pair (PR #638 gate, round 1) -----------
+# An emoji whose high surrogate sits exactly at the last kept code unit must not be cut in half:
+# the cut backs up one unit, so the line becomes LineMax−2 chars + … and stays well-formed.
+$emoji = [char]::ConvertFromUtf32(0x1F600)
+$sFiller = @(); for ($i = 0; $i -lt 60; $i++) { $sFiller += ("  filler row {0:D2} " -f $i) + ('f' * 60) }
+foreach ($case in @(@{ Name = 'first in part 1'; Pos = 'first' }, @{ Name = 'inside a later part'; Pos = 'mid' })) {
+    $n = 1 + $sFiller.Count + $(if ($case.Pos -eq 'mid') { $sFiller.Count } else { 0 })
+    $lm = (Get-DigestSplitGeometry -PartBudget $sPB -MaxParts $sMP -LineCount $n).BodyCap
+    $emojiLine = ('E' * ($lm - 2)) + $emoji + ('t' * 400)
+    CheckTrue "(b') $($case.Name) — fixture: the emoji's high surrogate is the last code unit a plain cut would keep" `
+        ([char]::IsHighSurrogate($emojiLine[$lm - 2])) ''
+    $txt = if ($case.Pos -eq 'first') { (@($emojiLine) + $sFiller) -join "`n" } else { ($sFiller + @($emojiLine) + $sFiller) -join "`n" }
+    $sp = $null; $threw = $null
+    try { $sp = Split-DigestMessage -Text $txt -PartBudget $sPB -MaxParts $sMP } catch { $threw = $_.Exception.Message }
+    CheckTrue "(b') $($case.Name) — no exception" ($null -eq $threw) $threw
+    if ($sp) {
+        Check "(b') $($case.Name) — LineMax matches the fixture's geometry" $lm $sp.LineMax
+        Test-SplitBounds -CaseName "(b') $($case.Name)" -Split $sp -PartBudget $sPB -MaxParts $sMP
+        $lone = $false
+        foreach ($p in @($sp.Parts)) {
+            for ($i = 0; $i -lt $p.Length; $i++) {
+                $hi = [char]::IsHighSurrogate($p[$i]); $lo = [char]::IsLowSurrogate($p[$i])
+                if ($hi -and ($i + 1 -ge $p.Length -or -not [char]::IsLowSurrogate($p[$i + 1]))) { $lone = $true }
+                if ($lo -and ($i -eq 0 -or -not [char]::IsHighSurrogate($p[$i - 1]))) { $lone = $true }
+            }
+        }
+        CheckTrue "(b') $($case.Name) — no part carries a lone surrogate" (-not $lone) ''
+        $cut = @((Get-SplitBodyLines -Parts $sp.Parts) | Where-Object { $_.StartsWith('EEEE') })
+        CheckTrue "(b') $($case.Name) — the line is cut before the emoji: LineMax−2 chars + …" `
+            ($cut.Count -eq 1 -and $cut[0] -eq (('E' * ($lm - 2)) + '…')) "len=$($cut[0].Length) lineMax=$lm"
+    }
+}
+
+# --- (e) the fixed overhead alone exceeds the whole-body budget ----------------------------------
+$fixedHeavy = @(); for ($i = 0; $i -lt 120; $i++) { $fixedHeavy += ("停止理由 {0:D3} " -f $i) + ('s' * 140) }
+$eArgs = @{ QuarantineState = $r1Quar; EvaluatedState = $r1Starved; HeadsByProject = @{}; ControlByProject = @{}
+            Now = $r1Now; LiveKeys = @($r1Starved.Keys); HumanParked = $r1Parked; PendingDecisionsState = $r1Pending
+            ParkedPollErrors = @(); StopClassLines = $fixedHeavy }
+$e1 = New-DailyDigestParts -Render { param([int]$b) New-DailyDigest @eArgs -Budget $b } -PartBudget $sPB -MaxParts $sMP
+$eSingle = New-DailyDigest @eArgs -Budget $sPB
+CheckTrue "(e) negative control: the old single-message render of fixed lines over the budget exceeds $sPB (the 2067-char payload class that drew HTTP 400)" `
+    ($eSingle.Length -gt $sPB) $eSingle.Length
+CheckTrue '(e) fixture: the fixed lines alone exceed the whole-body budget' ((($fixedHeavy | Measure-Object -Property Length -Sum).Sum) -gt $e1.RenderBudget) ''
+Test-SplitBounds -CaseName '(e) fixed overhead over the whole-body budget' -Split $e1.Split -PartBudget $sPB -MaxParts $sMP
+$eLast = @($e1.Split.Parts)[-1]
+CheckTrue '(e) the last part ends with the cap line naming K' ($eLast -match "\+$($e1.Split.Dropped) 行省略（$sMP 通の上限）$") ($eLast -split "`n")[-1]
+$eBody = Get-SplitBodyLines -Parts $e1.Split.Parts
+$eTotal = @($e1.Text -split "`n").Count
+Check '(e) K is exactly the rendered lines that no part carries' ($eTotal - $eBody.Count) $e1.Split.Dropped
+CheckTrue '(e) the carried lines are a prefix of the rendered lines' ((@($e1.Text -split "`n")[0..($eBody.Count - 1)] -join "`n") -eq ($eBody -join "`n")) ''
+
+# --- split invariants over random input ------------------------------------------------------------
+$rng = [System.Random]::new(10537)
+$randOk = $true; $randDetail = ''
+for ($t = 0; $t -lt 200; $t++) {
+    $n = $rng.Next(0, 400)
+    $ls = @(); for ($i = 0; $i -lt $n; $i++) {
+        $ind = @('', '  ', '    ')[$rng.Next(0, 3)]
+        $len = if ($rng.Next(0, 50) -eq 0) { $rng.Next(1900, 3000) } else { $rng.Next(0, 230) }
+        $ls += $ind + ('r' * $len)
+    }
+    $mp = $rng.Next(1, 8)
+    try {
+        $sp = Split-DigestMessage -Text ($ls -join "`n") -PartBudget $sPB -MaxParts $mp
+        $pp = @($sp.Parts)
+        if ($pp.Count -gt $mp -or @($pp | Where-Object { $_.Length -gt $sPB }).Count -gt 0) { $randOk = $false; $randDetail = "trial $t parts=$($pp.Count) mp=$mp" }
+        if ($sp.Dropped -eq 0 -and ((Get-SplitBodyLines -Parts $pp).Count -ne [math]::Max(1, $n))) { $randOk = $false; $randDetail = "trial $t lost lines without a cap" }
+    }
+    catch { $randOk = $false; $randDetail = "trial $t threw: $($_.Exception.Message)" }
+}
+CheckTrue 'split invariants — 200 random inputs: <= MaxParts parts, every part <= budget, no silent line loss' $randOk $randDetail
+$one = Split-DigestMessage -Text 'short digest' -PartBudget $sPB -MaxParts $sMP
+CheckTrue 'split — a digest that fits one message is sent unchanged, no header or tail' (@($one.Parts).Count -eq 1 -and $one.Parts[0] -eq 'short digest') ($one.Parts -join '|')
+
+# --- (c) / (c') / (d) delivery: what is sent, in what order, and what the result says -----------------
+$okR = @{ status = 'sent'; class = 'ok'; http_status = 204; error = $null }
+$r400 = @{ status = 'failed'; class = 'deterministic-payload'; http_status = 400; error = 'HTTP 400' }
+$r503 = @{ status = 'failed'; class = 'transient'; http_status = 503; error = 'HTTP 503' }
+function Invoke-DeliveryCase {
+    param([string[]]$Parts, [string[]]$Liveness = @(), [hashtable]$Responses = @{}, $PreSendFailure = $null)
+    $script:dvSent = @()
+    $send = { param($m) $script:dvSent += , $m; if ($script:dvResponses.ContainsKey($m)) { return $script:dvResponses[$m] }; return $script:dvOk }
+    $script:dvResponses = $Responses; $script:dvOk = $okR
+    return Invoke-DigestDelivery -Parts $Parts -LivenessFollowUps $Liveness -DegradedMessage 'DEGRADED' `
+        -Send $send -Pause { } -PreSendFailure $PreSendFailure
+}
+$dParts = @('P1', 'P2', 'P3')
+$dLiv = @('L1', 'L2')
+# (d) order
+$d = Invoke-DeliveryCase -Parts $dParts -Liveness $dLiv
+Check '(d) send order is body 1..m, then the liveness follow-ups' 'P1,P2,P3,L1,L2' ($script:dvSent -join ',')
+CheckTrue '(d) all landed → full success' (Test-DigestFullSuccess -Result $d.Result) $d.Result['status']
+# (c) part 1 400 → degraded fallback; no part 2..m and no liveness follow-up; ⚠ stays (not a full success)
+$c = Invoke-DeliveryCase -Parts $dParts -Liveness $dLiv -Responses @{ 'P1' = $r400 }
+Check "(c') part 1 400 → only part 1 and the degraded fallback are POSTed" 'P1,DEGRADED' ($script:dvSent -join ',')
+Check "(c') part 1 400 → result degraded/ok" 'degraded/ok' "$($c.Result['status'])/$($c.Result['class'])"
+CheckTrue "(c') part 1 400 → not a full success (last_full_success_period does not advance)" (-not (Test-DigestFullSuccess -Result $c.Result)) ''
+CheckTrue "(c') part 1 400 → cadence advances (no resend this period)" (Test-DigestDelivered -Result $c.Result) ''
+Check "(c') part 1 400 → the original part-1 failure is kept" 'deterministic-payload' $c.FullResult['class']
+# (c) part 2 400 / 503 → degraded/ok, the rest not sent, cadence advances, ⚠ stays
+foreach ($bad in @(@{ N = '400'; R = $r400 }, @{ N = '503'; R = $r503 })) {
+    $c2 = Invoke-DeliveryCase -Parts $dParts -Liveness $dLiv -Responses @{ 'P2' = $bad.R }
+    Check "(c) part 2 $($bad.N) → stops at the failed part" 'P1,P2' ($script:dvSent -join ',')
+    Check "(c) part 2 $($bad.N) → result degraded/ok" 'degraded/ok' "$($c2.Result['status'])/$($c2.Result['class'])"
+    CheckTrue "(c) part 2 $($bad.N) → not a full success" (-not (Test-DigestFullSuccess -Result $c2.Result)) ''
+    CheckTrue "(c) part 2 $($bad.N) → cadence advances" (Test-DigestDelivered -Result $c2.Result) ''
+    CheckTrue "(c) part 2 $($bad.N) → the error names 本文 2/3" ($c2.Result['error'] -match '本文 2/3') $c2.Result['error']
+}
+# liveness follow-up failure is still reported the R-12 way
+$c3 = Invoke-DeliveryCase -Parts @('P1') -Liveness $dLiv -Responses @{ 'L1' = $r503 }
+Check 'liveness follow-up 503 → degraded/ok' 'degraded/ok' "$($c3.Result['status'])/$($c3.Result['class'])"
+CheckTrue 'liveness follow-up 503 → the error names liveness 1/2' ($c3.Result['error'] -match 'liveness 1/2') $c3.Result['error']
+# a split that threw → degraded fallback, nothing of the body POSTed
+$c4 = Invoke-DeliveryCase -Parts @('') -Liveness $dLiv -PreSendFailure @{ status = 'failed'; class = 'deterministic-payload'; http_status = 0; error = 'digest split failed: x' }
+Check 'split failure → only the degraded fallback is POSTed' 'DEGRADED' ($script:dvSent -join ',')
+Check 'split failure → degraded/ok' 'degraded/ok' "$($c4.Result['status'])/$($c4.Result['class'])"
+# end-to-end on the 12-01 load: every part POSTed, then nothing else
+$c5 = Invoke-DeliveryCase -Parts $r1Parts
+CheckTrue '12-01 reproduction delivered — every part POSTed in order, full success' `
+    ((($script:dvSent -join "`u{1}") -eq ($r1Parts -join "`u{1}")) -and (Test-DigestFullSuccess -Result $c5.Result)) $script:dvSent.Count
+CheckTrue '12-01 reproduction delivered — no POST exceeds the Discord content limit' (@($script:dvSent | Where-Object { $_.Length -gt 2000 }).Count -eq 0) ''
 
 if ($script:failures -gt 0) {
     Write-Host ""

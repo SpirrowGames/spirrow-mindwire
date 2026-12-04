@@ -41,6 +41,18 @@
     "open PR by posting NEXT: pr-review into the thread its body names. Absent or dry-run:",
     "every PR is judged and logged, nothing is posted. Compare that log before switching on.",
     "It scans every clones project, whether or not a candidate names it; a held project is skipped.",
+    "Production runs mode 'on'.",
+    "",
+    "settled_close is OPTIONAL: { enabled: false, author: 'settled-closer', role: 'integrator',",
+    "grace_seconds: 86400, max_attempts: 10, breaker: 3 } (T-done-disposition-auto-close boundary 6,",
+    "src/spirrow_mindwire/settled_close/config.py). When enabled, the tick closes a thread whose head",
+    "is a proposer's STOP: done that has stood for the grace period, for the same projects as",
+    "auto_gate. Absent or enabled: false = nothing is spawned. Production runs it enabled.",
+    "",
+    "ledger_drift is OPTIONAL: { enabled: false, window_days: 30, stale_after_minutes: 60, bases:",
+    "['develop'] } (src/spirrow_mindwire/ledger_drift/config.py). When enabled, a read-only report of",
+    "where the Magickit task ledger lags reality (merged PRs, closed threads), shown in the digest.",
+    "Absent or enabled: false = nothing is spawned.",
     "",
     "owner_map is OPTIONAL. When present it turns on the resource-axis HOLD gate — a HOLD on the",
     "listed 'owning project' also stops every candidate that writes to the matching repo, even",
@@ -61,7 +73,9 @@
     "",
     "Do NOT list T-pr-review-* threads: they resolve to `NEXT: pr-review <ref>`, which fires the",
     "Tier B PR-gate against the paid Lexora/Gemini backend. Driving those from an unattended sweep",
-    "would spend money on a timer, so it stays an explicit human action."
+    "would spend money on a timer, so it stays an explicit human action.",
+    "",
+    "Adding a project: docs/onboarding-a-project.md. The one entry it needs here is clones."
   ],
   "projects": [
     "spirrow-magickit"
@@ -73,6 +87,14 @@
   "intake": {
     "mode": "shadow",
     "max_idle_days": 14
+  },
+  "auto_gate": {
+    "mode": "dry-run",
+    "auto_gate_daily_cap": 30,
+    "gate_bases": ["main", "develop"]
+  },
+  "settled_close": {
+    "enabled": false
   },
   "exclude": [
     "spirrow-mindwire/T-example-thread-not-to-discover"

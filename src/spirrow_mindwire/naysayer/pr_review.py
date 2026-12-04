@@ -49,7 +49,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from ..github.client import (
     PR_FILES_LIST_CAP,
@@ -88,12 +88,20 @@ from ..lexora.client import (
     ChatMessage,
     LexoraChatClient,
     LexoraClient,
+    LexoraHTTPError,
     LexoraTimeoutError,
 )
 from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
 from .conditions_check import ConditionsOutcome, ConditionsResolver, DesignConditionsCheck
+from .gate_input.build import build_widened_input
+from .gate_input.capacity import (
+    WidenedInputSettings,
+    flatten_for_lexora,
+    require_within_capacity,
+)
+from .gate_input.syntax_client import SyntaxUnitsClient
 from .n3_routing import (
     N3Request,
     TierDecision,
@@ -144,11 +152,13 @@ from .review_rounds import (
     OBJECTION_ELEMENT_KEYS,
     OBJECTIONS_SENTINEL,
     REVIEW_ROUND_RULES,
+    LedgerMeasure,
     ObjectionFacts,
     ReviewScope,
     count_round,
     log_round,
 )
+from .settled_ledger import build_ledger, count_hits
 
 logger = logging.getLogger(__name__)
 
@@ -1497,28 +1507,6 @@ class VerdictDecision:
     # short-circuit paths that construct no block at all.
     objections: ObjectionReport = ObjectionReport(status=ObjectionParse.MISSING)
     derived_verdict: ReviewEvent = ReviewEvent.REQUEST_CHANGES
-    # T-gate-blocks-on-miscounted-line-numbers (Bohr msg-3606 D-3 revise). When the driver's
-    # citation-verification pass demotes a blocking objection to advisory (its ``where``
-    # citation points at a blank line at head), the ORIGINAL objection is recorded here so
-    # the C-DEMOTED note in ``render_gate_notice`` can name what was demoted and why. The
-    # demotion itself is expressed on ``objections`` (the demoted entry has ``blocks=False``);
-    # this field carries the parallel evidence trail — same objection, unmodified — so the
-    # notice does not have to reconstruct "which advisory entries used to block" from
-    # ``objections`` alone. Empty tuple on the normal path.
-    demoted_objections: tuple[Objection, ...] = ()
-    # When the driver overrides ``gate_verdict`` because every blocking objection was demoted
-    # (Bohr msg-3606 D-3 revise: RC → COMMENT so the loop escalates to human instead of
-    # spending another Gemini round on a miscount). The override predicate is exactly the
-    # conjunction stated in that message — model wrote RC, no blocking objections remain
-    # after demotion, and none of the truncation safety valves fired (msg-1871). ``False``
-    # on the normal path.
-    gate_verdict_overridden: bool = False
-    # The head SHA the driver's citation-verification pass read blob content at, or ``None``
-    # when the pass did not run (test-only ``decide_verdict`` calls, or a run without CI
-    # head_sha). Preserved on the decision object so the C-DEMOTED note can name the exact
-    # commit whose bytes it inspected — a reader who wants to reproduce the demotion runs
-    # ``git show <sha>:<path>`` against this value.
-    verified_head_sha: str | None = None
     # How many column-zero ``VERDICT:`` lines the critique carried, from the same ``findall``
     # list the model verdict was taken from (msg-1978 §4). Read by the E-ambiguous note.
     # 0 on short-circuit paths that build a decision without parsing a critique.
@@ -1613,214 +1601,11 @@ _MARKER_A_HEADROOM = "<!-- mindwire:note A-headroom -->"
 _MARKER_B_DIFF = "<!-- mindwire:note B-diff -->"
 _MARKER_B_LEN = "<!-- mindwire:note B-len -->"
 _MARKER_C_SUPPRESSED = "<!-- mindwire:note C-suppressed -->"
-_MARKER_C_DEMOTED = "<!-- mindwire:note C-demoted -->"
 _MARKER_D_DIVERGENCE = "<!-- mindwire:note D-divergence -->"
 _MARKER_E_AMBIGUOUS = "<!-- mindwire:note E-ambiguous -->"
 _MARKER_F_CONDITIONS = "<!-- mindwire:note F-conditions -->"
 _MARKER_G_COVERAGE = "<!-- mindwire:note G-coverage -->"
 _MARKER_H_REVERSAL = "<!-- mindwire:note H-reversal -->"
-
-
-# ─── verify_citations: single-line where + empty-line predicate ─────────────────────
-#
-# T-gate-blocks-on-miscounted-line-numbers (Bohr msg-3604 D-2 revise, Einstein msg-3607).
-# The gate has an observed miscount pattern: a blocking objection's ``where`` cites
-# ``path:line`` where ``line`` is a paragraph-boundary blank at head, so the model's stated
-# premise ("Q-A is on line 287") is directly falsifiable and false. Left unhandled the
-# false-blocker consumes ``max_review_rounds`` on the same miscount over and over
-# (measured on ``spirrow-playproof#79``: 3 rounds spent, same 8/13 miscount rate across
-# the operator's 13-citation corpus in msg-3603).
-#
-# The v1 predicate is DELIBERATELY NARROW (§2 non-scope in msg-3604, tightened by
-# msg-3608 after Einstein's msg-3607 range objection): a blocking objection is demoted to
-# advisory iff (1) its ``where`` parses **exactly** as ``path:N`` (single integer, no
-# ranges/lists), (2) the head-side ``contents`` API reads the file (2xx or 404-→-None),
-# and (3) line ``N`` exists and is composed entirely of whitespace, OR ``N`` is past EOF.
-# All three failing → NO demotion. Ranges (``:N-M``) and lists (``:N,M``) are OUT for v1
-# because the endpoints-only shape false-demotes model padding, and the all-empty shape
-# defers to v2 telemetry (AC-8 ③ triggers v2).
-#
-# Path characters (PR #307 gate correction). The path segment permits any character other
-# than ``:`` (the line-number separator) and newlines — spaces are common in real
-# repositories (``Docs/My Spec.md``) and forbidding them made every objection whose
-# citation contained a space stay falsely blocking. ``:`` is still forbidden because a
-# citation like ``owner:path:line`` would parse ambiguously; the corpus does not carry
-# that shape and fetch_file_at fail-loud handles a nonsense path if one appears.
-_WHERE_SINGLE_LINE_RE = re.compile(r"^(?P<path>[^:\n]+):(?P<line>\d+)$")
-_EMPTY_LINE_RE = re.compile(r"^\s*$")
-
-# v1.1 (T-gate-blocks-on-miscounted-line-numbers, Bohr msg-8349 D-1 → msg-8355 D-1‴,
-# Einstein go after msg-8355). v1 demoted on the shape of the citation alone, and so
-# silenced a CORRECT blocking objection whose coordinate merely slipped onto a blank line
-# (msg-4792, #359: ``tests/test_script_writers_lf.py:108``, the claim held). What separates
-# #79 (false) from #359 (true) is whether the objection's ASSERTION is about the line
-# number, or the line number is only a coordinate. v1.1 adds a fourth conjunct (4‴): the
-# ``evidence`` must itself assert a miscount, in one of two structurally fixed shapes.
-#
-# P-1: "line 287 (not 288)" — and the FIRST number must equal the ``where`` N, so the
-#      objection claims "the right line is N" while N is blank at head: the claim is refuted
-#      on the spot. Every match is scanned (``finditer``), not just the first, so an earlier
-#      unrelated "line 10 (not 11)" cannot hide a later matching one (msg-8354 Obj-3-2).
-#      Whitespace and the colon are accepted in either order (msg-8355 Obj-3-1).
-# P-2: "pointing at (a|an|the) empty/blank line" — the claim is that the reference itself
-#      lands on nothing. No number check, so a plain ``search`` suffices.
-#
-# Deliberately NOT included (msg-8351 / msg-8353): bare "line N", "L123", ":N" (a
-# coordinate restated in prose), "off by N" (a real off-by-one bug report), "line number
-# references" (a parser-domain term), and a bare "blank line" (CRLF / fixture-writer PRs).
-# Adding a conjunct can only shrink the demoted set: v1.1 ⊆ v1 (D-2 monotonicity).
-_MISCOUNT_P1_RE = re.compile(
-    r"\blines?\s*:?\s*(?P<a>\d+)\s*\(\s*not\s+:?\s*\d+\s*\)", re.IGNORECASE
-)
-_MISCOUNT_P2_RE = re.compile(
-    r"\bpoint(?:s|ing)?\s+(?:at|to)\s+(?:(?:a|an|the)\s+)?(?:empty|blank)\s+lines?\b",
-    re.IGNORECASE,
-)
-
-
-def _miscount_assertion(evidence: str, line_no: int) -> str | None:
-    """Return the fragment of ``evidence`` that asserts a miscount at ``line_no``, else None.
-
-    (4‴) of the v1.1 demotion predicate (msg-8355 D-1‴). P-1 first: the first ``finditer``
-    match whose ``a`` equals ``line_no`` is returned. Failing that, P-2's matched substring.
-    The fragment is what the C-DEMOTED note quotes (D-4), so a human can check on the spot
-    that the objection really was about the line number.
-    """
-    for m in _MISCOUNT_P1_RE.finditer(evidence):
-        if int(m.group("a")) == line_no:
-            return m.group(0)
-    m2 = _MISCOUNT_P2_RE.search(evidence)
-    if m2 is not None:
-        return m2.group(0)
-    return None
-
-
-def _parse_single_line_where(where: str) -> tuple[str, int] | None:
-    """Return ``(path, line)`` iff ``where`` is exactly ``path:N`` for a positive integer N.
-
-    Deliberately strict: whitespace on either side of ``where`` is tolerated (models often
-    emit a trailing newline), but any INTERNAL structure that is not the ``path:N`` form —
-    a range ``:N-M``, a comma-separated list ``:N,M``, a "path only" citation without
-    ``:line``, a non-numeric suffix like ``:head`` or ``:abc``, a URL — returns ``None``
-    (caller keeps the objection blocking, unchanged). ``msg-3608 §D-2 (1) v1 final form``.
-
-    The path portion forbids ``:`` and newlines but permits any other character —
-    including spaces, since real repositories carry paths like ``Docs/My Spec.md`` (PR #307
-    gate correction). ``:`` remains forbidden because ``owner/repo:path:line`` would parse
-    ambiguously; a citation with an ``owner:`` fragment is a form the corpus has never
-    carried, and ``fetch_file_at`` will fail-loud on a nonsense path if one appears.
-    """
-    stripped = where.strip()
-    m = _WHERE_SINGLE_LINE_RE.match(stripped)
-    if m is None:
-        return None
-    line_no = int(m.group("line"))
-    if line_no < 1:
-        return None
-    return m.group("path"), line_no
-
-
-def _line_is_empty(content: str, line_no: int) -> bool:
-    """True iff line ``line_no`` of ``content`` (1-indexed) exists and is all whitespace.
-
-    Also true when ``line_no`` is past the file's last content line — an out-of-bounds
-    citation is fail-open on the DEMOTION direction (msg-3604 D-2 (3), "or N exceeds EOF"):
-    the citation is definitionally pointing at nothing, which is the exact ``pointing at
-    empty`` premise the demotion predicate targets.
-
-    Line-splitting matches ``str.splitlines()``: LF, CR, or CRLF each end one line, and a
-    trailing newline does not create a phantom empty line at EOF (so a file whose last
-    substantive line is ``:N`` returns ``False`` at ``line_no=N``, ``True`` at
-    ``line_no=N+1``). This matches what GitHub's own ``contents?ref=`` response yields —
-    the raw file bytes as committed — so a reader who fetches the same URL sees the same
-    line count.
-    """
-    lines = content.splitlines()
-    if line_no > len(lines):
-        return True
-    return _EMPTY_LINE_RE.match(lines[line_no - 1]) is not None
-
-
-async def verify_citations(
-    report: ObjectionReport,
-    *,
-    github: GitHubReviewClient,
-    pr: PrRef,
-    head_sha: str,
-) -> tuple[ObjectionReport, tuple[Objection, ...]]:
-    """Read the head tree for each single-line ``path:N`` citation; demote blocking→advisory
-    iff line N is blank AND the evidence asserts a miscount at N (v1.1 (4‴), see
-    :func:`_miscount_assertion`).
-
-    Returns ``(report', demoted)`` where ``report'`` carries the same objections in the same
-    order, with any that met the v1 demotion predicate replaced by their ``blocks=False``
-    variant; ``demoted`` is the tuple of ORIGINAL (still-blocking) objections that were
-    demoted, in encounter order, so the C-DEMOTED gate notice can name what was demoted
-    without hunting through ``objections`` for the "used to block" set.
-
-    **Read discipline (msg-3604 D-6, D-7).** Each ``(path, head_sha)`` is fetched at most
-    once per review — memoised in a local dict so a blocking objection citing the same
-    file twice does not double-bill the GitHub API. Any HTTP failure from
-    :meth:`fetch_file_at` other than 404 propagates as :class:`GitHubHTTPError`; the driver
-    does not swallow it. A read outage is fail-LOUD, not fail-open on the demotion
-    direction: "we could not read the file" is a different fact from "we read the file
-    and it says the line is non-empty", and collapsing them would hide the exact
-    verification outage the gate notice is supposed to make audible. 404 returns
-    ``None`` (a positive machine answer: the path does not exist at ``head_sha``),
-    which keeps the objection blocking — the missing-path case is not falsifiable by
-    this predicate.
-
-    **What is NOT touched** (msg-3608 §D-2 revise, Einstein msg-3607 dispose): non-single-
-    line ``where`` forms — ranges ``:N-M``, comma lists ``:N,M``, path-only citations,
-    ``:head`` / ``:abc`` non-numeric suffixes, URLs — are left as-is (blocking stays
-    blocking). Advisory objections are also untouched. A blocking objection whose
-    ``where`` fails the single-line parse costs zero reads: the parse fails before
-    :meth:`fetch_file_at` is called.
-    """
-    if not head_sha:
-        # No head sha to read against → cannot verify. The driver only calls this when
-        # ``ci.head_sha`` is known, but a defensive check keeps the helper callable in
-        # tests without threading a real CI status through.
-        return report, ()
-    cache: dict[tuple[str, str], str | None] = {}
-    demoted: list[Objection] = []
-    new_objs: list[Objection] = []
-    for o in report.objections:
-        if not o.blocks:
-            new_objs.append(o)
-            continue
-        parsed = _parse_single_line_where(o.where)
-        if parsed is None:
-            # Non-single-line where. Untouched (msg-3608 AC-3).
-            new_objs.append(o)
-            continue
-        path, line_no = parsed
-        if _miscount_assertion(o.evidence, line_no) is None:
-            # v1.1 (4‴): the evidence does not assert a miscount, so the line number is a
-            # coordinate, not the claim — a blank line there says nothing about whether the
-            # objection holds (msg-4792 / msg-4178). Keep blocking. Checked BEFORE the read:
-            # it is pure, and it spares the API call in the common coordinate-only case.
-            new_objs.append(o)
-            continue
-        cache_key = (path, head_sha)
-        if cache_key not in cache:
-            # Fail-loud: any non-404 HTTP error propagates and the whole review fails
-            # (msg-3604 D-7, AC-5). 404 → ``None`` (path missing at head).
-            cache[cache_key] = await github.fetch_file_at(pr, path=path, ref=head_sha)
-        content = cache[cache_key]
-        if content is None:
-            # 404: cannot verify, keep blocking (msg-3604 D-2 (2) fail-closed, AC-4).
-            new_objs.append(o)
-            continue
-        if _line_is_empty(content, line_no):
-            demoted.append(o)
-            new_objs.append(replace(o, blocks=False))
-        else:
-            # Line has content — the citation may still be wrong ("pointing at the WRONG
-            # non-empty line") but that is out of scope for v1; the objection stays
-            # blocking (msg-3604 D-2 (3) fail-closed, msg-3608 AC).
-            new_objs.append(o)
-    return replace(report, objections=tuple(new_objs)), tuple(demoted)
 
 
 def _model_verdict_label(mv: ModelVerdict) -> str:
@@ -1853,14 +1638,6 @@ def render_gate_notice(decision: VerdictDecision) -> str:
     # explains itself in the F note; without this guard the C note would blame a partial review
     # that never happened.
     fire_c = decision.suppressed and (view.truncated or decision.finish_reason == "length")
-    # C-DEMOTED (T-gate-blocks-on-miscounted-line-numbers, msg-3604 D-4 / msg-3606 D-3
-    # revise). Fires whenever ``verify_citations`` demoted at least one blocking objection,
-    # regardless of whether the demotion also triggered a gate_verdict override. The
-    # demotion itself is the fact the notice makes audible; the override rider is an
-    # extra clause inside the note. msg-1871's discipline reapplies verbatim: whenever
-    # the gate rewrites what the model wrote (blocking → advisory here, APPROVE → RC
-    # there), the notice must say so.
-    fire_c_demoted = bool(decision.demoted_objections)
     fire_d = decision.diverged
     fire_e = decision.model_verdict is ModelVerdict.AMBIGUOUS
     conditions = decision.design_conditions
@@ -1882,7 +1659,6 @@ def render_gate_notice(decision: VerdictDecision) -> str:
         or fire_b_diff
         or fire_b_len
         or fire_c
-        or fire_c_demoted
         or fire_d
         or fire_e
         or fire_f
@@ -2014,50 +1790,6 @@ def render_gate_notice(decision: VerdictDecision) -> str:
         lines.append(">")
         lines.append(f"> {_MARKER_F_CONDITIONS}")
         lines.extend(conditions.render_notice_lines())
-    if fire_c_demoted:
-        # T-gate-blocks-on-miscounted-line-numbers (msg-3604 D-4 / msg-3606 D-3 revise).
-        # The gate rewrote what the model wrote (a blocking objection became advisory
-        # because its cited line is blank at head); msg-1871's rule is that whenever the
-        # gate overrides the model, the notice names what and why. The note carries the
-        # ORIGINAL objection's ``where`` and the head sha the file was read at, so a
-        # reader can re-run the operator's own ``awk`` / ``sed`` verification against the
-        # same bytes and confirm the demotion for themselves — this citation is the
-        # audit trail msg-3602 §2 wanted from the gate.
-        head_sha_read = decision.verified_head_sha
-        head_short = head_sha_read[:12] if head_sha_read else "?"
-        demoted = decision.demoted_objections
-        wheres = ", ".join(f"`{o.where}`" for o in demoted)
-        lines.append(">")
-        lines.append(f"> {_MARKER_C_DEMOTED}")
-        lines.append(
-            f"> **Objection demoted by the gate — citation points at an empty line "
-            f"at head `{head_short}`.** {len(demoted)} blocking objection"
-            f"{'s' if len(demoted) != 1 else ''} demoted to advisory because the cited "
-            f"line(s) — {wheres} — are composed entirely of whitespace in the reviewed "
-            f"tree and each objection's own evidence asserts a miscount there. The "
-            f"objection text is preserved in the advisory bucket below; only its "
-            f"blocking classification was withdrawn."
-        )
-        # v1.1 D-4 (msg-8349 / msg-8355): quote the evidence fragment that satisfied (4‴),
-        # so a human can confirm on the spot that the claim really was about the line
-        # number. Recomputed from the preserved original objection with the same pure
-        # function the demotion used, so the quote cannot disagree with the decision.
-        for o in demoted:
-            parsed_where = _parse_single_line_where(o.where)
-            fragment = _miscount_assertion(o.evidence, parsed_where[1]) if parsed_where else None
-            if fragment is not None:
-                # \s* in the patterns can span a newline; collapse whitespace so the
-                # quote stays inside this one blockquote list item.
-                fragment = " ".join(fragment.split())
-                lines.append(f"> - `{o.where}` — miscount asserted: “{fragment}”")
-        if decision.gate_verdict_overridden:
-            lines.append(
-                "> Because every blocking objection was demoted and the model wrote "
-                "`VERDICT: REQUEST_CHANGES` on this run, the gate verdict was rewritten "
-                "from `REQUEST_CHANGES` to `COMMENT` — the same escalation path the "
-                "round-cap uses, so a human decides whether the miscount premise stands "
-                "instead of the loop spending another Gemini round on it."
-            )
     if fire_d:
         # Rider 1 (msg-2031) put in a channel that has readers. ``spec/process/README.md``
         # (fail-open 宣言先, 旧 §N.3) says a degradation announced only to a log is an
@@ -2139,8 +1871,13 @@ def _log_pr_round(
     completion: ChatCompletion,
     round_context: PrRoundContext,
     report: ObjectionReport,
+    ledger: LedgerMeasure | None = None,
 ) -> None:
-    """D5 for a PR-gate review. A block that would not parse is ``objections_unparsed``, not 0."""
+    """D5 for a PR-gate review. A block that would not parse is ``objections_unparsed``, not 0.
+
+    ``ledger`` is the Stage A measurement of T-pr-gate-settled-objections-ledger
+    (:func:`measure_ledger`); ``None`` logs its fields as ``-``.
+    """
     counts = None
     if report.status is not ObjectionParse.MISSING:
         counts = count_round(
@@ -2160,6 +1897,37 @@ def _log_pr_round(
         scope=round_context.scope,
         counts=counts,
         out_tokens=completion.usage.get("completion_tokens"),
+        ledger=ledger,
+    )
+
+
+def measure_ledger(
+    prior_reviews: tuple[str, ...],
+    pr_body: str | None,
+    report: ObjectionReport,
+    *,
+    prompt_bytes: int,
+) -> LedgerMeasure:
+    """Build the settled-objections ledger and measure it. Stage A: the ledger goes nowhere.
+
+    T-pr-gate-settled-objections-ledger msg-10102: the rendered ledger is only counted. It is
+    built with the same defang the previous review gets (:func:`_defang_prior`), so
+    ``ledger_bytes`` is what Stage B would add to the prompt, but nothing here hands it to a model
+    and there is no switch that would. ``repeat`` / ``settled_hit`` are ``None`` when the new
+    review's block did not parse, so an unread block is never counted as zero hits.
+    """
+    ledger = build_ledger(prior_reviews, pr_body, defang=_defang_prior)
+    hits = (
+        None
+        if report.status is ObjectionParse.MISSING
+        else count_hits(ledger, (o.where for o in report.objections))
+    )
+    return LedgerMeasure(
+        ledger_bytes=ledger.nbytes,
+        prompt_bytes=prompt_bytes,
+        ledger_omitted=ledger.omitted,
+        repeat=hits.repeat if hits else None,
+        settled_hit=hits.settled_hit if hits else None,
     )
 
 
@@ -2411,6 +2179,9 @@ class PrRoundContext:
     prev_sha: str = ""
     delta: str = ""
     prior_review: str = ""
+    # Every earlier whole-content review, oldest first, in every scope (T-pr-gate-settled-
+    # objections-ledger Stage A). Read only by the ledger measurement; ``render`` never shows it.
+    prior_reviews: tuple[str, ...] = ()
 
     def render(self) -> str:
         if self.scope != "delta":
@@ -2517,6 +2288,38 @@ def _format_b_a_marker(coverage: list[CrossPrApproveCoverage]) -> str:
         approved = c.approved_at or "unknown time"
         lines.append(f"- commit {c.sha[:12]} approved in {c.other_pr.slug} at {approved}")
     return "\n".join(lines)
+
+
+def _log_prompt_bytes(
+    pr_slug: str,
+    trace_id: str | None,
+    pass1: list[ChatMessage],
+    pass2: list[ChatMessage],
+    *,
+    widened: bool,
+    k_source: tuple[float, str] | None,
+) -> None:
+    """One line per review: each finished prompt's UTF-8 byte count with its ``trace_id``.
+
+    Calibration data for E-2(i) (design v3.9 §3), paired with the Lexora ledger's real input
+    token counts by ``trace_id``. Logged with the switch off too; the U=3 prompt is measured the
+    same way, flattened as Lexora flattens it.
+    """
+    p1 = flatten_for_lexora(pass1)
+    p2 = flatten_for_lexora(pass2)
+    k_text = "-" if k_source is None else f"{k_source[0]:g}/{k_source[1]}"
+    logger.info(
+        "gate prompt size %s trace_id=%s input=%s pass1_bytes=%d pass1_chars=%d "
+        "pass2_bytes=%d pass2_chars=%d k=%s",
+        pr_slug,
+        trace_id or "-",
+        "widened" if widened else "u3",
+        len(p1.encode("utf-8")),
+        len(p1),
+        len(p2.encode("utf-8")),
+        len(p2),
+        k_text,
+    )
 
 
 def _build_messages(
@@ -2668,6 +2471,14 @@ async def _raise_unread() -> str | None:
     raise NaysayerPrReviewError("PR facts unreadable; base ref unknown")
 
 
+@dataclass(frozen=True)
+class _PrBodyRead:
+    """One review's read of the PR body: ``body`` (``None`` when unanswered) or the ``error``."""
+
+    body: str | None
+    error: Exception | None
+
+
 class NaysayerPrReviewDriver:
     """Independent PR-diff code review via Lexora (one-shot) + GitHub (T20 → ADR-19 driver)."""
 
@@ -2688,7 +2499,16 @@ class NaysayerPrReviewDriver:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         n3_notifier: UnresolvedNotifier | None = None,
         turn_rows: TurnRowReader | None = None,
+        widened_input: WidenedInputSettings | None = None,
+        syntax_client: SyntaxUnitsClient | None = None,
     ) -> None:
+        # Widened gate input (T-gate-diff-context-truncates-branch-bodies). Off by default, and
+        # ``WidenedInputSettings`` refuses ``enabled=True`` unless EN holds, so the default path
+        # is the U=3 review exactly as before.
+        self._widened = widened_input if widened_input is not None else WidenedInputSettings()
+        self._syntax: SyntaxUnitsClient | None = syntax_client
+        if self._widened.enabled and self._syntax is None:
+            self._syntax = SyntaxUnitsClient(lexora_url)
         # ``None`` (the default): the tier is decided per PR by ``route_tier`` (ADR-14 §7.3 /
         # §7.6, :meth:`_route`). A string pins it (tests / an operator override).
         self._model = model
@@ -2773,9 +2593,13 @@ class NaysayerPrReviewDriver:
         # Query CI BEFORE the (costly) content review and short-circuit when it is not green —
         # fail-closed: failure / pending / UNKNOWN never APPROVE (fetch_ci_status never raises).
         ci = await self._github.fetch_ci_status(pr)
+        # One PR-body GET per review, shared by the design-conditions check and the Stage A
+        # ledger measurement (PR #612 gate advisory): read here only when the check needs it,
+        # and otherwise lazily by the measurement itself.
+        body_read = await self._read_pr_body(pr) if design_conditions is not None else None
         conditions = (
-            await self._resolve_conditions(pr, design_conditions)
-            if design_conditions is not None
+            await self._resolve_conditions(pr, design_conditions, body_read)
+            if design_conditions is not None and body_read is not None
             else None
         )
         conditions_active = conditions is not None and conditions.active
@@ -2904,6 +2728,10 @@ class NaysayerPrReviewDriver:
         rules = await read_head_rules(self._github, pr.owner, pr.repo, diff_head)
         view = await self._ignore_view(pr, diff, rules, base_ref=base_ref, head_sha=diff_head)
         truncated = view.truncated
+        # Widened gate input (design v3.6 R-1): a SEPARATE text, built from the raw diff, so the
+        # 150k truncation above stays on the raw U=3 diff only. ``None`` while the switch is off.
+        widened_text = await self._widened_text(pr, diff, rules, base_ref, diff_head)
+        review_text = widened_text if widened_text is not None else view.text
 
         # B-(a) accountability marker (msg-473 §5, msg-475 §5): resolve which commits in this
         # diff already carry a head-bound APPROVE on ANOTHER PR — the stacked-PR scenario
@@ -2930,7 +2758,7 @@ class NaysayerPrReviewDriver:
         coverage: list[CrossPrApproveCoverage] = list(coverage_lookup.coverage)
         # Fingerprint of the diff text the model reads (``view.text``: after ignore filtering
         # and truncation) — msg-8810 D-2''.
-        this_diff_sha256 = reviewed_diff_sha256(view.text)
+        this_diff_sha256 = reviewed_diff_sha256(review_text)
 
         # A-3 two-pass structure (msg-692 §1): run pass 1 (verdict) and pass 2 (ADR-pointer
         # collection) in parallel. Pass 1 = judge; pass 2 = index-injected hint collection whose
@@ -2948,6 +2776,7 @@ class NaysayerPrReviewDriver:
                 coverage=coverage,
                 round_context=round_context,
                 conditions=conditions,
+                review_text=review_text,
             )
         )
         tier = self._model if routing is None else routing.tier
@@ -2969,8 +2798,33 @@ class NaysayerPrReviewDriver:
             round_context=round_context,
             trace_id=trace_id,
             conditions=conditions,
+            widened_text=widened_text,
         )
 
+        if (
+            widened_text is not None
+            and isinstance(pass1_result, LexoraHTTPError)
+            and not isinstance(pass1_result, LexoraTimeoutError)
+        ):
+            # R-3 (design v3.6, v3.9 §3): with the widened input, a non-timeout Lexora failure on
+            # pass 1 (a context-length refusal arrives as one, most likely HTTP 502) takes the
+            # timeout's path: a COMMENT hold addressed to the human, no REQUEST_CHANGES, no retry
+            # at U=3 or with a cut input. Pinned by
+            # ``tests/test_gate_input_driver.py::test_ac8_pass1_refusal_is_a_comment_hold``.
+            return await self._degrade_on_timeout(
+                pr,
+                ci,
+                tier=tier,
+                pass2_selection=pass2_selection,
+                pass2_raw=pass2_raw,
+                post_critique=post_critique,
+                would_skip_head_unchanged=would_skip_head_unchanged,
+                would_cap=would_cap,
+                what_happened=(
+                    f"the naysayer's pass-1 review call on the widened gate input failed "
+                    f"({type(pass1_result).__name__}: {pass1_result})"
+                ),
+            )
         if isinstance(pass1_result, LexoraTimeoutError):
             # T-infra-failure-posts-empty-rc: pass 1 did not finish within the client timeout.
             # Degrade to a COMMENT-hold (addressed to the human) via the same post_critique +
@@ -3011,54 +2865,29 @@ class NaysayerPrReviewDriver:
         # matrix — see ``_oracle_gate_verdict`` in tests/test_pr_review_driver.py, which
         # re-states the rule as a 3-line reference and asserts equivalence.
         decision = decide_verdict(body, view=view, finish_reason=completion.finish_reason)
-        # What the model wrote, before citation checks can demote anything: D4 counts its format,
-        # and a demoted LATE blocker must not read as an out-of-scope advisory.
-        _log_pr_round(pr.slug, tier, completion, round_context, decision.objections)
-        # T-gate-blocks-on-miscounted-line-numbers (Bohr msg-3604 D-1 / msg-3606 D-3 revise).
-        # Between ``decide_verdict`` (which fixes ``gate_verdict`` from model verdict +
-        # truncation valves) and the notice/log/submit downstream, run one pass that verifies
-        # single-line ``path:N`` citations against the head-side tree — any blocking objection
-        # whose cited line is blank at head is demoted to advisory. If EVERY blocking objection
-        # was demoted AND the truncation valves are quiet AND the model wrote RC, the gate
-        # verdict is rewritten from REQUEST_CHANGES to COMMENT, so the loop escalates to the
-        # human instead of burning another Gemini round on the same falsified premise. msg-1871
-        # safety valve is preserved verbatim: a truncated review keeps its force-RC (no
-        # override), and an APPROVE model verdict short-circuits above so no override is
-        # relevant. The predicate is stated once here, then replayed by tests as the ORACLE
-        # (msg-3606 §D-3 revise) so a refactor cannot silently move it.
-        if ci.head_sha:
-            new_report, demoted = await verify_citations(
-                decision.objections,
-                github=self._github,
-                pr=pr,
-                head_sha=ci.head_sha,
-            )
-            if demoted:
-                gate_verdict_after = decision.gate_verdict
-                override_fired = False
-                safety_valves_quiet = not view.truncated and completion.finish_reason != "length"
-                if (
-                    not new_report.blocking
-                    and decision.model_verdict is ModelVerdict.REQUEST_CHANGES
-                    and decision.gate_verdict is ReviewEvent.REQUEST_CHANGES
-                    and safety_valves_quiet
-                ):
-                    gate_verdict_after = ReviewEvent.COMMENT
-                    override_fired = True
-                decision = replace(
-                    decision,
-                    gate_verdict=gate_verdict_after,
-                    objections=new_report,
-                    derived_verdict=derive_verdict(new_report),
-                    demoted_objections=demoted,
-                    gate_verdict_overridden=override_fired,
-                    verified_head_sha=ci.head_sha,
+        # What the model wrote, before the design-conditions check can override the verdict:
+        # D4 counts the format of the model's own objection block.
+        ledger_measure = await self._measure_ledger(
+            pr,
+            body_read,
+            round_context,
+            decision.objections,
+            prompt_bytes=sum(
+                len((m.content or "").encode("utf-8"))
+                for m in _build_messages(
+                    view.text,
+                    pr.slug,
+                    coverage=coverage,
+                    round_context=round_context,
+                    conditions=conditions,
+                    ignore_report=view.ignore_report,
                 )
-            else:
-                decision = replace(decision, verified_head_sha=ci.head_sha)
+            ),
+        )
+        _log_pr_round(pr.slug, tier, completion, round_context, decision.objections, ledger_measure)
         if conditions is not None and conditions.overrides:
-            # The deterministic design-conditions check has the last word, after the model and
-            # the citation pass: FAIL -> REQUEST_CHANGES, HOLD -> COMMENT. It can only close the
+            # The deterministic design-conditions check has the last word, after the model:
+            # FAIL -> REQUEST_CHANGES, HOLD -> COMMENT. It can only close the
             # gate (``cap`` never returns APPROVE).
             decision = replace(
                 decision,
@@ -3113,24 +2942,66 @@ class NaysayerPrReviewDriver:
             base_ref=base_ref,
         )
 
-    async def _resolve_conditions(
-        self, pr: PrRef, resolver: ConditionsResolver
-    ) -> DesignConditionsCheck:
-        """Read the PR body and run ``resolver`` on it. Any failure is a HOLD, never a pass.
+    async def _read_pr_body(self, pr: PrRef) -> _PrBodyRead:
+        """The PR body from one ``fetch_pr_state`` GET (the read the sweep uses).
 
-        The body is read with the same single GET the sweep uses (``fetch_pr_state``); an
-        unanswered read hands ``None`` to the resolver, which holds for the human. An exception
-        out of the resolver is caught here for the same reason: a check that could not run must
-        not let the review fall back to "no conditions".
+        Never raises: an exception is kept in :attr:`_PrBodyRead.error` so each consumer applies
+        its own failure rule (the conditions check holds, the ledger measurement drops to the
+        gate's own reviews). An unanswered read is a ``None`` body.
         """
         try:
             state = await self._github.fetch_pr_state(pr)
-            body = (
-                (state.body or "")
-                if state.resolution in (PrResolution.OPEN, PrResolution.CLOSED)
-                else None
+        except Exception as exc:  # each consumer decides fail-closed / fail-open
+            return _PrBodyRead(body=None, error=exc)
+        body = (
+            (state.body or "")
+            if state.resolution in (PrResolution.OPEN, PrResolution.CLOSED)
+            else None
+        )
+        return _PrBodyRead(body=body, error=None)
+
+    async def _measure_ledger(
+        self,
+        pr: PrRef,
+        body_read: _PrBodyRead | None,
+        round_context: PrRoundContext,
+        report: ObjectionReport,
+        *,
+        prompt_bytes: int,
+    ) -> LedgerMeasure | None:
+        """Stage A ledger measurement, fail-open: measurement must never cost a posted review.
+
+        ``body_read`` is the PR body this review already read for the design-conditions check;
+        only when no check ran (``None``) is the body fetched here, so a review makes at most one
+        PR-body GET. An unanswered or failed read builds the ledger from the gate's own reviews
+        alone. Any exception logs a warning and returns ``None``, which the round log shows as
+        ``-``.
+        """
+        try:
+            if body_read is None:
+                body_read = await self._read_pr_body(pr)
+            return measure_ledger(
+                round_context.prior_reviews, body_read.body, report, prompt_bytes=prompt_bytes
             )
-            return await resolver(body)
+        except Exception as exc:  # fail-open by design: telemetry never gates
+            logger.warning("settled ledger: measurement failed for %s: %s", pr.slug, exc)
+            return None
+
+    async def _resolve_conditions(
+        self, pr: PrRef, resolver: ConditionsResolver, body_read: _PrBodyRead
+    ) -> DesignConditionsCheck:
+        """Run ``resolver`` on the PR body this review read. Any failure is a HOLD, never a pass.
+
+        ``body_read`` comes from :meth:`_read_pr_body` (the same single GET the sweep uses); a
+        failed read re-raises here and holds, and an unanswered read hands ``None`` to the
+        resolver, which holds for the human. An exception out of the resolver is caught here for
+        the same reason: a check that could not run must not let the review fall back to "no
+        conditions".
+        """
+        try:
+            if body_read.error is not None:
+                raise body_read.error
+            return await resolver(body_read.body)
         except Exception as exc:  # fail-closed: an unrun check holds
             logger.warning("design conditions: check failed for %s: %s", pr.slug, exc)
             return DesignConditionsCheck(
@@ -3193,7 +3064,9 @@ class NaysayerPrReviewDriver:
         if not reviews:
             return PrRoundContext(round_number=1, scope="full")
         round_number = len(reviews) + 1
-        fallback = PrRoundContext(round_number=round_number, scope="full-fallback")
+        fallback = PrRoundContext(
+            round_number=round_number, scope="full-fallback", prior_reviews=tuple(reviews)
+        )
         prior = reviews[-1]
         footer = parse_verdict_footer(prior)
         prev_sha = footer[0] if footer is not None else ""
@@ -3217,6 +3090,7 @@ class NaysayerPrReviewDriver:
             prev_sha=prev_sha,
             delta=delta,
             prior_review=prior,
+            prior_reviews=tuple(reviews),
         )
 
     async def _route(
@@ -3227,6 +3101,7 @@ class NaysayerPrReviewDriver:
         coverage: list[CrossPrApproveCoverage],
         round_context: PrRoundContext | None = None,
         conditions: DesignConditionsCheck | None = None,
+        review_text: str | None = None,
     ) -> TierDecision:
         """Decide this PR's naysayer tier with :func:`route_tier` (ADR-14 §7.3 / §7.5 / §7.6).
 
@@ -3283,7 +3158,7 @@ class NaysayerPrReviewDriver:
                     listed.entries == facts.changed_files and listed.entries < PR_FILES_LIST_CAP
                 )
         messages = _build_messages(
-            view.text,
+            review_text if review_text is not None else view.text,
             pr.slug,
             coverage=coverage,
             round_context=round_context,
@@ -3370,6 +3245,7 @@ class NaysayerPrReviewDriver:
         round_context: PrRoundContext | None = None,
         trace_id: str | None = None,
         conditions: DesignConditionsCheck | None = None,
+        widened_text: str | None = None,
     ) -> tuple[Any, AdrPointerSelection, str]:
         """Execute pass 1 + pass 2 concurrently, return their (typed) outcomes.
 
@@ -3404,16 +3280,36 @@ class NaysayerPrReviewDriver:
         ``trace_id`` is set only for a request in the codex limit band, and both passes carry it,
         so the ledger's distinct trace ids count reviews rather than passes.
         """
+        text = widened_text if widened_text is not None else view.text
+        pass1_messages = _build_messages(
+            text,
+            pr_slug,
+            coverage=coverage,
+            round_context=round_context,
+            conditions=conditions,
+            ignore_report=view.ignore_report,
+        )
+        pass2_messages = _build_pass2_messages(text, pr_slug)
+        selected = self._widened.select_k() if widened_text is not None else None
+        if widened_text is not None:
+            # E-2 (design v3.7/v3.8): each finished prompt is checked on its own, before ANY call.
+            # Over either limit raises WidenedInputCapacityError: never cut, never U=3. Pinned by
+            # ``tests/test_gate_input_driver.py::test_ac7_over_capacity_fails_before_any_call``.
+            assert selected is not None  # enabled implies EN (WidenedInputSettings)
+            k, source = selected
+            for name, msgs in (("pass-1", pass1_messages), ("pass-2", pass2_messages)):
+                require_within_capacity(name, msgs, k=k, source=source)
+        _log_prompt_bytes(
+            pr_slug,
+            trace_id,
+            pass1_messages,
+            pass2_messages,
+            widened=widened_text is not None,
+            k_source=None if selected is None else (selected[0], selected[1].value),
+        )
         pass1_task = self._lexora.chat_completion(
             model=tier,
-            messages=_build_messages(
-                view.text,
-                pr_slug,
-                coverage=coverage,
-                round_context=round_context,
-                conditions=conditions,
-                ignore_report=view.ignore_report,
-            ),
+            messages=pass1_messages,
             # The codex tier's prompt limit is derived from CODEX_OUTPUT_RESERVE_TOKENS, so the
             # request stays within it. At the default budget this changes nothing; it caps a
             # deployment's larger review_max_tokens on this tier only.
@@ -3426,7 +3322,7 @@ class NaysayerPrReviewDriver:
             n3_routed=n3_routed,
         )
         pass2_task = self._collect_adr_pointers(
-            view.text, pr_slug, tier=tier, n3_routed=n3_routed, trace_id=trace_id
+            text, pr_slug, tier=tier, n3_routed=n3_routed, trace_id=trace_id
         )
         # ``return_exceptions=True`` isolates the two passes: pass 2's exception must never
         # reach the caller (fail-open), and pass 1's exception is inspected below so the
@@ -3474,6 +3370,27 @@ class NaysayerPrReviewDriver:
         selection = select_adr_pointers(raw, manifest_ids)
         return selection, raw
 
+    async def _widened_text(
+        self, pr: PrRef, diff: str, rules: IgnoreRules, base_ref: str, head_sha: str
+    ) -> str | None:
+        """The widened gate input with ``.naysayer-ignore`` applied, or ``None`` when off.
+
+        Fails loud (fetch errors, ``GateInputCorrespondenceError``): an input that cannot be
+        built is not replaced by the U=3 diff (msg-9184, msg-9783 item 2).
+        """
+        if not self._widened.enabled:
+            return None
+        widened = await build_widened_input(
+            cast(Any, self._github),
+            self._syntax,
+            owner=pr.owner,
+            repo=pr.repo,
+            base_ref=base_ref,
+            head_sha=head_sha,
+            raw_diff=diff,
+        )
+        return apply_ignore(widened.text, rules).text
+
     async def _degrade_on_timeout(
         self,
         pr: PrRef,
@@ -3485,6 +3402,7 @@ class NaysayerPrReviewDriver:
         post_critique: PostCritique,
         would_skip_head_unchanged: bool = False,
         would_cap: bool = False,
+        what_happened: str | None = None,
     ) -> PrReviewOutcome:
         """T-infra-failure-posts-empty-rc: a timed-out Lexora review → COMMENT-hold + human stop.
 
@@ -3515,14 +3433,19 @@ class NaysayerPrReviewDriver:
         on the safe-degrade path.
         """
         head = ci.head_sha or "?"
+        happened = (
+            f"What happened: {what_happened}, against head {head}.\n\n"
+            if what_happened is not None
+            else f"What happened: the naysayer's pass-1 review call exceeded the configured "
+            f"Lexora client timeout against head {head} and did not complete.\n\n"
+        )
         body = (
             # 1. This is NOT a fix request — do not push a "fix" on the strength of this post.
             f"This is not a fix request. Do not push a change on the strength of this posting: "
             f"the naysayer gate for {pr.slug} did not reach a verdict, so there is no critique to "
             f"answer.\n\n"
-            # 2. What failed (client timeout / head SHA).
-            f"What happened: the naysayer's pass-1 review call exceeded the configured Lexora "
-            f"client timeout against head {head} and did not complete.\n\n"
+            # 2. What failed (client timeout or, R-3, a widened-input refusal / head SHA).
+            f"{happened}"
             # 3. No verdict was reached ∴ this PR has NOT been approved by the gate.
             f"No verdict was reached. This PR has not been approved by the naysayer gate; do not "
             f"merge on the strength of this review.\n\n"
@@ -4173,6 +4096,8 @@ class NaysayerPrReviewDriver:
         """Close the shared Lexora + GitHub clients (driver teardown)."""
         await self._lexora.aclose()
         await self._github.aclose()
+        if self._syntax is not None:
+            await self._syntax.aclose()
 
 
 __all__ = [

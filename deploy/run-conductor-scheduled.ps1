@@ -139,7 +139,26 @@ $SessionLogTailLines  = 50
 # budget" is the manufacturing process for this whole defect class (Bohr msg-2401 §3-2). The budget
 # is what the transport accepts, never what we wish to list; not fitting is the truncation ladder's
 # job, and it has one.
+#
+# T-daily-digest-over-discord-limit-drops-body (Bohr msg-10539 D-1, msg-10541 §1): this constant is
+# the SEND layer's budget — the length of ONE Discord message — and nothing else. Until that thread
+# it was also the RENDER budget, and the two-in-one is what dropped the 2026-12-01 digest: the
+# ladder bounds section ROWS only, the always-emitted lines (Summon, ⚠, header, the liveness block,
+# the stop-reason / N-3 / ledger-drift lines, ~10 section headers with their `+N 件` lines, footer)
+# are not on it, so once they alone passed 1950 the renderer emitted 2067 chars and Discord answered
+# 400 (conductor-2026-12-01.log 09:03:39). The digest is now rendered against the WHOLE-BODY budget
+# Get-DigestRenderBudget derives from this constant and $DigestMaxParts, then cut by
+# Split-DigestMessage into at most $DigestMaxParts messages of at most this many characters each.
 $DigestBudget = 1950
+# The cap on the number of messages one digest may take. Bohr msg-10555 set it to 8: the 12-01 load
+# (隔離 4 / 飢餓 12 / human 駐機 39, production row widths) renders 12,768 chars, measured by
+# tests/Test-SweepDigest.ps1 "12-01 reproduction" on 2026-12-02; 6 messages carry 11,483 and 7
+# carry 13,397 (about 2 parked threads of headroom), 8 leaves about 9. A constant, so the delivered
+# length is still bounded by a constant (MaxParts × $DigestBudget) and not by the queue (msg-2401
+# §3-2, as transcribed in the comment above). The cap applies to the splitter's FINAL output,
+# overhead included; what does not fit is dropped with a counted `+K 行省略` line, never sent.
+# Raising it to make a queue fit is the manufacturing process named above — do not.
+$DigestMaxParts = 8
 
 # T-digest-exceeds-discord-limit-and-is-dropped D-6 / §4 (msg-2106): the daily digest is period-gated,
 # not interval-gated. Runs once per LOCAL day at or after this wall-clock time — that is the promise
@@ -191,6 +210,26 @@ $TurnIsolationStopExitCode = 10
 # launches_same_head, so no STALLED "the role went silent"), retry-pending is untouched, nobody is
 # quarantined, the repo is not skipped, and the notice is per candidate.
 $PreflightRefusedExitCode = 13
+# T-ephemeral-impl-clone-slot-per-thread A4 (msg-9400 §3): slot mode refused a CONTINUE whose turn
+# end did not record the work as saved (slot_continuation.SLOT_CONTINUE_REFUSED_EXIT_CODE). This
+# thread only is parked, on the MINDWIRE_SLOT_CONTINUE_REFUSED row; never the repo, never a retry.
+$SlotContinueRefusedExitCode = 14
+# T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-3'; Takahito ruling
+# 2026-12-02): the run's first spawn was refused before anything of the role started (the naysayer's
+# pre-start checks, or the dispatcher's own refusals) and no role was spawned before it. Mirrors
+# SPAWN_REFUSED_BEFORE_START_EXIT_CODE in src/spirrow_mindwire/conductor/spawn_refused.py (a pytest
+# pins the two). A launch deferral, like exits 11 / 13: the LAUNCH is reverted (not counted toward
+# backoff / launches_same_head), retry-pending is untouched, NO quarantine and no per-thread notice.
+# The candidate is retried with a growing delay ($SpawnRefusedRetryBase, doubling, capped at
+# $SpawnRefusedRetryCap) recorded in state\spawn-refused.json; the stall-ledger reads that file and
+# notifies ONCE per cause after an hour (msg-970 §2's "loud" now comes from the watchdog, not from
+# quarantine). If the LAUNCH cannot be reverted, "not counted" is not established and the run keeps
+# the generic exit-1 path (retry, then quarantine) as before.
+$SpawnRefusedBeforeStartExitCode = 15
+# The pre-start check calls the naysayer backend once, so a refused candidate is not retried every
+# tick: 5 min, 10 min, then every 15 min (Takahito 2026-12-02: "上限は 15 分程度").
+$SpawnRefusedRetryBase = [TimeSpan]::FromMinutes(5)
+$SpawnRefusedRetryCap = [TimeSpan]::FromMinutes(15)
 # A preflight-deferral episode alerts again, once, when it has lasted this long (design v2 D-5b):
 # a permanent failure misclassified as transient must not stay silent.
 $PreflightDeferredEscalateAfter = [TimeSpan]::FromHours(2)
@@ -206,6 +245,9 @@ $CloneRetreatTimeoutSeconds = 240
 # bounded at 40 s each); `slot-lease` only edits state/slot-leases.json under its lock.
 $SlotPrepTimeoutSeconds = 900
 $SlotFinishTimeoutSeconds = 300
+# A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
+# also covers the uv start-up and the one file or 1 MiB a step can overrun by.
+$QuarantineGcTimeoutSeconds = 90
 $SlotLeaseTimeoutSeconds = 60
 
 # --- paths -------------------------------------------------------------------------------------
@@ -228,6 +270,13 @@ $dirtyClonesStatePath = Join-Path $dataDir "state\dirty-clones.json"
 # Preflight-deferral episodes per GitHub repo (T-preflight-transient-gh-failure-quarantines-threads
 # design v2 D-5b): { repo_key: { first_at, last_at, count, escalated, repo_dir } }. Sweep-only writer.
 $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
+# Candidates whose spawn was refused before start (exit $SpawnRefusedBeforeStartExitCode), each with
+# its backoff. Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py),
+# which notifies once per cause after an hour.
+$spawnRefusedStatePath = Join-Path $dataDir "state\spawn-refused.json"
+# Launches the sweep holds back, by thread and for the whole sweep (Update-LaunchDeferredThreads).
+# Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py).
+$launchDeferredStatePath = Join-Path $dataDir "state\launch-deferred.json"
 # PR-B (T-role-exit-leaves-clone-off-default-branch): one row per launch whose exit is not yet
 # confirmed. Written before each launch, its own row dropped after a confirmed exit; the sweep's
 # hold acknowledgement for a parked clone requires the project to have no row and no `*` sentinel.
@@ -281,6 +330,9 @@ $venvSyncStatePath = Join-Path $dataDir "state\venv-sync.json"
 # T-composer-entrypoint-missing-drops-decision-cards D-3: parked decisions whose material did not
 # reach magickit (key -> { signature, reason, first_seen, last_attempt, attempts, ... }).
 $materialMissingPath = Join-Path $dataDir "state\material-missing.json"
+# T-human-parked-threads-do-not-reach-the-todo-board (msg-10170 r2): per-project consecutive failures of
+# the board parked index PUT (project -> { failures; reason; last_attempt_at; last_success_at }).
+$boardParkedSyncPath = Join-Path $dataDir "state\board-parked-sync.json"
 # T-sweep-preloop-overhead-exceeds-launch-budget D-4: the over-budget alert state machine and the
 # per-tick pre-loop samples the digest line reads (deploy/lib/PreLoopBudget.ps1). Single writer.
 $preLoopBudgetStatePath = Join-Path $dataDir "state\preloop-budget.json"
@@ -313,13 +365,12 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # L0/L1 digest lines, the numbered follow-ups and the snapshot. Pure helpers; the probes, the send
 # and the snapshot write live in the run section below.
 . (Join-Path $PSScriptRoot 'lib/ProjectLiveness.ps1')
-# The operator pass (T-operator-task-lane PR2): Test-OperatorLaneEnabled / ConvertTo-OperatorLaneCandidates /
-# Invoke-OperatorLanePass / Publish-OperatorLaneResult. Calls Write-Log and Send-NotificationIfChanged
-# at call time, so they may be defined further down.
-. (Join-Path $PSScriptRoot 'lib/OperatorLane.ps1')
 # settled_close (T-done-disposition-auto-close boundary 6): Test-SettledCloseEnabled /
 # Invoke-SettledCloseTick. Off unless sweep.json sets settled_close.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/SettledClose.ps1')
+# Board parked index (T-human-parked-threads-do-not-reach-the-todo-board, msg-10170 r2): Invoke-
+# ParkedIndexSync / Get-BoardParkedSyncDigestLines. Calls Write-Log and Invoke-MaterialPut at call time.
+. (Join-Path $PSScriptRoot 'lib/BoardParkedSync.ps1')
 # ledger_drift (T-ledger-writeback-on-merge-and-thread-close-on-task-done): read-only ledger drift
 # report per project. Off unless sweep.json sets ledger_drift.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/LedgerDrift.ps1')
@@ -336,8 +387,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # above the Write-Log definition is safe. The wrapper's LEASE state-machine is still inert (the
 # candidate-loop gate lands in PR 4); what activates in PR 2 is the READER half of Lease.ps1.
 . (Join-Path $PSScriptRoot 'lib/Lease.ps1')
-# T-ephemeral-impl-clone-slot-per-thread A3: the slot pool's decisions and notices (pure). Inert
-# unless [loop].slots_root is set, which the Python config refuses until A4.
+# T-ephemeral-impl-clone-slot-per-thread A3/A4: the slot pool's decisions and notices (pure). Inert
+# unless [loop].slots_root is set (accepted since A4; off by default).
+# A7: TOML basic-string escaping for Set-TomlValue (and Get-SlotModeConfig, via CloneSlot.ps1).
+. (Join-Path $PSScriptRoot 'lib/TomlString.ps1')
 . (Join-Path $PSScriptRoot 'lib/CloneSlot.ps1')
 
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
@@ -2027,8 +2080,13 @@ function Test-DigestFullSuccess {
 # so resending it next tick would duplicate it) but Test-DigestFullSuccess is false, so
 # last_full_success_period is not advanced and the ⚠ line reports the gap. The error names the
 # missing parts. No resend: the next period redraws digest and follow-ups from fresh facts.
+#
+# T-daily-digest-over-discord-limit-drops-body (msg-10539 D-3): the body's own parts 2..m are
+# follow-ups of the same kind and go through the same list, ahead of the liveness ones.
+# -FollowUpLabels names each entry in the error ("本文 2/3", "liveness 1/1"); without it the entries
+# are numbered k/n over the whole list.
 function Resolve-DigestSendResult {
-    param($FullResult, $DegradedResult = $null, [object[]]$FollowUpResults = @())
+    param($FullResult, $DegradedResult = $null, [object[]]$FollowUpResults = @(), [string[]]$FollowUpLabels = @())
     $result = $FullResult
     if ($null -ne $DegradedResult) {
         if ($DegradedResult -is [hashtable] -and $DegradedResult['status'] -eq 'sent') {
@@ -2045,12 +2103,214 @@ function Resolve-DigestSendResult {
         $r = $fu[$i]
         if (-not ($r -is [hashtable] -and $r['status'] -eq 'sent')) {
             $why = if ($r -is [hashtable] -and $r['error']) { "$($r['error'])" } else { 'not sent' }
-            $missing += "$($i + 1)/$($fu.Count) ($why)"
+            $label = if ($i -lt $FollowUpLabels.Count -and $FollowUpLabels[$i]) { $FollowUpLabels[$i] } else { "$($i + 1)/$($fu.Count)" }
+            $missing += "$label ($why)"
         }
     }
     if ($missing.Count -eq 0) { return $result }
     $httpStatus = if ($result.ContainsKey('http_status')) { $result['http_status'] } else { 200 }
-    return @{ status = 'degraded'; class = 'ok'; http_status = $httpStatus; error = "digest landed, liveness follow-up not delivered: $($missing -join ', ')" }
+    return @{ status = 'degraded'; class = 'ok'; http_status = $httpStatus; error = "digest landed, follow-up not delivered: $($missing -join ', ')" }
+}
+
+# ---- T-daily-digest-over-discord-limit-drops-body: render on the whole body, send per message ----
+# (Bohr msg-10539 D-1..D-4, revised by msg-10541 §1-§4 after Einstein msg-10540.)
+#
+# Two layers, two budgets:
+#   * render: New-DailyDigest is given Get-DigestRenderBudget's whole-body budget, so its ladder
+#     shapes the rows against what $DigestMaxParts messages can carry, not against one message.
+#   * send:   Split-DigestMessage cuts the rendered text into <= MaxParts messages of <= PartBudget
+#     chars each, fixed overhead included: what does not fit the last message is dropped and
+#     counted in one `+K 行省略（N 通の上限）` line. Both bounds are pinned for random and
+#     pathological inputs by tests/Test-SweepDigest.ps1 "split invariants" and
+#     "fixed overhead alone over the whole-body budget".
+
+# The fixed geometry of a split: the widest continuation header, the widest line a part can carry
+# after its body (the first part's `（続き N 通）` or the cap's `+K 行省略` line), and from them the
+# body capacity every part shares. One capacity for every part (msg-10541 §2): a line that fits it
+# fits wherever the packer puts it, so the long-line cut needs no per-part branch.
+function Get-DigestContinuationHeader { param([int]$Index, [int]$Count) return "日次ダイジェスト 続き ($Index/$Count)" }
+function Get-DigestFirstPartTail { param([int]$Remaining) return "（続き $Remaining 通）" }
+function Get-DigestCapLine { param([int]$Dropped, [int]$MaxParts) return "+$Dropped 行省略（$MaxParts 通の上限）" }
+function Get-DigestSplitGeometry {
+    param([int]$PartBudget, [int]$MaxParts, [int]$LineCount)
+    $headMax = (Get-DigestContinuationHeader -Index $MaxParts -Count $MaxParts).Length
+    $tailFirst = (Get-DigestFirstPartTail -Remaining ([math]::Max(1, $MaxParts - 1))).Length
+    $capLine = (Get-DigestCapLine -Dropped ([math]::Max(1, $LineCount)) -MaxParts $MaxParts).Length
+    $tailMax = [math]::Max($tailFirst, $capLine)
+    $bodyCap = $PartBudget - ($headMax + 1) - ($tailMax + 1)
+    return @{ HeadMax = $headMax; TailMax = $tailMax; BodyCap = $bodyCap }
+}
+
+# The whole-body budget the renderer is given: MaxParts bodies joined by newlines. K (the cap
+# line's count) is at most the line count, which is at most the character count, so sizing the
+# cap line for MaxParts × PartBudget lines is an upper bound. This is what the splitter could carry
+# with perfect packing; New-DailyDigestParts re-renders smaller when line-boundary packing loses
+# some of it.
+function Get-DigestRenderBudget {
+    param([int]$PartBudget, [int]$MaxParts)
+    $g = Get-DigestSplitGeometry -PartBudget $PartBudget -MaxParts $MaxParts -LineCount ($PartBudget * $MaxParts)
+    return $MaxParts * ($g.BodyCap + 1) - 1
+}
+
+# Cut a rendered digest into Discord messages (msg-10539 D-2, msg-10541 §1-§2). Returns
+# @{ Parts = string[]; Dropped = K lines; DroppedChars; Truncated = lines cut with …; LineMax }.
+#   * Cuts only at line boundaries, packing greedily; a line indented 4 spaces (repro-hint, Jev,
+#     取得失敗 rows) stays with the line above it unless that group alone exceeds one body.
+#   * Part 1 starts with the digest's own first line (Summon / ⚠ stay in the preview) and, when more
+#     parts follow, ends with `（続き m−1 通）`. Parts 2..m start with `日次ダイジェスト 続き (k/m)`.
+#   * A line longer than LineMax (the shared body capacity) becomes LineMax−1 chars + `…`.
+#   * More than MaxParts parts: the rest is dropped and the last part ends with
+#     `+K 行省略（MaxParts 通の上限）`, K = the dropped line count.
+# Afterwards every part is checked against PartBudget and the count against MaxParts; a breach
+# throws (a splitter bug, never expected), and the caller routes it to the degraded fallback.
+function Split-DigestMessage {
+    param([string]$Text, [int]$PartBudget, [int]$MaxParts)
+    if ($MaxParts -lt 1) { throw "Split-DigestMessage: MaxParts must be >= 1 (got $MaxParts)" }
+    $lines = @(([string]$Text) -split "`n")
+    $g = Get-DigestSplitGeometry -PartBudget $PartBudget -MaxParts $MaxParts -LineCount $lines.Count
+    $lineMax = $g.BodyCap
+    if ($lineMax -lt 2) { throw "Split-DigestMessage: PartBudget $PartBudget leaves no room for a body" }
+    $truncated = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].Length -gt $lineMax) {
+            # .NET offsets count UTF-16 code units: never keep a high surrogate without its low half
+            # (an emoji straddling the cut). Pinned by tests/Test-SweepDigest.ps1 (surrogate-boundary case).
+            $cut = $lineMax - 1
+            if ([char]::IsHighSurrogate($lines[$i][$cut - 1])) { $cut-- }
+            $lines[$i] = $lines[$i].Substring(0, $cut) + '…'; $truncated++
+        }
+    }
+    # Group each line with the 4-space-indented lines that continue it.
+    $blocks = New-Object System.Collections.Generic.List[object]
+    foreach ($l in $lines) {
+        if ($blocks.Count -gt 0 -and $l.StartsWith('    ')) { $blocks[$blocks.Count - 1].Add($l) }
+        else { $b = New-Object System.Collections.Generic.List[string]; $b.Add($l); $blocks.Add($b) }
+    }
+    # Greedy packing. A block that fits one body moves whole; a block that does not is placed line
+    # by line (each line already fits, after the cut above).
+    $parts = New-Object System.Collections.Generic.List[object]
+    $cur = New-Object System.Collections.Generic.List[string]
+    $curLen = 0
+    foreach ($b in $blocks) {
+        $blockLen = $b.Count - 1
+        foreach ($l in $b) { $blockLen += $l.Length }
+        $units = New-Object System.Collections.Generic.List[object]
+        if ($blockLen -le $lineMax) { $units.Add([string[]]$b.ToArray()) }
+        else { foreach ($l in $b) { $units.Add([string[]]@($l)) } }
+        foreach ($u in $units) {
+            $uLen = @($u).Count - 1
+            foreach ($l in $u) { $uLen += $l.Length }
+            $need = if ($cur.Count -eq 0) { $uLen } else { $curLen + 1 + $uLen }
+            if ($cur.Count -gt 0 -and $need -gt $lineMax) {
+                $parts.Add($cur)
+                $cur = New-Object System.Collections.Generic.List[string]
+                $need = $uLen
+            }
+            foreach ($l in $u) { $cur.Add($l) }
+            $curLen = $need
+        }
+    }
+    if ($cur.Count -gt 0) { $parts.Add($cur) }
+    $dropped = 0
+    $droppedChars = 0
+    $kept = $parts.Count
+    if ($kept -gt $MaxParts) {
+        for ($i = $MaxParts; $i -lt $parts.Count; $i++) {
+            foreach ($l in $parts[$i]) { $dropped++; $droppedChars += $l.Length + 1 }
+        }
+        $kept = $MaxParts
+    }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($k = 0; $k -lt $kept; $k++) {
+        $body = (@($parts[$k]) -join "`n")
+        $text = if ($k -eq 0) { $body } else { (Get-DigestContinuationHeader -Index ($k + 1) -Count $kept) + "`n" + $body }
+        if ($k -eq 0 -and $kept -gt 1) { $text += "`n" + (Get-DigestFirstPartTail -Remaining ($kept - 1)) }
+        if ($k -eq $kept - 1 -and $dropped -gt 0) { $text += "`n" + (Get-DigestCapLine -Dropped $dropped -MaxParts $MaxParts) }
+        $out.Add($text)
+    }
+    if ($out.Count -gt $MaxParts) { throw "Split-DigestMessage: $($out.Count) parts exceed MaxParts $MaxParts" }
+    for ($k = 0; $k -lt $out.Count; $k++) {
+        if ($out[$k].Length -gt $PartBudget) { throw "Split-DigestMessage: part $($k + 1) is $($out[$k].Length) chars, over $PartBudget" }
+    }
+    return @{ Parts = [string[]]$out.ToArray(); Dropped = $dropped; DroppedChars = $droppedChars; Truncated = $truncated; LineMax = $lineMax }
+}
+
+# Render against the whole-body budget, split, and — when line-boundary packing left the split over
+# MaxParts although the render fitted the budget — re-render smaller, so the renderer's own `+N 件`
+# (true per-section counts) absorbs the excess instead of the splitter's blunter `+K 行省略`.
+# At most $MaxRenders renders; the last split is returned as is (its bounds hold for any text).
+# When the fixed overhead alone exceeds MaxParts messages, re-rendering cannot help and the cap
+# line stays. $Render: { param([int]$Budget) <digest string> }, pure over arguments the caller fixed.
+function New-DailyDigestParts {
+    param([scriptblock]$Render, [int]$PartBudget, [int]$MaxParts, [int]$MaxRenders = 4)
+    $renderBudget = Get-DigestRenderBudget -PartBudget $PartBudget -MaxParts $MaxParts
+    $budget = $renderBudget
+    $text = $null
+    $split = $null
+    $renders = 0
+    while ($true) {
+        $text = [string](& $Render $budget)
+        $renders++
+        $split = Split-DigestMessage -Text $text -PartBudget $PartBudget -MaxParts $MaxParts
+        if ($split.Dropped -eq 0 -or $renders -ge $MaxRenders) { break }
+        $next = [math]::Min($budget, $text.Length) - $split.DroppedChars - 1
+        if ($next -lt 1 -or $next -ge $budget) { break }
+        $budget = $next
+    }
+    return @{ Text = $text; Split = $split; RenderBudget = $renderBudget; FinalBudget = $budget; Renders = $renders }
+}
+
+# Send a split digest (msg-10539 D-3, msg-10541 §3). Returns
+# @{ Result; FullResult; DegradedResult; FollowUpResults; FollowUpLabels }.
+#   * Part 1 goes first. A deterministic-payload failure of it sends $DegradedMessage, exactly as
+#     before; $PreSendFailure (a split that threw) stands in for part 1's result and takes the same
+#     path without a POST.
+#   * Body parts 2..m, then the liveness follow-ups, are sent only when the ORIGINAL part 1 landed
+#     (Test-DigestFullSuccess on $FullResult; a landed degraded fallback does not count —
+#     msg-10540 objection 3). $Pause runs before each of them (500 ms in production).
+#   * The first follow-up that does not land stops the rest, which are recorded as not sent. Any
+#     missing follow-up turns the result into degraded/ok via Resolve-DigestSendResult.
+# Each of those three behaviours is pinned by tests/Test-SweepDigest.ps1 "digest delivery" block.
+function Invoke-DigestDelivery {
+    param(
+        [string[]]$Parts,
+        [string[]]$LivenessFollowUps = @(),
+        [string]$DegradedMessage,
+        [scriptblock]$Send,
+        [scriptblock]$Pause = { Start-Sleep -Milliseconds 500 },
+        $PreSendFailure = $null
+    )
+    $fullResult = if ($null -ne $PreSendFailure) { $PreSendFailure } else { & $Send $Parts[0] }
+    $result = $fullResult
+    $degradedResult = $null
+    if ($fullResult -is [hashtable] -and $fullResult['status'] -eq 'failed' -and $fullResult['class'] -eq 'deterministic-payload') {
+        Write-Log "digest full payload rejected (400/413) — attempting degraded fallback ($($DegradedMessage.Length) chars)"
+        $degradedResult = & $Send $DegradedMessage
+        $result = Resolve-DigestSendResult -FullResult $fullResult -DegradedResult $degradedResult
+    }
+    $queue = @()
+    $labels = @()
+    $bodyCount = @($Parts).Count
+    for ($k = 1; $k -lt $bodyCount; $k++) { $queue += , $Parts[$k]; $labels += "本文 $($k + 1)/$bodyCount" }
+    $liv = @($LivenessFollowUps)
+    for ($k = 0; $k -lt $liv.Count; $k++) { $queue += , $liv[$k]; $labels += "liveness $($k + 1)/$($liv.Count)" }
+    $followUpResults = @()
+    if ($queue.Count -gt 0 -and (Test-DigestFullSuccess -Result $fullResult)) {
+        $stopped = $false
+        foreach ($msg in $queue) {
+            if ($stopped) {
+                $followUpResults += , @{ status = 'skipped'; class = 'ok'; error = 'not sent (an earlier follow-up did not land)' }
+                continue
+            }
+            & $Pause
+            $r = & $Send $msg
+            $followUpResults += , $r
+            if (-not ($r -is [hashtable] -and $r['status'] -eq 'sent')) { $stopped = $true }
+        }
+        $result = Resolve-DigestSendResult -FullResult $result -FollowUpResults $followUpResults -FollowUpLabels $labels
+    }
+    return @{ Result = $result; FullResult = $fullResult; DegradedResult = $degradedResult
+              FollowUpResults = $followUpResults; FollowUpLabels = $labels }
 }
 
 # T-digest-exceeds-discord-limit-and-is-dropped D-6 (msg-2106 §3, msg-2104): the digest cadence
@@ -2229,8 +2489,12 @@ function New-DailyDigest {
         # 0 or omitted = unbounded (legacy callers). When > 0, per-section entry lists are truncated
         # (oldest-first is preserved) and a `+N 件` marker records the exact number dropped, so the
         # header count is always the true total. If the fixed overhead alone exceeds the budget,
-        # the digest is emitted anyway (its overhead is small and self-consistent); a caller that
-        # cannot afford even the overhead should call New-DegradedDigestMessage directly.
+        # the digest is emitted anyway, OVER the budget: the ladder bounds rows, not the always-
+        # emitted lines. T-daily-digest-over-discord-limit-drops-body: that is how the 2026-12-01
+        # digest rendered 2067 chars against 1950. The production caller therefore passes the
+        # whole-body budget (Get-DigestRenderBudget) and lets Split-DigestMessage hold every
+        # message to one Discord message's length and the count to $DigestMaxParts — this
+        # renderer's output is no longer what goes into a single POST.
         [int]$Budget = 0,
         # T-digest-exceeds-discord-limit-and-is-dropped D-6: the ⚠ line derived from
         # notify-health.json. Prepended above the header when set — non-null iff the last full
@@ -2295,8 +2559,10 @@ function New-DailyDigest {
         # to its own 400-char budget by the lib, and every row the lib cut goes out as a numbered
         # follow-up (R-12). Cutting rows again here would drop them without a follow-up, which is
         # the INV-VIS failure the follow-ups exist to prevent. The block is a fixed cost, like the
-        # header, so later sections' running length counts it. Empty (the default) leaves the
-        # digest exactly as it was.
+        # header, so later sections' running length counts it — and, like every fixed cost, it is
+        # outside the ladder: with the whole-body budget it fits with room to spare; what bounds
+        # the delivered messages is Split-DigestMessage. Empty (the default) leaves the digest
+        # exactly as it was.
         [string[]]$ProjectLivenessLines = @()
     )
 
@@ -2495,10 +2761,15 @@ function New-DailyDigest {
     #   computation would be the same double-bookkeeping this thread already closed once in E-2,
     #   where the test harness kept its own copy of $DigestBudget.
     #
-    #   The upper bound is unchanged and still absolute: $digest.Length ≤ $Budget. The floor is
-    #   satisfiable for every input where one row per non-empty section fits at all; when even
-    #   that does not fit, the renderer says so in the section instead of quietly printing none
-    #   (msg-2436 §4 item 4).
+    #   The upper bound $digest.Length ≤ $Budget holds only while the always-emitted lines fit
+    #   $Budget: the ladder bounds rows, and the headers, `+N 件` lines and other fixed lines are
+    #   emitted regardless (T-daily-digest-over-discord-limit-drops-body: 2067 chars against 1950
+    #   on 2026-12-01). The earlier wording here, "absolute", was false and is withdrawn. Two layers
+    #   now: this renderer is given the WHOLE-BODY budget (Get-DigestRenderBudget, $DigestMaxParts
+    #   messages), and Split-DigestMessage holds each message to $DigestBudget and the count to
+    #   $DigestMaxParts for every input. The floor is satisfiable for every input where one row
+    #   per non-empty section fits at all; when even that does not fit, the renderer says so in
+    #   the section instead of quietly printing none (msg-2436 §4 item 4).
 
     function _EntryLine {
         param($Entry)
@@ -3211,6 +3482,188 @@ function Send-NotificationIfChanged {
     $State[$Key] = $Signature
 }
 
+# --- stops the stall-ledger notifies (T-unified-stop-watchdog PR-2) ---
+# The stall-ledger tick (deploy/run-stall-ledger-tick.ps1) is the one watch over every stop, and
+# sends its own notices when MINDWIRE_STALL_NOTIFY is `on`. A stop it was shown to catch -- in the
+# parallel run of 2026-11-30..12-02 (both channels caught it), or by a reproduction test in
+# tests/test_unified_stop_watchdog_pr2.py -- is then not notified here as well: the call goes
+# through Send-StopNotificationIfChanged instead of Send-NotificationIfChanged. Any other value
+# (unset / shadow / off) leaves this wrapper's notice in place, so the switch and the merge of this
+# change are independent and no stop is ever notified by neither.
+# The value is read the way spirrow_mindwire.stall_ledger.notify.mode_from_env reads it.
+function Test-StallLedgerNotifies {
+    return ("$env:MINDWIRE_STALL_NOTIFY".Trim().ToLowerInvariant() -eq 'on')
+}
+
+# Send-NotificationIfChanged for a stop the stall-ledger also notifies. While the stall-ledger
+# notifies, the signature is still recorded (so turning it back off does not resend every open
+# stop at once) and the log says where the notice went.
+function Send-StopNotificationIfChanged {
+    param([hashtable]$State, [string]$Key, [string]$Signature, [string]$Message)
+    if (Test-StallLedgerNotifies) {
+        if (-not (Test-NotificationSuppressed -State $State -Key $Key -Signature $Signature)) {
+            Write-Log "notification left to the stall-ledger (MINDWIRE_STALL_NOTIFY=on): $Key = $Signature"
+        }
+        $State[$Key] = $Signature
+        return
+    }
+    Send-NotificationIfChanged -State $State -Key $Key -Signature $Signature -Message $Message
+}
+
+# --- launches this sweep held back, for the stall-ledger (T-unified-stop-watchdog PR-2b) ---
+# A thread this sweep keeps not launching for a machine cause is stopped, but the stall-ledger's
+# per-thread threshold sees that only after 6h, and as 理由不明. So the sweep writes each such cause
+# to $launchDeferredStatePath and the ledger reports it from its next tick (stall_ledger/standing.py,
+# Takahito 2026-12-04). One flat map:
+#   "thread:<project>/<thread>" -> { cause, since, last_at, detail, head }  a candidate held back
+#   "host:<cause>"              -> { cause, since, last_at, detail }        the whole sweep held back
+# The thread part is the candidate key (Read-SweepConfig: "<project>/<thread_id>"), which is the
+# stall-ledger's own thread key. `head` is the thread's head msg id when it was held back. `since`
+# is when the cause began and is kept while the cause and the head hold; a thread row goes when the
+# thread gets any other outcome, when its head moves, or when it leaves the candidate list; a host
+# row goes when its cause clears.
+# Candidate disposition -> the cause the stall-ledger names (stall_ledger/playbook.py `deferred_*`),
+# '' for an outcome that clears the row, $null for one that says nothing new (the row stays).
+# Functions, not script variables, so the AST-lift tests see the same table.
+function Get-LaunchDeferredCause {
+    param([string]$Disposition)
+    switch ($Disposition) {
+        'git-sync-deferred'          { return 'git_sync' }
+        'ref-snapshot-unrecorded'    { return 'ref_snapshot' }
+        'preflight-deferred'         { return 'preflight_deferred' }
+        'preflight-deferred-skipped' { return 'preflight_deferred' }
+        'preflight-refused'          { return 'preflight_refused' }
+        'env-terminal'               { return 'credential' }
+        'slot-waiting'               { return 'slot_wait' }
+    }
+    $keep = @('not-reached', 'held', 'head-deferred', 'quarantined-skipped', 'dirty-clone-skip',
+              'dirty-clone-parked', 'spawn-refused', 'spawn-refused-wait')
+    if ($keep -contains $Disposition) { return $null }
+    return ''
+}
+
+# Read the state file back into plain rows. Get-JsonState turns ISO strings into [datetime], so
+# every value is written back as ISO here (the dirty-clone `since` bug, PR-2).
+function ConvertTo-LaunchDeferred {
+    param([hashtable]$State)
+    $out = @{}
+    if ($null -eq $State) { return $out }
+    foreach ($k in @($State.Keys)) {
+        $v = $State[$k]
+        if ($null -eq $v -or -not ("$k".StartsWith('thread:') -or "$k".StartsWith('host:'))) { continue }
+        $row = @{}
+        foreach ($f in 'cause', 'since', 'last_at', 'detail', 'head') {
+            $val = if ($v -is [hashtable]) { $v[$f] } elseif ($v.PSObject.Properties.Name -contains $f) { $v.$f } else { $null }
+            $row[$f] = if ($val -is [datetime]) { $val.ToUniversalTime().ToString('o') }
+                       elseif ($null -ne $val) { "$val" } else { $null }
+        }
+        if (-not $row.cause) { continue }
+        $out["$k"] = $row
+    }
+    return $out
+}
+
+# Set (or keep) one row. `since` stays while the cause is the same; -Since overrides it when the
+# cause carries its own start (a slot wait's waiting_since).
+# A start the sweep read from JSON arrives as a [datetime] (ConvertFrom-Json); "$value" would be
+# the culture's short form, which the stall-ledger cannot read. ISO either way.
+function ConvertTo-LaunchDeferredIso {
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('o') }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime.ToString('o') }
+    if ($null -eq $Value) { return '' }
+    return "$Value"
+}
+
+function Set-LaunchDeferredRow {
+    param([hashtable]$State, [string]$Unit, [string]$Cause, [string]$Detail = '', [string]$NowIso,
+          $Since = '', [string]$Head = '')
+    $Since = ConvertTo-LaunchDeferredIso $Since
+    $prev = $State[$Unit]
+    $same = $null -ne $prev -and $prev.cause -eq $Cause -and "$($prev.head)" -eq $Head
+    $start = if ($Since) { $Since }
+             elseif ($same -and $prev.since) { $prev.since }
+             else { $NowIso }
+    $row = @{ cause = $Cause; since = $start; last_at = $NowIso; detail = $Detail }
+    if ($Head) { $row.head = $Head }
+    $State[$Unit] = $row
+}
+
+# Fold one sweep's candidate outcomes into the thread rows.
+#   $Details / $Since : candidate key -> the cause's detail / start, where the sweep had one
+#   $Heads            : candidate key -> the head msg id this sweep read ('' / absent = not read)
+function Update-LaunchDeferredThreads {
+    param([hashtable]$State, [hashtable]$Dispositions, [string[]]$CandidateKeys, [string]$NowIso,
+          [hashtable]$Details = @{}, [hashtable]$Since = @{}, [hashtable]$Heads = @{})
+    $live = @{}
+    foreach ($k in @($CandidateKeys)) { if ($k) { $live["thread:$k"] = $true } }
+    foreach ($unit in @($State.Keys)) {
+        if ("$unit".StartsWith('thread:') -and -not $live.ContainsKey("$unit")) { $State.Remove($unit) }
+    }
+    foreach ($key in @($Dispositions.Keys)) {
+        $unit = "thread:$key"
+        $disposition = "$($Dispositions[$key])"
+        $cause = Get-LaunchDeferredCause -Disposition $disposition
+        $head = "$($Heads[$key])"
+        if ($cause) {
+            Set-LaunchDeferredRow -State $State -Unit $unit -Cause $cause -Detail "$($Details[$key])" `
+                -NowIso $NowIso -Since $Since[$key] -Head $head
+        }
+        elseif ($null -ne $cause) { $State.Remove($unit) }
+        elseif ($head -and $State.ContainsKey($unit) -and $State[$unit].head -and "$($State[$unit].head)" -ne $head) {
+            # Not launched this tick, but the thread moved on: the reason it was held back is old.
+            $State.Remove($unit)
+        }
+    }
+}
+
+# Set or clear one whole-sweep cause.
+function Update-LaunchDeferredHost {
+    param([hashtable]$State, [string]$Cause, [bool]$Active, [string]$NowIso, [string]$Detail = '',
+          $Since = '')
+    $unit = "host:$Cause"
+    if ($Active) { Set-LaunchDeferredRow -State $State -Unit $unit -Cause $Cause -Detail $Detail -NowIso $NowIso -Since $Since }
+    elseif ($State.ContainsKey($unit)) { $State.Remove($unit) }
+}
+
+# The end-of-sweep write: the whole-sweep causes, then the thread rows, then the file.
+#   $Starved     : Get-LaunchWaitStarved's rows ({ key; age })
+#   $SystemicHit : the K-budget hit of this sweep in words, '' when it was not hit. A wave stays
+#                  open until a sweep runs a role to the end without hitting K again.
+function Save-LaunchDeferred {
+    param([hashtable]$State, [string]$Path, [datetime]$NowUtc, [hashtable]$Dispositions, $Candidates,
+          [hashtable]$Details = @{}, [hashtable]$Since = @{}, $Starved = @(), [string]$SystemicHit = '',
+          [hashtable]$Heads = @{})
+    $nowIso = $NowUtc.ToString('o')
+    $rows = @($Starved | Where-Object { $null -ne $_ })
+    $starvedSince = ''
+    if ($rows.Count -gt 0) {
+        $oldest = ($rows | ForEach-Object { ([timespan]$_.age).TotalSeconds } | Measure-Object -Maximum).Maximum
+        $starvedSince = $NowUtc.AddSeconds(-[double]$oldest).ToString('o')
+    }
+    Update-LaunchDeferredHost -State $State -Cause 'launch_wait_starved' -Active ($rows.Count -gt 0) `
+        -NowIso $nowIso -Since $starvedSince -Detail (($rows | ForEach-Object { "$($_.key)" }) -join ', ')
+    if ($SystemicHit) {
+        Update-LaunchDeferredHost -State $State -Cause 'systemic' -Active $true -NowIso $nowIso -Detail $SystemicHit
+    }
+    elseif (@($Dispositions.Values | Where-Object { $_ -in @('worked', 'no-work') }).Count -gt 0) {
+        Update-LaunchDeferredHost -State $State -Cause 'systemic' -Active $false -NowIso $nowIso
+    }
+    Update-LaunchDeferredThreads -State $State -Dispositions $Dispositions `
+        -CandidateKeys @($Candidates | Where-Object { $null -ne $_ } | ForEach-Object { "$($_.key)" }) `
+        -NowIso $nowIso -Details $Details -Since $Since -Heads $Heads
+    Save-JsonState -Path $Path -State $State
+}
+
+# A machine-caused park (head_skip's terminal stop reasons): the stall-ledger reads it from
+# head_skip.json itself, so its notice is the ledger's while the ledger notifies. A park a human
+# asked for is not a stop, and stays here.
+function Test-MachineParkReason {
+    param([string]$StopReason)
+    return $StopReason -in @('malformed_handoff', 'no_handoff_to_human', 'no_progress_to_human',
+                             'self_handoff_to_human', 'stalled_to_human')
+}
+
 # --- dirty shared clone (T-timed-out-implementer-turn-leaves-dirty-shared-clone, design v4 D-2) ---
 # The daemon exits $DirtyCloneExitCode when its pre-dispatch guard refused to run any role on the
 # candidate's repo_dir. The clone is shared by every candidate with that repo_dir, so the rest of
@@ -3576,6 +4029,126 @@ function Get-PreflightRefusedPayload {
     return $null
 }
 
+# The MINDWIRE_SPAWN_REFUSED_PAYLOAD row of an exit-$SpawnRefusedBeforeStartExitCode run, as
+# @{ role; exc_type; detail }. An unreadable or missing row yields 'unknown' fields — the exit code
+# alone already says nothing was started.
+function Get-SpawnRefusedPayload {
+    param($Output)
+    $out = @{ role = ''; exc_type = 'unknown'; detail = '' }
+    foreach ($line in @($Output)) {
+        if ("$line" -match '^MINDWIRE_SPAWN_REFUSED_PAYLOAD\s+(.*)$') {
+            try {
+                $p = $Matches[1] | ConvertFrom-Json -ErrorAction Stop
+                if ($p.role) { $out.role = "$($p.role)" }
+                if ($p.exc_type) { $out.exc_type = "$($p.exc_type)" }
+                if ($p.detail) { $out.detail = "$($p.detail)" }
+            } catch { }
+            break
+        }
+    }
+    return $out
+}
+
+# The one line the quarantine notice gains when an exit-$SpawnRefusedBeforeStartExitCode run falls
+# back to the generic path — which happens only when its LAUNCH could not be reverted. The line says
+# no role was started, and (PR #626 gate round 1, objection 2) never claims the run was left out of
+# launches_same_head: the failed revert means it was counted.
+function Get-SpawnRefusedBeforeStartNote {
+    param($Output, [string]$RevertError)
+    $p = Get-SpawnRefusedPayload -Output $Output
+    $roleText = if ($p.role) { " role=$($p.role)" } else { '' }
+    $line = "どの role も起動していません（spawn 前に拒否: $($p.exc_type)$roleText）。"
+    $why = if ($RevertError) { "（$RevertError）" } else { '' }
+    return $line + "LAUNCH の取り消しに失敗したため、この run は launches_same_head に数えられています$why。"
+}
+
+# The deferral state (state\spawn-refused.json), one entry per candidate key:
+# @{ first_at; last_at; attempts; next_at; role; exc_type; detail; project; thread_id }.
+function ConvertTo-SpawnRefusedState {
+    param($State)
+    $out = @{}
+    if ($null -eq $State) { return $out }
+    $pairs = if ($State -is [hashtable]) { $State.GetEnumerator() | ForEach-Object { @{ k = $_.Key; v = $_.Value } } }
+             else { $State.PSObject.Properties | ForEach-Object { @{ k = $_.Name; v = $_.Value } } }
+    foreach ($pair in $pairs) {
+        $v = $pair.v
+        if ($null -eq $v) { continue }
+        $get = { param($n) if ($v -is [hashtable]) { $v[$n] } else { $v.$n } }
+        $out[$pair.k] = @{
+            first_at  = ConvertTo-RetryIso (& $get 'first_at')
+            last_at   = ConvertTo-RetryIso (& $get 'last_at')
+            next_at   = ConvertTo-RetryIso (& $get 'next_at')
+            attempts  = [int](& $get 'attempts')
+            role      = "$(& $get 'role')"
+            exc_type  = "$(& $get 'exc_type')"
+            detail    = "$(& $get 'detail')"
+            project   = "$(& $get 'project')"
+            thread_id = "$(& $get 'thread_id')"
+        }
+    }
+    return $out
+}
+
+# Record one more refusal of $Key and schedule its next attempt: $Base after the first refusal,
+# doubling, never more than $Cap. Pure apart from mutating $State; the clock is a parameter.
+function Update-SpawnRefusedDeferral {
+    param([hashtable]$State, [string]$Key, [string]$Project, [string]$ThreadId, [hashtable]$Payload,
+          [datetime]$NowUtc, [TimeSpan]$Base = $SpawnRefusedRetryBase, [TimeSpan]$Cap = $SpawnRefusedRetryCap)
+    $now = $NowUtc.ToUniversalTime()
+    $prev = $State[$Key]
+    $attempts = if ($null -ne $prev) { [int]$prev.attempts + 1 } else { 1 }
+    $minutes = [Math]::Min($Cap.TotalMinutes, $Base.TotalMinutes * [Math]::Pow(2, [Math]::Min($attempts - 1, 10)))
+    $first = if ($null -ne $prev -and $prev.first_at) { "$($prev.first_at)" } else { $now.ToString('o') }
+    $rec = @{
+        first_at  = $first
+        last_at   = $now.ToString('o')
+        next_at   = $now.AddMinutes($minutes).ToString('o')
+        attempts  = $attempts
+        role      = "$($Payload.role)"
+        exc_type  = "$($Payload.exc_type)"
+        detail    = "$($Payload.detail)"
+        project   = $Project
+        thread_id = $ThreadId
+    }
+    $State[$Key] = $rec
+    return $rec
+}
+
+# Whether $Key is still inside its backoff (its next attempt is later than $NowUtc).
+function Test-SpawnRefusedWaiting {
+    param([hashtable]$State, [string]$Key, [datetime]$NowUtc)
+    if ($null -eq $State -or -not $State.ContainsKey($Key)) { return $false }
+    $next = $null
+    try { $next = ConvertTo-UtcInstant $State[$Key].next_at } catch { $next = $null }
+    if ($null -eq $next) { return $false }
+    return $NowUtc.ToUniversalTime() -lt $next
+}
+
+# Whether a run ends a refusal episode: only proof that a role was spawned does (PR #626 gate round
+# 2, objection 2). That proof is the conductor's own stop line reporting at least one dispatched
+# round (`rounds=N`, N > 0, from Get-ConductorVerdict). An exit code alone proves nothing: exit 1
+# also covers spawn failures whose start state is unknown, and exit 0 also covers a stand-down that
+# spawned nothing (12-01: STALLED, rounds=0). Exits that stop before the spawn (clone guard,
+# git-sync, ref snapshot, preflight) and exit $SpawnRefusedBeforeStartExitCode never end it. An
+# episode that is not ended stays until a run proves a spawn or the thread leaves the sweep.
+function Test-SpawnRefusedEpisodeOver {
+    param([int]$ExitCode, $Rounds)
+    if ($ExitCode -eq $SpawnRefusedBeforeStartExitCode -or $ExitCode -eq $GitSyncDeferredExitCode -or
+        -not (Test-RefSnapshotEpisodeOver -ExitCode $ExitCode)) { return $false }
+    return ($null -ne $Rounds -and "$Rounds" -match '^\d+$' -and [int]$Rounds -gt 0)
+}
+
+# Drop entries whose thread left the sweep (closed, unregistered): nothing will retry them, and the
+# watchdog would keep listing them. Returns the removed keys.
+function Remove-SpawnRefusedNotCandidates {
+    param([hashtable]$State, [string[]]$CandidateKeys)
+    $removed = @()
+    foreach ($k in @($State.Keys)) {
+        if (@($CandidateKeys) -notcontains $k) { [void]$State.Remove($k); $removed += $k }
+    }
+    return ,$removed
+}
+
 function Get-PreflightRefusedNoticeKey {
     param([string]$CandidateKey)
     return "preflight-refused:$CandidateKey"
@@ -3649,7 +4222,12 @@ function ConvertTo-DirtyCloneParking {
         $row = @{}
         foreach ($f in 'repo_dir', 'reason', 'head', 'detail', 'since', 'signature') {
             $val = if ($v -is [hashtable]) { $v[$f] } elseif ($v.PSObject.Properties.Name -contains $f) { $v.$f } else { $null }
-            $row[$f] = if ($null -ne $val) { "$val" } else { $null }
+            # Get-JsonState's ConvertFrom-Json turns an ISO `since` into a [datetime], and "$val"
+            # would write it back in the culture's short form ("12/02/2026 03:00:00"): the
+            # stall-ledger could no longer read it, and its notice id (which carries `since`)
+            # changed on the first re-save, so one parked clone was notified as cleared and new.
+            $row[$f] = if ($val -is [datetime]) { $val.ToUniversalTime().ToString('o') }
+                       elseif ($null -ne $val) { "$val" } else { $null }
         }
         if (-not $row.repo_dir) { continue }  # unprobeable without it; a fresh exit 8 re-adds it
         $out["$k"] = $row
@@ -3694,14 +4272,18 @@ function Invoke-CloneCheck {
 # for one launch. Returns @{ code; stdout; stderr }; a probe that could not run or timed out reports
 # code -1 (Get-SlotPrepDecision parks the thread with clone_slot_prep_crashed). --branch and --base
 # are left to slot-prep: loop/<stem> (the git-sync name) and the mirror's default branch.
+# A8 (Bohr msg-10088 fix 1): -HooksPath is the shared clone's core.hooksPath, which slot-prep copies
+# into the slot. It goes as one '--hooks-path=<value>' token so an empty value still reaches
+# slot-prep (which parks the turn with a reason) instead of being dropped from the argv.
 function Invoke-SlotPrep {
-    param([string]$SlotsRoot, [string]$Repo, [string]$OriginUrl, [string]$StateDir,
+    param([string]$SlotsRoot, [string]$Repo, [string]$OriginUrl, [string]$HooksPath, [string]$StateDir,
           [int]$SlotsPerRepo, [string]$ThreadId, [string]$TurnId)
     $perRepo = "$SlotsPerRepo"
     $wrapperPid = "$PID"
+    $hooksArg = "--hooks-path=$HooksPath"
     $r = Invoke-BoundedUvProbe -Label 'slot-prep' -TimeoutSeconds $SlotPrepTimeoutSeconds `
         -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-prep', '--slots-root', $SlotsRoot, '--repo', $Repo,
-                     '--origin-url', $OriginUrl, '--state-dir', $StateDir, '--slots-per-repo', $perRepo,
+                     '--origin-url', $OriginUrl, $hooksArg, '--state-dir', $StateDir, '--slots-per-repo', $perRepo,
                      '--thread-id', $ThreadId, '--turn-id', $TurnId, '--wrapper-pid', $wrapperPid)
     if (-not $r.ok) { return @{ code = -1; stdout = ''; stderr = "$($r.error)" } }
     return @{ code = [int]$r.code; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
@@ -3711,17 +4293,46 @@ function Invoke-SlotPrep {
 # origin, the slot_turn_result row, then release / quarantine. Returns @{ code; stdout; stderr }.
 function Invoke-SlotFinish {
     param([string]$SlotsRoot, [string]$Repo, [string]$Project, [string]$StateDir,
-          [string]$SlotName, [string]$ThreadId, [string]$TurnId)
-    $r = Invoke-BoundedUvProbe -Label 'slot-finish' -TimeoutSeconds $SlotFinishTimeoutSeconds `
-        -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-finish', '--slots-root', $SlotsRoot, '--repo', $Repo,
-                     '--project', $Project, '--state-dir', $StateDir, '--slot', $SlotName,
-                     '--thread-id', $ThreadId, '--turn-id', $TurnId)
+          [string]$SlotName, [string]$ThreadId, [string]$TurnId, [string]$GuardReason = '')
+    # A5 D-5: on exit 8 the guard's reason rides along, and slot-finish quarantines the slot. Two
+    # literal call sites, so tests/test_bounded_probe_cli_contract.py checks each argv.
+    if ($GuardReason) {
+        $r = Invoke-BoundedUvProbe -Label 'slot-finish-guard' -TimeoutSeconds $SlotFinishTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-finish', '--slots-root', $SlotsRoot, '--repo', $Repo,
+                         '--project', $Project, '--state-dir', $StateDir, '--slot', $SlotName,
+                         '--thread-id', $ThreadId, '--turn-id', $TurnId, '--guard-reason', $GuardReason)
+    } else {
+        $r = Invoke-BoundedUvProbe -Label 'slot-finish' -TimeoutSeconds $SlotFinishTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'slot-finish', '--slots-root', $SlotsRoot, '--repo', $Repo,
+                         '--project', $Project, '--state-dir', $StateDir, '--slot', $SlotName,
+                         '--thread-id', $ThreadId, '--turn-id', $TurnId)
+    }
     if (-not $r.ok) { return @{ code = -1; stdout = ''; stderr = "$($r.error)" } }
     return @{ code = [int]$r.code; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
 }
 
 # A3: move one lease (spawning before the conductor starts; release when a borrowed slot is not
 # launched after all). Returns the exit code, -1 when the probe could not run.
+# A5 D-6 (Bohr msg-9901 / msg-9903 / msg-9905): one bounded quarantine GC pass per tick, slot mode
+# only, before any candidate launches. It deletes only quarantines whose export it re-verified;
+# everything it keeps comes back as notices, sent once each (key + signature dedup). A failure is
+# logged and the sweep goes on: GC is housekeeping, it never stops a launch.
+function Invoke-QuarantineGc {
+    param([string]$SlotsRoot, [string]$StateDir)
+    try {
+        $r = Invoke-BoundedUvProbe -Label 'quarantine-gc' -TimeoutSeconds $QuarantineGcTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'quarantine-gc', '--slots-root', $SlotsRoot, '--state-dir', $StateDir)
+        if (-not $r.ok) { Write-Log "WARN quarantine-gc: did not run ($($r.error)) — the sweep goes on"; return }
+        $row = Get-SlotRow -Stdout "$($r.stdout)" -Prefix 'MINDWIRE_QUARANTINE_GC '
+        if ($null -eq $row) { Write-Log "WARN quarantine-gc: exit=$($r.code), no row — $($r.stderr)"; return }
+        Send-SlotNotices -NotifyState $notifyState -Notices (Get-QuarantineGcNotices -Row $row)
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+        Write-Log ("quarantine-gc: deleted=$(@($row.deleted).Count) verified=$($row.verified) remaining_due=$($row.remaining_due) " +
+                   "deleting_pending=$($row.deleting_pending) kept_noticed=$(@($row.notices).Count) seconds=$($row.seconds)")
+    }
+    catch { Write-Log "WARN quarantine-gc: $($_.Exception.Message) — the sweep goes on" }
+}
+
 function Invoke-SlotLease {
     param([string]$Action, [string]$StateDir, [string]$Repo, [string]$SlotName, [string]$TurnId)
     $r = Invoke-BoundedUvProbe -Label 'slot-lease' -TimeoutSeconds $SlotLeaseTimeoutSeconds `
@@ -3740,6 +4351,16 @@ function Get-SlotOriginUrl {
     return "$url".Trim()
 }
 
+# A8 (Bohr msg-10088 fix 1): the candidate's own clone's effective core.hooksPath, the secret guard
+# the slot is armed with. Effective and with --path, as preflight P3 reads it. '' when unset or
+# unreadable (slot-prep then parks the thread with provision_failed and a reason).
+function Get-SlotHooksPath {
+    param([string]$RepoDir)
+    $value = git -C $RepoDir config --get --path core.hooksPath 2>$null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return "$value".Trim()
+}
+
 # A borrowed slot that is not launched after all goes back to the pool: it was checked and nothing
 # has run in it since. Called on every not-launched path after the borrow. $null lease: no-op.
 function Undo-SlotBorrow {
@@ -3753,15 +4374,54 @@ function Undo-SlotBorrow {
 # A3: the turn-end step for a borrowed slot — slot-finish, its notices, its log line. Returns the
 # Get-SlotFinishDecision result (park_code set when this thread must park).
 function Complete-SlotTurn {
-    param($Lease, [string]$SlotsRoot, [string]$Project, [string]$StateDir, [string]$ThreadId, [string]$CandidateKey)
+    param($Lease, [string]$SlotsRoot, [string]$Project, [string]$StateDir, [string]$ThreadId, [string]$CandidateKey,
+          [string]$GuardReason = '')
     $finRun = Invoke-SlotFinish -SlotsRoot $SlotsRoot -Repo $Lease.repo -Project $Project -StateDir $StateDir `
-        -SlotName $Lease.slot_name -ThreadId $ThreadId -TurnId $Lease.turn_id
+        -SlotName $Lease.slot_name -ThreadId $ThreadId -TurnId $Lease.turn_id -GuardReason $GuardReason
     $finRow = Get-SlotRow -Stdout $finRun.stdout -Prefix 'MINDWIRE_SLOT_FINISH '
     $decision = Get-SlotFinishDecision -Code $finRun.code -Row $finRow -Repo $Lease.repo `
         -SlotName $Lease.slot_name -CandidateKey $CandidateKey -Stderr $finRun.stderr
     Send-SlotNotices -NotifyState $notifyState -Notices $decision.notices
     Write-Log "slot-finish ${CandidateKey}: $($Lease.slot) outcome=$($decision.outcome) exit=$($finRun.code)"
     return $decision
+}
+
+# A3/A4: what happens to a borrowed slot once the run returned. Exit 7 is a kill that could not be
+# confirmed: a session may still be writing in the slot, so slot-finish does not run and the lease
+# stays held (PR #594 gate Obj-1-1; the same rule as the inflight row), with one notice. Every other
+# code, including the hard budget's confirmed kill (exit 6), runs slot-finish. Either way the
+# lease is no longer open for the top-level finally. Returns @{ retained; park_code; unused }.
+# Exit 14 (slot mode refused a CONTINUE, A4) is raised before any implementer turn ran in this
+# borrow, so the borrow is UNUSED: it goes back to the pool by a plain release, with NO
+# slot_turn_result row (PR #598 gate Obj-1-1). A slot-finish here would record this unused clean
+# slot as `pushed`, and judge_slot_continuation, which reads the thread's LAST recorded turn,
+# would then admit the refused CONTINUE on its next retry or unpark although the earlier turn's
+# work is still unsaved (rescue_failed) or unrecorded (no_record). Releasing without a row keeps
+# the earlier turn the last one, so the refusal stands until that turn's work is dealt with.
+# Exit 8 (A5 D-5, Bohr msg-9899 §1): the clone guard refused the borrowed slot. slot-finish runs with
+# -GuardReason (the reason in the run's MINDWIRE_DIRTY_CLONE_PAYLOAD row, Get-DirtyClonePayloadReason),
+# so the slot is rescued, recorded and quarantined, never handed back as it is; a failed rename parks
+# this thread only (park_code). The repo is not parked.
+function Complete-SlotAfterRun {
+    param($Lease, [int]$Code, [string]$SlotsRoot, [string]$Project, [string]$StateDir, [string]$ThreadId, [string]$CandidateKey,
+          [string]$Output = '')
+    $script:slotOpen = $null
+    if ($Code -eq $SlotContinueRefusedExitCode) {
+        Undo-SlotBorrow -Lease $Lease -StateDir $StateDir -CandidateKey $CandidateKey
+        Write-Log "slot-returned-unused ${CandidateKey}: $($Lease.slot) turn=$($Lease.turn_id) — exit=$Code (CONTINUE refused before any turn ran); no slot_turn_result row"
+        return @{ retained = $false; park_code = $null; unused = $true }
+    }
+    if ($Code -eq $ConductorKillUnconfirmedExitCode) {
+        Send-SlotNotices -NotifyState $notifyState -Notices @(Get-SlotRetainedNotice -Repo $Lease.repo `
+            -SlotName $Lease.slot_name -Slot $Lease.slot -TurnId $Lease.turn_id -ThreadId $ThreadId `
+            -CandidateKey $CandidateKey -Cause "exit=$Code, kill not confirmed")
+        Write-Log "slot-retained ${CandidateKey}: $($Lease.slot) turn=$($Lease.turn_id) — exit=$Code, end not confirmed; lease kept, no slot-finish"
+        return @{ retained = $true; park_code = $null; unused = $false }
+    }
+    $guardReason = if ($Code -eq $DirtyCloneExitCode) { Get-DirtyClonePayloadReason -Output $Output } else { '' }
+    $finish = Complete-SlotTurn -Lease $Lease -SlotsRoot $SlotsRoot -Project $Project `
+        -StateDir $StateDir -ThreadId $ThreadId -CandidateKey $CandidateKey -GuardReason $guardReason
+    return @{ retained = $false; park_code = $finish.park_code; unused = $false }
 }
 
 # A3: the top-level finally's backstop for a lease still open when the tick ends by a throw. A
@@ -3785,10 +4445,16 @@ function Close-OpenSlot {
 }
 
 # Send each notice of a slot decision through the sweep's dedup (key + signature).
+# A slot wait is a held-back launch the stall-ledger reports (PR-2b, launch-deferred.json `slot_wait`);
+# the slot pool's other notices (kept, retained, rescue failed, park) stay here.
 function Send-SlotNotices {
     param([hashtable]$NotifyState, [object[]]$Notices)
     foreach ($n in @($Notices)) {
         if ($null -eq $n) { continue }
+        if ("$($n.key)".StartsWith('__slot_wait__/')) {
+            Send-StopNotificationIfChanged -State $NotifyState -Key $n.key -Signature $n.signature -Message $n.message
+            continue
+        }
         Send-NotificationIfChanged -State $NotifyState -Key $n.key -Signature $n.signature -Message $n.message
     }
 }
@@ -3964,7 +4630,7 @@ function Update-DirtyCloneParking {
             Set-DirtyCloneParked -Parked $Parked -RepoDir $repoDir -Notice $notice -NowIso $NowIso
             $staged = Get-DirtyCloneStagedAlert -Signature $notice.signature -Message $notice.message -RepoDir $repoDir `
                 -SinceIso "$($Parked[$key].since)" -Now $nowDt -ParkedCount ([int]$ParkedCounts[$key]) -RecordsPath $RecordsPath -RecordsByRepo $recordsByRepo
-            Send-NotificationIfChanged -State $NotifyState -Key $notice.key -Signature $staged.signature -Message $staged.message
+            Send-StopNotificationIfChanged -State $NotifyState -Key $notice.key -Signature $staged.signature -Message $staged.message
             Write-Log "dirty-clone-parked ${repoDir}: clone-check exit 8 sig=$($staged.signature) (since $($Parked[$key].since))"
             continue
         }
@@ -3980,7 +4646,7 @@ function Update-DirtyCloneParking {
                  "clone: $repoDir`n$tailText")
         $staged = Get-DirtyCloneStagedAlert -Signature $sig -Message $body -RepoDir $repoDir `
             -SinceIso "$($rec.since)" -Now $nowDt -ParkedCount ([int]$ParkedCounts[$key]) -RecordsPath $RecordsPath -RecordsByRepo $recordsByRepo
-        Send-NotificationIfChanged -State $NotifyState -Key "__dirty_clone__/$key" -Signature $staged.signature -Message $staged.message
+        Send-StopNotificationIfChanged -State $NotifyState -Key "__dirty_clone__/$key" -Signature $staged.signature -Message $staged.message
         Write-Log "dirty-clone-probe-failed ${repoDir}: clone-check exit=$code — stays parked"
     }
     return , $released
@@ -4184,7 +4850,7 @@ function Update-LaunchWaitStarvedAlert {
         return $false
     }
     if (Test-NotificationSuppressed -State $NotifyState -Key $alert.key -Signature $alert.signature) { return $false }
-    Send-NotificationIfChanged -State $NotifyState -Key $alert.key -Signature $alert.signature -Message $alert.message
+    Send-StopNotificationIfChanged -State $NotifyState -Key $alert.key -Signature $alert.signature -Message $alert.message
     return $true
 }
 
@@ -4839,6 +5505,37 @@ function Get-ParkedLaneFields {
     return $out
 }
 
+# The v2 Tier-C rule file hash for the material PUT body, read from the envelope's extras (cli.py
+# `_rules_hash_extras`; T-material-put-sends-rules-hash, Bohr msg-9992 §3 / msg-9994). Returns
+# @{ hash; note }:
+#   hash — the string to send as `rules_hash`, or $null when extras carries none (or an empty one:
+#          the IsNullOrEmpty guard, never `if ($x)`). With $null the key is LEFT OUT of the body,
+#          never sent as null.
+#   note — the token for the push log line: `rules_hash=<sha>` or `rules_hash=absent`, plus
+#          ` (rules_hash_error: ...)` when the composer could not hash the file and
+#          ` rules_snapshot=<saved|failed>` when it reported one. The `material push` line is the
+#          "value B sent" source for Done-when (1); the snapshot file is secondary (Obj-1-1).
+# A PUT without the key: magickit writes material with INSERT OR REPLACE on (project, thread_id),
+# so an earlier `rules_hash` stored for that thread is cleared to NULL, not kept (same as `jev`
+# below). That is right — a hash belongs to the head it was sent with, and labels copy it only
+# when head_msg_id matches (S-1). Read from a local magickit checkout, not from production
+# (Bohr msg-9994 Obj-1-3).
+function Get-RulesHashField {
+    param($Envelope)
+    $extras = Get-EnvelopeField -Object $Envelope -Name 'extras'
+    $hash = Get-EnvelopeField -Object $extras -Name 'rules_hash'
+    $err = Get-EnvelopeField -Object $extras -Name 'rules_hash_error'
+    $snap = Get-EnvelopeField -Object $extras -Name 'rules_snapshot'
+    $out = @{ hash = $null; note = 'rules_hash=absent' }
+    if (-not [string]::IsNullOrEmpty($hash)) {
+        $out.hash = "$hash"
+        $out.note = "rules_hash=$hash"
+    }
+    if (-not [string]::IsNullOrEmpty($err)) { $out.note += " (rules_hash_error: $err)" }
+    if (-not [string]::IsNullOrEmpty($snap)) { $out.note += " rules_snapshot=$snap" }
+    return $out
+}
+
 # Push the composer's material to magickit's `/v1/decisions/{project}/{thread_id}/material`.
 # Never throws, never blocks the notification path.
 #
@@ -4970,6 +5667,10 @@ function Push-DecisionMaterial {
     # extras -> body mapping lives in Get-ParkedLaneFields; read its comment before touching it.
     $parked = Get-ParkedLaneFields -Envelope $Envelope
     foreach ($k in $parked.Keys) { $body[$k] = $parked[$k] }
+    # The v2 rule file hash (T-material-put-sends-rules-hash). Get-RulesHashField's comment says
+    # what an absent key means on the receiver.
+    $rulesHash = Get-RulesHashField -Envelope $Envelope
+    if ($null -ne $rulesHash.hash) { $body['rules_hash'] = $rulesHash.hash }
     # PR #171 pre-merge review round 2: the guard here must NOT use `if ($x)`. PowerShell
     # evaluates the string literal `"0"` as $false under implicit boolean cast, so a composer
     # output where `question` or `recommendation` or `recommendation_reason` equals "0"
@@ -5047,17 +5748,17 @@ function Push-DecisionMaterial {
             }
             catch { }
         }
-        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote ($($result.elapsed_ms) ms) url=$url link=$link"
+        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote $($rulesHash.note) ($($result.elapsed_ms) ms) url=$url link=$link"
     }
     elseif ($result.status) {
         $bodySnippet = if ($result.body) {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote — HTTP $($result.status) $bodySnippet — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) — HTTP $($result.status) $bodySnippet — 通知は継続"
     }
     else {
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote — $($result.error) — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) — $($result.error) — 通知は継続"
     }
     if ($result.ok) { return @{ outcome = 'pushed'; reason = $null; put = $result } }
     $why = if ($result.status) { "put_http_$($result.status)" } else { 'put_error' }
@@ -5641,6 +6342,12 @@ function Send-HumanParkAlert {
     $message = if ($enriched) { $enriched } else { $RawFallback }
     if ($warning) { $message = "$warning`n$message" }
 
+    # PR-2b: a machine-caused park is a stop the stall-ledger reads from head_skip.json itself.
+    if (Test-MachineParkReason -StopReason $StopReason) {
+        Send-StopNotificationIfChanged -State $NotifyState -Key $Key `
+            -Signature $Signature -Message $message
+        return
+    }
     Send-NotificationIfChanged -State $NotifyState -Key $Key `
         -Signature $Signature -Message $message
 }
@@ -5742,7 +6449,7 @@ function Set-TomlValue {
 
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match '^\s*\[([^\]]+)\]\s*$') { $section = $Matches[1]; continue }
-        if ($section -eq $Section -and $lines[$i] -match ('^\s*' + [regex]::Escape($Key) + '\s*=\s*"(.*)"\s*$')) {
+        if ($section -eq $Section -and $lines[$i] -match ('^\s*' + [regex]::Escape($Key) + '\s*=\s*"(' + $TomlBasicStringBodyPattern + ')"\s*$')) {
             $index = $i
             $current = $Matches[1]
             break
@@ -5752,13 +6459,20 @@ function Set-TomlValue {
     if ($index -lt 0) {
         throw "no [$Section].$Key line found in $Path — refusing to guess; fix the config by hand."
     }
-    if ($current -eq $Value) { return }
+    # A7 (msg-10049): the value is written as a TOML basic string (lib/TomlString.ps1), so a slot
+    # path with backslashes stays exactly what slot-prep returned and the settings loader can read
+    # it. The comparison is on the decoded value, or the same path would be rewritten every turn; a
+    # line that does not decode is refused like a missing one.
+    try { $decoded = ConvertFrom-TomlBasicString -Text $current }
+    catch { throw "[$Section].$Key in $Path is not a valid TOML basic string ($($_.Exception.Message)) — refusing to guess; fix the config by hand." }
+    if ($decoded -ceq $Value) { return }
+    $encoded = ConvertTo-TomlBasicString -Value $Value
 
-    $lines[$index] = $Key + ' = "' + $Value + '"'
+    $lines[$index] = $Key + ' = "' + $encoded + '"'
     # UTF-8 without BOM, LF-preserving via explicit join (ReadAllLines already stripped the endings).
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, ($lines -join "`n") + "`n", $utf8NoBom)
-    Write-Log "[$Section].$Key : `"$current`" -> `"$Value`""
+    Write-Log "[$Section].$Key : `"$decoded`" -> `"$Value`""
 }
 
 # --- head probe ----------------------------------------------------------------------------------
@@ -5950,7 +6664,9 @@ function Invoke-ParkedHumansProbe {
     $probe = Join-Path $repoRoot "scripts\parked_humans.py"
     if (-not (Test-Path -LiteralPath $probe)) {
         Write-Log "parked-humans probe not found at $probe — treating as no-parked (fail-closed, digest under-reports)"
-        return $empty
+        # An error row, not a bare empty result: the board parked index must not read a missing
+        # script as a complete read of zero rows and erase the board (msg-10170 r2, Obj-1-2).
+        return @{ parked = @(); errors = @(@{ thread_id = '__probe__'; reason = 'probe script not found' }); polled = 0 }
     }
 
     # Build the per-project candidate list. head_msg_id comes from the head probe when we have
@@ -6064,6 +6780,48 @@ function Invoke-ParkedHumansProbe {
     }
     $polled = if ($obj.PSObject.Properties.Name -contains 'polled') { [int]$obj.polled } else { $items.Count }
     return @{ parked = $parkedOut; errors = $errorsOut; polled = $polled }
+}
+
+# --- parked-humans poll + board parked index sync (msg-10170 r2; PR #617 gate round 1, obj. 2) ------
+# One Invoke-ParkedHumansProbe per project of Get-BoardParkedSyncProjects, each followed by
+# Invoke-ParkedIndexSync with the same result. The loop runs over the configured projects and the
+# projects already in the sync state, not only the ones with a candidate this tick: a project whose
+# last candidate disappeared is otherwise never polled again, never gets its empty replacement, and
+# its old rows stay on the board. Such a project's probe is the empty, error-free result (a complete
+# read of zero rows), so it PUTs `rows: []`. $SyncState is updated in place and pruned with
+# Limit-BoardSyncState; the caller saves it. -Probe / -Put are seams for the tests.
+# Returns @{ parked; errors; polled } aggregated over the projects, for the log line and the digest.
+function Invoke-ParkedHumansPollAndSync {
+    param(
+        [array]$Candidates,
+        [hashtable]$HeadsByProject,
+        [array]$ExtraThreads = @(),
+        [string[]]$ConfiguredProjects = @(),
+        [hashtable]$SyncState,
+        [string]$BaseUrl,
+        [scriptblock]$Probe = { param($p, $c, $h, $x) Invoke-ParkedHumansProbe -Project $p -Candidates $c -HeadsByProject $h -ExtraThreads $x },
+        [scriptblock]$Put = $null
+    )
+    $polledProjects = @(@($Candidates) + @($ExtraThreads) | Where-Object { $null -ne $_ } |
+        ForEach-Object { "$($_.project)" } | Sort-Object -Unique)
+    $keep = @(@($polledProjects) + @($ConfiguredProjects) | Sort-Object -Unique)
+    $projects = Get-BoardParkedSyncProjects -Polled $polledProjects -Configured $ConfiguredProjects -State $SyncState
+    $parked = @(); $errors = @(); $polled = 0
+    foreach ($proj in $projects) {
+        $pr = & $Probe $proj $Candidates $HeadsByProject $ExtraThreads
+        $parked += @($pr.parked)
+        $errors += @($pr.errors)
+        $polled += [int]$pr.polled
+        $nowIso = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        if ($null -ne $Put) {
+            $null = Invoke-ParkedIndexSync -State $SyncState -Project $proj -Probe $pr -BaseUrl $BaseUrl -NowIso $nowIso -Put $Put
+        }
+        else {
+            $null = Invoke-ParkedIndexSync -State $SyncState -Project $proj -Probe $pr -BaseUrl $BaseUrl -NowIso $nowIso
+        }
+    }
+    Limit-BoardSyncState -State $SyncState -Keep $keep
+    return @{ parked = $parked; errors = $errors; polled = $polled }
 }
 
 # --- loop control probe --------------------------------------------------------------------------
@@ -6587,13 +7345,15 @@ function Get-AutoGateProjects {
     return @($out | Sort-Object -Unique)
 }
 
-# --- park wake: STOP: blocked-on threads wake when their trigger fires -------------------------
+# --- park wake: BLOCKED-ON: threads wake when their trigger fires ------------------------------
 # For each distinct project in the sweep list (and, since Slice 3b, each project sweep.json declares
 # under `projects` — see Invoke-DeclaredProjectsParkWake), run `python -m spirrow_mindwire.park_wake`
 # (T-next-line-carries-who-not-why Slice 3, D-7). It reads every open thread of the project,
-# classifies each `NEXT: none` head (done / blocked_on / unclassified / human_close — the counts the
-# digest shows), and for a `STOP: blocked-on <trigger> wake:<persona>` head whose trigger has fired
-# writes ONE message ending in `NEXT: <persona>`. The conductor routes that like any handoff.
+# classifies each stopped head (done / blocked_on / unclassified / human_close — the counts the
+# digest shows), and for a `BLOCKED-ON: <arm> <ref>` head above `NEXT: <persona>` whose trigger has
+# fired writes ONE message ending in `NEXT: <persona>`. The conductor routes that like any handoff.
+# (The legacy `STOP: blocked-on <arm>:<ref> wake:<persona>` line above `NEXT: none` is no longer
+# read: it is MALFORMED, so it never parks.)
 #
 # Same placement and fail direction as 1b: after the HOLD check (a held project gets no writes),
 # before the head probe (a thread it woke has a moved head and is launched this tick), and
@@ -7004,6 +7764,8 @@ try {
         -Clones $sweepIntakeConfig.clones -ControlSink $offCandidateControl
     $autoGate = Invoke-AutoGateTick -Projects $passedHoldProjects
     $autoGateDigestLines = @(if ($null -ne $autoGate -and $autoGate.cap_line) { $autoGate.cap_line })
+    # T-gate-fires-on-review-request v1.1 §B: review-request notices that could not be written.
+    $autoGateDigestLines += @(if ($null -ne $autoGate -and $autoGate.notice_line) { $autoGate.notice_line })
     Add-PreLoopPhase -Phases $preLoopPhases -Name 'autogate' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
 
     # T-thread-relations-unused-so-parallel-rule-cannot-be-checked: once per tick, before any launch,
@@ -7039,22 +7801,6 @@ try {
     foreach ($k in $declaredScan.byProject.Keys) { $stopClassByProject[$k] = $declaredScan.byProject[$k] }
     $stopClassFailed += @($declaredScan.failed)
     Add-PreLoopPhase -Phases $preLoopPhases -Name 'declaredparkwake' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
-
-    # Operator pass (T-operator-task-lane PR2, D1'; lib/OperatorLane.ps1). Here — after the head probe,
-    # before the sweep launches anything — so the lane sees this tick's heads and a held project
-    # (absent from $headsByProject) is never touched. At most one OPERATOR-TASK is dispatched, detached;
-    # the tick waits at most ~30 s for it. Fail-open for the sweep; the lane fails closed on its own.
-    $phaseStartUtc = Get-SweepNowUtc
-    if (Test-OperatorLaneEnabled -ConfigPath (Join-Path $dataDir 'config\operator_lane.json')) {
-        $operatorLaneResult = Invoke-OperatorLanePass `
-            -Rows (ConvertTo-OperatorLaneCandidates -Candidates $candidates -HeadsByProject $headsByProject) `
-            -DataDir $dataDir -HeadSkipPath $headSkipStatePath `
-            -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } `
-            -NewInputFile { param($j, $l) New-ProbeInputFile -Json $j -Label $l } `
-            -RemoveInputFile { param($f) Remove-ProbeInputFile -Path $f }
-        Publish-OperatorLaneResult -Result $operatorLaneResult -NotifyState $notifyState
-    }
-    Add-PreLoopPhase -Phases $preLoopPhases -Name 'operator' -Seconds (Get-SweepElapsedSeconds -Since $phaseStartUtc -Now (Get-SweepNowUtc))
 
     # --- resource-axis HOLD: one probe per DISTINCT repo_dir (§5a v2, D-KEY-4c) ----------------
     # Batch the resolver call once per tick. The distinct repo_dir set is small (7 today per
@@ -7220,7 +7966,7 @@ try {
                 default     { $null }
             }
             if ($msg) {
-                Send-NotificationIfChanged -State $notifyState -Key "__quarantine_transition__/$k" `
+                Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine_transition__/$k" `
                     -Signature "${derived}:$($rec.first_failure_at)" -Message $msg
             }
         }
@@ -7319,10 +8065,20 @@ try {
     $preLoopBudgetState = ConvertTo-PreLoopBudgetState -Raw (Get-JsonState -Path $preLoopBudgetStatePath)
     Add-PreLoopBudgetSample -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch -PreLoopSeconds $preLoopSeconds -Level $preLoopLevel
     $preLoopAlert = Step-PreLoopBudgetState -State $preLoopBudgetState -Level $preLoopLevel -NowEpoch $preLoopNowEpoch
+    # PR-2b: what this sweep holds back, for the stall-ledger. Saved once, after the candidate loop.
+    $launchDeferred = ConvertTo-LaunchDeferred -State (Get-JsonState -Path $launchDeferredStatePath)
+    $deferralDetail = @{}   # candidate key -> the held-back cause's detail
+    $deferralSince = @{}    # candidate key -> the cause's own start, where it has one
+    $preLoopActive = $preLoopBudgetState.notified_level -in @('near', 'over')
+    $preLoopSince = if ($preLoopActive -and $null -ne $preLoopBudgetState.streak_started_at) {
+        [DateTimeOffset]::FromUnixTimeSeconds([long]$preLoopBudgetState.streak_started_at).UtcDateTime.ToString('o') } else { '' }
+    Update-LaunchDeferredHost -State $launchDeferred -Cause 'pre_loop_budget' -Active $preLoopActive `
+        -NowIso $loopStartUtc.ToString('o') -Since $preLoopSince `
+        -Detail ("{0}: pre-loop={1:N1}s launch budget={2}s" -f $preLoopBudgetState.notified_level, $preLoopSeconds, $sweepBudgets.launch)
     if ($null -ne $preLoopAlert) {
         Confirm-LogWorthKeeping
         Write-Log "pre-loop budget alert: $($preLoopAlert.kind) (level=$preLoopLevel, signature=$($preLoopAlert.signature))"
-        Send-NotificationIfChanged -State $notifyState -Key $script:PreLoopNotifyKey -Signature $preLoopAlert.signature `
+        Send-StopNotificationIfChanged -State $notifyState -Key $script:PreLoopNotifyKey -Signature $preLoopAlert.signature `
             -Message (Format-PreLoopBudgetMessage -Alert $preLoopAlert -PreLoopSeconds $preLoopSeconds `
                 -BudgetSeconds $sweepBudgets.launch -PhasesLine $preLoopPhasesLine)
     }
@@ -7348,6 +8104,7 @@ try {
     $sweepSignature = @()
     $dispositions = @{}        # key -> "worked" | "no-work" | "head-skipped" | "quarantined-skipped" | "held" | "not-reached"
     $breakReason = $null       # human-readable reason for a mid-sweep break, or $null if it ran to end
+    $systemicHit = ''          # PR-2b: the K-budget hit of this sweep, in words ('' = not hit)
     # repo keys (ConvertTo-DirtyCloneRepoKey) whose clone the daemon refused this tick (exit
     # $DirtyCloneExitCode). Per tick only; the persistent record is $dirtyClonesParked below.
     $dirtyRepoDirs = @{}
@@ -7355,6 +8112,12 @@ try {
     # that repo_dir's candidates are skipped this tick only (design v1 D-5); nothing is persisted.
     $preflightDeferredRepoDirs = @{}
     $preflightDeferredEpisodes = ConvertTo-PreflightDeferredEpisodes -State (Get-JsonState -Path $preflightDeferredStatePath)
+    $spawnRefusedState = ConvertTo-SpawnRefusedState -State (Get-JsonState -Path $spawnRefusedStatePath)
+    $spawnRefusedPruned = Remove-SpawnRefusedNotCandidates -State $spawnRefusedState -CandidateKeys @($candidates | ForEach-Object { $_.key })
+    if ($spawnRefusedPruned.Count -gt 0) {
+        Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+        Write-Log "spawn-refused: dropped $($spawnRefusedPruned.Count) entr(ies) no longer in the sweep: $($spawnRefusedPruned -join ', ')"
+    }
     # PR-B: projects whose unacknowledged HOLD met a parked clone this tick, and the projects a launch
     # Projects whose HOLD is not (freshly) acknowledged, each mapped to the `--why` the sweep's own
     # acknowledgement will carry, and the projects a launch was attempted for this tick. Both are per
@@ -7430,6 +8193,7 @@ try {
     }
     $slotStateDir = Join-Path $dataDir 'state'
     $script:slotOpen = $null
+    if ($null -ne $slotMode) { Invoke-QuarantineGc -SlotsRoot $slotMode.slots_root -StateDir $slotStateDir }
 
     foreach ($cand in $candidates) {
         $attempt++
@@ -7512,6 +8276,14 @@ try {
         if (Test-DirtyCloneSkip -RepoDir $cand.repo_dir -DirtyRepoDirs $preflightDeferredRepoDirs) {
             $dispositions[$cand.key] = 'preflight-deferred-skipped'
             Write-Log "preflight-deferred-skipped $($cand.key): repo_dir=$($cand.repo_dir) had its preflight deferred earlier this tick, not launching"
+            continue
+        }
+        # Spawn refused before start on an earlier tick, still inside its backoff (Takahito 2026-12-02):
+        # no LAUNCH commit, no daemon, so no backend call either. Retry-pending is not touched.
+        if (Test-SpawnRefusedWaiting -State $spawnRefusedState -Key $cand.key -NowUtc $nowUtc) {
+            $srRec = $spawnRefusedState[$cand.key]
+            $dispositions[$cand.key] = 'spawn-refused-wait'
+            Write-Log "spawn-refused-wait $($cand.key): $($srRec.attempts) refusal(s) before start since $($srRec.first_at); next attempt at $($srRec.next_at), not launching"
             continue
         }
 
@@ -7630,7 +8402,8 @@ try {
             $slotRepo = Get-SlotRepoName -RepoDir $cand.repo_dir
             $slotTurnId = New-SlotTurnId -NowUtc ((Get-Date).ToUniversalTime())
             $originUrl = Get-SlotOriginUrl -RepoDir $cand.repo_dir
-            $prepRun = Invoke-SlotPrep -SlotsRoot $slotMode.slots_root -Repo $slotRepo -OriginUrl $originUrl `
+            $hooksPath = Get-SlotHooksPath -RepoDir $cand.repo_dir
+            $prepRun = Invoke-SlotPrep -SlotsRoot $slotMode.slots_root -Repo $slotRepo -OriginUrl $originUrl -HooksPath $hooksPath `
                 -StateDir $slotStateDir -SlotsPerRepo $slotMode.slots_per_repo -ThreadId $thread -TurnId $slotTurnId
             $prepRow = Get-SlotRow -Stdout $prepRun.stdout -Prefix 'MINDWIRE_SLOT_PREP '
             $slotDecision = Get-SlotPrepDecision -Code $prepRun.code -Row $prepRow -Repo $slotRepo `
@@ -7639,6 +8412,8 @@ try {
             if ($slotDecision.action -eq 'wait') {
                 Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'slot-waiting'
                 $dispositions[$cand.key] = 'slot-waiting'
+                $deferralDetail[$cand.key] = "$($slotDecision.detail)"
+                if ($null -ne $prepRow -and $prepRow.waiting_since) { $deferralSince[$cand.key] = $prepRow.waiting_since }
                 Write-Log "slot-waiting $($cand.key): $($slotDecision.detail) — not launched, not parked (launch_wait_since kept)"
                 continue
             }
@@ -7784,25 +8559,17 @@ try {
         # may still be writing in the slot, so slot-finish does not run and the lease stays held
         # (PR #594 gate Obj-1-1; the same rule as the inflight row below). A throw out of the run
         # skips this and is handled by the top-level finally (Close-OpenSlot), the same way.
-        if ($null -ne $slotLease -and $code -eq $ConductorKillUnconfirmedExitCode) {
-            $script:slotOpen = $null
-            Send-SlotNotices -NotifyState $notifyState -Notices @(Get-SlotRetainedNotice -Repo $slotLease.repo `
-                -SlotName $slotLease.slot_name -Slot $slotLease.slot -TurnId $slotLease.turn_id -ThreadId $thread `
-                -CandidateKey $cand.key -Cause "exit=$code, kill not confirmed")
-            Write-Log "slot-retained $($cand.key): $($slotLease.slot) turn=$($slotLease.turn_id) — exit=$code, end not confirmed; lease kept, no slot-finish"
-            $slotFinished = $true
-        }
-        elseif ($null -ne $slotLease) {
-            $script:slotOpen = $null
-            $slotFinish = Complete-SlotTurn -Lease $slotLease -SlotsRoot $slotMode.slots_root -Project $cand.project `
-                -StateDir $slotStateDir -ThreadId $thread -CandidateKey $cand.key
-            if ($slotFinish.park_code) {
+        if ($null -ne $slotLease) {
+            $slotAfter = Complete-SlotAfterRun -Lease $slotLease -Code $code -SlotsRoot $slotMode.slots_root `
+                -Project $cand.project -StateDir $slotStateDir -ThreadId $thread -CandidateKey $cand.key `
+                -Output ($output -join "`n")
+            if ($slotAfter.park_code) {
                 $quarantineState[$cand.key] = New-QuarantineRecord `
                     -FirstFailureAt ((Get-Date).ToUniversalTime().ToString('o')) -ExitCode $code `
-                    -StopReason $slotFinish.park_code -FailureHead $probeHead -FailureControl $currentControl `
+                    -StopReason $slotAfter.park_code -FailureHead $probeHead -FailureControl $currentControl `
                     -SessionLogPath $logPath -SessionLogTail @("slot $($slotLease.slot) quarantine failed") -FailureClass 'clone_slot'
                 $newlyQuarantined++
-                Write-Log "slot-parked $($cand.key): $($slotFinish.park_code) (this thread only)"
+                Write-Log "slot-parked $($cand.key): $($slotAfter.park_code) (this thread only)"
             }
             $slotFinished = $true
         }
@@ -7825,6 +8592,19 @@ try {
             (Clear-GitSyncDeferredNotice -State $notifyState -RepoDir $cand.repo_dir -CandidateKey $cand.key)) {
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "git-sync-deferred $($cand.key): episode over (exit=$code) — notice key cleared"
+        }
+        # A run that got past the spawn ends this candidate's spawn-refused episode (its thread drops
+        # out of the watchdog's per-cause notice; the last one out is the recovery notice).
+        if ($spawnRefusedState.ContainsKey($cand.key)) {
+            $srRounds = (Get-ConductorVerdict -Output $output).rounds
+            if (Test-SpawnRefusedEpisodeOver -ExitCode $code -Rounds $srRounds) {
+                [void]$spawnRefusedState.Remove($cand.key)
+                Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+                Write-Log "spawn-refused $($cand.key): episode over (exit=$code rounds=$srRounds) — a role was spawned"
+            }
+            elseif ($code -ne $SpawnRefusedBeforeStartExitCode) {
+                Write-Log "spawn-refused $($cand.key): episode kept (exit=$code rounds=$srRounds) — no proof that a role was spawned"
+            }
         }
         # Same for the ref-snapshot episode (see Test-RefSnapshotEpisodeOver).
         if ((Test-RefSnapshotEpisodeOver -ExitCode $code) -and
@@ -7989,10 +8769,34 @@ try {
             } else {
                 $envBody += "`n(payload parse failed; alerting on global credential key)"
             }
-            Send-NotificationIfChanged -State $notifyState -Key $envKey `
+            $deferralDetail[$cand.key] = "$envSig"
+            Send-StopNotificationIfChanged -State $notifyState -Key $envKey `
                 -Signature $envSig `
                 -Message $envBody
             Write-Log "env-terminal $($cand.key): exit=2 key=$envKey — sweep CONTINUES, no quarantine"
+            continue
+        }
+
+        # EXIT CODE $SlotContinueRefusedExitCode — slot mode refused a CONTINUE (A4, msg-9400 §3): the
+        # thread's last turn end recorded rescue_failed / quarantine_failed, recorded nothing, or its
+        # lease is still held. No role ran, so Complete-SlotAfterRun already returned the borrow
+        # unused, with no slot_turn_result row (PR #598 gate Obj-1-1): the refusing turn stays the
+        # thread's last recorded one. This thread only is parked, naming where the work is;
+        # the other threads of the repo keep launching. MUST stay above the generic non-zero branch
+        # (which would retry and then quarantine as an error).
+        if ($code -eq $SlotContinueRefusedExitCode) {
+            $dispositions[$cand.key] = 'slot-continue-refused'
+            $refused = Get-SlotContinueRefusedDecision -Output ($output -join "`n") -CandidateKey $cand.key
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if (-not $revert.ok) { Write-Log "WARN slot-continue-refused $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
+            $quarantineState[$cand.key] = New-QuarantineRecord `
+                -FirstFailureAt ((Get-Date).ToUniversalTime().ToString('o')) -ExitCode $code `
+                -StopReason $refused.park_code -FailureHead $probeHead -FailureControl $currentControl `
+                -SessionLogPath $logPath -SessionLogTail @("$($refused.detail)") -FailureClass 'clone_slot'
+            $newlyQuarantined++
+            Send-SlotNotices -NotifyState $notifyState -Notices @($refused.notice)
+            Save-JsonState -Path $notifyStatePath -State $notifyState
+            Write-Log "slot-continue-refused $($cand.key): $($refused.park_code) path=$($refused.path) — $($refused.detail) (this thread only)"
             continue
         }
 
@@ -8000,6 +8804,20 @@ try {
         # dirty-shared-clone, design v4 D-2). The daemon's pre-dispatch guard refused to start a
         # role on this repo_dir. MUST stay above the generic non-zero branch below: falling into it
         # would retry and then quarantine a thread that did nothing wrong.
+        # A5 D-5 (Bohr msg-9899 §1): in slot mode the guard judged the borrowed slot only, and
+        # Complete-SlotAfterRun has already quarantined it (or, when every rename failed, parked
+        # this thread with clone_slot_unrecoverable). Nothing is written to dirty-clones.json and
+        # the repo's other threads keep launching. Like the shared-clone branch, the launch is
+        # reverted (not counted toward backoff / launches_same_head). A gate-lane launch borrows no
+        # slot, so its exit 8 is about the shared clone and takes the branch below unchanged.
+        if ($code -eq $DirtyCloneExitCode -and $null -ne $slotLease) {
+            $dispositions[$cand.key] = 'slot-dirty'
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if (-not $revert.ok) { Write-Log "WARN slot-dirty $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
+            $parkNote = if ($slotAfter.park_code) { "thread parked $($slotAfter.park_code)" } else { 'slot quarantined, retried next tick' }
+            Write-Log "slot-dirty $($cand.key): exit=$code guard refused $($slotLease.slot) — $parkNote; repo NOT parked, other threads CONTINUE"
+            continue
+        }
         if ($code -eq $DirtyCloneExitCode) {
             $dispositions[$cand.key] = 'dirty-clone'
             $notice = Get-DirtyCloneNotice -RepoDir $cand.repo_dir -CandidateKey $cand.key -Output $output -ExitCode $code
@@ -8023,7 +8841,7 @@ try {
             $stagedDirty = Get-DirtyCloneStagedAlert -Signature $notice.signature -Message $notice.message `
                 -RepoDir $cand.repo_dir -SinceIso "$($dirtyClonesParked[$notice.repo_key].since)" -Now $nowDirty `
                 -ParkedCount ([int]$candidateCountsByRepo[$notice.repo_key]) -RecordsPath $cloneRetreatRecordsPath -RecordsByRepo $recordsByRepoTick
-            Send-NotificationIfChanged -State $notifyState -Key $notice.key `
+            Send-StopNotificationIfChanged -State $notifyState -Key $notice.key `
                 -Signature $stagedDirty.signature -Message $stagedDirty.message
             # Same pairing as the re-judge block above: parking and its alert signature persist together.
             Save-JsonState -Path $notifyStatePath -State $notifyState
@@ -8042,7 +8860,8 @@ try {
             $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
             if ($revert.ok) { Write-Log "git-sync-deferred $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head)" }
             else { Write-Log "WARN git-sync-deferred $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
-            Send-NotificationIfChanged -State $notifyState -Key $notice.key `
+            $deferralDetail[$cand.key] = "$($notice.signature)"
+            Send-StopNotificationIfChanged -State $notifyState -Key $notice.key `
                 -Signature $notice.signature -Message $notice.message
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "git-sync-deferred $($cand.key): exit=$code key=$($notice.key) sig=$($notice.signature) — no quarantine, no park; sweep CONTINUES"
@@ -8061,7 +8880,8 @@ try {
             $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
             if ($revert.ok) { Write-Log "ref-snapshot-unrecorded $($cand.key): LAUNCH commit reverted (not counted toward backoff / launches_same_head)" }
             else { Write-Log "WARN ref-snapshot-unrecorded $($cand.key): LAUNCH commit NOT reverted — $($revert.error)" }
-            Send-NotificationIfChanged -State $notifyState -Key $notice.key `
+            $deferralDetail[$cand.key] = "$($notice.signature)"
+            Send-StopNotificationIfChanged -State $notifyState -Key $notice.key `
                 -Signature $notice.signature -Message $notice.message
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "ref-snapshot-unrecorded $($cand.key): exit=$code key=$($notice.key) sig=$($notice.signature) — no quarantine, no park; sweep CONTINUES"
@@ -8111,10 +8931,11 @@ try {
             $pfTransition = Update-PreflightDeferredEpisode -Episodes $preflightDeferredEpisodes -RepoKey $pfRepoKey `
                 -RepoDir $cand.repo_dir -NowUtc ((Get-Date).ToUniversalTime())
             Save-JsonState -Path $preflightDeferredStatePath -State $preflightDeferredEpisodes
+            $deferralDetail[$cand.key] = "$pfRepoKey"
             if ($pfTransition.action -ne 'quiet') {
                 $pfNotice = Get-PreflightDeferredNotice -RepoKey $pfRepoKey -Transition $pfTransition -CandidateKey $cand.key `
                     -RepoDir $cand.repo_dir -Payload $pfPayload -ExitCode $code
-                Send-NotificationIfChanged -State $notifyState -Key $pfNotice.key -Signature $pfNotice.signature -Message $pfNotice.message
+                Send-StopNotificationIfChanged -State $notifyState -Key $pfNotice.key -Signature $pfNotice.signature -Message $pfNotice.message
                 Save-JsonState -Path $notifyStatePath -State $notifyState
             }
             Write-Log "preflight-deferred $($cand.key): exit=$code repo=$pfRepoKey episode=$($pfTransition.action) count=$($pfTransition.record.count) — no quarantine, retry-pending untouched; other candidates on this repo_dir skipped this tick, other repos CONTINUE"
@@ -8137,10 +8958,43 @@ try {
                 Write-Log "retry-launch $($cand.key): preflight refused (exit $code) — retry-pending kept, retry not consumed"
             }
             $prNotice = Get-PreflightRefusedNotice -CandidateKey $cand.key -RepoDir $cand.repo_dir -Output $output -ExitCode $code
-            Send-NotificationIfChanged -State $notifyState -Key $prNotice.key -Signature $prNotice.signature -Message $prNotice.message
+            $deferralDetail[$cand.key] = "$($prNotice.check)"
+            Send-StopNotificationIfChanged -State $notifyState -Key $prNotice.key -Signature $prNotice.signature -Message $prNotice.message
             Save-JsonState -Path $notifyStatePath -State $notifyState
             Write-Log "preflight-refused $($cand.key): exit=$code check=$($prNotice.check) sig=$($prNotice.signature) — role NOT started; no quarantine, retry-pending untouched, no repo skip; sweep CONTINUES"
             continue
+        }
+
+        # EXIT CODE $SpawnRefusedBeforeStartExitCode — the first spawn of the run was refused before
+        # anything started (T-naysayer-attestation-preflight-counts-toward-stall, design v2.1 D-3';
+        # Takahito ruling 2026-12-02). MUST stay above the generic non-zero branch. A launch deferral,
+        # like exits 11 / 13: the LAUNCH is reverted (no backoff, no launches_same_head — msg-9782 "the
+        # role went silent"), retry-pending is untouched, NO quarantine and no per-thread notice; the
+        # next attempt waits out a growing delay (Update-SpawnRefusedDeferral). The stall-ledger
+        # notifies once per cause after an hour (msg-970 §2: loud, but no longer through quarantine).
+        # Only when the revert FAILED is "not counted" unestablished: then the run keeps the generic
+        # exit-1 path below (retry, then quarantine + Discord), and its notice says it WAS counted.
+        $spawnRefusedNote = ''
+        if ($code -eq $SpawnRefusedBeforeStartExitCode) {
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            if ($revert.ok) {
+                $dispositions[$cand.key] = 'spawn-refused'
+                if ($retryState.pending.ContainsKey($cand.key)) {
+                    $retryLaunched--
+                    Write-Log "retry-launch $($cand.key): spawn refused before start (exit $code) — retry-pending kept, retry not consumed"
+                }
+                $srRec = Update-SpawnRefusedDeferral -State $spawnRefusedState -Key $cand.key -Project $cand.project `
+                    -ThreadId $cand.thread_id -Payload (Get-SpawnRefusedPayload -Output $output) -NowUtc ((Get-Date).ToUniversalTime())
+                Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+                Write-Log "spawn-refused-before-start $($cand.key): exit=$code role=$($srRec.role) exc_type=$($srRec.exc_type) — LAUNCH reverted (not counted), no quarantine, retry-pending untouched; refusal $($srRec.attempts) since $($srRec.first_at), next attempt at $($srRec.next_at); sweep CONTINUES"
+                continue
+            }
+            Write-Log "WARN spawn-refused-before-start $($cand.key): LAUNCH commit NOT reverted — $($revert.error); the run WAS counted, so it takes the generic exit-1 path (retry, then quarantine)"
+            if ($spawnRefusedState.ContainsKey($cand.key)) {
+                [void]$spawnRefusedState.Remove($cand.key)
+                Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
+            }
+            $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $output -RevertError "$($revert.error)"
         }
 
         # NON-ZERO EXIT — retry once, then quarantine; notify; keep going. (T-retry-once-before-
@@ -8224,8 +9078,9 @@ try {
                 $notificationBody += "`n前のラウンドまで $($verdict.rounds) 件は投稿済み (last_msg=$($verdict.last_msg))。" +
                                      "失敗したターンの reply は失われています。session_log を確認してください。"
             }
+            if ($spawnRefusedNote) { $notificationBody += "`n$spawnRefusedNote" }
             if ($reproHint) { $notificationBody += "`n$reproHint" }
-            Send-NotificationIfChanged -State $notifyState -Key "__quarantine__/$($cand.key)" `
+            Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine__/$($cand.key)" `
                 -Signature "${nowIso}:${code}:${quarantineReason}:${probeHead}" `
                 -Message $notificationBody
         }
@@ -8260,7 +9115,8 @@ try {
                 # an ongoing systemic wave, then silence. A tick-level timestamp here spammed on
                 # every tick — exactly the "retraining the channel into noise" mode this file avoids
                 # elsewhere.
-                Send-NotificationIfChanged -State $notifyState -Key "__quarantine_systemic__" `
+                $systemicHit = "failures=$sweepFailures quarantined=$newlyQuarantined retry=$retryScheduled"
+                Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine_systemic__" `
                     -Signature (Get-SystemicAlertSignature -Now $nowUtc -Count $sweepFailures) `
                     -Message ("MindWire: 同一 sweep で K=$QuarantineFailureBudget 件の失敗が発生しました " +
                               "(隔離 $newlyQuarantined / 再試行待ち $retryScheduled)。" +
@@ -8460,6 +9316,20 @@ try {
     foreach ($c in @($candidates)) { if ($null -ne $c -and $c.key) { $repoDirByKey["$($c.key)"] = "$($c.repo_dir)" } }
     $null = Update-LaunchWaitStarvedAlert -NotifyState $notifyState -Starved $launchWaitStarved `
         -Parked $dirtyClonesParked -RepoDirByKey $repoDirByKey
+    # PR-2b: this sweep's held-back launches, for the stall-ledger. A throw here must not sink the
+    # rest of the sweep; the next tick writes the file again.
+    try {
+        $deferralHeads = @{}
+        foreach ($c in @($candidates)) {
+            if ($null -eq $c) { continue }
+            $h = $headsByProject[$c.project]
+            if ($null -ne $h -and $h.ContainsKey($c.thread_id)) { $deferralHeads["$($c.key)"] = "$($h[$c.thread_id])" }
+        }
+        Save-LaunchDeferred -State $launchDeferred -Path $launchDeferredStatePath -NowUtc $nowUtc `
+            -Dispositions $dispositions -Candidates $candidates -Details $deferralDetail -Since $deferralSince `
+            -Starved $launchWaitStarved -SystemicHit $systemicHit -Heads $deferralHeads
+    }
+    catch { Write-Log "WARN launch-deferred: not written this tick — $($_.Exception.Message)" }
     # PR-3 (msg-7863 §1): alert the discards the launches above (or earlier ticks) recorded. After
     # the candidate loop so this tick's discards go out this tick. A throw here must not sink the
     # rest of the sweep; the cursor has not moved past anything undelivered, so the next tick retries.
@@ -8484,13 +9354,21 @@ try {
     $parkedPollErrors = @()
     $parkedPolled = 0
     $parkedExtra = @($unregisteredIntake.refused)
-    foreach ($proj in (@($candidates) + $parkedExtra | ForEach-Object { $_.project } | Sort-Object -Unique)) {
-        $probe = Invoke-ParkedHumansProbe -Project $proj -Candidates $candidates -HeadsByProject $headsByProject `
-            -ExtraThreads $parkedExtra
-        $humanParked      += @($probe.parked)
-        $parkedPollErrors += @($probe.errors)
-        $parkedPolled     += [int]$probe.polled
-    }
+    # msg-10170 r2: the same probe result, per project, replaces that project's set on the board
+    # (lib/BoardParkedSync.ps1). Every tick, complete reads only, fail-open.
+    $boardParkedSyncState = Get-JsonState -Path $boardParkedSyncPath
+    # The configured projects (sweep.json `projects` and `clones`), so a project with zero candidates
+    # still gets its empty set and its heartbeat. A malformed `projects` key reads as none here; the
+    # declared-projects scan above already names it in the digest.
+    $boardConfiguredProjects = @(@((Get-SweepDeclaredProjects -Path $sweepConfigPath).projects) +
+        @($sweepIntakeConfig.clones.Keys | ForEach-Object { [string]$_ }) | Sort-Object -Unique)
+    $parkedPoll = Invoke-ParkedHumansPollAndSync -Candidates $candidates -HeadsByProject $headsByProject `
+        -ExtraThreads $parkedExtra -ConfiguredProjects $boardConfiguredProjects -SyncState $boardParkedSyncState `
+        -BaseUrl $DecisionDashboardBaseUrl
+    $humanParked      = @($parkedPoll.parked)
+    $parkedPollErrors = @($parkedPoll.errors)
+    $parkedPolled     = [int]$parkedPoll.polled
+    Save-JsonState -Path $boardParkedSyncPath -State $boardParkedSyncState
     # One log line every tick — msg-1370 §I-4 ("何件にしたか記録すること"). Includes the
     # per-project fetch error count so an outage is visible in the wrapper's log without
     # waiting for the digest.
@@ -8594,32 +9472,86 @@ try {
                 $livenessLines = @("プロジェクト liveness: ? — 描画失敗 ($($_.Exception.Message))")
                 $livenessChunks = @()
             }
-            $digest = New-DailyDigest -QuarantineState $quarantineState `
-                -EvaluatedState $evaluatedState `
-                -HeadsByProject $headsByProject -ControlByProject $controlByProject -Now $nowUtc `
-                -LiveKeys $liveKeys `
-                -HumanParked $humanParked -PendingDecisionsState $pendingDecisionsState `
-                -ParkedPollErrors $parkedPollErrors `
-                -Budget $DigestBudget `
-                -HealthWarning $healthWarning `
-                -RetryState $retryState `
-                -LaunchWaitStarved $launchWaitStarved -LaunchWaitThreshold $LaunchWaitStarvedThreshold `
-                -StaleHumanThreshold $StaleHumanThreshold `
-                -ParkedCloneLines (Get-DirtyCloneDigestLines -Parked $dirtyClonesParked) `
-                -StopClassLines (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines +
-                    @(Get-PreLoopBudgetDigestLines -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch)) `
-                -N3UnresolvedLines (Get-N3UnresolvedDigestLines -Counts (Get-JsonState -Path $n3UnresolvedStatePath)) `
-                -LedgerDriftLines (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
+            # T-daily-digest-over-discord-limit-drops-body (msg-10539 D-1 / msg-10541 §1): the
+            # arguments are evaluated ONCE (some of them run probes), then the digest is rendered
+            # against the whole-body budget and cut into <= $DigestMaxParts messages of
+            # <= $DigestBudget chars by New-DailyDigestParts. A split that breaks its own bounds
+            # throws; that is routed to the degraded fallback below as a deterministic-payload
+            # failure, without a POST.
+            $digestArgs = @{
+                QuarantineState       = $quarantineState
+                EvaluatedState        = $evaluatedState
+                HeadsByProject        = $headsByProject
+                ControlByProject      = $controlByProject
+                Now                   = $nowUtc
+                LiveKeys              = $liveKeys
+                HumanParked           = $humanParked
+                PendingDecisionsState = $pendingDecisionsState
+                ParkedPollErrors      = $parkedPollErrors
+                HealthWarning         = $healthWarning
+                RetryState            = $retryState
+                LaunchWaitStarved     = $launchWaitStarved
+                LaunchWaitThreshold   = $LaunchWaitStarvedThreshold
+                StaleHumanThreshold   = $StaleHumanThreshold
+                ParkedCloneLines      = (Get-DirtyCloneDigestLines -Parked $dirtyClonesParked)
+                StopClassLines        = (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines +
+                    @(Get-PreLoopBudgetDigestLines -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch))
+                N3UnresolvedLines     = (Get-N3UnresolvedDigestLines -Counts (Get-JsonState -Path $n3UnresolvedStatePath))
+                LedgerDriftLines      = (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
                     -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
-                    -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }) `
-                -MaterialMissingLines (Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) `
-                -UnregisteredIntake $unregisteredIntake `
-                -SummonLines (Get-SummonDigestLines -ControlByProject $controlByProject -SummonByKey $summonByKey `
-                    -Dispositions $dispositions -EvaluatedState $evaluatedState -Now $nowUtc) `
-                -ProjectLivenessLines $livenessLines
+                    -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l })
+                MaterialMissingLines  = (@(Get-MaterialMissingDigestLines -State $materialMissingState -Now $nowUtc) +
+                    @(Get-BoardParkedSyncDigestLines -State $boardParkedSyncState))
+                UnregisteredIntake    = $unregisteredIntake
+                SummonLines           = (Get-SummonDigestLines -ControlByProject $controlByProject -SummonByKey $summonByKey `
+                    -Dispositions $dispositions -EvaluatedState $evaluatedState -Now $nowUtc)
+                ProjectLivenessLines  = $livenessLines
+            }
+            $digestRender = { param([int]$b) New-DailyDigest @digestArgs -Budget $b }
+            $splitFailure = $null
+            $digestParts = @()
+            $digest = ''
+            try {
+                $dp = New-DailyDigestParts -Render $digestRender -PartBudget $DigestBudget -MaxParts $DigestMaxParts
+                $digest = $dp.Text
+                $digestParts = @($dp.Split.Parts)
+                if ($digest.Length -gt $dp.RenderBudget) {
+                    # The ladder only bounds rows, so this is the always-emitted lines' doing; the
+                    # fixed cost is what the renderer emits with every row cut.
+                    $fixedLen = ([string](& $digestRender 1)).Length
+                    Write-Log "digest over budget by $($digest.Length - $dp.RenderBudget) (fixed $fixedLen chars, render budget $($dp.RenderBudget))"
+                }
+                if ($dp.Split.Dropped -gt 0) {
+                    Write-Log "digest capped: dropped $($dp.Split.Dropped) lines ($($dp.Split.DroppedChars) chars) at the $DigestMaxParts-message cap after $($dp.Renders) render(s)"
+                }
+                if ($dp.Split.Truncated -gt 0) { Write-Log "digest: $($dp.Split.Truncated) line(s) over $($dp.Split.LineMax) chars cut with …" }
+            }
+            catch {
+                $splitFailure = @{ status = 'failed'; class = 'deterministic-payload'; http_status = 0; error = "digest split failed: $($_.Exception.Message)" }
+                $digestParts = @('')
+            }
+            $degradedMessage = New-DegradedDigestMessage `
+                -WaitingCount ($humanParked.Count + $quarantineState.Count) `
+                -CurrentPeriod $currentPeriod
             Confirm-LogWorthKeeping
-            Write-Log "sending daily digest ($($quarantineState.Count) quarantined, $($starved.Count) starved, $($humanParked.Count) human-parked, payload=$($digest.Length) chars)"
-            $result = Send-Notification -Message $digest
+            $partLens = (@($digestParts) | ForEach-Object { $_.Length }) -join '/'
+            Write-Log "sending daily digest ($($quarantineState.Count) quarantined, $($starved.Count) starved, $($humanParked.Count) human-parked, payload=$($digest.Length) chars, parts=$(@($digestParts).Count) ($partLens))"
+            if ($null -ne $splitFailure) { Write-Log $splitFailure['error'] }
+            # Part 1, the degraded fallback on its deterministic-payload failure, then parts 2..m and
+            # the liveness follow-ups (R-12: the rows the liveness section cut, `続報 @HH:mmZ (k/n)`)
+            # only when the ORIGINAL part 1 landed. See Invoke-DigestDelivery.
+            #
+            # T-digest-exceeds-discord-limit-and-is-dropped D-2 (msg-2099), unchanged: on a
+            # deterministic-payload rejection, immediately try a fixed-length degraded message.
+            # NOT on deterministic-permanent (401/403/404 → the webhook is dead, a second POST
+            # will fail the same way — Test-DigestDelivered still advances cadence, no spam) and
+            # NOT on transient (429/5xx/network → the retry belongs to the next tick). Whatever the
+            # degraded attempt returns, its ACTUAL outcome drives the cadence decision (PR-gate
+            # review round 2, 2026-08-30) — see Resolve-DigestSendResult.
+            $delivery = Invoke-DigestDelivery -Parts $digestParts -LivenessFollowUps $livenessChunks `
+                -DegradedMessage $degradedMessage -PreSendFailure $splitFailure `
+                -Send { param($m) Send-Notification -Message $m }
+            $result = $delivery.Result
 
             # The lower bound the ⚠ predicate needs in order to distinguish "never succeeded" from
             # "first run" (Einstein msg-2396 E-4 / Bohr msg-2401 §5). Period-typed, so D-6's
@@ -8643,46 +9575,15 @@ try {
             # Diagnostic fields (D-6 predicate discipline: recorded but NEVER consulted by the ⚠
             # predicate). Written on every attempt regardless of outcome.
             $notifyHealth['last_attempt_at'] = $nowUtc.ToString("o")
-            if ($result -is [hashtable]) {
-                $notifyHealth['last_error'] = $result['error']
-                $notifyHealth['last_error_class'] = $result['class']
+            if ($delivery.FullResult -is [hashtable]) {
+                $notifyHealth['last_error'] = $delivery.FullResult['error']
+                $notifyHealth['last_error_class'] = $delivery.FullResult['class']
             }
 
-            # T-digest-exceeds-discord-limit-and-is-dropped D-2 (msg-2099): on a
-            # deterministic-payload rejection, immediately try a fixed-length degraded message.
-            # NOT on deterministic-permanent (401/403/404 → the webhook is dead, a second POST
-            # will fail the same way — Test-DigestDelivered still advances cadence, no spam) and
-            # NOT on transient (429/5xx/network → the retry belongs to the next tick).
-            #
-            # Whatever the degraded attempt returns, its ACTUAL outcome must drive the cadence
-            # decision — PR-gate review round 2 (2026-08-30) caught the earlier version dropping
-            # the degraded's failure CLASS: if degraded also failed but transiently (503, network
-            # flake), the earlier code preserved the ORIGINAL `deterministic-payload` result,
-            # which Test-DigestDelivered treats as non-retryable, silently advancing cadence and
-            # abandoning what was actually a retryable delivery. Now the whole `$result` is
-            # replaced by the degraded's real return, with only the success case renamed to
-            # `degraded/ok` so Test-DigestFullSuccess stays false (the human was not told the
-            # queue contents).
-            if ($result -is [hashtable] -and $result['status'] -eq 'failed' -and $result['class'] -eq 'deterministic-payload') {
-                $degradedMessage = New-DegradedDigestMessage `
-                    -WaitingCount ($humanParked.Count + $quarantineState.Count) `
-                    -CurrentPeriod $currentPeriod
-                Write-Log "digest full payload rejected (400/413) — attempting degraded fallback ($($degradedMessage.Length) chars)"
-                $degradedResult = Send-Notification -Message $degradedMessage
-                # Combine into the single result that drives cadence/health decisions below.
-                # See Resolve-DigestSendResult's docstring for the four combinations.
-                $result = Resolve-DigestSendResult -FullResult $result -DegradedResult $degradedResult
-            }
-
-            # Liveness follow-ups (R-12): the rows the section cut, numbered `続報 @HH:mmZ (k/n)`, sent
-            # only after the FULL digest landed — the degraded fallback does not carry the section,
-            # so there is nothing for a follow-up to complete. A follow-up that does not land turns
-            # the result into degraded/ok (cadence advances, ⚠ stays lit); no resend this period.
-            if ($livenessChunks.Count -gt 0 -and (Test-DigestFullSuccess -Result $result)) {
-                $followUpResults = @()
-                foreach ($chunk in $livenessChunks) { $followUpResults += , (Send-Notification -Message $chunk) }
-                Write-Log "project liveness: sent $($livenessChunks.Count) follow-up(s): $((@($followUpResults) | ForEach-Object { $_['status'] }) -join ', ')"
-                $result = Resolve-DigestSendResult -FullResult $result -FollowUpResults $followUpResults
+            # Follow-ups (body parts 2..m, then liveness): a follow-up that did not land turns the
+            # result into degraded/ok (cadence advances, ⚠ stays lit); no resend this period.
+            if (@($delivery.FollowUpResults).Count -gt 0) {
+                Write-Log "digest follow-ups: $((@(0..(@($delivery.FollowUpResults).Count - 1)) | ForEach-Object { "$($delivery.FollowUpLabels[$_])=$($delivery.FollowUpResults[$_]['status'])" }) -join ', ')"
                 if ($result['status'] -eq 'degraded') {
                     $notifyHealth['last_error'] = $result['error']
                     $notifyHealth['last_error_class'] = $result['class']

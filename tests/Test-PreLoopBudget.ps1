@@ -188,7 +188,7 @@ foreach ($p in @("'sync'", "'intake'", "'gatebootstrap'", '"control\[\$proj\]"',
     Check "wrapper times phase $p" ($src -match ("Add-PreLoopPhase -Phases \`$preLoopPhases -Name " + $p))
 }
 Check 'wrapper steps the machine' ($src -match 'Step-PreLoopBudgetState -State \$preLoopBudgetState')
-Check 'wrapper sends through Send-NotificationIfChanged with the lib key' ($src -match 'Send-NotificationIfChanged -State \$notifyState -Key \$script:PreLoopNotifyKey')
+Check 'wrapper sends through Send-(Stop)NotificationIfChanged with the lib key' ($src -match 'Send-(Stop)?NotificationIfChanged -State \$notifyState -Key \$script:PreLoopNotifyKey')
 Check 'lib key is sweep:preloop-budget' ($script:PreLoopNotifyKey -eq 'sweep:preloop-budget')
 Check 'wrapper saves the machine state' ($src -match 'Save-JsonState -Path \$preLoopBudgetStatePath')
 Check 'wrapper passes the digest line' ($src -match 'Get-PreLoopBudgetDigestLines -State \$preLoopBudgetState')

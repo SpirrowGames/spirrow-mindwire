@@ -1381,8 +1381,8 @@ class _FakeGitHubCi:
         raise NotImplementedError
 
     async def fetch_file_at(self, pr: PrRef, *, path: str, ref: str) -> str | None:
-        # Orchestrator L2 tests never exercise the T-gate-blocks-on-miscounted-line-numbers
-        # verify_citations pass. Kept for GitHubReviewClient Protocol compliance.
+        # Orchestrator L2 tests never read a file at a ref. Kept for GitHubReviewClient
+        # Protocol compliance.
         raise NotImplementedError
 
     async def aclose(self) -> None:

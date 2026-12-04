@@ -280,6 +280,49 @@ class GatePr:
     author_login: str
     author_type: str
     created_at: datetime
+    #: The listing row's ``requested_reviewers`` logins (T-gate-fires-on-review-request §1). A
+    #: team request (``requested_teams``) is not carried: it names no person who asked. A missing
+    #: or malformed field reads as empty, i.e. "no request".
+    requested_logins: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewRequestEvent:
+    """One ``review_requested`` timeline event that names a user reviewer.
+
+    The gate's review-request trigger (T-gate-fires-on-review-request §1) takes the newest one
+    naming the gate's own login: its ``event_id`` is the request id the fire marker carries, and
+    its actor is who asked. A re-request makes a new event, so a new id.
+    """
+
+    event_id: int
+    requested_login: str
+    actor_login: str
+    actor_type: str
+    created_at: datetime | None
+
+
+@dataclass(frozen=True)
+class IssueCommentInfo:
+    """One issue comment on a PR (the subset the review-request notice de-duplication reads)."""
+
+    body: str
+    author_login: str
+    created_at: datetime | None
+
+
+class GateRequestReadError(Exception):
+    """A read for the review-request trigger failed, already classified (design v1.1 §B).
+
+    ``transient`` is a timeout, a transport error, a 5xx or a rate limit; anything else (a plain
+    4xx, a body that is not JSON or not a list) is permanent. ``code`` is a short machine word
+    (``transient`` / ``http-<status>`` / ``shape``) the caller turns into a notice reason.
+    """
+
+    def __init__(self, message: str, *, transient: bool, code: str) -> None:
+        super().__init__(message)
+        self.transient = transient
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -419,6 +462,23 @@ class CoverageLookup:
 #: any value GitHub adds later are absent, so they read as ``None`` ("not known yet"), which is
 #: the value admission treats with the most caution (R1e / R1f), never as "mergeable".
 _MERGEABLE_TO_CONFLICTING: dict[str, bool] = {"CONFLICTING": True, "MERGEABLE": False}
+
+
+@dataclass(frozen=True)
+class HeadSummary:
+    """The PR head as the stall-ledger needs it: which commit, when, and whether CI concluded.
+
+    Read by :meth:`GitHubClient.fetch_head_summary`, which -- unlike
+    :meth:`GitHubClient.fetch_check_rollup` -- never asks for the per-check ``contexts``. A
+    fine-grained PAT is refused those on private repositories (the GraphQL answer is partial
+    data plus a ``FORBIDDEN`` error), so a read that needs them can never see a private repo's
+    PRs. ``rollup_state`` is ``statusCheckRollup.state`` (``SUCCESS`` / ``FAILURE`` / ``ERROR`` /
+    ``PENDING`` / ``EXPECTED``), or ``None`` when the head has no checks at all.
+    """
+
+    head_sha: str
+    head_committed_date: datetime
+    rollup_state: str | None
 
 
 @dataclass(frozen=True)
@@ -1314,6 +1374,69 @@ class GitHubClient:
             base_sha=base if isinstance(base, str) else "",
         )
 
+    async def fetch_head_summary(self, pr: PrRef) -> HeadSummary | None:
+        """The head SHA, its commit clock and the aggregate CI state, or ``None`` if unread.
+
+        One GraphQL request without ``contexts`` -- the shape :meth:`_fetch_ci_status_graphql`
+        already uses because it is the one a fine-grained PAT may read on a private repository
+        (T-unified-stop-watchdog, 2026-12-01: every Spirrow-VoxelWorld PR was unreadable to the
+        stall-ledger through :meth:`fetch_check_rollup`). Every failure -- transport, non-2xx,
+        unparseable body, a GraphQL ``errors`` array, a missing commit clock -- is ``None``.
+        """
+        query = (
+            "query($owner:String!,$name:String!,$number:Int!){"
+            "repository(owner:$owner,name:$name){"
+            "pullRequest(number:$number){headRefOid "
+            "commits(last:1){nodes{commit{committedDate statusCheckRollup{state}}}}}}}"
+        )
+        variables: dict[str, Any] = {"owner": pr.owner, "name": pr.repo, "number": pr.number}
+        try:
+            resp = await self._client.post(
+                "/graphql", json={"query": query, "variables": variables}
+            )
+        except httpx.RequestError as exc:
+            logger.warning("fetch_head_summary: %s (unread)", exc)
+            return None
+        if resp.status_code >= 400:
+            logger.warning("fetch_head_summary: -> %s (unread)", resp.status_code)
+            return None
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            logger.warning("fetch_head_summary: malformed JSON: %s (unread)", exc)
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("errors"):
+            errors = payload.get("errors")
+            first = errors[0] if isinstance(errors, list) and errors else None
+            logger.warning(
+                "fetch_head_summary: GraphQL returned errors (%s) (unread)",
+                _error_element(first) or "unspecified",
+            )
+            return None
+        try:
+            pull = payload["data"]["repository"]["pullRequest"]
+            head_sha = str(pull["headRefOid"] or "")
+            nodes = pull["commits"]["nodes"]
+            commit = nodes[0]["commit"] if nodes else None
+        except (KeyError, TypeError, IndexError) as exc:
+            logger.warning("fetch_head_summary: cannot parse: %s (unread)", exc)
+            return None
+        if not head_sha or not isinstance(commit, dict):
+            return None
+        committed = _parse_github_timestamp(commit.get("committedDate"))
+        if committed is None:
+            logger.warning("fetch_head_summary: no committedDate on %s (unread)", head_sha[:12])
+            return None
+        rollup = commit.get("statusCheckRollup")
+        state = rollup.get("state") if isinstance(rollup, dict) else None
+        return HeadSummary(
+            head_sha=head_sha,
+            head_committed_date=committed,
+            rollup_state=str(state) if state else None,
+        )
+
     async def list_open_prs(self, owner: str, repo: str) -> OpenPrListing:
         """Every open PR in ``owner/repo``, following pagination (stall ledger msg-4685 §1).
 
@@ -1452,6 +1575,80 @@ class GitHubClient:
                 )
             out.append(PrHeadRow(number=number, state=state, merged_at=merged_at))
         return out
+
+    async def _gate_request_rows(self, path: str, *, what: str) -> list[Any]:
+        """Every row of a paginated list endpoint, or a classified :class:`GateRequestReadError`."""
+        out: list[Any] = []
+        page = 1
+        while True:
+            try:
+                resp = await self._client.get(path, params={"per_page": 100, "page": page})
+            except httpx.RequestError as exc:
+                raise GateRequestReadError(
+                    f"GET {path} ({what}): {exc}", transient=True, code="transient"
+                ) from exc
+            if resp.status_code >= 400:
+                raise _gate_read_failure(f"GET {path} ({what})", resp)
+            try:
+                rows = resp.json()
+            except ValueError as exc:
+                raise GateRequestReadError(
+                    f"GET {path} ({what}): malformed JSON: {exc}", transient=False, code="shape"
+                ) from exc
+            if not isinstance(rows, list):
+                raise GateRequestReadError(
+                    f"GET {path} ({what}): expected a JSON list, got {type(rows).__name__}",
+                    transient=False,
+                    code="shape",
+                )
+            out.extend(rows)
+            if len(rows) < 100:
+                return out
+            page += 1
+
+    async def fetch_review_request_events(self, pr: PrRef) -> list[ReviewRequestEvent]:
+        """Every user ``review_requested`` event of ``pr``, oldest first (every page is read).
+
+        ``GET /repos/{o}/{r}/issues/{n}/timeline``. Read only for a PR whose listing row names
+        the gate's login among its requested reviewers (T-gate-fires-on-review-request §1).
+        Fail-loud: any failure raises :class:`GateRequestReadError`, already classified.
+        """
+        path = f"/repos/{pr.owner}/{pr.repo}/issues/{pr.number}/timeline"
+        return _review_request_events(await self._gate_request_rows(path, what="timeline"))
+
+    async def list_issue_comments(self, pr: PrRef) -> list[IssueCommentInfo]:
+        """Every issue comment of ``pr`` (``GET /issues/{n}/comments``), fail-loud like above."""
+        path = f"/repos/{pr.owner}/{pr.repo}/issues/{pr.number}/comments"
+        out: list[IssueCommentInfo] = []
+        for row in await self._gate_request_rows(path, what="issue comments"):
+            if not isinstance(row, dict):
+                continue
+            body = row.get("body")
+            user = row.get("user")
+            login = user.get("login") if isinstance(user, dict) else None
+            out.append(
+                IssueCommentInfo(
+                    body=body if isinstance(body, str) else "",
+                    author_login=login if isinstance(login, str) else "",
+                    created_at=_parse_github_timestamp(row.get("created_at")),
+                )
+            )
+        return out
+
+    async def post_issue_comment(self, pr: PrRef, body: str) -> None:
+        """``POST /issues/{n}/comments`` once. A failure raises :class:`GitHubHTTPError`."""
+        path = f"/repos/{pr.owner}/{pr.repo}/issues/{pr.number}/comments"
+        try:
+            resp = await self._client.post(path, json={"body": body})
+        except httpx.RequestError as exc:
+            raise GitHubHTTPError(f"POST {path} (issue comment): {exc}") from exc
+        if resp.status_code >= 400:
+            raise GitHubHTTPError(
+                f"POST {path} (issue comment) returned {resp.status_code}: {_error_detail(resp)}",
+                status_code=resp.status_code,
+                retry_after=_retry_after_seconds(resp),
+                rate_limited=_is_rate_limited(resp),
+            )
 
     async def fetch_review_body(self, pr: PrRef, review_id: str) -> str | None:
         """``GET /repos/{o}/{r}/pulls/{n}/reviews/{id}`` -> the review's body.
@@ -2167,23 +2364,18 @@ class GitHubClient:
     async def fetch_file_at(self, pr: PrRef, *, path: str, ref: str) -> str | None:
         """``GET /repos/{owner}/{repo}/contents/{path}?ref={ref}`` → raw file bytes at ``ref``.
 
-        Backs the naysayer's citation-verification step: when a blocking objection
-        cites ``path:line``, the driver reads the head-side file at ``ref`` (the PR's
-        ``head.sha``) so the citation can be checked against the actual tree the
-        reviewer saw — not the compare-diff, which loses the line-number frame outside
-        each hunk.
+        Reads one file as it stands at ``ref`` (callers: the naysayer driver's N3 config
+        read and the N3 design-time reader). It was first written for the gate's
+        citation-verification pass, which T-gate-blocks-on-miscounted-line-numbers
+        removed (msg-10271 R-1); the fail directions below are kept as they were.
 
         Fail direction is fixed by design:
 
         * ``404`` → ``None``. "The path does not exist at ``ref``" is a definite,
-          machine-readable answer distinct from "we could not ask"; the caller keeps the
-          objection blocking on ``None`` (fail-closed on the DEMOTION direction — a
-          citation whose file cannot be read is not evidence that the citation is wrong).
+          machine-readable answer distinct from "we could not ask".
         * any other non-2xx / network error → :class:`GitHubHTTPError` (fail-loud). A
-          silent "do-not-demote" here would let a GitHub outage look identical to a
-          confirmed non-empty line, hiding the exact ``verify_citations`` failure the
-          gate notice needs to surface (ADR-2026-06-03-16: APPROVE implies verified CI
-          state, and by extension the gate never lies about what it read).
+          silent ``None`` here would let a GitHub outage look identical to "the path
+          does not exist", so a caller could not tell a read failure from a real answer.
 
         The ``Accept: application/vnd.github.raw`` header asks the ``contents`` endpoint to
         return the raw bytes rather than the base64-wrapped JSON envelope. GitHub decodes
@@ -2237,10 +2429,6 @@ class GitHubClient:
           broken copy-paste debug path within 3 weeks of this trade-off landing;
           the fix is to format a display-only encoded string from
           ``url.raw_path.decode("ascii")`` for the exception message.
-
-        See :func:`spirrow_mindwire.naysayer.pr_review.verify_citations` for the caller
-        contract (memoisation on ``(path, ref)``, single-line-``where`` gate, empty-line
-        predicate) and the driver-side gate-verdict override that consumes the result.
         """
         # Encode each nested segment; join with raw '/' so GitHub's catch-all route
         # receives ``Docs/T07 spec.md`` as two segments, not one literal filename.
@@ -2372,7 +2560,59 @@ def _gate_pr_row(owner: str, repo: str, row: object) -> GatePr | None:
         author_login=login,
         author_type=user_type if isinstance(user_type, str) else "",
         created_at=base_row.created_at,
+        requested_logins=_requested_logins(row.get("requested_reviewers")),
     )
+
+
+def _requested_logins(raw: object) -> tuple[str, ...]:
+    """``requested_reviewers`` -> the logins it names; anything malformed contributes nothing."""
+    if not isinstance(raw, list):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        login = item.get("login") if isinstance(item, dict) else None
+        if isinstance(login, str) and login:
+            out.append(login)
+    return tuple(out)
+
+
+def _gate_read_failure(what: str, resp: httpx.Response) -> GateRequestReadError:
+    """Classify a non-2xx response of a review-request read (design v1.1 §B)."""
+    status = resp.status_code
+    transient = status >= 500 or status == 429 or _is_rate_limited(resp)
+    return GateRequestReadError(
+        f"{what} -> {status}: {_error_detail(resp)}",
+        transient=transient,
+        code="transient" if transient else f"http-{status}",
+    )
+
+
+def _review_request_events(rows: list[Any]) -> list[ReviewRequestEvent]:
+    """The ``review_requested`` rows naming a user reviewer; other rows are not this reader's."""
+    out: list[ReviewRequestEvent] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event") != "review_requested":
+            continue
+        reviewer = row.get("requested_reviewer")
+        actor = row.get("actor")
+        event_id = row.get("id")
+        requested = reviewer.get("login") if isinstance(reviewer, dict) else None
+        actor_login = actor.get("login") if isinstance(actor, dict) else None
+        actor_type = actor.get("type") if isinstance(actor, dict) else None
+        if not isinstance(event_id, int) or isinstance(event_id, bool):
+            continue
+        if not isinstance(requested, str) or not isinstance(actor_login, str):
+            continue
+        out.append(
+            ReviewRequestEvent(
+                event_id=event_id,
+                requested_login=requested,
+                actor_login=actor_login,
+                actor_type=actor_type if isinstance(actor_type, str) else "",
+                created_at=_parse_github_timestamp(row.get("created_at")),
+            )
+        )
+    return out
 
 
 def _open_pr_row(owner: str, repo: str, row: object) -> OpenPr | None:
@@ -2747,10 +2987,12 @@ __all__ = [
     "CiStatus",
     "CrossPrApproveCoverage",
     "EnvironmentTerminalError",
+    "GateRequestReadError",
     "GitHubClient",
     "GitHubError",
     "GitHubHTTPError",
     "GitHubReviewClient",
+    "IssueCommentInfo",
     "PrFileList",
     "PrHeadListingShapeError",
     "PrHeadRow",
@@ -2761,6 +3003,7 @@ __all__ = [
     "Retryability",
     "ReviewEvent",
     "ReviewInfo",
+    "ReviewRequestEvent",
     "Scope",
     "TargetTerminalError",
     "classify_http_error",

@@ -91,7 +91,7 @@ def test_c_refused_terminal_form() -> None:
         "NEXT:",
         "NEXT: ???",
         "```\nNEXT: Bohr\n```",
-        "STOP: blocked-on pr:o/r#1 wake:Bohr\nNEXT: none",  # legacy blocked-on: no roster -> C
+        "STOP: blocked-on pr:o/r#1 wake:Bohr\nNEXT: none",  # legacy blocked-on: no longer read -> C
         "x\n\nNEXT: operator",  # operator without its 3-line form
     ],
 )
@@ -195,10 +195,14 @@ def test_wait_kind_table_and_unknown_prefix_is_auto() -> None:
     assert wait_kind_for_arm(None) is WaitKind.AUTO
 
 
-def test_d_next_human_and_well_formed_operator() -> None:
-    assert _cls("ask\n\nNEXT: human").wait is WaitKind.HUMAN
+def test_d_next_human_and_retired_operator() -> None:
+    human = _cls("ask\n\nNEXT: human")
+    assert human.wait is WaitKind.HUMAN
+    # NEXT: human is never a stop (T-unified-stop-watchdog): the human-waiting list owns it.
+    assert threshold_for(human) is None
+    # The operator identity is retired: nothing wakes the thread, so it is C, not a wait.
     operator = _cls("x\n\nOPERATOR-TASK: re-register the task\nTIER-C-CHECK: none\nNEXT: operator")
-    assert (operator.group, operator.wait) == (HeadGroup.WAITING, WaitKind.MANUAL)
+    assert (operator.group, operator.detail) == (HeadGroup.UNEXPLAINED, "operator_retired")
 
 
 def test_thresholds_per_group() -> None:

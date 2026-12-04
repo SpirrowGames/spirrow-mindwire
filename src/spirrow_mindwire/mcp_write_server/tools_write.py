@@ -21,8 +21,8 @@ incrementally without changing this module's contract.
 
 **Per-thread serialisation**: :meth:`send_message` and
 :meth:`resolve_thread` on the same thread are serialised through an
-``asyncio.Lock`` dict keyed by ``thread_id`` — same shape as
-:class:`spirrow_mindwire.watcher.dispatcher.ThreadDispatcher`. Two
+``asyncio.Lock`` dict keyed by ``thread_id`` — the shape the Phase 0/1
+watcher dispatcher used (since removed). Two
 concurrent calls on the same thread never race on ``next_seq``
 computation or on the atomic meta write.
 
@@ -76,6 +76,7 @@ from spirrow_mindwire.filesystem import (
     ThreadDirLayout,
     atomic_write_text,
 )
+from spirrow_mindwire.filesystem.thread_loader import load_messages, load_thread_meta
 from spirrow_mindwire.lifecycle import (
     TERMINAL_STATES,
     InvalidTransitionError,
@@ -90,7 +91,6 @@ from spirrow_mindwire.schema import (
     ThreadStatusChanged,
 )
 from spirrow_mindwire.ulid_util import new_ulid
-from spirrow_mindwire.watcher.loader import load_messages, load_thread_meta
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +109,7 @@ class WriteTools:
     :class:`MindwireSettings.paths`, then shared across all incoming
     MCP requests. The same instance serves every request, so the
     per-thread lock dict accumulates one entry per thread touched by
-    the process lifetime (= same growth contract as
-    :class:`spirrow_mindwire.watcher.dispatcher.ThreadDispatcher._thread_locks`).
+    the process lifetime.
     """
 
     def __init__(self, data_dir: Path) -> None:

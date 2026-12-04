@@ -65,6 +65,7 @@ import asyncio
 import contextlib
 import os
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -119,6 +120,7 @@ from . import _sdk_job_hook
 from ._cli_selection import cli_selection_kwargs
 from ._command_line import check_command_line, system_prompt_file
 from ._connect_budget import DEFAULT_CONNECT_TIMEOUT_SECONDS
+from ._env_scrub import scrubbed_secret_env
 from ._sdk_job_hook import (
     _JOB_HANDLE_CTX,
     JobState,
@@ -339,6 +341,11 @@ _DEFAULT_IMPLEMENTER_SYSTEM_PROMPT = (
 # no ``SlashCommand``) to keep the surface minimal. Since the allow-list guard was
 # removed (2026-08-20) this list IS the tool surface: what is not exposed here
 # cannot be called at all, and what is exposed runs without a per-call check.
+# Tokens the implementer's subprocess keeps although they match the secret-name pattern: its own
+# author identity, which its ``gh`` already holds and ``mindwire pr-diff-size`` reads. Every
+# other daemon secret (the ops review token above all) is blanked (``_env_scrub``, I-4/I-4b).
+IMPLEMENTER_KEPT_TOKEN_ENV: tuple[str, ...] = ("MINDWIRE_GITHUB_TOKEN",)
+
 _IMPLEMENTER_BUILTIN_TOOLS: tuple[str, ...] = (
     "Read",
     "Write",
@@ -419,6 +426,9 @@ class _Session:
     # T45 (loop side): the Claude Code session UUID from ``SystemMessage(init)``;
     # distinct from the handle's mindwire ULID ``session_id`` (Bohr msg-4884 §2).
     cc_session_uuid: str | None = None
+    # Design v8 exit evidence: set by ``halt`` — ``True`` only when the Job's ``ActiveProcesses``
+    # was read as 0 before its handle closed. ``None`` until halted (see ``HealthStatus``).
+    exit_confirmed: bool | None = None
     # The message this session is answering, for the ledger tools' provenance header. ``None``
     # when the adapter was built without a ledger (``ledger_mcp=None``).
     ledger_head: LedgerHead | None = None
@@ -513,6 +523,10 @@ class ImplementerSdkAdapter:
     capabilities: frozenset[Capability] = frozenset(
         {Capability.READ_THREAD, Capability.POST_REPLY, Capability.EXECUTE_CODE}
     )
+    #: ``halt`` reports ``HealthStatus.exit_confirmed`` from the Job's process count (design v8,
+    #: T-duplicate-dispatch-onto-one-thread-has-no-detector), so this adapter's sessions take
+    #: part in the session board. Read by ``Dispatcher.confirms_exit``.
+    confirms_exit: bool = True
 
     def __init__(
         self,
@@ -646,7 +660,11 @@ class ImplementerSdkAdapter:
         return head, build_ledger_mcp_server(notes)
 
     def _make_options(
-        self, *, ledger_server: Any = None, telemetry: TurnTelemetryState | None = None
+        self,
+        *,
+        ledger_server: Any = None,
+        telemetry: TurnTelemetryState | None = None,
+        cc_session_uuid: str | None = None,
     ) -> ClaudeAgentOptions:
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
@@ -657,6 +675,10 @@ class ImplementerSdkAdapter:
             # docstring), so what limits it is that the server exposes only these two tools.
             allowed_tools.extend(LEDGER_ALLOWED_TOOLS)
         env = {
+            # I-4 (T-gate-records-submitted-review-id msg-9923): blank the daemon's
+            # MINDWIRE_*_TOKEN secrets first, so the explicit values below still win. The
+            # author token stays: it is this role's own identity (see ``_env_scrub``).
+            **scrubbed_secret_env(keep=IMPLEMENTER_KEPT_TOKEN_ENV),
             "ANTHROPIC_BASE_URL": self._inference_base_url,
             # Force UTF-8 in the CLI subprocess and any Python the agent spawns
             # (``uv run`` / pytest / its own scripts). On Japanese Windows the
@@ -702,6 +724,11 @@ class ImplementerSdkAdapter:
             # D-1' Point-4: observe auto-compaction of this reused session (primary path only).
             hooks.update(precompact_hooks(telemetry))
         kwargs["hooks"] = hooks
+        if cc_session_uuid is not None:
+            # Design v6 (T-duplicate-dispatch-onto-one-thread-has-no-detector): the CLI starts on
+            # the caller's UUID (``--session-id``), so the value declared before spawn is the
+            # session's real id. Checked against the real CLI: msg-10355.
+            kwargs["session_id"] = cc_session_uuid
         return ClaudeAgentOptions(**kwargs)
 
     async def spawn(
@@ -740,8 +767,21 @@ class ImplementerSdkAdapter:
             )
         ledger = self._ledger_for(thread_ref, ctx)
         telemetry = TurnTelemetryState()
+        chosen_uuid = ctx.cc_session_uuid
+        if chosen_uuid is not None:
+            try:
+                chosen_uuid = str(uuid.UUID(chosen_uuid))
+            except ValueError as exc:
+                # The CLI refuses a non-UUID ``--session-id``; refusing here says why, before a
+                # process is started.
+                raise ImplementerSdkSpawnError(
+                    f"cc_session_uuid {chosen_uuid!r} is not a UUID (role {role.value} on "
+                    f"thread {thread_ref.thread_id})"
+                ) from exc
         options = self._make_options(
-            ledger_server=None if ledger is None else ledger[1], telemetry=telemetry
+            ledger_server=None if ledger is None else ledger[1],
+            telemetry=telemetry,
+            cc_session_uuid=chosen_uuid,
         )
         try:
             check_command_line(options)
@@ -1008,7 +1048,18 @@ class ImplementerSdkAdapter:
             # v12 § halt Job cleanup — MUST run even if shutdown raised
             # or was cancelled. The helper is idempotent (sentinel + guard)
             # so a repeat halt or a concurrent spawn-finally-close is safe.
+            session.exit_confirmed = False
             if session.job_state is not None:
+                # Design v8 (T-duplicate-dispatch-onto-one-thread-has-no-detector): terminate the
+                # Job and read its process count BEFORE the handle closes — after the close the
+                # Job and its accounting are gone. Only a read of 0 is exit evidence; anything
+                # else (non-zero at the deadline, a failed read, a job module without the call)
+                # leaves it False. Diagnostic only for the halt itself: it never overrides the
+                # halt error, and the close below runs whatever it did.
+                with contextlib.suppress(Exception):
+                    session.exit_confirmed = (
+                        self._job_module.terminate_and_confirm_exit(session.job_state) is True
+                    )
                 # Cleanup diagnostic only — do not override the halt
                 # error with a close diagnostic.
                 with contextlib.suppress(Exception):
@@ -1034,6 +1085,7 @@ class ImplementerSdkAdapter:
             last_active_at=session.last_active_at,
             error=session.error,
             details={"adapter_id": self.adapter_id, "session_id": handle.session_id},
+            exit_confirmed=session.exit_confirmed,
         )
 
 

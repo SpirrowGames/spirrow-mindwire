@@ -17,13 +17,14 @@ last_activity_at)``) and msg-8480 (the eviction rule).
   ``NEXT: none`` without a ``STOP:`` line, a ``NEXT: none`` the boundary-5 cutoff refuses (with
   or without ``STOP: done`` above it), no ``NEXT:`` line at all, a refused terminal form, a
   ``next_participant`` field that disagrees with the body's ``NEXT:`` (the M-1 shape).
-* **D** -- ``waiting``: ``BLOCKED-ON:`` (any trigger -- never evaluated, msg-8363), ``NEXT:
-  human`` (MERGE-WAIT included) and a well-formed ``NEXT: operator`` (with ``OPERATOR-TASK``).
+* **D** -- ``waiting``: ``BLOCKED-ON:`` (any trigger -- never evaluated, msg-8363) and ``NEXT:
+  human`` (MERGE-WAIT included). ``NEXT: human`` is never a stop (:func:`threshold_for`); a
+  ``NEXT: operator`` is C since the operator identity was retired (T-unified-stop-watchdog).
 
 The parse is :mod:`spirrow_mindwire.conductor.handoff`'s, read without a roster (the ledger has
-none, like head_skip). One consequence is stated rather than hidden: a LEGACY ``STOP: blocked-on
-... wake:<x>`` line above ``NEXT: none`` needs a roster to resolve its wake, so it reads here as
-C, not D -- the loud side. The terminal ``BLOCKED-ON:`` form needs no roster and reads as D.
+none, like head_skip). The terminal ``BLOCKED-ON:`` form needs no roster and reads as D. The
+legacy ``STOP: blocked-on ... wake:<x>`` line above ``NEXT: none`` is no longer read by the
+parser at all: it is MALFORMED, so such a head is C (``none_stop_malformed``) -- the loud side.
 
 **What a group changes.** :func:`apply_head` turns a group into the observation's ``N`` and
 ``needs_actor`` (msg-8368 ① table): A and C open after 6h; B does not open; D uses its wait
@@ -63,7 +64,6 @@ from spirrow_mindwire.conductor.handoff import (
     none_refused_after_cutoff,
     parse_next_token,
     posted_at_of,
-    resolve_handoff,
     terminal_form_roster_free,
     terminal_form_view,
 )
@@ -86,8 +86,8 @@ class WaitKind(StrEnum):
     """Which threshold a D head waits under (msg-8365 Obj-3-2)."""
 
     AUTO = "auto"  # a machine should finish it: deploy, and any unknown trigger
-    MANUAL = "manual"  # a person acts: pr / thread / queue-empty, NEXT: operator
-    HUMAN = "human"  # NEXT: human -- counted only; the human-waiting list already shows it
+    MANUAL = "manual"  # a person acts: pr / thread / queue-empty
+    HUMAN = "human"  # NEXT: human -- never a stop; the human-waiting list shows it
 
 
 #: Trigger arm -> wait kind (msg-8365 Obj-3-2). Fixed table; the trigger is never evaluated.
@@ -99,11 +99,11 @@ WAIT_KIND_BY_ARM: dict[str, WaitKind] = {
     "queue-empty": WaitKind.MANUAL,
 }
 
-#: D thresholds. PROVISIONAL: D-16d-2 sets them from D-16d-1's distribution (msg-8363 /
-#: msg-8365). Until then they equal the ``other_thread`` value every thread used before D-16d-1.
+#: D thresholds: the ceiling on a declared wait (T-unified-stop-watchdog, Takahito 2026-11-30:
+#: "期限を付けて OK"). A ``BLOCKED-ON`` still waiting after this long is a stop, whatever it waits
+#: on -- the fix-push-never-regates stops (up to 8 days) all sat inside a declared ``pr`` wait.
 T_WAIT_AUTO: timedelta = N_THRESHOLDS["other_thread"]
 T_WAIT_MANUAL: timedelta = N_THRESHOLDS["other_thread"]
-T_WAIT_HUMAN: timedelta = N_THRESHOLDS["other_thread"]
 
 #: N for a head the ledger has not read yet: today's 72h (msg-8368 ①).
 N_UNREAD: timedelta = N_THRESHOLDS["other_thread"]
@@ -175,19 +175,19 @@ def classify_head(
             return HeadClass(
                 HeadGroup.UNEXPLAINED, MalformedHandoff.LEGACY_NONE_AFTER_CUTOFF.value, token
             )
-        # The legacy STOP line above NEXT: none. Read roster-free: DONE needs no roster; a
-        # blocked-on line's wake does, so it comes back MALFORMED and lands in C (docstring).
-        stop = _stop_line_above_last_next(body, {})
+        # The legacy STOP line above NEXT: none: only ``STOP: done`` is read (DONE); anything
+        # else, the retired ``STOP: blocked-on`` included, is MALFORMED and lands in C.
+        stop = _stop_line_above_last_next(body)
         if stop.status is StopStatus.DONE:
             return HeadClass(HeadGroup.DONE, STOP_DONE_LEGACY, token)
         return HeadClass(HeadGroup.UNEXPLAINED, f"none_stop_{stop.status.value}", token)
     if name == HUMAN_TOKEN:
         return HeadClass(HeadGroup.WAITING, "next_human", token, WaitKind.HUMAN)
     if name == OPERATOR_TOKEN:
-        handoff = resolve_handoff(body, {}, next_participant=field or None)
-        if handoff.operator_task is not None and handoff.operator_fault is None:
-            return HeadClass(HeadGroup.WAITING, "next_operator", token, WaitKind.MANUAL)
-        return HeadClass(HeadGroup.UNEXPLAINED, "operator_malformed", token)
+        # The operator identity was retired on 2026-11-10 (T-retire-operator-identity-and-scope-
+        # next-fermi). Nothing wakes a thread that names it, so it is a stop, not a wait: in
+        # November 2026 six threads sat on ``NEXT: operator`` for up to 17.6 days.
+        return HeadClass(HeadGroup.UNEXPLAINED, "operator_retired", token)
     if name == PR_REVIEW_TOKEN:
         return HeadClass(HeadGroup.NOMINATED, "pr_review", token)
     return HeadClass(HeadGroup.NOMINATED, "next_participant", token)
@@ -296,7 +296,9 @@ def threshold_for(head: HeadClass | None) -> timedelta | None:
     if head.wait is WaitKind.MANUAL:
         return T_WAIT_MANUAL
     if head.wait is WaitKind.HUMAN:
-        return T_WAIT_HUMAN
+        # ``NEXT: human`` is not a stop: the human-waiting list (digest, board) owns it. Reading it
+        # as B (never opens, closes an open record) keeps the two lists disjoint.
+        return None
     return T_WAIT_AUTO
 
 
@@ -319,7 +321,6 @@ __all__ = [
     "N_UNREAD",
     "STOP_DONE_LEGACY",
     "T_WAIT_AUTO",
-    "T_WAIT_HUMAN",
     "T_WAIT_MANUAL",
     "WAIT_KIND_BY_ARM",
     "CachedHead",

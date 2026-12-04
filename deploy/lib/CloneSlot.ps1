@@ -7,9 +7,9 @@
 # the side effects (the bounded probe, the per-thread quarantine record, Send-NotificationIfChanged)
 # so tests/Test-CloneSlot.ps1 can exercise every branch without git, uv or Discord.
 #
-# Slot mode is on only when [loop].slots_root is set in mindwire.toml. Until A4 accepts that key
-# the Python config refuses it, so none of this runs in production yet: with no slots_root the
-# sweep keeps the shared-clone path byte-for-byte (Get-SlotModeConfig returns $null).
+# Slot mode is on only when [loop].slots_root is set in mindwire.toml (accepted since A4, off by
+# default): with no slots_root the sweep keeps the shared-clone path byte-for-byte
+# (Get-SlotModeConfig returns $null).
 #
 # Notice reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to
 # a chatroom thread. The reader of every notice is the operator who has to look at a slot; the
@@ -28,10 +28,16 @@ $SlotFinishQuarantinedExitCode = 5
 # read: this thread only, on this tick (clone_slot.PARK_PREP_CRASHED).
 $SlotPrepCrashedParkCode = 'clone_slot_prep_crashed'
 $SlotUnrecoverableParkCode = 'clone_slot_unrecoverable'
+# A4: the conductor refused a CONTINUE in slot mode (slot_continuation.PARK_CODE).
+$SlotContinueRefusedParkCode = 'clone_slot_continue_refused'
+
+# A7: TOML basic-string decoding for the slots_root read below.
+. (Join-Path $PSScriptRoot 'TomlString.ps1')
 
 # [loop].slots_root and [loop].slots_per_repo from mindwire.toml, line-oriented like
-# Get-ConductorHardBudgetSeconds. $null when the file or the key is missing or slots_root is empty:
-# the shared-clone path. slots_per_repo defaults to 1 (config.LoopSettings.resolved_slots_per_repo).
+# Get-ConductorHardBudgetSeconds. $null when the file or the key is missing or slots_root decodes to
+# empty: the shared-clone path. A slots_root line that is present but does not parse throws.
+# slots_per_repo defaults to 1 (config.LoopSettings.resolved_slots_per_repo).
 function Get-SlotModeConfig {
     param([string]$ConfigPath)
     if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $null }
@@ -41,7 +47,17 @@ function Get-SlotModeConfig {
     foreach ($line in [System.IO.File]::ReadAllLines($ConfigPath)) {
         if ($line -match '^\s*\[([^\]]+)\]\s*$') { $section = $Matches[1]; continue }
         if ($section -ne 'loop') { continue }
-        if ($line -match '^\s*slots_root\s*=\s*"(.*)"\s*(#.*)?$') { $root = $Matches[1] }
+        if ($line -match '^\s*slots_root\s*=') {
+            # A7 round 1: the assignment is detected on its own, so a line whose quoted value does not
+            # parse (e.g. `slots_root = "C:/slots\"`, the closing quote eaten as an escape) is refused
+            # instead of falling through to "no slots_root" and silently running the shared clone.
+            if ($line -notmatch ('^\s*slots_root\s*=\s*"(' + $TomlBasicStringBodyPattern + ')"\s*(#.*)?$')) {
+                throw "[loop].slots_root in $ConfigPath is not a single TOML basic string (`"...`") the sweep can read; fix the config by hand."
+            }
+            # A7: the decoded value, the same path the Python settings loader reads (TomlString.ps1).
+            try { $root = ConvertFrom-TomlBasicString -Text $Matches[1] }
+            catch { throw "[loop].slots_root in $ConfigPath is not a valid TOML basic string ($($_.Exception.Message)); fix the config by hand." }
+        }
         elseif ($line -match '^\s*slots_per_repo\s*=\s*(\d+)\s*(#.*)?$') { $perRepo = [int]$Matches[1] }
     }
     if (-not $root) { return $null }
@@ -211,6 +227,12 @@ function Get-SlotFinishDecision {
     $n = if ($null -ne $Row) { $Row.notice } else { $null }
     $res = @{ park_code = $null; outcome = 'failed'; notices = @() }
     if ($Code -eq 0 -and $null -ne $Row) { $res.outcome = "$($Row.outcome)"; return $res }
+    if ($Code -eq $SlotFinishQuarantinedExitCode -and $null -ne $Row -and $null -eq $n -and
+        "$($Row.outcome)" -eq 'quarantined' -and "$($Row.turn_outcome)" -in @('pushed', 'rescued')) {
+        # A5 D-5: a guard-refused slot (exit 8) quarantined with its work saved needs nobody.
+        $res.outcome = 'quarantined'
+        return $res
+    }
     if ($Code -eq $SlotFinishQuarantinedExitCode -and $null -ne $n) {
         $res.outcome = 'quarantined'
         $res.notices += New-SlotNotice -Key "__slot_finish__/$CandidateKey" -Signature "$($n.path)" `
@@ -237,4 +259,48 @@ function Get-SlotFinishDecision {
         -Message ("MindWire: **$CandidateKey** のターン終了処理 (slot-finish) が完了しませんでした (exit=$Code)。" +
                   "slot $Repo/$SlotName の lease は保存確認前のまま残しています。$Stderr")
     return $res
+}
+
+# A5 D-5: the clone guard's reason in an exit-8 run's MINDWIRE_DIRTY_CLONE_PAYLOAD row (the last such
+# row), or 'unknown' when there is none or it does not parse. slot-finish maps it to a D-7 reason
+# (an unknown one becomes `modified`); the slot is quarantined either way.
+function Get-DirtyClonePayloadReason {
+    param([string]$Output)
+    $row = Get-SlotRow -Stdout $Output -Prefix 'MINDWIRE_DIRTY_CLONE_PAYLOAD '
+    if ($null -ne $row -and $row.reason -and "$($row.reason)" -match '^[a-z_]+$') { return "$($row.reason)" }
+    return 'unknown'
+}
+
+# A5 D-6: one notice per quarantine the GC keeps (no manifest, incomplete export, changed since the
+# export, unverifiable, gc_stuck, gc_verify_timeout). Key and signature come from the GC row, so the
+# sweep's dedup sends each once for as long as the reason and the path stay the same.
+function Get-QuarantineGcNotices {
+    param($Row)
+    $out = @()
+    foreach ($n in @($Row.notices)) {
+        if ($null -eq $n) { continue }
+        $out += New-SlotNotice -Key "$($n.key)" -Signature "$($n.signature)" `
+            -Message ("MindWire: 隔離した slot を削除せずに残しています (reason=$($n.reason))。" +
+                      "中身がほかの場所に保存されたと確かめられないためです: $($n.path)。詳細: $($n.detail)")
+    }
+    return , $out
+}
+
+# A4 (msg-9400 §3): the conductor's exit-14 run. Its MINDWIRE_SLOT_CONTINUE_REFUSED row says why the
+# thread's CONTINUE was refused (reason = not_saved / no_record / lease_held) and where the work is
+# (path = the quarantine target, the slot still leased, or the slot whose quarantine failed).
+# Returns @{ park_code; path; detail; notice }. An unreadable row still parks (same code): the
+# refusal is the exit code, the row only says where to look.
+function Get-SlotContinueRefusedDecision {
+    param([string]$Output, [string]$CandidateKey)
+    $row = Get-SlotRow -Stdout $Output -Prefix 'MINDWIRE_SLOT_CONTINUE_REFUSED '
+    $path = if ($null -ne $row -and $row.path) { "$($row.path)" } else { '(unknown: no readable row)' }
+    $reason = if ($null -ne $row -and $row.reason) { "$($row.reason)" } else { 'unknown' }
+    $detail = if ($null -ne $row) { "$($row.detail)" } else { 'the conductor exited 14 without a readable row' }
+    $turn = if ($null -ne $row -and $row.turn_id) { "$($row.turn_id)" } else { '-' }
+    $msg = ("MindWire: **$CandidateKey** の CONTINUE を続行しませんでした (reason=$SlotContinueRefusedParkCode/$reason, turn=$turn)。" +
+            "前のターンの終了処理が作業を remote に保存したと記録していないためです。作業の場所: $path。詳細: $detail " +
+            "このスレッドだけを park しました。同じ repo の他スレッドは止めていません。")
+    return @{ park_code = $SlotContinueRefusedParkCode; path = $path; detail = $detail
+              notice = (New-SlotNotice -Key "__slot_continue__/$CandidateKey" -Signature "$($reason):$($turn):$path" -Message $msg) }
 }

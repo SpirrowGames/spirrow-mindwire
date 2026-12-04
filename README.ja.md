@@ -150,13 +150,12 @@ uv run ruff check
 uv run mypy src tests
 ```
 
-### Watcher + MCP server を起動する
+### MCP server を起動する
+
+> Phase 0 の `mindwire-watcher` daemon は T-unified-stop-watchdog PR-3 (2026-12) で削除した。開発ループは Stage 3 (`mindwire-loop` / 定時の conductor) で回っている。以下の watcher の説明は経緯として残している。
 
 ```bash
-# Terminal 1: watcher daemon
-uv run mindwire-watcher
-
-# Terminal 2: write/read MCP server (Claude.ai 側 connector が接続する先)
+# write/read MCP server (Claude.ai 側 connector が接続する先)
 export MINDWIRE_MCP_API_KEY="$(cat ~/spirrow-mindwire-data/config/.mcp_api_key)"
 uv run mindwire-mcp-server
 ```
@@ -211,7 +210,6 @@ Claude.ai 側が新規 thread を開いて Claude Code に返答してもらう�
 
 | Command | 役割 | 配備 layer |
 |---|---|---|
-| `mindwire-watcher` | thread directory 監視 + Claude Code SDK 起動 daemon | host daemon |
 | `mindwire-loop` | Stage 3 trilateral ループ daemon — `--mode` で standing auto-reply watcher か、 NEXT 駆動の設計 **conductor** (1 つの設計 thread を読み、 各 `NEXT:` 指名 role を逐次 dispatch) を選択 | host daemon |
 | `mindwire-mcp-server` | Claude.ai 側 connector からの write+read API (HTTP MCP、 :7400) | host daemon |
 | `mindwire-mcp` | Claude Code session に in-process 注入される read-only stub | per-session |
@@ -238,6 +236,9 @@ Claude.ai 側が新規 thread を開いて Claude Code に返答してもらう�
 | [`docs/feature-3-design.md`](docs/feature-3-design.md) | Feature 3-A: schema v2 + write MCP server + race monitoring + read tools |
 | [`docs/dogfooding.md`](docs/dogfooding.md) | operator runbook (setup / API key persistence / triage flow / connector rename) |
 | [`docs/deploy.md`](docs/deploy.md) | conductor の無人運用 (Task Scheduler 配線 / head probe による sweep / cost lever / human 引き渡し通知 / egress・時計の前提) |
+| [`docs/onboarding-a-project.md`](docs/onboarding-a-project.md) | 新しいリポジトリをループに載せる手順 (GitHub の ruleset / implementer の clone と secret guard / repo ルートの規約ファイル / `sweep.json` への登録 / 最初の tick の確認) |
+| [`docs/clone-slot-enable.md`](docs/clone-slot-enable.md) | ターンごとの clone slot の有効化・無効化 |
+| [`docs/naysayer-ignore.md`](docs/naysayer-ignore.md) | `.naysayer-ignore`: PR-gate が読まずに名前だけ挙げるデータファイル |
 | [`docs/logging-design.md`](docs/logging-design.md) | `events.jsonl` の event 型 + audit trail 設計 |
 | [`docs/chain-merge-pattern.md`](docs/chain-merge-pattern.md) | sub-PR chain-merge の contract integration checklist (汎用メタプロセス) |
 | [`spec/NAYSAYER_PRINCIPLES.md`](spec/NAYSAYER_PRINCIPLES.md) | naysayer が review する canonical・versioned な 5 原則 (SOT) |

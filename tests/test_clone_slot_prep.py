@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from conftest import make_guard_hooks
 
 from spirrow_mindwire.clone_retreat import git_env
 from spirrow_mindwire.clone_slot import (
@@ -58,6 +59,7 @@ def origin(tmp_path: Path) -> Path:
 
 
 def _prep(tmp_path: Path, origin: Path, *, n: int = 1, **kw: object) -> SlotPrep:
+    kw.setdefault("hooks_path", str(make_guard_hooks(tmp_path / "guard-hooks")))
     return SlotPrep(
         slots_root=tmp_path / "slots",
         repo=REPO,
@@ -82,8 +84,10 @@ def test_first_borrow_creates_mirror_and_slot_on_own_branch(tmp_path: Path, orig
     slot = res.slot.path  # type: ignore[union-attr]
     assert slot == tmp_path / "slots" / REPO / "slot-01"
     assert _git(slot, "branch", "--show-current").strip() == "feature/T-a"
+    # A8: no mirror remote (P2 refuses its local URL); its refs stay under refs/remotes/mirror/.
     remotes = _git(slot, "remote").split()
-    assert sorted(remotes) == ["mirror", "origin"]
+    assert remotes == ["origin"]
+    assert _git(slot, "rev-parse", "--verify", "refs/remotes/mirror/main").strip()
     assert res.lease is not None and res.lease.state is LeaseState.LAUNCHING
     assert res.to_json()["outcome"] == "ready"
 
@@ -349,3 +353,28 @@ def test_unpublished_nested_submodule_commit_is_not_recoverable(tmp_path: Path) 
     _git(slot, "push", "-q", "origin", "HEAD:main")
     assert _git(slot, "status", "--porcelain", "--ignore-submodules=none") == ""
     assert judge_recoverable(slot) == (False, "submodule_unverified")
+
+
+# --- A5 D-7 (Bohr msg-9899 §2): the provisioned slot's size ---
+
+
+def test_provisioned_slot_records_its_size(tmp_path: Path, origin: Path) -> None:
+    res = _borrow(_prep(tmp_path, origin), "T-a", "t1")
+    assert res.provisioned and isinstance(res.slot_bytes, int) and res.slot_bytes > 0
+    assert res.to_json()["slot_bytes"] == res.slot_bytes
+
+
+def test_reused_slot_has_no_size(tmp_path: Path, origin: Path) -> None:
+    prep = _prep(tmp_path, origin)
+    first = _borrow(prep, "T-a", "t1")
+    prep.store.release(REPO, first.lease.slot, "t1")  # type: ignore[union-attr]
+    again = _borrow(prep, "T-b", "t2", branch="feature/T-b")
+    assert not again.provisioned and again.slot_bytes is None
+
+
+def test_measure_failure_is_none_and_never_raises(tmp_path: Path) -> None:
+    from spirrow_mindwire.clone_slot_prep import measure_bytes
+
+    assert measure_bytes(tmp_path / "missing") in (0, None)
+    (tmp_path / "f").write_bytes(b"abc")
+    assert measure_bytes(tmp_path) == 3

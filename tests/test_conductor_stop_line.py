@@ -2,9 +2,10 @@
 
 What this file pins, item by item:
 
-1. the ``STOP:`` line above the final ``NEXT: none`` is parsed into a typed value — two accepted
-   forms (``done`` / ``blocked-on <4 arms> wake:<agent>``), everything else that announces itself
-   as ``STOP:`` is ``MALFORMED`` (including any ``human`` trigger or wake);
+1. the ``STOP:`` line above the final ``NEXT: none`` is parsed into a typed value — one accepted
+   form (``STOP: done``), everything else that announces itself as ``STOP:`` is ``MALFORMED``,
+   including the legacy park line ``STOP: blocked-on <arm>:<operand> wake:<agent>``, which is no
+   longer read (T-unified-stop-watchdog PR-3; a wait is ``BLOCKED-ON:`` above ``NEXT: <wake>``);
 2. the conductor logs it on a measurement-only path — present / absent / malformed, and the
    ``STOP``-less ``NEXT: none`` shows up as ``stop_line=absent`` — and routes identically;
 3. the Decider is not affected: whether a ``STOP:`` line exists does not change whether the
@@ -63,71 +64,41 @@ def test_done_is_parsed() -> None:
 
 
 @pytest.mark.parametrize(
-    ("line", "arm", "operand", "wake"),
+    "line",
     [
-        ("STOP: blocked-on thread:T-foo wake:Bohr", "thread", "T-foo", "Bohr"),
-        (
-            "STOP: blocked-on pr:acme/widgets#7 wake:einstein",
-            "pr",
-            "acme/widgets#7",
-            "Einstein",
-        ),
-        (
-            "STOP: blocked-on deploy:mindwire@abc123 wake:Einstein",
-            "deploy",
-            "mindwire@abc123",
-            "Einstein",
-        ),
-        (
-            "STOP: blocked-on queue-empty:implementer wake:Bohr",
-            "queue-empty",
-            "implementer",
-            "Bohr",
-        ),
+        "STOP: blocked-on thread:T-foo wake:Bohr",
+        "STOP: blocked-on pr:acme/widgets#7 wake:einstein",
+        "STOP: blocked-on deploy:mindwire@abc123 wake:Einstein",
+        "STOP: blocked-on queue-empty:implementer wake:Bohr",
     ],
 )
-def test_blocked_on_is_parsed_with_canonical_wake(
-    line: str, arm: str, operand: str, wake: str
-) -> None:
+def test_legacy_stop_blocked_on_is_malformed(line: str) -> None:
+    """T-unified-stop-watchdog PR-3: the legacy park line is no longer read. A line that used to
+    parse as ``BLOCKED_ON`` (one per trigger arm, wake on the roster) is now ``MALFORMED`` like any
+    other ``STOP:`` line that is not exactly ``STOP: done``; a wait is written only as
+    ``BLOCKED-ON: <arm> <ref>`` above ``NEXT: <wake>`` (tests/test_terminal_forms.py)."""
     stop = _stop(f"waiting\n\n{line}\nNEXT: none")
-    assert stop == StopLine(
-        StopStatus.BLOCKED_ON, trigger_arm=arm, trigger_operand=operand, wake=wake, raw=line
-    )
-    assert stop.status.presence == "present"
+    assert stop == StopLine(StopStatus.MALFORMED, raw=line)
+    assert stop.status.presence == "malformed"
 
 
 @pytest.mark.parametrize(
     "line",
     [
-        # agent-written human trigger / wake (B-5, msg-4716 §2)
-        "STOP: blocked-on human wake:Bohr",
-        "STOP: blocked-on human:x wake:Bohr",
-        "STOP: blocked-on thread:T-foo wake:human",
-        "STOP: blocked-on thread:T-foo wake:Human",
-        "STOP: blocked-on thread:T-foo wake:none",
-        # wake is not a registered agent of the thread
-        "STOP: blocked-on thread:T-foo wake:Schrodinger",
-        # time: was removed (D-3″)
-        "STOP: blocked-on time:2026-10-01T00:00Z wake:Bohr",
         # fixed form, read strictly
         "STOP: Done",
         "STOP: done.",
         "STOP: done (awaiting close)",
-        "STOP: blocked-on thread:T-foo",
-        "STOP: blocked-on thread: T-foo wake:Bohr",
-        "STOP: blocked-on thread:T-foo  wake:Bohr",
-        "STOP: blocked-on: thread:T-foo wake:Bohr",
-        "STOP: blocked-on thread:T-foo wake:Bohr extra",
         "STOP: waiting for Takahito",
         "STOP:",
         # the keyword is detected loosely so these land in MALFORMED, not ABSENT
         "stop: done",
-        "Stop: blocked-on thread:T-foo wake:Bohr",
+        "Stop: done",
         "**STOP: done**",
         # keyword and colon separated by decoration / whitespace (PR-gate #363 finding 1)
         "**STOP**: done",
         "STOP : done",
-        "__STOP__: blocked-on thread:T-foo wake:Bohr",
+        "__STOP__: done",
         "`STOP`: done",
     ],
 )
@@ -164,11 +135,9 @@ def test_absent(body: str) -> None:
 
 
 def test_only_the_line_above_the_last_next_counts() -> None:
-    body = (
-        "STOP: done\nNEXT: none\n\nquoted later\n\nSTOP: blocked-on pr:a/b#1 wake:Bohr\nNEXT: none"
-    )
+    body = "STOP: garbage\nNEXT: none\n\nquoted later\n\nSTOP: done\nNEXT: none"
     stop = _stop(body)
-    assert stop is not None and stop.status is StopStatus.BLOCKED_ON
+    assert stop is not None and stop.status is StopStatus.DONE
 
 
 @pytest.mark.parametrize(
@@ -240,7 +209,7 @@ def _none_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
         ("done\n\nNEXT: none", "stop_line=absent stop_disposition=absent"),
         ("done\n\nSTOP: done\nNEXT: none", "stop_line=present stop_disposition=done"),
         (
-            "wait\n\nSTOP: blocked-on pr:acme/widgets#7 wake:Einstein\nNEXT: none",
+            "wait\n\nBLOCKED-ON: pr acme/widgets#7\nNEXT: Einstein",
             "stop_line=present stop_disposition=blocked_on stop_trigger=pr:acme/widgets#7 "
             "stop_wake=Einstein",
         ),
@@ -288,7 +257,6 @@ async def test_conductor_forwards_nothing_for_a_stop_line() -> None:
     [
         None,
         "STOP: done",
-        "STOP: blocked-on thread:T-foo wake:Einstein",
         "STOP: blocked-on human wake:human",
     ],
 )

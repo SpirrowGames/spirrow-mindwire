@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
 from ..clone_guard import CloneGuard, DirtyCloneError, DirtyCloneReason
+from ..exceptions import SpawnRefusedBeforeStart
 from ..git_sync import GitSyncHook, GitSyncParkError, ThreadBranch
 from ..pin_ignore import ensure_pin_ignored
 from ..ports import AdapterRegistry, RoleAdapter, SpawnContext
@@ -30,7 +31,15 @@ from ..turn_ref_snapshot import (
     SnapshotStoreError,
     TurnRefSnapshotStore,
 )
-from ..value_objects import ChatroomEvent, Event, ReplyDraft, Role, SessionHandle, ThreadRef
+from ..value_objects import (
+    ChatroomEvent,
+    Event,
+    HealthStatus,
+    ReplyDraft,
+    Role,
+    SessionHandle,
+    ThreadRef,
+)
 from .dedup import DEFAULT_DEDUP_SET_SIZE, EventDedup
 from .event_log import delivery_failed_event, reply_sent_event
 from .gateway import ChatroomGateway
@@ -42,8 +51,21 @@ EventSink = Callable[[Event], Awaitable[None]]
 """Async sink for observational Event-log entries (flat JSONL writer at runtime)."""
 
 
-class NoQualifiedAdapterError(LookupError):
-    """Raised by :meth:`Dispatcher.spawn_instance` when no adapter qualifies for a role."""
+class NoQualifiedAdapterError(LookupError, SpawnRefusedBeforeStart):
+    """Raised by :meth:`Dispatcher.spawn_instance` when no adapter qualifies for a role.
+
+    Raised before any adapter is called, so it carries the
+    :class:`~spirrow_mindwire.exceptions.SpawnRefusedBeforeStart` marker (Bohr msg-10333 v2.1).
+    """
+
+
+class BlankInstanceIdError(ValueError, SpawnRefusedBeforeStart):
+    """Raised by :meth:`Dispatcher.spawn_instance` for an empty/blank ``instance_id``.
+
+    A :class:`ValueError` as before (existing ``except ValueError`` still catches it), and marked
+    :class:`~spirrow_mindwire.exceptions.SpawnRefusedBeforeStart`: it is raised before any
+    adapter is called (Bohr msg-10333 v2.1).
+    """
 
 
 class UnknownSessionError(KeyError):
@@ -123,7 +145,12 @@ class Dispatcher:
         return self._clone_guard
 
     async def spawn_instance(
-        self, thread_ref: ThreadRef, role: Role, instance_id: str
+        self,
+        thread_ref: ThreadRef,
+        role: Role,
+        instance_id: str,
+        *,
+        cc_session_uuid: str | None = None,
     ) -> SessionHandle:
         """Spawn a qualified adapter session as instance ``instance_id``.
 
@@ -139,13 +166,18 @@ class Dispatcher:
         ADR-06 §3.2 ``qualified_for`` policy-isation is Phase 2). Raises
         :class:`NoQualifiedAdapterError` if none qualify (e.g. no
         ``NAYSAYER_QUALIFIED`` adapter for the naysayer slot — ADR-05 §5).
-        Raises :class:`ValueError` on an empty/blank ``instance_id``: it becomes
+        Raises :class:`ValueError` (:class:`BlankInstanceIdError`) on an empty/blank
+        ``instance_id``: it becomes
         the chatroom reply author (I3 v2.2), so a blank label would post an
         author-less reply. Phase 1's only caller (``WatchSpec``) always mints a
         non-empty id, but this Port is the Phase 2 public surface — fail loud.
+
+        ``cc_session_uuid`` is the Claude Code session uuid the caller already declared on the
+        session board (design v6, T-duplicate-dispatch-onto-one-thread-has-no-detector); it is
+        handed to the adapter through :attr:`SpawnContext.cc_session_uuid`. ``None`` = as before.
         """
         if not instance_id.strip():
-            raise ValueError("spawn_instance requires a non-empty instance_id")
+            raise BlankInstanceIdError("spawn_instance requires a non-empty instance_id")
         candidates = self._registry.qualified_for(role)
         if not candidates:
             raise NoQualifiedAdapterError(f"no adapter qualified for role {role.value!r}")
@@ -160,6 +192,7 @@ class Dispatcher:
             on_event_log=self._on_event_log,
             own_role=role,
             own_instance_id=instance_id,
+            cc_session_uuid=cc_session_uuid,
         )
         handle = await adapter.spawn(thread_ref, role, ctx)
         session.handle = handle
@@ -314,6 +347,24 @@ class Dispatcher:
         except Exception:
             logger.exception("git sync post-turn after a failed turn raised; continuing")
 
+    def confirms_exit(self, role: Role) -> bool:
+        """Whether the adapter :meth:`spawn_instance` would pick for ``role`` reports exit evidence.
+
+        True only for an adapter that declares ``confirms_exit = True`` (today
+        :class:`~spirrow_mindwire.adapters.implementer.ImplementerSdkAdapter`, whose ``halt``
+        reads the Job's process count). Design v8 §2-1: only such sessions take part in the
+        session board; every other adapter declares nothing.
+        """
+        candidates = self._registry.qualified_for(role)
+        return bool(candidates) and getattr(candidates[0], "confirms_exit", False) is True
+
+    async def health(self, handle: SessionHandle) -> HealthStatus:
+        """The adapter's health report for a spawned session."""
+        session = self._sessions.get(handle)
+        if session is None:
+            raise UnknownSessionError(handle.session_id)
+        return await session.adapter.health(handle)
+
     async def halt(self, handle: SessionHandle) -> None:
         """Halt a spawned session via its adapter (idempotent per I8)."""
         session = self._sessions.get(handle)
@@ -419,6 +470,7 @@ class Dispatcher:
 
 
 __all__ = [
+    "BlankInstanceIdError",
     "Dispatcher",
     "EventSink",
     "NoQualifiedAdapterError",

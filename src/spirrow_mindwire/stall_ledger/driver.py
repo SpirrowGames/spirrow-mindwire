@@ -394,11 +394,12 @@ async def evaluate(
                 continue
             # Step 3: open record -- close on INV-2, else reclassify.
             if not obs.needs_actor:
-                _close(store, record, "a", now, now, "now", log, counters)
+                _close(store, record, "a", now, now, "now", log, counters, how="not_needed")
             elif lpm > record.stall_epoch_start:
-                _close(store, record, "b", now, lpm, "motion", log, counters)
+                _close(store, record, "b", now, lpm, "motion", log, counters, how="motion")
             else:
                 store.reclassify(key, classify(obs.classifier_input).value, now)
+                store.set_note(key, obs.note)
                 still_open[key] = (result, obs)
         if not result.complete:
             continue
@@ -408,7 +409,7 @@ async def evaluate(
             if key in observed or key in result.unobservable:
                 continue
             if result.scope(record.unit):
-                _close(store, record, "a", now, now, "now", log, counters)
+                _close(store, record, "a", now, now, "now", log, counters, how="gone")
 
     owed = sorted(
         (
@@ -481,7 +482,7 @@ async def _open(
     counters: TickCounters,
 ) -> None:
     flags: list[str] = []
-    evidence: dict[str, Any] = {}
+    evidence: dict[str, Any] = {"note": obs.note} if obs.note else {}
     verdict = _EVerdict((), None)
     if untrusted:
         flags.append(FLAG_EPOCH_UNKNOWN)
@@ -523,7 +524,11 @@ def _close(
     endpoint_kind: str,
     log: LogFn,
     counters: TickCounters,
+    *,
+    how: str,
 ) -> None:
+    """``how``: ``motion`` (rule b), ``not_needed`` (rule a, the unit no longer needs an actor) or
+    ``gone`` (rule a, a complete listing no longer shows it). Read by the resolution log."""
     motion_at_open_raw = record.evidence["motion_at_open"]
     assert isinstance(motion_at_open_raw, str)
     motion_at_open = datetime.fromisoformat(motion_at_open_raw)
@@ -533,6 +538,7 @@ def _close(
         "kind": "close",
         "record_id": record.record_id,
         "rule": rule,
+        "how": how,
         "age": _hours(record.age(now)),
         "flags": list(record.flags),
         "silence_hours": _hours(endpoint - motion_at_open),

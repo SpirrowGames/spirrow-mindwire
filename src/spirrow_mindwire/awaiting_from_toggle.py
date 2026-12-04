@@ -11,9 +11,6 @@ sequence of:
 
 Used by:
 
-- :class:`spirrow_mindwire.watcher.dispatcher.ThreadDispatcher` after a
-  successful ``write_reply`` lands on disk
-  (``from_participant=claude-code``).
 - :func:`spirrow_mindwire.mcp_write_server.tools_write.send_message`
   after an external ``send_message`` writes the next message file
   (``from_participant=claude.ai``).

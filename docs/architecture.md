@@ -449,11 +449,13 @@ design→implement の handoff は構造的に human へ redirect される (Tie
 
 ### 8bis.5 利用プロジェクト側に置く規約ファイル
 
-Stage 3 は **対象リポジトリのルートに `.mindwire-*` を置き、 MindWire がそれを読む**という規約を持つ。 現状 1 本:
+Stage 3 は **対象リポジトリのルートに規約ファイルを置き、 MindWire がそれを読む**という規約を持つ。 現在 MindWire が読むもの:
 
-- `.mindwire-gate` — その repo の CI ゲートを実行するためのエントリ
+- `.mindwire-gate` — その repo の CI ゲートを実行するためのエントリ (implementer が commit 前に `bash .mindwire-gate` を実行する)
+- `.naysayer-ignore` — PR-gate が本文を読まずに名前だけ挙げるデータファイルの宣言 (PR head から読む。 [`naysayer-ignore.md`](naysayer-ignore.md))
+- `.mindwire-n3.toml` — N-3 の分類用 glob。 ADR-14 §10 (2026-11-10) 以降は全リクエストが codex tier へ行くため、 ルーティングには効かず分類ログの理由にだけ使われる
 
-2 本目 (デプロイ / ブランチ方針の宣言) は `T-per-project-deploy-rule` で設計中。 **背景**: 「どのブランチへ PR を開いてよいか」はプロジェクトごとに異なる (voxelworld = リリーストレイン / MindWire 自身 = main から継続デプロイ) ∴ MindWire の repo 非依存な allowlist に書くべきものではない。
+デプロイ / ブランチ方針の宣言 `.mindwire-deploy.yaml` は `spec/deploy/per-project-deploy-rule.md` に仕様があるが (status: proposed)、 **読むコードは無い**。 新しいプロジェクトを載せる手順全体は [`onboarding-a-project.md`](onboarding-a-project.md)。 **背景**: 「どのブランチへ PR を開いてよいか」はプロジェクトごとに異なる (voxelworld = リリーストレイン / MindWire 自身 = main から継続デプロイ) ∴ MindWire の repo 非依存な allowlist に書くべきものではない。
 
 **新規プロジェクトの bootstrap** (`T-new-project-gate-bootstrap`): `.mindwire-gate` を宣言していないプロジェクトは、 human が気づいて手で足す運用ではなく、 **sweeper が述語で自動発報する**。 実装は `src/spirrow_mindwire/gate_bootstrap.py` (predicate + open/close) + `scripts/gate_bootstrap_tick.py` (per-project CLI) + `deploy/run-conductor-scheduled.ps1` の per-tick invocation。 開いたスレッド `T-gate-bootstrap-<project>` は **system alert** であって設計提案ではない (msg-1967 N-5-B): sweeper が発報し、 述語が偽に転じた次の tick で sweeper 自身が取り下げる。 中身 (`.mindwire-gate` 本体) は implementer が repo を読んで書き、 PR-gate + human merge を通す。
 
@@ -492,6 +494,8 @@ Stage 3 は **対象リポジトリのルートに `.mindwire-*` を置き、 Mi
 
 ### 9.7 Phase 0 基盤の現況 (2026-08-02 追記)
 `mindwire-watcher` (§2〜§7 の filesystem 基盤) と Stage 3 が併存しているが、 **実際の開発ループは Stage 3 側でのみ回っている**。 Phase 0 基盤を維持するか、 縮退させるか、 Stage 3 に統合するかは未決。 §2〜§7 を消していないのは、 それが今も `mindwire-watcher` の正しい仕様だからであって、 現役であることを含意しない。
+
+**2026-12 追記:** `mindwire-watcher` (`spirrow_mindwire.watcher`) は T-unified-stop-watchdog PR-3 で削除した (縮退を選んだ)。 §2〜§7 は経緯として残す。 thread directory の読み出し (`load_thread_meta` / `load_messages`) は `spirrow_mindwire.filesystem.thread_loader` に移り、 MCP write server が引き続き使う。
 
 ### 9.5 watcher の進化方向 (Phase 1+)
 Phase 0 では単一 watcher プロセス + recursive `watchdog.Observer` (W-A) を採用。 将来の進化方向として以下が想定される:

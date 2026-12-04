@@ -121,7 +121,7 @@ Check 'repo_dir is the borrowed slot in slot mode' ($src.Contains('$turnRepoDir 
     $src.Contains("-Key 'repo_dir'       -Value `$turnRepoDir"))
 $spawn = $src.IndexOf("Invoke-SlotLease -Action 'spawning'")
 $inner = $src.IndexOf('$output = (& $inner @stallArgs @laneArgs @summonArgs *>&1)')
-$fin = $src.IndexOf('$slotFinish = Complete-SlotTurn -Lease $slotLease')
+$fin = $src.IndexOf('$slotAfter = Complete-SlotAfterRun -Lease $slotLease -Code $code')
 $retreat = $src.IndexOf('$retreatOutcome = Invoke-LaunchEndRetreat')
 Check 'spawning mark before the run; slot-finish right after it' ($spawn -gt 0 -and $inner -gt $spawn -and $fin -gt $inner) "$spawn $inner $fin"
 $open = $src.IndexOf('$script:slotOpen = @{ lease = $slotLease; spawned = $false')
@@ -133,16 +133,13 @@ Check 'the top-level finally closes a lease a throw left open' ($top -gt 0 -and 
 Check 'shared-clone retreat skipped for a slot launch' ($retreat -gt $fin -and $src.Contains("if (`$slotFinished) { `$retreatOutcome = 'skipped' }"))
 Check 'inflight-mark failure releases the borrow at once' (([regex]::Matches($src, 'Undo-SlotBorrow -Lease \$slotLease')).Count -eq 1)
 Check 'slot parks use the per-thread quarantine record with the park code' (
-    ([regex]::Matches($src, '-StopReason \$slot(Decision|Finish)\.park_code')).Count -eq 2)
+    ([regex]::Matches($src, '-StopReason \$slot(Decision|After)\.park_code')).Count -eq 2)
 
-# PR #594 gate Obj-1-1: exit 7 (kill not confirmed) keeps the lease — no slot-finish on that path.
-$k7 = $src.IndexOf('if ($null -ne $slotLease -and $code -eq $ConductorKillUnconfirmedExitCode) {')
-$fin7 = $src.IndexOf('elseif ($null -ne $slotLease) {')
-Check 'exit 7 branch comes first and only the elseif runs slot-finish' ($k7 -gt $inner -and $fin7 -gt $k7 -and $fin -gt $fin7 -and
-    -not $src.Substring($k7, $fin7 - $k7).Contains('Complete-SlotTurn') -and
-    $src.Substring($k7, $fin7 - $k7).Contains('Get-SlotRetainedNotice')) "$k7 $fin7 $fin"
-Check 'slot-finish is called from one place in the run path (plus none in Close-OpenSlot)' (
-    ([regex]::Matches($src, 'Complete-SlotTurn -Lease')).Count -eq 1)
+# PR #594 gate Obj-1-1: exit 7 (kill not confirmed) keeps the lease. The decision lives in one
+# function, Complete-SlotAfterRun; section 3 below runs it with stubs.
+Check 'slot-finish is called from one place (Complete-SlotAfterRun), none in Close-OpenSlot' (
+    ([regex]::Matches($src, 'Complete-SlotTurn -Lease')).Count -eq 1 -and
+    ([regex]::Matches($src, 'Complete-SlotAfterRun -Lease')).Count -eq 1)
 $rn = Get-SlotRetainedNotice -Repo 'r' -SlotName 'slot-01' -Slot 'C:/s/r/slot-01' -TurnId 't1' -ThreadId 'T-a' -CandidateKey 'p/T-a' -Cause 'exit=7, kill not confirmed'
 Check 'retained notice: same key/signature as the later kept notice, names the slot and the cause' (
     $rn.key -eq '__slot_kept__/r/slot-01' -and $rn.signature -eq 't1:job_containment_unverified' -and
@@ -168,6 +165,168 @@ function Undo-SlotBorrow { param($Lease, $StateDir, $CandidateKey) throw 'boom' 
 $script:calls = @()
 Close-OpenSlot -Open @{ lease = $lease; spawned = $false; key = 'k' }
 Check 'Close-OpenSlot never throws (it runs inside finally)' (($script:calls -join ',') -eq 'log')
+
+# --- 3. A4 (msg-9877 (b)): the exit-7 branch and Close-OpenSlot, executed with stubs ----------
+# A fake lease store stands in for state/slot-leases.json. slot-finish, release and rename are
+# stubs that would change it, so "never called" and "lease still spawning" are both observable.
+$fnAfter = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Complete-SlotAfterRun' }, $true) | Select-Object -First 1
+Invoke-Expression $fnAfter.Extent.Text
+$ConductorKillUnconfirmedExitCode = 7
+$DirtyCloneExitCode = 8
+function Reset-SlotStubs {
+    $script:calls = @(); $script:notices = @(); $script:finishPark = $null
+    $script:leaseStore = @{ 'slot-01' = @{ state = 'running'; spawning = $true; turn_id = 't1' } }
+}
+function Complete-SlotTurn { param($Lease, $SlotsRoot, $Project, $StateDir, $ThreadId, $CandidateKey, $GuardReason = '')
+    $script:calls += $(if ($GuardReason) { "finish:guard=$GuardReason" } else { 'finish' })
+    $script:leaseStore.Remove($Lease.slot_name); return @{ park_code = $script:finishPark } }
+function Invoke-SlotFinish { $script:calls += 'slot-finish'; $script:leaseStore.Clear(); return @{ code = 0; stdout = ''; stderr = '' } }
+function Invoke-SlotLease { param($Action) $script:calls += "lease:$Action"; if ($Action -eq 'release') { $script:leaseStore.Clear() }; return 0 }
+function Undo-SlotBorrow { param($Lease, $StateDir, $CandidateKey) $script:calls += 'release'; $script:leaseStore.Remove($Lease.slot_name) }
+function Rename-Item { $script:calls += 'rename' }
+function Move-Item { $script:calls += 'rename' }
+function Send-SlotNotices { param($NotifyState, $Notices) foreach ($n in @($Notices)) { if ($null -ne $n) { $script:notices += $n } } }
+function Write-Log { param($m) }
+$open7 = @{ lease = $lease; spawned = $true; key = 'p/T-a'; thread = 'T-a'; project = 'p'; slots_root = 'C:/s'; state_dir = 'C:/st' }
+
+Reset-SlotStubs
+$script:slotOpen = $open7
+$r7 = Complete-SlotAfterRun -Lease $lease -Code 7 -SlotsRoot 'C:/s' -Project 'p' -StateDir 'C:/st' -ThreadId 'T-a' -CandidateKey 'p/T-a'
+Close-OpenSlot -Open $script:slotOpen   # the top-level finally, after the run returned exit 7
+Check 'exit 7: no slot-finish, no release, no rename' (@($script:calls).Count -eq 0) ($script:calls -join ',')
+Check 'exit 7: the lease is still held (spawning/running)' ($script:leaseStore.ContainsKey('slot-01') -and
+    $script:leaseStore['slot-01'].state -eq 'running' -and $script:leaseStore['slot-01'].spawning)
+Check 'exit 7: exactly one job_containment_unverified notice, even with the finally after it' (
+    @($script:notices).Count -eq 1 -and $script:notices[0].signature -eq 't1:job_containment_unverified' -and
+    $script:notices[0].message.Contains('exit=7'))
+Check 'exit 7: retained, nothing parked, the lease is no longer open' ($r7.retained -and $null -eq $r7.park_code -and $null -eq $script:slotOpen)
+
+Reset-SlotStubs
+$script:slotOpen = $open7
+Close-OpenSlot -Open $script:slotOpen   # a throw out of the run after spawn
+Check 'throw after spawn: no slot-finish, no release, no rename; lease held; one notice' (
+    @($script:calls).Count -eq 0 -and $script:leaseStore.ContainsKey('slot-01') -and
+    @($script:notices).Count -eq 1 -and $script:notices[0].signature -eq 't1:job_containment_unverified') ($script:calls -join ',')
+
+foreach ($c in @(0, 1, 6)) {
+    Reset-SlotStubs
+    $script:slotOpen = $open7
+    $rc = Complete-SlotAfterRun -Lease $lease -Code $c -SlotsRoot 'C:/s' -Project 'p' -StateDir 'C:/st' -ThreadId 'T-a' -CandidateKey 'p/T-a'
+    Check "exit ${c}: slot-finish runs once, no retained notice" ((($script:calls -join ',') -eq 'finish') -and -not $rc.retained -and @($script:notices).Count -eq 0) ($script:calls -join ',')
+}
+
+# PR #598 gate Obj-1-1: exit 14 refused the CONTINUE before any turn ran in this borrow. The
+# borrow goes back unused by a plain release; slot-finish (which would record this clean slot as
+# `pushed` and make the refused CONTINUE look saved on the next retry) never runs.
+$SlotContinueRefusedExitCode = 14
+Reset-SlotStubs
+$script:slotOpen = $open7
+$r14 = Complete-SlotAfterRun -Lease $lease -Code 14 -SlotsRoot 'C:/s' -Project 'p' -StateDir 'C:/st' -ThreadId 'T-a' -CandidateKey 'p/T-a'
+Close-OpenSlot -Open $script:slotOpen   # the top-level finally after exit 14: nothing left open
+Check 'exit 14: the unused borrow is released once, no slot-finish (no slot_turn_result row), no rename' (
+    ($script:calls -join ',') -eq 'release') ($script:calls -join ',')
+Check 'exit 14: lease returned, unused, not retained, nothing parked here, no notice, nothing left open' (
+    -not $script:leaseStore.ContainsKey('slot-01') -and $r14.unused -and -not $r14.retained -and
+    $null -eq $r14.park_code -and @($script:notices).Count -eq 0 -and $null -eq $script:slotOpen)
+
+# A5 D-5 (Bohr msg-9899 §1): exit 8 in slot mode = the guard refused the borrowed slot. slot-finish
+# runs with the payload's reason (it quarantines the slot); a failed rename's park code comes back
+# for this thread only.
+$out8 = "x`nMINDWIRE_DIRTY_CLONE_PAYLOAD {`"reason`":`"dirty_tree`",`"repo_dir`":`"C:/s/r/slot-01`"}`n"
+Reset-SlotStubs
+$script:slotOpen = $open7
+$r8 = Complete-SlotAfterRun -Lease $lease -Code 8 -SlotsRoot 'C:/s' -Project 'p' -StateDir 'C:/st' -ThreadId 'T-a' -CandidateKey 'p/T-a' -Output $out8
+Check 'exit 8 (slot mode): slot-finish runs once with the guard reason' ((($script:calls -join ',') -eq 'finish:guard=dirty_tree') -and
+    -not $r8.retained -and $null -eq $r8.park_code -and $null -eq $script:slotOpen) ($script:calls -join ',')
+Reset-SlotStubs
+$script:finishPark = 'clone_slot_unrecoverable'
+$r8b = Complete-SlotAfterRun -Lease $lease -Code 8 -SlotsRoot 'C:/s' -Project 'p' -StateDir 'C:/st' -ThreadId 'T-a' -CandidateKey 'p/T-a' -Output 'no payload'
+Check 'exit 8 without a payload: reason unknown; a failed rename parks this thread (park_code back)' (
+    (($script:calls -join ',') -eq 'finish:guard=unknown') -and $r8b.park_code -eq 'clone_slot_unrecoverable') ($script:calls -join ',')
+Check 'Get-DirtyClonePayloadReason rejects a reason that is not a plain word' (
+    (Get-DirtyClonePayloadReason -Output "MINDWIRE_DIRTY_CLONE_PAYLOAD {`"reason`":`"a b;c`"}") -eq 'unknown')
+$q8 = Get-SlotFinishDecision -Code 5 -Row (Row '{"outcome":"quarantined","turn_outcome":"rescued","notice":null}') -Repo 'r' -SlotName 'slot-01' -CandidateKey 'k'
+Check 'slot-finish exit 5 with saved work and no notice: quarantined, no notice' ($q8.outcome -eq 'quarantined' -and @($q8.notices).Count -eq 0 -and $null -eq $q8.park_code)
+$q8b = Get-SlotFinishDecision -Code 5 -Row (Row '{"outcome":"quarantined","turn_outcome":"rescue_failed","notice":null}') -Repo 'r' -SlotName 'slot-01' -CandidateKey 'k'
+Check 'slot-finish exit 5, unsaved and no notice: still the failed notice (fail loud)' ($q8b.outcome -eq 'failed' -and @($q8b.notices).Count -eq 1)
+$s8 = $src.IndexOf('if ($code -eq $DirtyCloneExitCode -and $null -ne $slotLease) {')
+$s8end = $src.IndexOf('if ($code -eq $DirtyCloneExitCode) {', $s8)
+Check 'exit 8 slot branch: after the slot step, before the shared-clone branch; no dirty-clones.json park; continue' (
+    $s8 -gt $fin -and $s8end -gt $s8 -and $s8end -eq $src.LastIndexOf('if ($code -eq $DirtyCloneExitCode) {') -and
+    -not $src.Substring($s8, $s8end - $s8).Contains('Set-DirtyCloneParked') -and
+    -not $src.Substring($s8, $s8end - $s8).Contains('dirtyRepoDirs') -and
+    $src.Substring($s8, $s8end - $s8).Contains('Invoke-HeadSkipRevertLaunch') -and
+    $src.Substring($s8, $s8end - $s8).Contains('continue')) "$fin $s8 $s8end"
+
+# --- 4. A4 (msg-9400 §3): the exit-14 park -----------------------------------------------------
+$out14 = "conductor stopped`nMINDWIRE_SLOT_CONTINUE_REFUSED {`"project`":`"p`",`"thread`":`"T-a`",`"park_code`":`"clone_slot_continue_refused`",`"reason`":`"not_saved`",`"turn_id`":`"t2`",`"outcomes`":[`"rescue_failed`"],`"path`":`"C:/s/_quarantine/r/slot-01-x`",`"detail`":`"turn t2 ended rescue_failed`"}`n"
+$d14 = Get-SlotContinueRefusedDecision -Output $out14 -CandidateKey 'p/T-a'
+Check 'exit 14: parks with clone_slot_continue_refused, notice names the path and the reason' (
+    $d14.park_code -eq 'clone_slot_continue_refused' -and $d14.path -eq 'C:/s/_quarantine/r/slot-01-x' -and
+    $d14.notice.message.Contains('C:/s/_quarantine/r/slot-01-x') -and $d14.notice.message.Contains('not_saved') -and
+    $d14.notice.key -eq '__slot_continue__/p/T-a')
+$d14b = Get-SlotContinueRefusedDecision -Output 'no row here' -CandidateKey 'p/T-a'
+Check 'exit 14 without a readable row still parks (same code)' ($d14b.park_code -eq 'clone_slot_continue_refused' -and $d14b.path.Contains('unknown'))
+$b14 = $src.IndexOf('if ($code -eq $SlotContinueRefusedExitCode) {')
+$b8 = $src.LastIndexOf('if ($code -eq $DirtyCloneExitCode) {')
+$generic = $src.IndexOf('# handle (i.e. anything other than the 0/2/')
+Check 'exit 14 branch: after the slot step (unused borrow returned), above exit 8 and the generic branch; per-thread record; continue' (
+    $b14 -gt $fin -and $b14 -lt $b8 -and $b14 -lt $generic -and
+    $src.Substring($b14, $b8 - $b14).Contains('-StopReason $refused.park_code') -and
+    $src.Substring($b14, $b8 - $b14).Contains("-FailureClass 'clone_slot'") -and
+    $src.Substring($b14, $b8 - $b14).Contains('continue') -and
+    -not $src.Substring($b14, $b8 - $b14).Contains('Set-DirtyCloneParked')) "$fin $b14 $b8 $generic"
+Check 'exit code 14 is declared' ($src.Contains('$SlotContinueRefusedExitCode = 14'))
+
+# --- 5. A5 D-6: quarantine GC notices and placement ---------------------------------------
+$gcRow = Row '{"deleted":[],"notices":[{"key":"__quarantine_gc__/c:/s/_quarantine/r/q1","signature":"no_manifest:C:/s/_quarantine/r/q1","reason":"no_manifest","path":"C:/s/_quarantine/r/q1","detail":"d"}]}'
+$gcN = Get-QuarantineGcNotices -Row $gcRow
+Check 'GC: one notice per kept quarantine, key and signature from the row, path and reason in the message' (
+    @($gcN).Count -eq 1 -and $gcN[0].key -eq '__quarantine_gc__/c:/s/_quarantine/r/q1' -and
+    $gcN[0].signature -eq 'no_manifest:C:/s/_quarantine/r/q1' -and $gcN[0].message.Contains('C:/s/_quarantine/r/q1') -and
+    $gcN[0].message.Contains('no_manifest'))
+$gcNone = Get-QuarantineGcNotices -Row (Row '{"deleted":[],"notices":[]}')
+Check 'GC: nothing kept, no notice' ($gcNone.Count -eq 0)
+$gcCall = $src.IndexOf('if ($null -ne $slotMode) { Invoke-QuarantineGc')
+$loop = $src.IndexOf('foreach ($cand in $candidates) {', [Math]::Max(0, $gcCall))
+Check 'GC runs once per tick, slot mode only, before the candidate loop' (
+    $gcCall -gt 0 -and $loop -gt $gcCall -and ([regex]::Matches($src, 'Invoke-QuarantineGc -SlotsRoot')).Count -eq 1)
+
+# --- 6. A8 (Bohr msg-10088 fix 1): the hooks path the slot is armed with -------------------------
+# Get-SlotHooksPath, lifted from the sweep and run against real clones: the shared clone's effective
+# core.hooksPath, '' when it is unset or the directory is no repository (slot-prep then parks).
+$fnHooks = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-SlotHooksPath' }, $true) | Select-Object -First 1
+Check 'Get-SlotHooksPath is defined in the sweep' ($null -ne $fnHooks)
+Invoke-Expression $fnHooks.Extent.Text
+$tmpHooks = Join-Path $repoRoot ".git/mindwire-scratch/test-cloneslot-hooks-$PID"
+New-Item -ItemType Directory -Path $tmpHooks -Force | Out-Null
+try {
+    $clone = Join-Path $tmpHooks 'shared'
+    $plain = Join-Path $tmpHooks 'not-a-repo'
+    New-Item -ItemType Directory -Path $plain -Force | Out-Null
+    git init -q $clone 2>$null | Out-Null
+    $guard = (Join-Path $tmpHooks 'guard-hooks').Replace('\', '/')
+    git -C $clone config --local --unset core.hooksPath 2>$null
+    $unset = Get-SlotHooksPath -RepoDir $clone
+    git -C $clone config --local core.hooksPath $guard
+    $set = Get-SlotHooksPath -RepoDir $clone
+    # The scratch dir is inside this clone's .git; the ceiling stops git walking up into it.
+    $env:GIT_CEILING_DIRECTORIES = $tmpHooks
+    try { $none = Get-SlotHooksPath -RepoDir $plain }
+    finally { Remove-Item Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue }
+    # A global core.hooksPath on this host would make the "unset" case read that instead.
+    $global = git config --global --get core.hooksPath 2>$null
+    if (-not $global) { Check 'hooks path: unset -> empty' ($unset -eq '') "got '$unset'" }
+    Check 'hooks path: set -> the value, trimmed' ($set -eq $guard) "got '$set'"
+    Check 'hooks path: not a repository -> empty or a global value, never an error' ($none -eq '' -or $none -eq "$global".Trim()) "got '$none'"
+}
+finally { Remove-Item -LiteralPath $tmpHooks -Recurse -Force -ErrorAction SilentlyContinue }
+Check 'the borrow reads the hooks path from the candidate clone and passes it to slot-prep' (
+    $src.Contains('$hooksPath = Get-SlotHooksPath -RepoDir $cand.repo_dir') -and
+    $src.Contains('-OriginUrl $originUrl -HooksPath $hooksPath') -and
+    $src.Contains('$hooksArg = "--hooks-path=$HooksPath"'))
+$hk = $src.IndexOf('$hooksPath = Get-SlotHooksPath')
+Check 'the hooks path is read before the borrow' ($hk -gt 0 -and $hk -lt $prep) "$hk $prep"
 
 if ($script:failures -gt 0) { Write-Host "$($script:failures) failure(s)"; exit 1 }
 Write-Host "all passed"

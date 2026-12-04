@@ -184,7 +184,7 @@ def test_an_owner_not_shown_to_be_an_agent_is_owner_pending(kind: OwnerKind, rea
     ("content", "expected"),
     [
         ("Done.\n\nSTOP: done\nNEXT: none", SettledClass.LEGACY_DONE),
-        ("Wait.\n\nSTOP: blocked-on pr:o/r#1 wake:Bohr\nNEXT: none", SettledClass.LEGACY_BLOCKED),
+        ("Wait.\n\nBLOCKED-ON: pr o/r#1\nNEXT: Bohr", SettledClass.LEGACY_BLOCKED),
         ("Bare.\n\nNEXT: none", SettledClass.UNCLASSIFIED),
     ],
 )

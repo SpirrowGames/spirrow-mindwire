@@ -121,6 +121,9 @@ Copy `deploy/mindwire.toml.example` to `<data_dir>/config/mindwire.toml` and fil
 own **clone** — not a linked worktree). `[conductor].roster` maps chatroom personas to roles and
 `naysayer_identity` must map to the `naysayer` role.
 
+`[loop].slots_root` (per-turn clone slots) is unset by default. Turning it on or off follows
+[`docs/clone-slot-enable.md`](clone-slot-enable.md), including the trust step for each slot path.
+
 ### Choosing the role sessions' model (`[loop].role_model` / `[loop].role_cli_path`)
 
 Both default to unset, which is the behaviour every deploy had before they existed: the proposer and
@@ -177,24 +180,18 @@ batch 1, V-4: **feature → develop → release → main**.
   develop→main release PR — `pull_request` triggers read the workflow from the merge ref.
 - **Operational consequence for this loop: the implementer's PRs must target `develop`, not
   `main`.** Through #150–#167 (…2026-07-29) they targeted `main` directly; a PR opened that way
-  after the guard is live goes red. Where the base branch is decided (implementer adapter / prompt)
-  is a code-side follow-up, not covered by this doc.
+  after the guard is live goes red.
 - D-5 is unchanged: merges to `main` are never automated — the human's manual merge remains the
   authoritative guard, now CI-backed.
-- **`develop` is ephemeral: after each develop→main release it is deleted and re-cut from `main`**
-  (Takahito, 2026-08-02 — the same rule his global CLAUDE.md already sets for MindWire, confirmed
-  here as the target repo's rule too). The current branch matches it: `merge-base(main, develop)`
-  is exactly `15883c1`, i.e. develop carries no history of its own from before the V-4 sync.
-  Two consequences worth stating, because both look like bugs otherwise:
-  - **A back-merge `main` → `develop` is never needed.** Re-cutting from `main` achieves it. Do not
-    cherry-pick release commits backwards.
-  - **`main` may legitimately sit ahead of `develop` between releases**, and that self-heals at the
-    re-cut. It happened on 2026-08-02: bot PR #174 (`0be6a7e`, the nightly baseline refresh) was
-    merged straight into `main` — wrong under V-4, and only possible because the guard is not live
-    on `main` yet. The next release merge keeps `main`'s newer baseline (develop never touched those
-    files after the merge-base, so there is no conflict), and the re-cut then clears the divergence.
-    The interim cost is real but bounded: `develop` carries the stale May baseline — the `null`
-    `chunk_memory_kb` / `seam_octree_leaf_usage` that #174 filled in — until the next release.
+- **`develop` is kept across releases: after each develop→main release it is fast-forwarded onto
+  the new `main` tip in place, never deleted and never re-cut from `main`.** The earlier rule
+  (delete and re-cut, 2026-08-02) was replaced because deleting the base branch made GitHub move
+  open PRs onto `main` (voxelworld PRs #204 / #207, 2026-08-30 / 08-31). The procedure is written
+  in exactly one place: the section of voxelworld `docs/branching.md` marked
+  `EPHEMERAL-DEVELOP-PROCEDURE-V1`. Do not copy it here; link to it.
+- **The implementer opens its PRs against `develop`.** This is now fixed in its system prompt
+  (`adapters/implementer.py`), so every repository the loop works in needs a `develop` branch
+  (see [`onboarding-a-project.md`](onboarding-a-project.md)).
 
 > **Where this rule has to live.** The implementer runs with `setting_sources=[]` (SDK isolation, a
 > deliberate credential-surface fix — see the adapter), so it does **not** read any `CLAUDE.md`. A
@@ -434,6 +431,48 @@ Three rules are load-bearing:
 > unread announcement that `spec/process/README.md` (the fail-open-placement rule) exists to prevent. Alerts are deduped on the reason, so a
 > week spent on a feature branch costs one message, not 2016.
 
+### Tier-C rules file (six articles)
+
+T-tier-c-six-articles-security-boundary (Bohr msg-9912 A → msg-9914 Obj-1 → msg-9916 Obj-2-1 /
+Obj-2-3, Einstein msg-9913 / 9915 / 9917). Jev judges escalations by the **runtime** rules file,
+`<data_dir>/config/tierc_rules.toml` (or `[decider.tierc].rules_path`), never by the packaged
+template `src/spirrow_mindwire/decider/tierc_rules.default.toml`. `mindwire init-config tierc-rules`
+never overwrites an existing file, so a sync that brings in the six-article template leaves the
+runtime file on the five articles of 2026-09-28. **A code deploy does not move it; this step does.**
+
+At startup the conductor compares the runtime file's rule ids, `text` and `note` with the template
+and, if they differ, logs one WARNING naming both `rules_sha256` values and the ids that are
+missing (`missing rule_6`), worded differently, or not in the template
+(`preflight.tierc_rules_drift`). It is a warning, never a refusal: the runtime file may differ on
+purpose. A missing or malformed runtime file still refuses startup exactly as before.
+
+Steps (they belong to the production deploy, which needs Takahito's instruction):
+
+1. Diff the runtime file against the template.
+2. Carry any deliberate edits of the runtime file into the new one; with none, copy the template
+   over it. `rule_6` is wording Takahito confirmed: it takes the template's `text` and `note`
+   unchanged.
+3. Restart the conductor. Its startup log has `decider tierc-v2 rules loaded from … (rules_sha256=…)`
+   and writes the snapshot `<data_dir>/decider/rules/<sha256>.toml`.
+4. Check the startup log for the rules WARNING.
+
+**The deploy is done when all four hold, recorded in the thread** — not when the warning is gone:
+
+1. **Content.** The runtime file has `rule_1` … `rule_6`, and `rule_6`'s `text` and `note` equal
+   the template's exactly. If `rule_6` differs, the deploy is not done.
+2. **Deliberate differences.** Every rule id that still differs from the template is listed, each
+   with one line saying why it was kept.
+3. **Hash.** The runtime file's `rules_sha256` equals the sha256 of the snapshot written at that
+   restart (`<data_dir>/decider/rules/<sha256>.toml`).
+4. **Warning.** If the WARNING is still logged, the record says why, and the ids it names are the
+   ones listed in 2.
+
+The record also gives the restart time, taken from that startup log line. The 14-day measurement
+window is `[restart time, restart time + 14 days)` — the restart, not the time the record is
+posted — and is run with `scripts/tierc_gate_measure.py --since <restart> --until <restart + 14d>`;
+its `security` section counts from the decisions log, its `formal_recheck` section is a rerun of
+the label gate and is not an outcome.
+
 ### Migration boundary — lease-state substrate change (T-exclusive-resource-lease-queue PR 4)
 
 This subsection is the runbook that MUST be followed when a `main` merge lands PR 4 of
@@ -553,17 +592,25 @@ the P4-3 v4.1 fail-closed policy skips the flush path that would invoke
 
 ### Which thread gets driven
 
-The sweep list lives in **`<data_dir>/config/sweep.json`** (template: `deploy/sweep.json.example`),
-not in the script. Each entry is a `(project, thread_id, repo_dir)` triple, and order is priority:
+The sweep config lives in **`<data_dir>/config/sweep.json`** (template: `deploy/sweep.json.example`,
+whose comment block documents every key), not in the script. **Discovery is the default:** every
+live thread of a project listed under `clones` becomes a candidate on each tick, unless it is in
+`exclude` or has been idle longer than `intake.max_idle_days` (production runs `intake.mode: on`).
+`candidates` holds only the exceptions: threads that need priority, or that discovery would not
+pick up. Each candidate is a `(project, thread_id, repo_dir)` triple:
 
 ```json
-{"candidates": [
-  {"project": "spirrow-voxelworld", "thread_id": "T-…", "repo_dir": "C:/workspace/sandbox/voxelworld-impl"},
-  {"project": "spirrow-mindwire",   "thread_id": "T-…", "repo_dir": "C:/workspace/sandbox/mindwire-impl"}
+{"clones": {"spirrow-voxelworld": "C:/workspace/sandbox/voxelworld-impl"},
+ "intake": {"mode": "on"},
+ "candidates": [
+  {"project": "spirrow-voxelworld", "thread_id": "T-…", "repo_dir": "C:/workspace/sandbox/voxelworld-impl"}
 ]}
 ```
 
-Two things follow from it being config:
+To put a new project under the loop, follow [`onboarding-a-project.md`](onboarding-a-project.md):
+`clones` is the one entry it needs in this file.
+
+Three things follow from it being config:
 
 - **The loop is not single-project.** The wrapper rewrites `[loop].project`, `[loop].repo_dir` and
   `[conductor].task_thread_id` per candidate, so MindWire's own threads can be driven alongside the
@@ -576,7 +623,8 @@ Two things follow from it being config:
 
 > Originally this list was a literal in the script. That meant adding one thread cost a PR, and — worse
 > — a thread that was simply *not listed* was never picked up **at all, silently**. That is how
-> `T-pr-gate-adr-index-scope` sat stranded after being opened. State keys are `project/thread_id` for
+> `T-pr-gate-adr-index-scope` sat stranded after being opened. Moving the list to config fixed the
+> first; discovery (`clones` + `intake`) fixed the second. State keys are `project/thread_id` for
 > the same reason: thread ids are only unique within a project.
 
 The wrapper **advances past any candidate the conductor reports no work for**, so one settled thread
@@ -675,7 +723,7 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   `parkwake[p]`, `head[p]`):
 
   ```text
-  pre-loop phases: sync=…s intake=…s gatebootstrap=…s control[p]=…s 1b[p]=…s parkwake[p]=…s head[p]=…s autogate=…s declaredparkwake=…s operator=…s resource=…s decide=…s (pre-loop=…s launch budget=…s)
+  pre-loop phases: sync=…s intake=…s gatebootstrap=…s control[p]=…s 1b[p]=…s parkwake[p]=…s head[p]=…s autogate=…s declaredparkwake=…s resource=…s decide=…s (pre-loop=…s launch budget=…s)
   ```
 
 - a notification (key `sweep:preloop-budget`) when ticks keep going over budget. Each tick's level
@@ -797,6 +845,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
+| `<data_dir>/state/spawn-refused.json` | candidates whose first spawn was refused before start (exit 15): `first_at`, `attempts`, `next_at`, `role`, `exc_type`, `detail`. The sweep does not quarantine them (Takahito 2026-12-02); it skips each until `next_at` (5 min, 10 min, then every 15 min) and drops the entry when a run gets past the spawn. Read by the stall-ledger (`spawn-refused:<role>`). Single writer: the sweep |
 | `<data_dir>/state/retry-pending.json` | `{ pending, events }` — threads whose first failure is waiting for its one automatic retry, plus the retry events the next digest counts; see *Retry once before quarantine*. Single writer: the sweep |
 | `<data_dir>/state/evaluated.json` | `first_seen_at` + `last_evaluated_at` per **live** thread; the starvation metric pivots on the current sweep list and prunes ex-live keys |
 | `<data_dir>/state/digest.json` | `last_sent_at` of the daily digest — one send per 24h max |
@@ -819,6 +868,45 @@ shortcut. Truncating it (blank / whitespace / `[]`) does NOT bypass this: the wr
 shapes as `verdict='unreadable'` fail-closed, not as valid-with-no-holder, so the next tick defers
 rather than granting — but repairing then requires following the same Recovery path. Follow §
 Migration boundary Recovery in either case.
+
+### Retired: the operator lane (2026-11)
+
+The operator lane (`spirrow_mindwire.operator_lane`, `deploy/lib/OperatorLane.ps1`, the
+`operator` pre-loop phase) was retired with the `operator` identity
+(T-retire-operator-identity-and-scope-next-fermi). Its code and its runbook are removed. The
+conductor no longer runs the lane's settlement pass, so anything the lane left behind is not
+picked up by any tick. Before you deploy the removal, and on every host that ever had
+`<data_dir>\config\operator_lane.json`, check the lane's leftovers by hand:
+
+1. **No run is still going.** No `claude` or `python -m spirrow_mindwire.operator_lane run-session`
+   process runs as `mw-operator`, and `<data_dir>\state\operator_lane.lock` is absent. If a run
+   is still going, let it finish (or stop it) before you deploy.
+2. **No report is waiting.** `<data_dir>\state\operator_reports\` holds no file outside `done\`.
+   A file left there is one of two kinds, and neither is posted blindly:
+   - **`<run_id>.md` (a complete report).** It may already be posted: the lane moved a posted
+     report to `done\` only on the following pass, and a post could land even when the runner
+     saw an error. So first search the thread it names for its marker
+     `<!-- operator-lane run_id=<run_id> kind=` . If a post carries that marker, it is posted:
+     do not post again, and move the file to `done\`. Only when no post carries the marker,
+     post the file by hand to that thread (its marker line stays in the post); if its last line
+     is `NEXT: operator`, write `NEXT: human` instead, because `operator` is retired. If you
+     cannot tell whether it was posted, do not post it; treat it like a `.tmp` file below.
+   - **`<run_id>.md.tmp` (an interrupted write).** The runner was killed while writing, so the
+     content may be cut short: it may lack its results or its handoff. Never post it as a
+     report. Read it and that run's logs in `<data_dir>\logs\operator-lane\`:
+     `<run_id>.runner.log`, `<run_id>.prompt.md`, `<run_id>.session.jsonl` and
+     `<run_id>.session.err` (any may be missing if the run stopped early). Then post a
+     short note to the thread it names saying the lane run `<run_id>` was interrupted,
+     what the log shows was and was not done, and end that note with `NEXT: human`.
+   Do not delete any of these files until the post (or your finding that one exists) is
+   recorded.
+3. **Record what you saw.** Write in the removal PR body which paths you looked at, on which host
+   and when, and what each one held. "The directory does not exist" is a result; "nothing was
+   reported" is not.
+
+After those checks the rest is inert and may stay or go: `state\operator_lane.json`,
+`state\operator_lane.mutex`, `state\operator_lane.lock.stale-*`, `state\operator_reports\done\`
+and `logs\operator-lane\`. The `mw-operator` account and its firewall rule are no longer used.
 
 ### In-flight ledger and the hold acknowledgement
 
@@ -905,7 +993,64 @@ The stall ledger (`src/spirrow_mindwire/stall_ledger/`, T-stalled-pr-has-no-dete
 evaluates open PRs, chatroom threads and `quarantine.json`, updates
 `<data_dir>/state/stall-ledger.json`, and appends JSON lines to
 `<data_dir>/logs/stall-ledger-YYYY-MM-DD.jsonl` (stderr goes to `…-YYYY-MM-DD.err.log`).
-It is **log-only**: it sends no Discord message and posts nothing anywhere. Alerts come with D-16d.
+
+### The stop watchdog (T-unified-stop-watchdog)
+
+The ledger is the loop's **one** stop watchdog. A unit is stopped when it needs an actor and nothing
+moved for its `N`; the watchdog does not need to know why. What it watches:
+
+| Unit | Needs an actor when | `N` |
+|---|---|---|
+| `thread:` (every project of `sweep.json`) | the head names a role / `pr-review` (A), or no machine-readable control line (C: no `NEXT:`, retired `NEXT: operator`, refused terminal form) | 6h |
+| `thread:` waiting | `BLOCKED-ON: <arm> <ref>` + `NEXT: <wake>` (D) — the only declared wait | 72h ceiling |
+| `pr:` (every repository of `sweep.json` `clones`) | no gate verdict on the current head, REQUEST_CHANGES not fixed, a COMMENT (ci unknown) verdict, or APPROVE that cannot merge | 12h |
+| `quarantine:` | the entry exists | 0 |
+| `conductor:<host>` | no `tick elapsed=` line in `conductor-*.log` (the weekly reboot's fresh `conductor-stopped.txt` declares a planned stop; one older than 6h does not) | 90 min |
+| `clone:<repo>` | an entry in `dirty-clones.json` (a parked shared clone stops every role of the repository) | 0 (first tick) |
+| `hold:<project>` | the project's `loop_control` is `hold`. On the board from the start, with its age; notified past 3 days, then weekly (holds are often deliberate: a manual lane) | 3 days |
+| `spawn-refused:<role>` | entries in `spawn-refused.json`: spawns of that role refused before start (exit 15, e.g. the naysayer's attestation preflight), which the sweep defers instead of quarantining. One stop per role — the cause — naming the threads it holds up; its end is one recovery notice | 1h |
+
+Never a stop: `NEXT: human` (the human-waiting list owns it), `STOP: done`, `T-pr-review-*` ledger
+threads (their PRs are `pr:` units), and every thread of a project whose `loop_control` is `hold`
+(when it is set back to `run`, that time counts as motion).
+
+**Notices.** The tick sends them itself (not the conductor wrapper, so they still arrive when the
+conductor is down) to `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` through `MINDWIRE_NOTIFY_PROXY`
+(default `http://127.0.0.1:3128`): a stop when it opens, again every 24h while it stays open, and
+once when it closes, grouped by reason. The reason comes from the conductor's state files
+(`quarantine.json`, `retry-pending.json`, `dirty-clones.json`, `head_skip.json`,
+`conductor-inflight.json`) and the head; when nothing explains a stop the notice says `理由不明`.
+Every reason comes with one `次の一手` line: who (Takahito / the direct session on tomtebo / the
+loop) does what to clear it, with the command where it is fixed; an unexplained stop says
+`次の一手: 不明` and lists what is known (last launch, last message, the state files to read).
+The causes, their words and their next steps are one table,
+`src/spirrow_mindwire/stall_ledger/playbook.py` (`PLAYBOOK`); nothing else spells a cause out.
+A source the tick cannot read for an hour (a chatroom project, a repository, the conductor log, a
+`sweep.json` problem such as a project with candidates but no `clones` entry) is noticed the same
+way, with its own next step. Only a delivered message is recorded (`state/stall-notify.json`); an
+undelivered one is sent again at the next tick.
+
+**Resolution log.** When a stop clears, the tick appends one line to
+`state/stall-resolutions.jsonl` (append-only): the unit, its cause codes, when it stopped, when it
+cleared, the hours in between, and `resolved_by` — `progressed` (a participant moved it: a new
+message, commit or review; a clean `wrong_head` clone put back by clone-recover), `human` (the only
+way out is a person's act: a quarantine entry removed, a hold lifted) or `unknown`. To see what the
+last tick had open it keeps `state/stall-open.json`. It runs in `shadow` too, so the counts exist
+before notices are switched on. `resolutions.summarize(path)` gives, per cause, the count, how they
+cleared, and the median and longest hours.
+
+**Board.** In every mode except `off`, each tick also replaces this host's set on the Operator
+board with `PUT <MINDWIRE_DECISION_DASHBOARD_URL>/v1/stops/<host>` (direct to the tailnet host, not
+through the notification proxy; `stale_after_seconds` = 2700, three ticks). The board runs on
+another machine and turns red when the puts stop arriving, which is how a whole-host outage of the
+loop host is seen (Takahito 2026-11-30, option (b)). A put that fails makes `board` a blind source,
+noticed after an hour like the others. So is a project whose parked index (the human-waiting list,
+`state/board-parked-sync.json`, written by `deploy/lib/BoardParkedSync.ps1`) is failing: a thread
+the machine handed to a human is not a stop, and that list is how it stays visible.
+
+`MINDWIRE_STALL_NOTIFY` (User environment) selects the mode: `on` sends; `shadow` (the default,
+also for an unset or unknown value) writes each message as a `notify_shadow` line in the JSONL and
+keeps its own `state/stall-notify-shadow.json`; `off` does nothing.
 
 Timing (`src/spirrow_mindwire/stall_ledger/timing.py`; a test fails if these stop holding):
 
@@ -1002,8 +1147,8 @@ tick. Only a failed read is retried: a thread read in full whose head message is
 text body is cached as C (`head_missing` / `head_malformed`) under the same key, so it is not
 fetched again until a new post changes the key. A cache entry is dropped when the listing shows the thread `resolved`, or when the thread is
 missing from a listing that was read in full on a tick with no failing source. A failed or partial
-listing drops nothing. A legacy `STOP: blocked-on … wake:<x>` line above `NEXT: none` needs the
-roster to check its wake, which the tick does not have, so it reads as C.
+listing drops nothing. A legacy `STOP: blocked-on … wake:<x>` line above `NEXT: none` is no
+longer read (it is MALFORMED), so it reads as C; a wait is written as `BLOCKED-ON: <arm> <ref>`.
 
 **`--report` (D-16d-1).** `uv run python scripts/stall_ledger_tick.py --data-dir <dir> --report`
 prints one JSON line built from the store alone. It makes no chatroom or GitHub call, takes no
