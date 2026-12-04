@@ -655,6 +655,59 @@ def test_conductor_run_post_sites_are_the_pinned_set() -> None:
     assert found == _CONDUCTOR_RUN_POSTERS
 
 
+def _holders(root: object, target: object) -> list[str]:
+    """Type names of every object reachable from ``root`` that holds ``target`` directly."""
+    seen: set[int] = set()
+    holders: list[str] = []
+    stack: list[object] = [root]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen or isinstance(obj, (str, bytes, int, float, bool, type(None), type)):
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, dict):
+            children: list[object] = [*obj.keys(), *obj.values()]
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            children = list(obj)
+        else:
+            children = list(getattr(obj, "__dict__", {}).values())
+            for slot in getattr(type(obj), "__slots__", ()):
+                if hasattr(obj, slot):
+                    children.append(getattr(obj, slot))
+        if any(child is target for child in children):
+            holders.append(type(obj).__name__)
+        stack.extend(c for c in children if not callable(c) or hasattr(c, "__dict__"))
+    return holders
+
+
+def test_built_conductor_reaches_the_chatroom_only_through_the_wrapper() -> None:
+    """msg-9837 test 5, at the composition level (PR-gate advisory on 49764e8): the module
+    inventory above says which modules post, not which client they were handed. Build the
+    Conductor the way ``_run_conductor_once`` does and walk what it holds: the gateway and the
+    PR-gate orchestrator hold the run's :class:`PostPhaseMcp`, and nothing but that wrapper holds
+    the raw transport."""
+    from test_loop_runner import (
+        _conductor_settings,
+        _exec_caps,
+        _naysayer_caps,
+        _proposer_caps,
+        _StubAdapter,
+    )
+
+    raw = _FakeChatroomMcp()
+    wrapped = PostPhaseMcp(raw, RunPhase())
+    cond = loop_runner.build_conductor(
+        _conductor_settings(),
+        mcp=wrapped,
+        proposer=_StubAdapter("fake-proposer", _proposer_caps()),
+        implementer=_StubAdapter("fake-implementer", _exec_caps()),
+        naysayer=_StubAdapter("fake-naysayer", _naysayer_caps()),
+    )
+    assert _holders(cond, raw) == ["PostPhaseMcp"]
+    wrapper_holders = set(_holders(cond, wrapped))
+    assert {"MagickitChatroomGateway", "PrReviewOrchestrator"} <= wrapper_holders
+
+
 # --------------------------------------------------------------------------- #
 # 6. stall watchdog bounds a head that keeps stopping on the budget
 # --------------------------------------------------------------------------- #
