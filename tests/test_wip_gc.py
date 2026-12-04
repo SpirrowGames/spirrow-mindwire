@@ -23,7 +23,9 @@ STAMP = "20261101T000000Z"
 LATER = datetime.now(UTC) + timedelta(days=45)
 
 
-def _git(repo: Path, *args: str) -> str:
+def _git_proc(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run git with a fixed identity and config, so the host's global config (identity,
+    autocrlf, gpg signing, merge editor) cannot change what a test sees."""
     env = dict(os.environ)
     env.update(
         GIT_AUTHOR_NAME="t",
@@ -31,14 +33,25 @@ def _git(repo: Path, *args: str) -> str:
         GIT_COMMITTER_NAME="t",
         GIT_COMMITTER_EMAIL="t@example.com",
         GIT_TERMINAL_PROMPT="0",
+        GIT_EDITOR="true",
+        GIT_MERGE_AUTOEDIT="no",
     )
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         env=env,
     )
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = _git_proc(repo, *args)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"git {' '.join(args)} -> exit {proc.returncode}\n"
+            f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+        )
     return proc.stdout.strip()
 
 
@@ -202,15 +215,15 @@ def test_a_is_false_for_a_merge_with_its_own_edits(clone: Path, state: Path) -> 
     _git(clone, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "main edit")
     main_before = _git(clone, "rev-parse", "main")
     _git(clone, "switch", "-q", "-c", f"wip/T-m-{STAMP}")
-    proc = subprocess.run(
-        ["git", "-C", str(clone), "merge", "-q", "--no-commit", "side"],
-        capture_output=True,
-        check=False,
-    )
-    assert proc.returncode != 0  # a real conflict
+    # The merge runs with the same fixed identity as every other call. Without one (CI has no
+    # global identity) git refuses before it starts, leaving no MERGE_HEAD for the commit below.
+    proc = _git_proc(clone, "merge", "--no-commit", "--no-ff", "side")
+    assert proc.returncode == 1 and "CONFLICT" in proc.stdout + proc.stderr, proc
+    assert _git_proc(clone, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0
     (clone / "base.txt").write_text("resolved by hand, only here\n", encoding="utf-8")
     _git(clone, "add", "base.txt")
-    _git(clone, "-c", "commit.gpgsign=false", "commit", "-q", "--no-edit")
+    _git(clone, "commit", "-q", "-m", "merge side, resolved by hand")
+    assert len(_git(clone, "rev-parse", "HEAD^@").split()) == 2  # a real two-parent merge
     _git(clone, "switch", "-q", "main")
     # origin/main holds both parents (main and side), but not the resolution.
     _git(clone, "merge", "-q", "-s", "ours", "--no-edit", "side")
