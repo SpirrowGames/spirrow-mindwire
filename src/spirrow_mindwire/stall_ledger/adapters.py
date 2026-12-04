@@ -146,7 +146,8 @@ class RemedyMarkerCodec:
     ``<!-- stall-ledger-remedy:v1 attempt=<id> -->``. GitHub and the chatroom are both
     markdown, so both adapters share this one implementation (msg-4681 §3-3).
 
-    D-16ab only calls :meth:`decode`. :meth:`encode` exists for the refire unit.
+    D-16ab only calls :meth:`decode`. :meth:`encode` builds markers for the tests (the refire unit
+    that was to write them was never wired and is removed).
 
     ``decode`` is anchored: a marker behind a ``> `` quote, after leading whitespace,
     inside a code fence, or on line 2 or later is NOT a marker (it is ``Unmarked``). A

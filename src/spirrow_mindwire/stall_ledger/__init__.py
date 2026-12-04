@@ -11,7 +11,8 @@ Deliverables carried here (v1' §8, the three that do not depend on the sibling
 ``T-digest-exceeds-discord-limit-and-is-dropped`` landing):
 
     #1 — stall ledger (§3 predicates · §5 record · §4 classification)
-    #4 — ``refireable`` auto-refire (D-5' single automatic remedy)
+    #4 — ``refireable`` auto-refire (D-5' single automatic remedy; never wired, its unit was
+         removed in T-unified-stop-watchdog PR-3 — the class value stays, as it is persisted)
     #6 — ``failure_class`` extraction + persistence at quarantine time
 
 All three share one asymmetry, from msg-2354 §5 forward: *quiet failure is worse than
@@ -81,7 +82,6 @@ from spirrow_mindwire.stall_ledger.model import (
 )
 from spirrow_mindwire.stall_ledger.origin import origin
 from spirrow_mindwire.stall_ledger.predicates import N_THRESHOLDS, stalled
-from spirrow_mindwire.stall_ledger.refire import RefireBudget, should_refire
 
 __all__ = [
     "N_THRESHOLDS",
@@ -96,7 +96,6 @@ __all__ = [
     "HealthState",
     "HeartbeatRecord",
     "OriginKind",
-    "RefireBudget",
     "RemedyAttempt",
     "RemedyState",
     "SourceReport",
@@ -110,6 +109,5 @@ __all__ = [
     "is_stale",
     "origin",
     "render_digest_lines",
-    "should_refire",
     "stalled",
 ]
