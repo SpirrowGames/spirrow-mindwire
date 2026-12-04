@@ -79,8 +79,8 @@ from pydantic import ValidationError
 
 from spirrow_mindwire._time import iso_z
 from spirrow_mindwire.filesystem import ThreadDirLayout
+from spirrow_mindwire.filesystem.thread_loader import load_messages, load_thread_meta
 from spirrow_mindwire.schema import Message, ThreadMeta
-from spirrow_mindwire.watcher.loader import load_messages, load_thread_meta
 
 logger = logging.getLogger(__name__)
 

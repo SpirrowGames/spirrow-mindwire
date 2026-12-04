@@ -3,7 +3,7 @@
 Bounded ULID-keyed dedup set. The dispatcher drops a ChatroomEvent whose
 ``event_id`` (a ULID) it has already processed, so adapters may assume
 exactly-once delivery (I4). The bounded-``OrderedDict`` approach is adapted
-from :class:`spirrow_mindwire.watcher.dedup.DedupCache` (main-approved
+from the Phase 0/1 watcher's ``DedupCache`` (since removed; main-approved
 code-level reuse, msg-181); the key here is the event_id ULID and there is
 **no TTL** — eviction is purely size-bounded.
 

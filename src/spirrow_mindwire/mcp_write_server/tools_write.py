@@ -76,6 +76,7 @@ from spirrow_mindwire.filesystem import (
     ThreadDirLayout,
     atomic_write_text,
 )
+from spirrow_mindwire.filesystem.thread_loader import load_messages, load_thread_meta
 from spirrow_mindwire.lifecycle import (
     TERMINAL_STATES,
     InvalidTransitionError,
@@ -90,7 +91,6 @@ from spirrow_mindwire.schema import (
     ThreadStatusChanged,
 )
 from spirrow_mindwire.ulid_util import new_ulid
-from spirrow_mindwire.watcher.loader import load_messages, load_thread_meta
 
 logger = logging.getLogger(__name__)
 

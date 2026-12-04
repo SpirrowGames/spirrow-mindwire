@@ -1,4 +1,4 @@
-"""Tests for :mod:`spirrow_mindwire.watcher.loader`."""
+"""Tests for :mod:`spirrow_mindwire.filesystem.thread_loader`."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import pytest
 from factories import seed_thread_meta, write_message_file
 
 from spirrow_mindwire.filesystem import ThreadDirLayout
+from spirrow_mindwire.filesystem.thread_loader import load_messages, load_thread_meta
 from spirrow_mindwire.schema import Participant
-from spirrow_mindwire.watcher.loader import load_messages, load_thread_meta
 
 ULID_A = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 NOW = datetime(2026, 5, 7, 8, 43, 7, tzinfo=UTC)

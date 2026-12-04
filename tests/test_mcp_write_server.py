@@ -23,6 +23,7 @@ from ulid import ULID
 
 from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.filesystem import ThreadDirLayout
+from spirrow_mindwire.filesystem.thread_loader import load_messages, load_thread_meta
 from spirrow_mindwire.mcp_write_server.auth import (
     ApiKeyMiddleware,
     MissingApiKeyError,
@@ -30,7 +31,6 @@ from spirrow_mindwire.mcp_write_server.auth import (
 )
 from spirrow_mindwire.mcp_write_server.http import MCP_PATH, build_app
 from spirrow_mindwire.mcp_write_server.tools_write import WriteTools
-from spirrow_mindwire.watcher.loader import load_messages, load_thread_meta
 
 # ---------------------------------------------------------------------------
 # read_api_key
