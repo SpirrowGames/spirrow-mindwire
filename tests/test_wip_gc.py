@@ -1,0 +1,542 @@
+"""wip_gc (T-unified-stop-watchdog msg-10652): criteria A-C, keep rules, actions, modes."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spirrow_mindwire import wip_gc
+from spirrow_mindwire.clone_guard import GitResult
+from spirrow_mindwire.wip_gc import WipGc
+
+PROJECT = "proj"
+SLUG = "o/r"
+THREAD = "T-some-thread"
+STAMP = "20261101T000000Z"
+LATER = datetime.now(UTC) + timedelta(days=45)
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = dict(os.environ)
+    env.update(
+        GIT_AUTHOR_NAME="t",
+        GIT_AUTHOR_EMAIL="t@example.com",
+        GIT_COMMITTER_NAME="t",
+        GIT_COMMITTER_EMAIL="t@example.com",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    return proc.stdout.strip()
+
+
+def _commit(repo: Path, name: str, text: str) -> str:
+    (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"add {name}")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture()
+def clone(tmp_path: Path) -> Path:
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    repo = tmp_path / "proj-impl"
+    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True)
+    _git(repo, "switch", "-q", "-c", "main")
+    _commit(repo, "base.txt", "base\n")
+    _git(repo, "push", "-q", "origin", "main")
+    # The cleaner never fetches; a GitHub-looking URL gives it a slug for the PR listing.
+    _git(repo, "remote", "set-url", "origin", f"https://github.com/{SLUG}.git")
+    return repo
+
+
+@pytest.fixture()
+def state(tmp_path: Path) -> Path:
+    d = tmp_path / "state"
+    d.mkdir()
+    _cache(d, {})
+    return d
+
+
+def _cache(state: Path, threads: dict[str, str]) -> None:
+    data = {PROJECT: {t: {"key": f"{status}|msg-1"} for t, status in threads.items()}}
+    (state / wip_gc.CACHE_NAME).write_text(json.dumps(data), encoding="utf-8")
+
+
+def _wip(clone: Path, name: str, file: str = "wip.txt") -> str:
+    """A ``wip/<name>`` branch one commit ahead of main; the clone stays on main."""
+    _git(clone, "switch", "-q", "-c", f"wip/{name}")
+    sha = _commit(clone, file, f"{name}\n")
+    _git(clone, "switch", "-q", "main")
+    return sha
+
+
+def _prs(heads: list[tuple[str, str]] | None) -> Any:
+    calls: list[str] = []
+
+    def lister(slug: str) -> list[tuple[str, str]] | None:
+        calls.append(slug)
+        return heads
+
+    lister.calls = calls  # type: ignore[attr-defined]
+    return lister
+
+
+def _gc(
+    clone: Path,
+    state: Path,
+    *,
+    mode: str = "on",
+    now: datetime | None = None,
+    heads: list[tuple[str, str]] | None = None,
+    git: Any = None,
+) -> WipGc:
+    kw: dict[str, Any] = {}
+    if git is not None:
+        kw["git"] = git
+    return WipGc(
+        clones={PROJECT: clone},
+        state_dir=state,
+        mode=mode,
+        list_prs=_prs([] if heads is None else heads),
+        now=lambda: now or datetime.now(UTC),
+        **kw,
+    )
+
+
+def _ref_exists(clone: Path, ref: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", "-q", "--verify", ref],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _decision(gc: WipGc, ref_suffix: str) -> wip_gc.Decision:
+    return next(d for d in gc.decisions if d.ref.endswith(ref_suffix))
+
+
+def _log(state: Path) -> list[dict[str, Any]]:
+    path = state / wip_gc.LOG_NAME
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+# -- names and modes -----
+
+
+def test_mode_from_env() -> None:
+    assert wip_gc.mode_from_env({}) == "shadow"
+    assert wip_gc.mode_from_env({"MINDWIRE_WIP_GC": "bogus"}) == "shadow"
+    assert wip_gc.mode_from_env({"MINDWIRE_WIP_GC": " ON "}) == "on"
+    assert wip_gc.mode_from_env({"MINDWIRE_WIP_GC": "off"}) == "off"
+
+
+def test_name_facts() -> None:
+    assert wip_gc.wip_name_facts(f"{THREAD}-{STAMP}") == (
+        THREAD,
+        datetime(2026, 11, 1, tzinfo=UTC),
+    )
+    assert wip_gc.wip_name_facts(f"feature/{THREAD}-{STAMP}")[0] == THREAD
+    assert wip_gc.wip_name_facts(f"detached-abcdef12-{STAMP}")[0] is None
+    assert wip_gc.wip_name_facts("no-stamp") == (None, None)
+    thread, at = wip_gc.rescue_name_facts(f"{THREAD}/{STAMP}-6bdd353b/01")
+    assert thread == THREAD and at == datetime(2026, 11, 1, tzinfo=UTC)
+    assert wip_gc.stash_thread(f"On main: wip for {THREAD}, later") == THREAD
+    assert wip_gc.stash_thread("On main: nothing") is None
+
+
+# -- criteria -----
+
+
+def test_a_content_in_main_deletes_without_a_bundle(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-x-{STAMP}", file="same.txt")
+    _commit(clone, "same.txt", f"T-x-{STAMP}\n")  # the same patch lands on main
+    _git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
+    gc = _gc(clone, state)
+    summary = gc.run()
+    d = _decision(gc, f"T-x-{STAMP}")
+    assert d.criteria == ["A"] and d.action == "deleted" and d.export is None
+    assert not _ref_exists(clone, f"refs/heads/wip/T-x-{STAMP}")
+    assert summary["deleted"] == 1 and d.sha == sha
+
+
+def test_a_is_false_without_origin_main(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-x-{STAMP}", file="same.txt")
+    _commit(clone, "same.txt", f"T-x-{STAMP}\n")
+    _git(clone, "update-ref", "-d", "refs/remotes/origin/main")
+    gc = _gc(clone, state)
+    gc.run()
+    d = _decision(gc, f"T-x-{STAMP}")
+    assert d.criteria == [] and d.action == "kept"
+
+
+def test_b_resolved_thread_without_open_pr(clone: Path, state: Path) -> None:
+    _cache(state, {THREAD: "resolved"})
+    _wip(clone, f"{THREAD}-{STAMP}")
+    gc = _gc(clone, state)
+    gc.run()
+    d = _decision(gc, f"{THREAD}-{STAMP}")
+    assert d.criteria == ["B"] and d.action == "deleted" and d.export
+    assert Path(d.export).is_file()
+
+
+def test_b_false_when_an_open_pr_head_names_the_thread(clone: Path, state: Path) -> None:
+    _cache(state, {THREAD: "resolved"})
+    _wip(clone, f"{THREAD}-{STAMP}")
+    gc = _gc(clone, state, heads=[(f"feature/{THREAD}", "0" * 40)])
+    gc.run()
+    d = _decision(gc, f"{THREAD}-{STAMP}")
+    assert d.criteria == [] and d.action == "kept"
+
+
+def test_b_false_for_an_active_or_unknown_thread(clone: Path, state: Path) -> None:
+    _cache(state, {THREAD: "active"})
+    _wip(clone, f"{THREAD}-{STAMP}")
+    _wip(clone, f"T-not-in-cache-{STAMP}", file="other.txt")
+    gc = _gc(clone, state)
+    gc.run()
+    assert _decision(gc, f"{THREAD}-{STAMP}").action == "kept"
+    assert _decision(gc, f"T-not-in-cache-{STAMP}").action == "kept"
+
+
+def test_unreadable_cache_is_fail_closed(clone: Path, state: Path) -> None:
+    (state / wip_gc.CACHE_NAME).write_text("{not json", encoding="utf-8")
+    _wip(clone, f"{THREAD}-{STAMP}")
+    gc = _gc(clone, state)
+    summary = gc.run()
+    assert _decision(gc, f"{THREAD}-{STAMP}").action == "kept"
+    assert summary["cache_error"] and summary["deleted"] == 0
+
+
+def test_b_takes_the_thread_from_the_retreat_row(clone: Path, state: Path) -> None:
+    full = "T-run-budget-exhausted-by-chain-dispatches-new-turn"
+    _cache(state, {full: "resolved"})
+    name = f"feature/T-run-budget-exhausted-by-chain-{STAMP}"
+    sha = _wip(clone, name)
+    row = {
+        "kind": "retreat",
+        "thread_id": full,
+        "repo_dir": str(clone),
+        "preserved_ref": f"wip/{name}",
+        "preserved_sha": sha,
+    }
+    (state / wip_gc.RETREATS_NAME).write_text(json.dumps(row) + "\n", encoding="utf-8")
+    gc = _gc(clone, state, mode="shadow")
+    gc.run()
+    d = _decision(gc, name)
+    assert d.thread_id == full and d.criteria == ["B"] and d.action == "would_delete"
+
+
+def test_c_idle_bundles_then_deletes_and_the_bundle_restores(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-old-{STAMP}")
+    gc = _gc(clone, state, now=LATER)
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.criteria == ["C"] and d.action == "deleted"
+    assert d.export is not None
+    export = Path(d.export)
+    assert export.name == f"wip-T-old-{STAMP}-{sha[:8]}.bundle"
+    assert export.parent == state / "wip-exports" / "proj-impl"
+    assert not _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}")
+    assert _git(clone, "for-each-ref", "refs/wip-gc/") == ""  # temporary ref removed
+    heads = _git(clone, "bundle", "list-heads", str(export)).split()
+    _git(clone, "fetch", "-q", str(export), f"{heads[1]}:refs/heads/wip/T-old-{STAMP}")
+    assert _git(clone, "rev-parse", f"refs/heads/wip/T-old-{STAMP}") == sha
+
+
+def test_c_not_yet_idle(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-new-{STAMP}")
+    gc = _gc(clone, state, now=datetime.now(UTC) + timedelta(days=29))
+    gc.run()
+    assert _decision(gc, f"T-new-{STAMP}").criteria == []
+
+
+# -- keep rules -----
+
+
+def test_checked_out_branch_is_kept(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    _git(clone, "switch", "-q", f"wip/T-old-{STAMP}")
+    gc = _gc(clone, state, now=LATER)
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "kept" and d.reason == "checked out"
+    assert _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}")
+
+
+def test_branch_checked_out_in_another_worktree_is_kept(
+    clone: Path, state: Path, tmp_path: Path
+) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    _git(clone, "worktree", "add", "-q", str(tmp_path / "wt"), f"wip/T-old-{STAMP}")
+    gc = _gc(clone, state, now=LATER)
+    gc.run()
+    assert _decision(gc, f"T-old-{STAMP}").reason == "checked out"
+
+
+def test_open_pr_head_sha_is_kept(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-old-{STAMP}")
+    gc = _gc(clone, state, now=LATER, heads=[("feature/other", sha)])
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "kept" and d.reason == "sha is an open PR head"
+
+
+def test_failed_pr_listing_keeps_every_ref(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    gc = WipGc(
+        clones={PROJECT: clone},
+        state_dir=state,
+        mode="on",
+        list_prs=lambda _slug: None,
+        now=lambda: LATER,
+    )
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "kept" and "fail closed" in d.reason
+
+
+# -- actions -----
+
+
+class _Spy:
+    """A git runner that runs real git but can fail or interfere with chosen calls."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.fail_prefix: list[str] | None = None
+        self.before: dict[str, Any] = {}
+
+    def __call__(self, repo: Path, args: Sequence[str]) -> GitResult:
+        argv = list(args)
+        self.calls.append(argv)
+        key = " ".join(argv[:2])
+        hook = self.before.pop(key, None)
+        if hook is not None:
+            hook(repo)
+        if self.fail_prefix is not None and argv[: len(self.fail_prefix)] == self.fail_prefix:
+            return GitResult(1, "", "injected failure")
+        return wip_gc._subprocess_git(repo, argv)
+
+
+def test_bundle_failure_keeps_the_branch(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    spy = _Spy()
+    spy.fail_prefix = ["bundle", "verify"]
+    gc = _gc(clone, state, now=LATER, git=spy)
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "error" and "verify" in d.reason
+    assert _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}")
+    assert _git(clone, "for-each-ref", "refs/wip-gc/") == ""
+    assert not any(
+        c[:2] == ["update-ref", "-d"] and c[2].startswith("refs/heads/") for c in spy.calls
+    )
+
+
+def test_delete_uses_the_expected_sha_and_spares_a_moved_ref(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-old-{STAMP}")
+    ref = f"refs/heads/wip/T-old-{STAMP}"
+    spy = _Spy()
+    moved: dict[str, str] = {}
+
+    def move(repo: Path) -> None:
+        moved["sha"] = _git(repo, "rev-parse", "main")
+        _git(repo, "update-ref", ref, moved["sha"])
+
+    # The first `update-ref -d` removes the temporary export ref and arms the hook; the second is
+    # the branch delete, and the hook moves the branch right before it runs.
+    spy.before["update-ref -d"] = lambda _repo: spy.before.__setitem__("update-ref -d", move)
+    gc = _gc(clone, state, now=LATER, git=spy)
+    gc.run()
+    delete = [c for c in spy.calls if c[:3] == ["update-ref", "-d", ref]]
+    assert delete == [["update-ref", "-d", ref, sha]]
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "error" and "moved" in d.reason
+    assert _git(clone, "rev-parse", ref) == moved["sha"]
+
+
+def _stash(clone: Path, text: str) -> str:
+    (clone / "base.txt").write_text(text, encoding="utf-8")
+    _git(clone, "stash", "push", "-q", "-m", text)
+    return _git(clone, "rev-parse", "stash@{0}")
+
+
+def test_stashes_drop_from_the_highest_index(clone: Path, state: Path) -> None:
+    shas = [_stash(clone, f"edit {i}") for i in range(3)]
+    spy = _Spy()
+    gc = _gc(clone, state, now=LATER, git=spy)
+    summary = gc.run()
+    drops = [c[-1] for c in spy.calls if c[:2] == ["stash", "drop"]]
+    assert drops == ["stash@{2}", "stash@{1}", "stash@{0}"]
+    assert _git(clone, "stash", "list") == ""
+    assert summary["deleted"] == 3
+    exports = sorted(p.name for p in (state / "wip-exports" / "proj-impl").iterdir())
+    assert exports == sorted(f"stash-{s[:8]}.bundle" for s in shas)
+
+
+def test_stash_sha_mismatch_stops_the_clone(clone: Path, state: Path) -> None:
+    _stash(clone, "edit 0")
+    _stash(clone, "edit 1")
+    spy = _Spy()
+    spy.before["rev-parse -q"] = lambda repo: _stash(repo, "edit 2")  # shifts every index
+    gc = _gc(clone, state, now=LATER, git=spy)
+    gc.run()
+    assert not [c for c in spy.calls if c[:2] == ["stash", "drop"]]
+    assert len(_git(clone, "stash", "list").splitlines()) == 3
+    stash = [d for d in gc.decisions if d.kind == "stash"]
+    assert stash[0].action == "kept" and "not reached" in stash[0].reason
+    assert stash[1].action == "error" and "moved" in stash[1].reason
+
+
+def test_stash_b_needs_a_thread_token(clone: Path, state: Path) -> None:
+    _cache(state, {THREAD: "resolved"})
+    _stash(clone, f"wip for {THREAD}")
+    _stash(clone, "no token")
+    gc = _gc(clone, state, mode="shadow")
+    gc.run()
+    stash = {d.ref: d for d in gc.decisions if d.kind == "stash"}
+    assert stash["stash@{1}"].criteria == ["B"] and stash["stash@{1}"].action == "would_delete"
+    assert stash["stash@{0}"].criteria == []
+
+
+def _patch(state: Path, thread: str = THREAD, stamp: str = STAMP) -> tuple[Path, Path]:
+    stem = f"proj-impl-discarded-{thread}-{stamp}"
+    patch, listed = state / f"{stem}.patch", state / f"{stem}.untracked.txt"
+    patch.write_text("diff\n", encoding="utf-8")
+    listed.write_text("# none\n", encoding="utf-8")
+    return patch, listed
+
+
+def test_patch_deleted_when_c_holds(clone: Path, state: Path) -> None:
+    patch, listed = _patch(state)
+    gc = _gc(clone, state, now=LATER)
+    gc.run()
+    d = _decision(gc, patch.name)
+    assert d.criteria == ["C"] and d.action == "deleted" and d.export is None
+    assert not patch.exists() and not listed.exists()
+
+
+def test_patch_deleted_when_b_holds_and_kept_in_shadow(clone: Path, state: Path) -> None:
+    _cache(state, {THREAD: "resolved"})
+    patch, listed = _patch(state)
+    gc = _gc(clone, state, mode="shadow")
+    gc.run()
+    assert _decision(gc, patch.name).action == "would_delete"
+    assert patch.exists() and listed.exists()
+    gc = _gc(clone, state)
+    gc.run()
+    assert not patch.exists() and not listed.exists()
+
+
+def test_recent_patch_of_an_open_thread_is_kept(clone: Path, state: Path) -> None:
+    patch, _ = _patch(state, stamp=datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"))
+    gc = _gc(clone, state)
+    gc.run()
+    assert _decision(gc, patch.name).action == "kept" and patch.exists()
+
+
+def test_remote_refs_are_never_deleted(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-old-{STAMP}")
+    rescue = f"refs/remotes/origin/rescue/{THREAD}/{STAMP}-6bdd353b/01"
+    _git(clone, "update-ref", f"refs/remotes/origin/wip/T-old-{STAMP}", sha)
+    _git(clone, "update-ref", rescue, sha)
+    _git(clone, "branch", "-q", "-D", f"wip/T-old-{STAMP}")
+    spy = _Spy()
+    gc = _gc(clone, state, now=LATER, git=spy)
+    summary = gc.run()
+    remote = [d for d in gc.decisions if d.kind == "remote_ref"]
+    assert {d.action for d in remote} == {"remote_candidate"}
+    assert _ref_exists(clone, rescue)
+    assert _ref_exists(clone, f"refs/remotes/origin/wip/T-old-{STAMP}")
+    assert not any(c[0] in ("push", "update-ref") and "origin" in " ".join(c) for c in spy.calls)
+    assert _decision(gc, "/01").thread_id == THREAD
+    assert summary["remote_candidates"] == 2 and summary["notice"]
+
+
+# -- modes, log and summary -----
+
+
+def test_off_does_nothing(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    patch, _ = _patch(state)
+    lister = _prs([])
+    gc = WipGc(
+        clones={PROJECT: clone},
+        state_dir=state,
+        mode="off",
+        list_prs=lister,
+        now=lambda: LATER,
+    )
+    summary = gc.run()
+    assert summary["mode"] == "off" and summary["items"] == 0 and summary["notice"] is None
+    assert _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}") and patch.exists()
+    assert lister.calls == [] and _log(state) == []
+
+
+def test_shadow_deletes_nothing_and_stays_quiet(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    _stash(clone, "edit")
+    patch, _ = _patch(state)
+    gc = _gc(clone, state, mode="shadow", now=LATER)
+    summary = gc.run()
+    assert summary["would_delete"] == 3 and summary["deleted"] == 0
+    assert summary["notice"] is None
+    assert _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}") and patch.exists()
+    assert _git(clone, "stash", "list") != ""
+    assert not (state / "wip-exports").exists()
+
+
+def test_every_decision_is_logged(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    _wip(clone, f"T-new-{datetime.now(UTC):%Y%m%dT%H%M%SZ}", file="k.txt")
+    gc = _gc(clone, state, now=datetime.now(UTC) + timedelta(days=31))
+    gc.run()
+    rows = _log(state)
+    assert len(rows) == len(gc.decisions) == 2
+    keys = {"at", "mode", "kind", "repo", "ref", "sha", "criteria", "action", "export", "reason"}
+    assert all(keys <= set(r) for r in rows)
+    assert {r["action"] for r in rows} == {"deleted"}  # both idle 31 days from now
+
+
+def test_on_notice_names_the_deletions(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    summary = _gc(clone, state, now=LATER).run()
+    assert summary["notice"] is not None and "削除 1 件" in summary["notice"]
+
+
+def test_unreadable_clone_is_an_error_row(tmp_path: Path, state: Path) -> None:
+    gc = WipGc(
+        clones={PROJECT: tmp_path / "missing"},
+        state_dir=state,
+        mode="on",
+        list_prs=lambda _s: [],
+    )
+    summary = gc.run()
+    assert summary["errors"] == 1 and gc.decisions[0].kind == "clone"
+
+
+def test_main_prints_one_json_line(
+    clone: Path, state: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sweep = tmp_path / "sweep.json"
+    sweep.write_text(json.dumps({"clones": {PROJECT: str(clone)}}), encoding="utf-8")
+    code = wip_gc.main(["--sweep-config", str(sweep), "--state-dir", str(state), "--mode", "off"])
+    out = capsys.readouterr().out.strip().splitlines()
+    assert code == 0 and len(out) == 1 and json.loads(out[0])["mode"] == "off"

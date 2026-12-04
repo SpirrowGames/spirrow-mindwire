@@ -113,6 +113,7 @@ Set by `deploy/run-conductor.ps1`; secrets must be supplied externally.
 | `MINDWIRE_PATHS__DATA_DIR` | no | data root holding `config/mindwire.toml` |
 | `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` | **YES** | Discord webhook the sweep posts human-handoff alerts to (see *Human-handoff notifications*). Read from the **User** env scope by the wrapper, so set it with `[Environment]::SetEnvironmentVariable(...,'User')`, not a session variable. Unset = notifications silently skipped |
 | `MINDWIRE_NOTIFY_PROXY` | no | proxy used for the webhook POST (default `http://127.0.0.1:3128`) |
+| `MINDWIRE_WIP_GC` | no | WIP leftover cleanup mode: `off` / `shadow` / `on`. Unset or any other value is `shadow`. Read by `scripts/wip_gc.py` from the sweep's environment: set it with `[Environment]::SetEnvironmentVariable('MINDWIRE_WIP_GC','on','User')`; each scheduled tick is a new process and picks it up. See *WIP leftover cleanup (wip_gc)* |
 
 ## Config
 
@@ -848,6 +849,9 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/state/spawn-refused.json` | candidates whose first spawn was refused before start (exit 15): `first_at`, `attempts`, `next_at`, `role`, `exc_type`, `detail`. The sweep does not quarantine them (Takahito 2026-12-02); it skips each until `next_at` (5 min, 10 min, then every 15 min) and drops the entry when a run gets past the spawn. Read by the stall-ledger (`spawn-refused:<role>`). Single writer: the sweep |
 | `<data_dir>/state/retry-pending.json` | `{ pending, events }` — threads whose first failure is waiting for its one automatic retry, plus the retry events the next digest counts; see *Retry once before quarantine*. Single writer: the sweep |
 | `<data_dir>/state/evaluated.json` | `first_seen_at` + `last_evaluated_at` per **live** thread; the starvation metric pivots on the current sweep list and prunes ex-live keys |
+| `<data_dir>/state/wip-gc.json` | `last_run_at` of the WIP leftover cleanup: at most one run per 24h. Single writer: the sweep (`deploy/lib/WipGc.ps1`). Deleting it only makes the next tick run the cleanup |
+| `<data_dir>/state/wip-gc.jsonl` | append-only: one row per cleanup decision; see *WIP leftover cleanup (wip_gc)* |
+| `<data_dir>/state/wip-exports/<repo>/*.bundle` | git bundles the cleanup wrote before deleting a `wip/*` branch or a stash entry. Never deleted automatically |
 | `<data_dir>/state/digest.json` | `last_sent_at` of the daily digest — one send per 24h max |
 | `<data_dir>/state/conductor-inflight.json` | in-flight launch ledger: one row per launch whose exit is not yet confirmed, plus an optional `*` sentinel. Gates the sweep's hold acknowledgement for a parked clone; see *In-flight ledger and the hold acknowledgement* below. Single writer: the sweep; atomic replace. **Do not delete the file** — remove rows instead |
 | `<data_dir>/state/leases.json` | exclusive-resource lease map — one entry per resource name (v1: `editor`), each with holder / acquired_at / queue / audit fields. **Only shape `{...}` (JSON object) is treated as a valid migration marker** (see § Migration boundary). A missing file is treated as UNMIGRATED, NOT bootstrap: lease-requiring candidates are deferred and the wrapper refuses to create the file automatically. If a subsequent tick reads the file and finds any non-object root (root array, root scalar, JSON parse error, blank/whitespace, `[]`), the P4-3 v4.1 policy fails closed: `verdict='unreadable'`, T-5 flush skipped, corrupt file preserved in place as forensic evidence. `Save-CorruptedStateBackup` (the `.bad-<utc>` rename) is NOT invoked on that path. Do NOT delete or truncate without following the recovery steps in § Migration boundary |
@@ -1335,6 +1339,61 @@ operator-cleared entries survive the merge. This narrows the race from "the whol
 "between the re-read and the write" (sub-millisecond). Closing that residual window would take a
 file lock, and a multi-minute sweep holding a lock would block the operator for that entire time,
 defeating the point of a human-operable clear.
+
+## WIP leftover cleanup (wip_gc)
+
+Thread `spirrow-mindwire/T-unified-stop-watchdog` (design msg-10652). The retreat and recover paths
+keep unfinished work in the shared impl clones so nothing is lost: `wip/<thread_id>-<ts>`,
+`wip/<branch>-<ts>` and `wip/detached-<sha8>-<ts>` branches, and
+`state/<repo>-discarded-<thread_id>-<ts>.patch` with its `.untracked.txt`. People also leave
+`git stash` entries there. Nothing removed them. Once a day, after the candidate loop, the sweep runs
+`scripts/wip_gc.py` (bounded at 60 s; logic in `src/spirrow_mindwire/wip_gc.py`) over every clone in
+`sweep.json` `clones`. Slot quarantines (the slot-pool GC handles those), `state/slot-exports/`, the
+slots and the bare mirrors are out of scope.
+
+**Criteria.** An item may go when one of these holds:
+
+| | Holds when | Notes |
+|---|---|---|
+| A | `git cherry <origin/main> <tip>` prints no `+` line | the clone's own `refs/remotes/origin/main`; nothing is fetched. Not applied to stashes or patches |
+| B | the item's thread is `resolved` in `state/thread-references-cache.json` for the clone's project, and no open PR in the repo has a head branch containing the thread id or a head sha equal to the item's sha | thread id from the `clone-retreats.jsonl` row (matched on ref or sha), else the name, else a `T-...` token in the stash message. No cache entry, an unreadable cache, or a failed `gh pr list` makes B false |
+| C | the newest of the name stamp, the tip committer date, the stash date and the file mtime is more than 30 days old | |
+
+**Always kept:** a branch checked out in any worktree of the clone; an item whose sha is an open PR
+head; anything whose facts could not be read. A repo whose `gh pr list` failed keeps all its refs
+and stashes for that run.
+
+**Actions.**
+
+| Item | Mode `on` |
+|---|---|
+| local `refs/heads/wip/*` | unless A holds, write `state/wip-exports/<repo>/<safe-name>-<sha8>.bundle` through a temporary `refs/wip-gc/*` ref and `git bundle verify` it; a failed bundle keeps the branch. Then `git update-ref -d refs/heads/<name> <expected sha>`, so a ref that moved is not deleted |
+| stash entry | bundle it the same way (`stash-<sha8>.bundle`), then drop from the highest index down; `stash@{i}` is re-read right before each drop, and a mismatch stops that clone |
+| `*-discarded-*.patch` + `.untracked.txt` | deleted when B or C holds; no export |
+| origin `wip/*`, `rescue/*` | **never deleted** (remote ref deletion is Tier C, ADR-2026-05-23-07). Evaluated from `refs/remotes/origin/*` with the same criteria and reported as `remote_candidate` |
+
+**Mode switch.** `MINDWIRE_WIP_GC` = `off` (nothing runs past the gate) / `shadow` (default:
+evaluate and log `would_delete`, change nothing) / `on`. Every decision (`kept`, `would_delete`,
+`deleted`, `remote_candidate`, `error`) is a row in `state/wip-gc.jsonl` with the time, mode, kind,
+repo, ref or path, sha, criteria, action, export path and reason. The sweep log gets one
+`wip-gc: mode=... deleted=... would_delete=... remote_candidates=...` line.
+
+**Notice.** One Discord message per run, only when mode `on` deleted something or an origin ref is
+a candidate. The run is at most once a day, so the notice is too. A shadow run with no origin
+candidate sends nothing.
+
+**Restore** a deleted branch or stash entry from its bundle, in the clone:
+
+```powershell
+git bundle list-heads <data_dir>\state\wip-exports\<repo>\<file>.bundle   # prints <sha> refs/wip-gc/<name>
+git fetch <data_dir>\state\wip-exports\<repo>\<file>.bundle refs/wip-gc/<name>:refs/heads/wip/<original name>
+# a stash entry instead:
+git fetch <data_dir>\state\wip-exports\<repo>\<file>.bundle refs/wip-gc/<name>
+git stash store -m "restored by hand" FETCH_HEAD
+```
+
+The bundles exclude what `origin/main` already has, so restore into a clone that has `origin/main`.
+A deleted patch has no export: it was either 30 days idle or its thread was resolved with no open PR.
 
 ## Human-handoff notifications
 

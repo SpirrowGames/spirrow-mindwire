@@ -248,6 +248,9 @@ $SlotFinishTimeoutSeconds = 300
 # A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
 # also covers the uv start-up and the one file or 1 MiB a step can overrun by.
 $QuarantineGcTimeoutSeconds = 90
+# wip_gc (T-unified-stop-watchdog, msg-10652): scripts/wip_gc.py stops starting new items after
+# 40 s (wip_gc.RUN_BUDGET_S); this outer bound also covers the uv start-up. Once per day, post-loop.
+$WipGcTimeoutSeconds = 60
 $SlotLeaseTimeoutSeconds = 60
 
 # --- paths -------------------------------------------------------------------------------------
@@ -267,6 +270,8 @@ $headSkipStatePath = Join-Path $dataDir "state\head_skip.json"
 # Repos parked after a dirty-clone exit (T-clone-guard-pin-ignored-only-in-mindwire, design v2.1
 # D-3b, Bohr msg-6162 / msg-6164). Keyed by ConvertTo-DirtyCloneRepoKey; written only by this sweep.
 $dirtyClonesStatePath = Join-Path $dataDir "state\dirty-clones.json"
+# wip_gc's once-per-day gate (`last_run_at`). Single writer: Invoke-WipGcDaily (deploy/lib/WipGc.ps1).
+$wipGcStatePath = Join-Path $dataDir "state\wip-gc.json"
 # Preflight-deferral episodes per GitHub repo (T-preflight-transient-gh-failure-quarantines-threads
 # design v2 D-5b): { repo_key: { first_at, last_at, count, escalated, repo_dir } }. Sweep-only writer.
 $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
@@ -368,6 +373,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # settled_close (T-done-disposition-auto-close boundary 6): Test-SettledCloseEnabled /
 # Invoke-SettledCloseTick. Off unless sweep.json sets settled_close.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/SettledClose.ps1')
+# wip_gc (T-unified-stop-watchdog, msg-10652): Test-WipGcDue / Invoke-WipGcDaily, the once-per-day
+# gate around scripts/wip_gc.py. Calls Write-Log, Get-JsonState, Save-JsonState and
+# Get-ProbeJsonLine at call time.
+. (Join-Path $PSScriptRoot 'lib/WipGc.ps1')
 # Board parked index (T-human-parked-threads-do-not-reach-the-todo-board, msg-10170 r2): Invoke-
 # ParkedIndexSync / Get-BoardParkedSyncDigestLines. Calls Write-Log and Invoke-MaterialPut at call time.
 . (Join-Path $PSScriptRoot 'lib/BoardParkedSync.ps1')
@@ -9341,6 +9350,19 @@ try {
     } catch {
         Write-Log "WARN discard-alert failed (non-fatal, retried next tick): $($_.Exception.Message)"
     }
+
+    # wip_gc (T-unified-stop-watchdog, msg-10652): WIP leftovers in the impl clones (wip/* branches,
+    # stashes, discarded patches), at most once per day. After the candidate loop, so its bounded
+    # 60 s never counts against the pre-loop launch budget, and no role session is running in the
+    # clones while it works. MINDWIRE_WIP_GC (off / shadow / on, default shadow) is read by the
+    # script from this process's environment. Never throws; see deploy/lib/WipGc.ps1.
+    $wipGcScript = Join-Path $repoRoot "scripts\wip_gc.py"
+    $wipGcStateDir = Join-Path $dataDir 'state'
+    $null = Invoke-WipGcDaily -StatePath $wipGcStatePath -NowUtc ((Get-Date).ToUniversalTime()) `
+        -TimeoutSeconds $WipGcTimeoutSeconds `
+        -Invoke { param($t) Invoke-BoundedUvProbe -Label 'wip-gc' -TimeoutSeconds $t `
+                    -Arguments @($wipGcScript, '--sweep-config', $sweepConfigPath, '--state-dir', $wipGcStateDir) } `
+        -Send { param($m) Send-Notification -Message $m }
 
     # T-decision-request-composer S4 (D-32). Poll for threads currently parked on a human
     # decision, once per distinct project, and aggregate. Same order as the sweep candidate list

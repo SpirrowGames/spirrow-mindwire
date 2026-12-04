@@ -96,7 +96,13 @@ def test_every_call_site_was_found() -> None:
     # Invoke-SlotLease -> -m spirrow_mindwire.cli slot-prep / slot-finish / slot-lease: twenty-six.
     # A5 (D-5) adds the exit-8 slot-finish call with --guard-reason: twenty-seven.
     # A5 (D-6) adds Invoke-QuarantineGc -> -m spirrow_mindwire.cli quarantine-gc: twenty-eight.
-    assert len(_SITES) == 28, _SITES
+    # T-unified-stop-watchdog (msg-10652) adds the daily wip_gc -> scripts/wip_gc.py: twenty-nine.
+    assert len(_SITES) == 29, _SITES
+
+
+def test_wip_gc_call_site_resolves_to_its_script() -> None:
+    sites = {label: (target, flags) for label, target, flags in _SITES}
+    assert sites.get("'wip-gc'") == ("wip_gc.py", ["--sweep-config", "--state-dir"])
 
 
 def test_slot_pool_call_sites_pass_cli_flags() -> None:
