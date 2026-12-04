@@ -21,12 +21,10 @@ from pathlib import Path
 
 from spirrow_mindwire.stall_ledger.adapters import (
     ADAPTER_FORMAT_VERSION,
-    MarkerCheck,
     MotionEvent,
     MotionType,
     SourceResult,
     UnitObservation,
-    Unverifiable,
     _failed,
 )
 from spirrow_mindwire.stall_ledger.classifier import ClassifierInput
@@ -101,7 +99,7 @@ class ConductorTickAdapter:
         try:
             logs = sorted(p for p in self.log_dir.iterdir() if _LOG_NAME.match(p.name))
         except OSError:
-            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope, self)
+            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope)
         # The newest log may have no finished tick yet (just after midnight): look back one file.
         at: datetime | None = None
         baseline: datetime | None = None
@@ -116,7 +114,7 @@ class ConductorTickAdapter:
             if at is not None:
                 break
         if baseline is None:
-            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope, self)
+            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope)
         motion: tuple[MotionEvent, ...] = ()
         if at is not None:
             motion = (MotionEvent(MotionType.HEAD_PUSH, f"tick@{at.isoformat()}", at),)
@@ -144,12 +142,7 @@ class ConductorTickAdapter:
             unobservable=frozenset(),
             complete=True,
             scope=self.scope,
-            checker=self,
         )
-
-    async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck:
-        del unit, event
-        return Unverifiable("fetch_failed")
 
 
 __all__ = ["T_CONDUCTOR_TICK", "T_PLANNED_STOP_MAX", "ConductorTickAdapter", "last_tick_at"]

@@ -1,4 +1,4 @@
-"""D-16ab source adapters, motion events, and the remedy-marker codec.
+"""D-16ab source adapters and motion events.
 
 Spec: T-stalled-pr-has-no-detector msg-4685 §3 / §5, with msg-4681 §3 and msg-4683 §2-§3.
 
@@ -16,11 +16,9 @@ No new API client lives in this package (msg-4413 §4): GitHub goes through
 :class:`~spirrow_mindwire.github.client.GitHubClient`, the chatroom through the
 magickit client.
 
-**The O(1) body-fetch guarantee is structural** (msg-4683 §3). :class:`MotionEvent`
-carries ``type``, ``id`` and ``at`` and nothing else, so a listing has nowhere to put
-a decoded marker and nothing that would tempt it to decode every event. The only path
-that fetches a body is :meth:`MarkerChecker.check_marker`, which the driver calls at
-most once per record it opens without a trustworthy stored record.
+:class:`MotionEvent` carries ``type``, ``id`` and ``at`` and nothing else: a listing
+never fetches a message or review body. The one per-unit read beyond the listing is the
+chatroom thread head (:class:`HeadReader`, D-16d-1).
 
 How each adapter maps its source onto the ledger's inputs is written on the adapter.
 Those mappings are the implementer's reading of the existing predicate types
@@ -36,13 +34,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from spirrow_mindwire.conductor.handoff import posted_at_of
 from spirrow_mindwire.github.client import (
@@ -93,11 +90,8 @@ class MotionType(StrEnum):
 class MotionEvent:
     """One motion event from a listing (msg-4685 §3, msg-4683 §3-1).
 
-    ``type`` is a plain ``str`` rather than :class:`MotionType` on purpose: the driver's
-    E table has an "anything else" row (``unknown_motion_type``), and a value outside the
-    enum must be representable to reach it.
-
-    **No field for marker information**, by design.
+    ``type`` is a plain ``str`` rather than :class:`MotionType`, so a value outside the
+    enum stays representable.
     """
 
     type: str
@@ -105,84 +99,7 @@ class MotionEvent:
     at: datetime
 
 
-# ─── MarkerCheck: three explicit states (msg-4683 §2) ──────────────────────────────────
-
-UnverifiableReason = Literal["fetch_failed", "deleted", "malformed_marker"]
-UNVERIFIABLE_REASONS: tuple[UnverifiableReason, ...] = (
-    "fetch_failed",
-    "deleted",
-    "malformed_marker",
-)
-
-
-@dataclass(frozen=True)
-class Marked:
-    attempt_id: str
-
-
-@dataclass(frozen=True)
-class Unmarked:
-    pass
-
-
-@dataclass(frozen=True)
-class Unverifiable:
-    reason: UnverifiableReason
-
-
-MarkerCheck = Marked | Unmarked | Unverifiable
-
-#: Every variant of :data:`MarkerCheck`, for the exhaustiveness test (msg-4685 §7-3).
-MARKER_CHECK_VARIANTS: tuple[type, ...] = (Marked, Unmarked, Unverifiable)
-
-
-# ─── RemedyMarkerCodec (msg-4685 §5) ───────────────────────────────────────────────────
-
-
-class RemedyMarkerCodec:
-    """Encode / decode the v1 remedy marker.
-
-    Format: the FIRST line of the body, starting at column 0, is exactly
-    ``<!-- stall-ledger-remedy:v1 attempt=<id> -->``. GitHub and the chatroom are both
-    markdown, so both adapters share this one implementation (msg-4681 §3-3).
-
-    D-16ab only calls :meth:`decode`. :meth:`encode` builds markers for the tests (the refire unit
-    that was to write them was never wired and is removed).
-
-    ``decode`` is anchored: a marker behind a ``> `` quote, after leading whitespace,
-    inside a code fence, or on line 2 or later is NOT a marker (it is ``Unmarked``). A
-    first line that *starts* like a marker but does not parse as v1 is
-    ``Unverifiable(malformed_marker)`` -- fail-closed (msg-4681 §3-5).
-    """
-
-    PREFIX = "<!-- stall-ledger-remedy"
-    _V1 = re.compile(r"\A<!-- stall-ledger-remedy:v1 attempt=(?P<id>[A-Za-z0-9._:-]+) -->\Z")
-    _ID = re.compile(r"\A[A-Za-z0-9._:-]+\Z")
-
-    @classmethod
-    def encode(cls, attempt_id: str) -> str:
-        if not cls._ID.match(attempt_id):
-            raise ValueError(f"attempt_id {attempt_id!r} is not encodable in the v1 marker")
-        return f"<!-- stall-ledger-remedy:v1 attempt={attempt_id} -->"
-
-    @classmethod
-    def decode(cls, body: str) -> MarkerCheck:
-        first = body.split("\n", 1)[0]
-        if first.endswith("\r"):
-            first = first[:-1]
-        if not first.startswith(cls.PREFIX):
-            return Unmarked()
-        m = cls._V1.match(first)
-        if m is None:
-            return Unverifiable("malformed_marker")
-        return Marked(m.group("id"))
-
-
 # ─── Adapter contract ──────────────────────────────────────────────────────────────────
-
-
-class MarkerChecker(Protocol):
-    async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck: ...
 
 
 @dataclass(frozen=True)
@@ -191,8 +108,7 @@ class UnitObservation:
 
     ``baseline_at`` is the unit's own start (PR ``created_at``, thread ``created_at``,
     quarantine ``first_failure_at``). It is the floor of ``last_participant_motion_at``
-    for a unit with no participant motion event, and it is never a candidate for E: no
-    remedy can create a unit, so there is nothing for the marker check to look at.
+    for a unit with no motion event.
     """
 
     unit: Unit
@@ -228,7 +144,6 @@ class SourceResult:
     unobservable: frozenset[str]
     complete: bool
     scope: Callable[[Unit], bool]
-    checker: MarkerChecker
     #: D-16d-1 (msg-8368 ①): the listing's thread rows by unit key, and the reader that
     #: fetches one head. Only the chatroom source sets them; the driver resolves the heads
     #: against the store's cache before evaluating (``driver.resolve_heads``).
@@ -301,9 +216,7 @@ def _parse_ts(raw: object) -> datetime | None:
     return value if value.tzinfo is not None else None
 
 
-def _failed(
-    name: str, outcome: FetchOutcome, scope: Callable[[Unit], bool], checker: MarkerChecker
-) -> SourceResult:
+def _failed(name: str, outcome: FetchOutcome, scope: Callable[[Unit], bool]) -> SourceResult:
     return SourceResult(
         report=SourceReport(
             name=name,
@@ -317,7 +230,6 @@ def _failed(
         unobservable=frozenset(),
         complete=False,
         scope=scope,
-        checker=checker,
     )
 
 
@@ -403,12 +315,11 @@ class GitHubOpenPrAdapter:
     **No credential, no request** (T-stalled-pr-has-no-detector msg-6415 Q2). The caller
     says whether a GitHub token is configured (``credential_present``; the tick decides it
     at its entry point, :func:`github_credential_present`). Without one, :meth:`fetch`
-    returns ``auth_missing`` and :meth:`check_marker` answers unverifiable, both without
-    touching the client. :class:`GitHubClient` itself still sends an unauthenticated
-    request when it has no token -- that is the conductor's contract and is left alone --
-    but for the ledger it was measured (msg-6414) to exhaust the 60/h per-IP limit and
-    surface only as ``unrecognized == examined``, a silent failure. Failing loudly here
-    puts the cause on the heartbeat's source line instead.
+    returns ``auth_missing`` without touching the client. :class:`GitHubClient` itself
+    still sends an unauthenticated request when it has no token -- that is the conductor's
+    contract and is left alone -- but for the ledger it was measured (msg-6414) to exhaust
+    the 60/h per-IP limit and surface only as ``unrecognized == examined``, a silent
+    failure. Failing loudly here puts the cause on the heartbeat's source line instead.
     """
 
     def __init__(
@@ -438,15 +349,15 @@ class GitHubOpenPrAdapter:
 
     async def fetch(self) -> SourceResult:
         if not self._credential_present:
-            return _failed(self.name, FetchOutcome.AUTH_MISSING, self.scope, self)
+            return _failed(self.name, FetchOutcome.AUTH_MISSING, self.scope)
         try:
             listing = await _bounded(
                 self._client.list_open_prs(self._owner, self._repo), self._timeout
             )
         except TimeoutError:
-            return _failed(self.name, FetchOutcome.TIMEOUT, self.scope, self)
+            return _failed(self.name, FetchOutcome.TIMEOUT, self.scope)
         except OpenPrListingError as exc:
-            return _failed(self.name, FetchOutcome(exc.outcome), self.scope, self)
+            return _failed(self.name, FetchOutcome(exc.outcome), self.scope)
 
         observations: list[UnitObservation] = []
         unobservable: set[str] = set()
@@ -472,7 +383,6 @@ class GitHubOpenPrAdapter:
             # it could be any tracked PR: rule (a) waits for a clean listing.
             complete=listing.unrecognized == 0,
             scope=self.scope,
-            checker=self,
         )
 
     async def _observe(self, pr: OpenPr) -> UnitObservation | None:
@@ -495,30 +405,6 @@ class GitHubOpenPrAdapter:
             head_committed_at=head.head_committed_date,
             ci_definitive=ci_is_definitive(head),
         )
-
-    async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck:
-        if not self._credential_present:
-            return Unverifiable("fetch_failed")
-        if event.type != MotionType.REVIEW:
-            # The driver only asks about reviews / msgs; a msg on a PR unit is not ours.
-            return Unverifiable("fetch_failed")
-        ref = _pr_ref_from_identifier(unit.identifier)
-        if ref is None:
-            return Unverifiable("fetch_failed")
-        try:
-            body = await _bounded(self._client.fetch_review_body(ref, event.id), self._timeout)
-        except (TimeoutError, GitHubError):
-            return Unverifiable("fetch_failed")
-        if body is None:
-            return Unverifiable("deleted")
-        return RemedyMarkerCodec.decode(body)
-
-
-def _pr_ref_from_identifier(identifier: str) -> PrRef | None:
-    m = re.fullmatch(r"(?P<owner>[^/]+)/(?P<repo>[^#]+)#(?P<n>\d+)", identifier)
-    if m is None:
-        return None
-    return PrRef(owner=m.group("owner"), repo=m.group("repo"), number=int(m.group("n")))
 
 
 def pr_note(state: PrState, mergeable_state: str | None) -> str:
@@ -698,7 +584,7 @@ class ChatroomThreadAdapter:
                     self._timeout,
                 )
                 if not isinstance(page, dict) or not isinstance(page.get("items"), list):
-                    return _failed(self.name, FetchOutcome.PARSE_ERROR, self.scope, self)
+                    return _failed(self.name, FetchOutcome.PARSE_ERROR, self.scope)
                 batch = page["items"]
                 if not batch:
                     break
@@ -708,9 +594,9 @@ class ChatroomThreadAdapter:
                 if not isinstance(total, int) or offset >= total:
                     break
         except TimeoutError:
-            return _failed(self.name, FetchOutcome.TIMEOUT, self.scope, self)
+            return _failed(self.name, FetchOutcome.TIMEOUT, self.scope)
         except Exception:
-            return _failed(self.name, FetchOutcome.HTTP_ERROR, self.scope, self)
+            return _failed(self.name, FetchOutcome.HTTP_ERROR, self.scope)
 
         observations: list[UnitObservation] = []
         unobservable: set[str] = set()
@@ -748,7 +634,6 @@ class ChatroomThreadAdapter:
             unobservable=frozenset(unobservable),
             complete=unkeyed == 0,
             scope=self.scope,
-            checker=self,
             head_rows=head_rows,
             head_reader=self,
         )
@@ -840,31 +725,6 @@ class ChatroomThreadAdapter:
             baseline_at=created,
         )
 
-    async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck:
-        if event.type != MotionType.CHATROOM_MSG:
-            return Unverifiable("fetch_failed")
-        project, _, thread_id = unit.identifier.partition("/")
-        try:
-            result = await _bounded(
-                self._mcp.call_tool(
-                    "chatroom_get_thread",
-                    {"project": project, "thread_id": thread_id, "mode": "full"},
-                ),
-                self._timeout,
-            )
-        except Exception:
-            return Unverifiable("fetch_failed")
-        messages = result.get("messages") if isinstance(result, dict) else None
-        if not isinstance(messages, list):
-            return Unverifiable("fetch_failed")
-        for msg in messages:
-            if isinstance(msg, dict) and msg.get("msg_id") == event.id:
-                content = msg.get("content")
-                if not isinstance(content, str):
-                    return Unverifiable("fetch_failed")
-                return RemedyMarkerCodec.decode(content)
-        return Unverifiable("deleted")
-
 
 # ─── quarantine.json ───────────────────────────────────────────────────────────────────
 
@@ -893,15 +753,15 @@ class QuarantineFileAdapter:
         try:
             raw = self.path.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
-            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope, self)
+            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope)
         except OSError:
-            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope, self)
+            return _failed(self.name, FetchOutcome.FILE_MISSING, self.scope)
         try:
             data = json.loads(raw) if raw.strip() else {}
         except ValueError:
-            return _failed(self.name, FetchOutcome.PARSE_ERROR, self.scope, self)
+            return _failed(self.name, FetchOutcome.PARSE_ERROR, self.scope)
         if not isinstance(data, dict):
-            return _failed(self.name, FetchOutcome.PARSE_ERROR, self.scope, self)
+            return _failed(self.name, FetchOutcome.PARSE_ERROR, self.scope)
         observations: list[UnitObservation] = []
         unobservable: set[str] = set()
         for key, value in data.items():
@@ -935,14 +795,7 @@ class QuarantineFileAdapter:
             unobservable=frozenset(unobservable),
             complete=True,
             scope=self.scope,
-            checker=self,
         )
-
-    async def check_marker(self, unit: Unit, event: MotionEvent) -> MarkerCheck:
-        # Quarantine units carry no motion, so the driver never asks. If it ever does,
-        # answer on the loud side.
-        del unit, event
-        return Unverifiable("fetch_failed")
 
 
 class Adapter(Protocol):

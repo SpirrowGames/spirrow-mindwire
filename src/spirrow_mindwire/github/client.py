@@ -341,9 +341,8 @@ class ReviewInfo:
     commit_id: str | None  # the head SHA the review was submitted against
     submitted_at: str | None
     # The review's own id. Added for the stall ledger (T-stalled-pr-has-no-detector msg-4685
-    # §3): a review is a motion event, and the one body fetch the ledger may make
-    # (``fetch_review_body``) needs the id. Defaulted so every existing construction is
-    # unchanged.
+    # §3): a review is a motion event, identified by this id. Defaulted so every existing
+    # construction is unchanged.
     review_id: str | None = None
     # The review's raw body, as the reviews list already returns it (no extra call). Read by
     # B-(a) coverage to recover the diff fingerprint the gate stamped on a prior APPROVE
@@ -1649,36 +1648,6 @@ class GitHubClient:
                 retry_after=_retry_after_seconds(resp),
                 rate_limited=_is_rate_limited(resp),
             )
-
-    async def fetch_review_body(self, pr: PrRef, review_id: str) -> str | None:
-        """``GET /repos/{o}/{r}/pulls/{n}/reviews/{id}`` -> the review's body.
-
-        Returns ``None`` only on ``404`` (the review is gone). Every other failure raises
-        :class:`GitHubHTTPError`: the stall ledger reads "could not fetch" and "deleted"
-        as two different reasons (msg-4683 §2), so they cannot share a return value.
-        """
-        path = f"/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/reviews/{quote(review_id)}"
-        try:
-            resp = await self._client.get(path)
-        except httpx.RequestError as exc:
-            raise GitHubHTTPError(f"GET {path} (review body): {exc}") from exc
-        if resp.status_code == 404:
-            return None
-        if resp.status_code >= 400:
-            raise GitHubHTTPError(
-                f"GET {path} (review body) returned {resp.status_code}: {_error_detail(resp)}",
-                status_code=resp.status_code,
-                retry_after=_retry_after_seconds(resp),
-                rate_limited=_is_rate_limited(resp),
-            )
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise GitHubHTTPError(f"GET {path} (review body): malformed JSON: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise GitHubHTTPError(f"GET {path} (review body): payload is not an object")
-        body = payload.get("body")
-        return body if isinstance(body, str) else ""
 
     async def fetch_pr_state(self, pr: PrRef) -> PrState:
         """``GET /repos/{owner}/{repo}/pulls/{n}`` → terminality facts for the sweep's S0.

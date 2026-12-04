@@ -29,12 +29,8 @@ from spirrow_mindwire.magickit.read_only import ReadOnlyViolationError
 from spirrow_mindwire.stall_ledger.adapters import (
     ChatroomThreadAdapter,
     GitHubOpenPrAdapter,
-    Marked,
     MotionEvent,
     QuarantineFileAdapter,
-    RemedyMarkerCodec,
-    Unmarked,
-    Unverifiable,
     build_pr_observation,
 )
 from spirrow_mindwire.stall_ledger.driver import TickPaths, run_tick
@@ -190,7 +186,6 @@ class _FakeGitHub:
     def __init__(self, *, listing_error: str | None = None, fail_pr: int | None = None) -> None:
         self.listing_error = listing_error
         self.fail_pr = fail_pr
-        self.bodies: dict[str, str | None] = {}
         # Per-PR ``mergeable_state``; a PR not named here reads "clean".
         self.mergeable: dict[int, str | None] = {}
         self.reviews: dict[int, list[ReviewInfo]] = {}
@@ -228,13 +223,6 @@ class _FakeGitHub:
     async def fetch_head_summary(self, pr: PrRef) -> HeadSummary:
         return HeadSummary(head_sha="s", head_committed_date=T0, rollup_state=None)
 
-    async def fetch_review_body(self, pr: PrRef, review_id: str) -> str | None:
-        from spirrow_mindwire.github.client import GitHubHTTPError
-
-        if review_id == "err":
-            raise GitHubHTTPError("x")
-        return self.bodies.get(review_id)
-
 
 def test_github_adapter_accounting_and_unobservable() -> None:
     adapter = GitHubOpenPrAdapter(_FakeGitHub(fail_pr=2), "o", "r")  # type: ignore[arg-type]
@@ -262,21 +250,6 @@ def test_github_adapter_listing_failure() -> None:
     result = asyncio.run(adapter.fetch())
     assert result.report.fetch_outcome == FetchOutcome.AUTH_FAILURE
     assert result.complete is False
-
-
-def test_github_check_marker_paths() -> None:
-    fake = _FakeGitHub()
-    fake.bodies = {"m": RemedyMarkerCodec.encode("a1") + "\n", "u": "hello"}
-    adapter = GitHubOpenPrAdapter(fake, "o", "r")  # type: ignore[arg-type]
-    unit = Unit(UnitKind.PR, "o/r#1")
-
-    def check(rid: str) -> Any:
-        return asyncio.run(adapter.check_marker(unit, MotionEvent("review", rid, T0)))
-
-    assert check("m") == Marked("a1")
-    assert check("u") == Unmarked()
-    assert check("gone") == Unverifiable("deleted")
-    assert check("err") == Unverifiable("fetch_failed")
 
 
 # ── chatroom ──────────────────────────────────────────────────────────────────────────
@@ -330,22 +303,6 @@ def test_chatroom_adapter_is_read_only() -> None:
     adapter = ChatroomThreadAdapter(Writer([]), "p")
     with pytest.raises(ReadOnlyViolationError):
         asyncio.run(adapter._mcp.call_tool("chatroom_post_message", {}))
-
-
-def test_chatroom_check_marker_paths() -> None:
-    msgs = [
-        {"msg_id": "m1", "content": RemedyMarkerCodec.encode("z") + "\nbody"},
-        {"msg_id": "m2", "content": "plain"},
-    ]
-    adapter = ChatroomThreadAdapter(_FakeMcp([], msgs), "p")
-    unit = Unit(UnitKind.THREAD, "p/T-a")
-
-    def check(mid: str) -> Any:
-        return asyncio.run(adapter.check_marker(unit, MotionEvent("chatroom_msg", mid, T0)))
-
-    assert check("m1") == Marked("z")
-    assert check("m2") == Unmarked()
-    assert check("m3") == Unverifiable("deleted")
 
 
 def test_chatroom_fetch_failure() -> None:

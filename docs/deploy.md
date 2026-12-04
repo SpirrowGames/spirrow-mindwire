@@ -1060,7 +1060,7 @@ Timing (`src/spirrow_mindwire/stall_ledger/timing.py`; a test fails if these sto
 | `T_TICK_MAX` = 10 min | `--t-tick-max-seconds` default | a tick past this saves nothing |
 | `T_LOCK_STALE` = 14 min | task `ExecutionTimeLimit` | the scheduler kills a hung tick, and the OS frees its lock, before the next tick fires |
 | `FETCH_TIMEOUT` = 30 s | `--fetch-timeout-seconds` default | per request |
-| `FETCH_MARGIN` = 2 min | — | body fetches stop starting so the tick can still save |
+| `FETCH_MARGIN` = 2 min | — | head reads stop starting so the tick can still save |
 
 Register it once, on the loop host, from the daemon checkout. This is an operator step: nothing in
 the loop registers it.
@@ -1118,13 +1118,13 @@ is unset or blank, the github source makes no request and reports `fetch_outcome
 otherwise read unauthenticated and run into GitHub's 60/hour per-IP limit.
 `-Repo` / `-Project` repeat as comma lists. Check that it is working: after one interval, the
 newest line of the day's `stall-ledger-*.jsonl` is a `heartbeat`. In that line,
-`budget_exhausted: true` together with a `pending_markers` count that keeps growing means body
-fetches are falling behind (see `deferred_fetches`).
+`budget_exhausted: true` together with a `pending_heads` count that keeps growing means thread-head
+reads are falling behind.
 
 **Thread heads (D-16d-1).** The tick reads a chatroom thread's head message only when the
 thread's `(last_msg_id, last_activity_at)` in the listing differs from the cached read. The
 cache is the store's top-level `thread_heads` object. Each read is one `chatroom_get_thread`
-call, taken from the same fetch budget as marker fetches, so a tick reads at most the threads
+call, taken from the tick's fetch budget, so a tick reads at most the threads
 that had a new post since the last read. The head is sorted into a group, and the group sets
 the thread's `N`:
 

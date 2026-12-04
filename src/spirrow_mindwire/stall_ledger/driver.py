@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TextIO, assert_never
+from typing import Any, TextIO
 
 from spirrow_mindwire.stall_ledger.adapters import (
     ADAPTER_FORMAT_VERSION,
@@ -37,14 +37,8 @@ from spirrow_mindwire.stall_ledger.adapters import (
     HeadMissing,
     HeadReader,
     HeadRow,
-    Marked,
-    MarkerCheck,
-    MotionEvent,
-    MotionType,
     SourceResult,
     UnitObservation,
-    Unmarked,
-    Unverifiable,
 )
 from spirrow_mindwire.stall_ledger.classifier import classify
 from spirrow_mindwire.stall_ledger.heads import (
@@ -93,14 +87,9 @@ DEFAULT_T_TICK_MAX = T_TICK_MAX
 #: Suffix an unusable clear request is renamed to, taking it out of ``clear-*.json``.
 INVALID_REQUEST_SUFFIX = ".invalid"
 
+#: Set on a record opened while the store was absent / corrupt or the unit was
+#: store-quarantined: its ``stall_epoch_start`` is this tick, not when the stall began.
 FLAG_EPOCH_UNKNOWN = "epoch_unknown"
-FLAG_ORIGIN_UNKNOWN = "origin_unknown"
-
-#: Driver-side ``marker_reason`` values (D-16c, msg-5746 §2). No adapter returns them.
-#: ``budget``: the fetch is owed (``marker_pending``). ``e_not_found``: an owed fetch
-#: whose event is no longer in the listing.
-MARKER_REASON_BUDGET = "budget"
-MARKER_REASON_E_NOT_FOUND = "e_not_found"
 
 LogFn = Callable[[dict[str, Any]], None]
 
@@ -133,50 +122,10 @@ def last_participant_motion_at(obs: UnitObservation, attempts: Sequence[RemedyAt
     return newest
 
 
-def select_e(obs: UnitObservation, attempts: Sequence[RemedyAttempt]) -> MotionEvent | None:
-    """E = the newest participant motion event, i.e. the event that set
-    ``motion_at_open`` (msg-4675 §1). ``None`` when the baseline set it."""
-    probe = StallRecord(
-        unit=obs.unit,
-        stall_epoch_start=obs.baseline_at,
-        condition_first_seen_at=obs.baseline_at,
-        klass="",
-        remedy_attempts=list(attempts),
-    )
-    best: MotionEvent | None = None
-    for event in obs.motion:
-        if origin(Event(id=event.id, at=event.at), probe) != OriginKind.PARTICIPANT:
-            continue
-        if event.at < obs.baseline_at:
-            continue
-        if best is None or event.at > best.at:
-            best = event
-    return best
-
-
-def marker_flags(result: MarkerCheck) -> tuple[list[str], str | None]:
-    """The E table's rows for ``review`` / ``chatroom_msg`` (msg-4685 §4-2, msg-4683 §2).
-
-    Exhaustive over :data:`MarkerCheck`: a new variant fails type checking here and the
-    exhaustiveness test, instead of falling through to "trusted".
-    """
-    match result:
-        case Marked():
-            return [FLAG_ORIGIN_UNKNOWN], None
-        case Unmarked():
-            return [], None
-        case Unverifiable(reason=reason):
-            return [FLAG_ORIGIN_UNKNOWN], reason
-        case _:
-            assert_never(result)
-
-
 @dataclass
 class TickCounters:
-    body_fetches: int = 0
     opened: int = 0
     closed: int = 0
-    markers_resolved: int = 0
     # D-16d-1 (msg-8368 ①, msg-8480).
     head_fetches: int = 0
     pending_heads: int = 0
@@ -184,7 +133,7 @@ class TickCounters:
 
 
 class FetchBudget:
-    """The shared time budget for body fetches in one tick (D-16c A1, msg-5744 §1).
+    """The shared time budget for thread-head reads in one tick (D-16c A1, msg-5744 §1).
 
     A fetch may start only if a full ``fetch_timeout`` from now still ends before
     ``deadline`` (a ``monotonic`` reading). So a fetch never pushes the tick past its
@@ -204,7 +153,6 @@ class FetchBudget:
         self._deadline = deadline
         self._fetch_timeout = fetch_timeout.total_seconds()
         self.exhausted = False
-        self.deferred = 0
 
     def try_start(self) -> bool:
         if not self.exhausted and (
@@ -212,43 +160,7 @@ class FetchBudget:
         ):
             return True
         self.exhausted = True
-        self.deferred += 1
         return False
-
-
-@dataclass(frozen=True)
-class _EVerdict:
-    """What E says about a unit's origin. ``pending``: the fetch is owed (A2').
-
-    ``flags`` is every flag the E table assigns, carried whole -- for a body fetch that
-    is exactly the list :func:`marker_flags` returned, so a flag it adds later reaches
-    the record instead of being dropped here.
-    """
-
-    flags: tuple[str, ...]
-    reason: str | None
-    pending: bool = False
-
-
-async def _judge_e(
-    result: SourceResult,
-    obs: UnitObservation,
-    e: MotionEvent | None,
-    budget: FetchBudget,
-    log: LogFn,
-    counters: TickCounters,
-) -> _EVerdict:
-    """The E table (msg-4685 §4-2), with the D-16c budget in front of the body fetch."""
-    if e is None or e.type == MotionType.HEAD_PUSH:
-        return _EVerdict((), None)
-    if e.type in (MotionType.REVIEW, MotionType.CHATROOM_MSG):
-        if not budget.try_start():
-            return _EVerdict((FLAG_ORIGIN_UNKNOWN,), MARKER_REASON_BUDGET, pending=True)
-        counters.body_fetches += 1
-        extra, reason = marker_flags(await result.checker.check_marker(obs.unit, e))
-        return _EVerdict(tuple(extra), reason)
-    log({"kind": "unknown_motion_type", "unit": obs.unit.key, "type": e.type})
-    return _EVerdict((FLAG_ORIGIN_UNKNOWN,), None)
 
 
 async def resolve_heads(
@@ -274,8 +186,8 @@ async def resolve_heads(
     (no source failing, this listing complete). A failed or partial listing evicts nothing, so a
     live thread's head is never thrown away and re-read (msg-8480).
 
-    Heads are read before ``evaluate``, so they draw on the budget ahead of owed marker fetches.
-    That is bounded: a head is fetched only when its thread had a new post since the last read.
+    A head is fetched only when its thread had a new post since the last read, so the reads
+    a tick makes are bounded by the threads that moved.
     """
     clean_tick = all(not r.report.is_failure(ADAPTER_FORMAT_VERSION) for r in results)
     out: list[SourceResult] = []
@@ -362,24 +274,15 @@ async def evaluate(
     now: datetime,
     log: LogFn,
     counters: TickCounters,
-    budget: FetchBudget | None = None,
 ) -> None:
     """Open / reclassify / close records for every observed unit (msg-4685 §4).
 
-    ``store`` must be writable. Mutates it in place. Three passes (D-16c, msg-5746 §2):
-
-    1. close (rules a / b) or reclassify every existing record, and collect the units
-       to open -- no body fetch happens here;
-    2. retry owed marker fetches (A5) on records still open and observed this tick,
-       oldest ``stall_epoch_start`` first -- they get the budget before new opens;
-    3. open the collected units, spending what is left of the budget.
-
-    The open / close rules themselves are unchanged from D-16ab.
+    ``store`` must be writable. Mutates it in place. Two passes: close (rules a / b) or
+    reclassify every existing record and collect the units to open, then open them. It
+    fetches nothing.
     """
-    budget = budget if budget is not None else FetchBudget()
     untrusted_all = store.status in (StoreStatus.ABSENT, StoreStatus.CORRUPT)
-    to_open: list[tuple[SourceResult, UnitObservation, datetime]] = []
-    still_open: dict[str, tuple[SourceResult, UnitObservation]] = {}
+    to_open: list[tuple[UnitObservation, datetime]] = []
     for result in results:
         observed: set[str] = set()
         for obs in result.observations:
@@ -390,7 +293,7 @@ async def evaluate(
             lpm = last_participant_motion_at(obs, attempts)
             if record is None:
                 if stalled(obs.unit.kind, lpm, now, obs.needs_actor, obs.n):
-                    to_open.append((result, obs, lpm))
+                    to_open.append((obs, lpm))
                 continue
             # Step 3: open record -- close on INV-2, else reclassify.
             if not obs.needs_actor:
@@ -400,7 +303,6 @@ async def evaluate(
             else:
                 store.reclassify(key, classify(obs.classifier_input).value, now)
                 store.set_note(key, obs.note)
-                still_open[key] = (result, obs)
         if not result.complete:
             continue
         # A complete listing that no longer shows a unit in its scope: needs_actor is
@@ -411,87 +313,22 @@ async def evaluate(
             if result.scope(record.unit):
                 _close(store, record, "a", now, now, "now", log, counters, how="gone")
 
-    owed = sorted(
-        (
-            (store.records[key], result, obs)
-            for key, (result, obs) in still_open.items()
-            if key in store.records and store.records[key].evidence.get("marker_pending") is True
-        ),
-        key=lambda item: (item[0].stall_epoch_start, item[0].unit.key),
-    )
-    for record, result, obs in owed:
-        await _settle_owed(store, record, result, obs, budget, log, counters)
-
-    for result, obs, lpm in to_open:
+    for obs, lpm in to_open:
         untrusted = untrusted_all or obs.unit.key in store.quarantined
-        await _open(store, result, obs, lpm, now, untrusted, budget, log, counters)
+        _open(store, obs, lpm, now, untrusted, log, counters)
 
 
-async def _settle_owed(
+def _open(
     store: LoadedStore,
-    record: StallRecord,
-    result: SourceResult,
-    obs: UnitObservation,
-    budget: FetchBudget,
-    log: LogFn,
-    counters: TickCounters,
-) -> None:
-    """Retry one owed marker fetch (A5, msg-5746 §2).
-
-    E is recomputed from this tick's observation exactly as ``_open`` computed it, and
-    used only if ``E.at == motion_at_open``. Any other E (or none) settles the record
-    as ``e_not_found``: the event the stall was opened on can no longer be found, and
-    that is the loud side. A fetch the budget defers again leaves the record unchanged.
-    """
-    motion_at_open_raw = record.evidence["motion_at_open"]
-    assert isinstance(motion_at_open_raw, str)
-    motion_at_open = datetime.fromisoformat(motion_at_open_raw)
-    e = select_e(obs, [])
-    if e is None or e.at != motion_at_open:
-        verdict = _EVerdict((FLAG_ORIGIN_UNKNOWN,), MARKER_REASON_E_NOT_FOUND)
-    else:
-        verdict = await _judge_e(result, obs, e, budget, log, counters)
-        if verdict.pending:
-            return
-    # The owed record carries the budget verdict's provisional flags; the settled verdict
-    # replaces them. Every other flag (epoch_unknown) is kept.
-    flags = [f for f in record.flags if f != FLAG_ORIGIN_UNKNOWN]
-    flags.extend(f for f in verdict.flags if f not in flags)
-    store.settle_marker(record.unit.key, flags, verdict.reason)
-    counters.markers_resolved += 1
-    line: dict[str, Any] = {
-        "kind": "marker_resolved",
-        "record_id": record.record_id,
-        "unit": record.unit.key,
-        "flags": flags,
-    }
-    if verdict.reason is not None:
-        line["marker_reason"] = verdict.reason
-    log(line)
-
-
-async def _open(
-    store: LoadedStore,
-    result: SourceResult,
     obs: UnitObservation,
     lpm: datetime,
     now: datetime,
     untrusted: bool,
-    budget: FetchBudget,
     log: LogFn,
     counters: TickCounters,
 ) -> None:
-    flags: list[str] = []
+    flags: list[str] = [FLAG_EPOCH_UNKNOWN] if untrusted else []
     evidence: dict[str, Any] = {"note": obs.note} if obs.note else {}
-    verdict = _EVerdict((), None)
-    if untrusted:
-        flags.append(FLAG_EPOCH_UNKNOWN)
-        verdict = await _judge_e(result, obs, select_e(obs, []), budget, log, counters)
-        flags.extend(f for f in verdict.flags if f not in flags)
-        if verdict.reason is not None:
-            evidence["marker_reason"] = verdict.reason
-        if verdict.pending:
-            evidence["marker_pending"] = True
     klass = classify(obs.classifier_input).value
     raw = new_record_json(
         unit=obs.unit, now=now, klass=klass, flags=flags, motion_at_open=lpm, evidence=evidence
@@ -508,10 +345,6 @@ async def _open(
         "motion_at_open": utc_iso(lpm),
         "hours_since_last_participant_motion": _hours(now - lpm),
     }
-    if verdict.reason is not None:
-        line["marker_reason"] = verdict.reason
-    if verdict.pending:
-        line["marker_pending"] = True
     log(line)
 
 
@@ -544,9 +377,6 @@ def _close(
         "silence_hours": _hours(endpoint - motion_at_open),
         "silence_endpoint": endpoint_kind,
     }
-    # Closed while its marker fetch was still owed: the flags are not final (msg-5746 §2).
-    if record.evidence.get("marker_pending") is True:
-        line["marker_pending"] = True
     log(line)
 
 
@@ -623,7 +453,7 @@ async def run_tick(
     ``before_store_write`` is a test seam: called right before the deadline check that
     guards the store write.
 
-    Body fetches share one :class:`FetchBudget` that ends ``t_tick_max - fetch_margin``
+    Head reads share one :class:`FetchBudget` that ends ``t_tick_max - fetch_margin``
     after the tick started (D-16c A1). Listing time is spent from the same clock, so the
     margin is left for the store write and moving request files aside.
     """
@@ -694,7 +524,7 @@ async def _locked_tick(
     # after ``save_store`` lands: a tick that aborts on its deadline applied nothing, and
     # must not say it did (PR-gate #361 @ f303068, objection 1). That covers record
     # quarantines, the clear-request outcomes, and everything ``evaluate`` reports
-    # (open / close / reclassify / unknown_motion_type). Lines about things that already
+    # (open / close / reclassify). Lines about things that already
     # happened on disk regardless of the write -- ``store_corrupt``'s move-aside, the
     # store status -- go out immediately.
     held: list[dict[str, Any]] = []
@@ -738,7 +568,6 @@ async def _locked_tick(
             now=tick_now,
             log=held.append,
             counters=outcome.counters,
-            budget=budget,
         )
         if before_store_write is not None:
             before_store_write()
@@ -862,15 +691,8 @@ def _heartbeat(
         "evaluated": evaluated,
         "quarantined_records": len(store.quarantined) if store.writable else None,
         "quarantine_repeats": store.quarantine_repeats,
-        # D-16c A3 (msg-5744 §1, msg-5746 §2): a fetch backlog that is not shrinking
-        # shows up here. ``pending_markers`` counts saved records only, like ``stalls``.
+        # D-16c A3 (msg-5744 §1): this tick ran out of fetch budget.
         "budget_exhausted": budget.exhausted,
-        "deferred_fetches": budget.deferred,
-        "pending_markers": (
-            sum(1 for r in store.records.values() if r.evidence.get("marker_pending") is True)
-            if store.writable and evaluated
-            else None
-        ),
         # D-16d-1 (msg-8368 ①): listed thread heads this tick could not read (budget, or a
         # failed read). They stay C / 72h until read. Counted only when the store write landed.
         "pending_heads": counters.pending_heads if store.writable and evaluated else None,
