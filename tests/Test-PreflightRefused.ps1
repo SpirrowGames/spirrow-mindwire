@@ -321,7 +321,7 @@ $bt = $branch.Clauses[0].Item2.Extent.Text
 Check 'branch ends in continue (not break: the tick goes on)' $true ($bt -match '(?m)^\s*continue\s*$')
 Check 'branch never breaks the tick' $false ($bt -match '(?m)^\s*break\s*$')
 Check 'branch reverts the LAUNCH commit' $true ($bt -match 'Invoke-HeadSkipRevertLaunch')
-Check 'branch notifies through Send-NotificationIfChanged' $true ($bt -match 'Send-NotificationIfChanged')
+Check 'branch notifies through Send-(Stop)NotificationIfChanged' $true ($bt -match 'Send-(Stop)?NotificationIfChanged')
 Check 'branch uses the per-candidate notice' $true ($bt -match 'Get-PreflightRefusedNotice -CandidateKey \$cand\.key')
 Check 'branch never quarantines' $false ($bt -match 'quarantineState|New-QuarantineRecord')
 Check 'branch never touches retry state transitions' $false ($bt -match 'Register-Candidate|New-RetryPendingRecord|pending\.Remove|pending\[\$cand\.key\]\s*=')

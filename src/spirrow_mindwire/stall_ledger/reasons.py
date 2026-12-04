@@ -18,6 +18,8 @@ Sources, all under ``<data-dir>/state`` (written by the conductor wrapper):
 * ``conductor-inflight.json`` -- run id -> ``{key, started_at}`` of a role run in progress.
 * ``spawn-refused.json`` -- ``project/thread`` -> the launch deferral of a spawn refused before
   start (``first_at``, ``next_at``, ``attempts``, ``role``, ``exc_type``, ``detail``).
+* ``launch-deferred.json`` -- ``thread:<project/thread>`` / ``host:<cause>`` -> a launch the sweep
+  holds back (``cause``, ``since``, ``last_at``, ``detail``; T-unified-stop-watchdog PR-2b).
 
 and the head cache of the ledger store (the head's group and detail), and the sweep scope.
 """
@@ -76,6 +78,8 @@ class StateFiles:
     inflight: Mapping[str, Any]
     #: ``state/spawn-refused.json`` (T-naysayer-attestation-preflight-counts-toward-stall).
     spawn_refused: Mapping[str, Any] = field(default_factory=dict)
+    #: ``state/launch-deferred.json`` (T-unified-stop-watchdog PR-2b).
+    launch_deferred: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _read(path: Path) -> Mapping[str, Any]:
@@ -96,6 +100,7 @@ def load_state_files(state_dir: Path) -> StateFiles:
         head_skip=_read(state_dir / "head_skip.json"),
         inflight=_read(state_dir / "conductor-inflight.json"),
         spawn_refused=_read(state_dir / "spawn-refused.json"),
+        launch_deferred=_read(state_dir / "launch-deferred.json"),
     )
 
 
@@ -114,6 +119,14 @@ def _head_finding(detail: str) -> Finding:
     if detail.startswith("blocked_on_"):
         return Finding("head_blocked_on_malformed", {"detail": detail_words(detail)})
     return Finding("head_unreadable", {"detail": detail_words(detail)})
+
+
+def deferred_finding(entry: Mapping[str, Any]) -> Finding:
+    """The finding of one ``launch-deferred.json`` row (a thread's or the whole sweep's)."""
+    cause = str(entry.get("cause") or "")
+    params = {"detail": entry.get("detail") or "-", "since": entry.get("since"), "cause": cause}
+    code = f"deferred_{cause}"
+    return Finding(code if code in PLAYBOOK else "deferred_other", params)
 
 
 def _quarantine(entry: Mapping[str, Any]) -> Finding:
@@ -178,6 +191,9 @@ def explain_thread(
             "next_at": refused.get("next_at"),
         }
         found.append(Finding("spawn_refused_thread", params))
+    deferred = files.launch_deferred.get(f"thread:{key}")
+    if isinstance(deferred, dict):
+        found.append(deferred_finding(deferred))
     for run in files.inflight.values():
         if isinstance(run, dict) and run.get("key") == key:
             found.append(Finding("run_unfinished", {"started": run.get("started_at")}))
@@ -256,4 +272,11 @@ def explain(
     return diagnose([], unknown_facts=[f"unit {unit_key}"])
 
 
-__all__ = ["UNKNOWN", "StateFiles", "explain", "explain_thread", "load_state_files"]
+__all__ = [
+    "UNKNOWN",
+    "StateFiles",
+    "deferred_finding",
+    "explain",
+    "explain_thread",
+    "load_state_files",
+]

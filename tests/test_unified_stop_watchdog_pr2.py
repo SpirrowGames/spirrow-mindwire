@@ -228,6 +228,17 @@ ROUTED = [
     ("$notice.key", "dirty clone, a candidate exits 8", "(b) above"),
     ('"__quarantine_transition__/$k"', "quarantine turns escalated / stale", "(a) msg-10538"),
     ('"__quarantine__/$($cand.key)"', "quarantine of a thread", "(a) msg-10538"),
+    # PR-2b (Takahito 2026-12-04): test_unified_stop_watchdog_pr2b.py is the (b) for each of these.
+    ("$notice.key", "git-sync deferred (exit 9)", "(b) pr2b HELD_BACK"),
+    ("$notice.key", "ref snapshot unrecorded", "(b) pr2b HELD_BACK"),
+    ("$pfNotice.key", "preflight deferred (exit 11)", "(b) pr2b HELD_BACK"),
+    ("$prNotice.key", "preflight refused (exit 13)", "(b) pr2b HELD_BACK"),
+    ("$envKey", "GitHub credential / permission (env-terminal)", "(b) pr2b HELD_BACK"),
+    ("$n.key", "slot wait, only __slot_wait__/ (Send-SlotNotices)", "(b) pr2b slot wait"),
+    ("$alert.key", "launch-wait starved", "(b) pr2b launch-wait"),
+    ("$script:PreLoopNotifyKey", "pre-loop budget", "(b) pr2b pre-loop"),
+    ('"__quarantine_systemic__"', "K failures in one sweep", "(b) pr2b K-budget wave"),
+    ("$Key", "machine-caused park, only Test-MachineParkReason", "(b) pr2b machine park"),
 ]
 
 

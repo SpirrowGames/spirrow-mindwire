@@ -127,7 +127,7 @@ Check 'branch found' $true ($null -ne $branch)
 $branchText = $branch.Clauses[0].Item2.Extent.Text
 Check 'branch ends in continue (the sweep goes on)' $true ($branchText -match '(?m)^\s*continue\s*$')
 Check 'branch reverts the LAUNCH commit (no backoff / STALLED count)' $true ($branchText -match 'Invoke-HeadSkipRevertLaunch')
-Check 'branch notifies on the per-candidate notice' $true ($branchText -match 'Get-RefSnapshotNotice' -and $branchText -match 'Send-NotificationIfChanged')
+Check 'branch notifies on the per-candidate notice' $true ($branchText -match 'Get-RefSnapshotNotice' -and $branchText -match 'Send-(Stop)?NotificationIfChanged')
 Check 'branch never quarantines' $false ($branchText -match 'quarantineState|New-QuarantineRecord|quarantineReason')
 Check 'branch never parks the repo' $false ($branchText -match 'Set-DirtyCloneParked|dirtyRepoDirs|dirtyClonesParked|preflightDeferredRepoDirs')
 Check 'branch never puts the thread on retry-pending' $false ($branchText -match 'retryPending|Set-RetryPending|retryState')
@@ -156,6 +156,8 @@ $($branch.Extent.Text)
 "@)
 function Invoke-HeadSkipRevertLaunch { param($CommitOutput, $StateFilePath) $script:reverts += $CommitOutput; return @{ ok = $true } }
 function Send-NotificationIfChanged { param($State, $Key, $Signature, $Message) $script:sentKeys += $Key; $State[$Key] = $Signature }
+# T-unified-stop-watchdog PR-2b: the branch's notice goes through the stall-ledger switch.
+function Send-StopNotificationIfChanged { param($State, $Key, $Signature, $Message) $script:sentKeys += $Key; $State[$Key] = $Signature }
 function Save-JsonState { param($Path, $State) }
 function Write-Log { param($Message) }
 $script:reverts = @(); $script:sentKeys = @()
@@ -164,6 +166,7 @@ $exitByKey = @{ 'p::T-a' = $RefSnapshotUnrecordedExitCode; 'p::T-b' = 0 }
 $outputByKey = @{ 'p::T-a' = $okOutput; 'p::T-b' = @() }
 $dirtyRepoDirs = @{}; $dirtyClonesParked = @{}; $preflightDeferredRepoDirs = @{}
 $dispositions = @{}; $notifyState = @{}; $commitResult = @{ commit_output = 'LAUNCH-A' }
+$deferralDetail = @{}
 $retryState = @{ pending = @{} }; $quarantineState = @{}
 $headSkipStatePath = 'unused'; $notifyStatePath = 'unused'
 $skipped = @(); $launched = @(); $after = @()
@@ -179,6 +182,7 @@ Check 'executed branch: repo not parked (dirtyClonesParked)' 0 $dirtyClonesParke
 Check 'executed branch: repo not parked (preflightDeferredRepoDirs)' 0 $preflightDeferredRepoDirs.Count
 Check 'executed branch: no retry-pending written' 0 $retryState.pending.Count
 Check 'executed branch: no quarantine written' 0 $quarantineState.Count
+Check 'executed branch: the held-back launch is written down for the stall-ledger' $true ($deferralDetail.ContainsKey('p::T-a'))
 
 $loopText = $loop.Body.Extent.Text
 $posClear = $loopText.IndexOf('Clear-RefSnapshotNotice')

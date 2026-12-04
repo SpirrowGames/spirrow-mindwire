@@ -196,6 +196,7 @@ def _unit_label(unit: str) -> str:
         "clone": "clone",
         "hold": "hold",
         "spawn-refused": "起動前の拒否",
+        "deferred": "起動の見送り",
     }
     return f"{names.get(kind, kind)} `{ident}`"
 
