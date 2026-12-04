@@ -203,7 +203,9 @@ def early_thread_stops(
 ) -> list[OpenStop]:
     """Thread stops the sweep's own state explains, from the first tick that reads them.
 
-    * a row ``thread:<key>`` of ``launch-deferred.json`` (the sweep keeps holding its launch back);
+    * a row ``thread:<project>/<thread>`` of ``launch-deferred.json`` (the sweep keeps holding its
+      launch back) whose ``head``, when it has one, is still the thread's head: a reason recorded
+      on an older head no longer explains the thread (PR #640 gate round 1, objection 3);
     * a head_skip terminal stop in :data:`MACHINE_PARKS` whose head is still the head the run ended
       on (any later message, a person's included, ends it).
     """
@@ -217,7 +219,12 @@ def early_thread_stops(
             continue
         key = str(unit).removeprefix("thread:")
         project, _, thread_id = key.partition("/")
+        if not project or not thread_id:
+            continue  # not a "<project>/<thread>" key: it names no thread the ledger knows
         head = heads.get(unit)
+        at = row.get("head")
+        if at and isinstance(head, dict) and head.get("last_msg_id") not in (None, at):
+            continue
         diagnosis = explain_thread(
             project,
             thread_id,

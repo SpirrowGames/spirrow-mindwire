@@ -55,7 +55,7 @@ $starved = @($tick.starved | ForEach-Object {
 $cands = @($tick.candidates | ForEach-Object { @{ key = $_ } })
 Save-LaunchDeferred -State $state -Path $env:MW_T_FILE -NowUtc $now `
     -Dispositions $tick.dispositions -Candidates $cands -Details $tick.details `
-    -Since $tick.since -Starved $starved -SystemicHit $tick.systemic
+    -Since $tick.since -Starved $starved -SystemicHit $tick.systemic -Heads $tick.heads
 """
 
 
@@ -70,6 +70,7 @@ def _sweep(
     starved: list[dict[str, object]] | None = None,
     systemic: str = "",
     pre_loop: str = "",
+    heads: dict[str, str] | None = None,
 ) -> dict[str, dict[str, str]]:
     state_dir.mkdir(parents=True, exist_ok=True)
     tick = {
@@ -80,6 +81,7 @@ def _sweep(
         "starved": starved or [],
         "systemic": systemic,
         "pre_loop": pre_loop,
+        "heads": heads or {},
     }
     path = state_dir / "launch-deferred.json"
     _run(
@@ -211,7 +213,8 @@ def test_a_pre_loop_budget_alert_is_a_stop_from_its_streak_start(tmp_path: Path)
     (stop,) = standing.sweep_deferral_stops(load_state_files(tmp_path), now=T0)
     assert stop.unit == "deferred:pre_loop_budget"
     assert stop.since == T0 - timedelta(minutes=20)
-    assert "launch 予算を超え" in stop.reason
+    # A near level is not an exhausted budget (PR #640 gate round 1, objection 2).
+    assert "launch 予算に近づいている (near) か超えている (over)" in stop.reason
 
 
 # ── (b) a park the conductor wrote, not a person ──────────────────────────────────────
@@ -277,3 +280,50 @@ def test_every_cause_the_sweep_writes_has_words() -> None:
     assert causes and hosts
     for cause in causes | hosts:
         assert f"deferred_{cause}" in PLAYBOOK, cause
+
+
+# ── PR #640 gate round 1 ──────────────────────────────────────────────────────────────
+
+
+def test_the_rows_key_is_the_candidate_key_which_is_the_ledgers_thread_key() -> None:
+    """Objection 1: the sweep's candidate key is ``<project>/<thread_id>`` (Read-SweepConfig), so
+    ``thread:<key>`` is the ledger's own unit and ``merge_early`` replaces its stop."""
+    text = SWEEP.read_text(encoding="utf-8")
+    assert 'key       = "$($c.project)/$($c.thread_id)"' in text
+
+
+def test_a_row_whose_key_names_no_thread_is_not_a_stop(tmp_path: Path) -> None:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    row = {"cause": "git_sync", "since": T0.isoformat()}
+    (tmp_path / "launch-deferred.json").write_text(
+        json.dumps({"thread:p::T-a": row, "thread:p/T-b": row}), encoding="utf-8"
+    )
+    assert [s.unit for s in _early(tmp_path, T0)] == ["thread:p/T-b"]
+
+
+def test_a_reason_recorded_on_an_older_head_is_dropped(tmp_path: Path) -> None:
+    """Objection 3: held back on msg-1, then the thread moves to msg-2 and is not launched."""
+    _sweep(tmp_path, T0, {"p/T-a": "env-terminal"}, heads={"p/T-a": "msg-1"})
+    (stop,) = _early(tmp_path, T0 + timedelta(minutes=15), _head_of("msg-1"))
+    assert "認証" in stop.reason
+    # The ledger alone already ignores it once the head has moved ...
+    assert _early(tmp_path, T0 + timedelta(minutes=15), _head_of("msg-2")) == []
+    # ... and the sweep drops it on its next tick, even without launching.
+    rows = _sweep(tmp_path, T0 + timedelta(minutes=2), {"p/T-a": "held"}, heads={"p/T-a": "msg-2"})
+    assert rows == {}
+
+
+def test_the_same_cause_on_a_new_head_starts_a_new_stop(tmp_path: Path) -> None:
+    _sweep(tmp_path, T0, {"p/T-a": "git-sync-deferred"}, heads={"p/T-a": "msg-1"})
+    rows = _sweep(
+        tmp_path,
+        T0 + timedelta(minutes=2),
+        {"p/T-a": "git-sync-deferred"},
+        heads={"p/T-a": "msg-2"},
+    )
+    assert datetime.fromisoformat(rows["thread:p/T-a"]["since"]) == T0 + timedelta(minutes=2)
+    assert rows["thread:p/T-a"]["head"] == "msg-2"
+
+
+def _head_of(msg: str) -> dict[str, object]:
+    return {"thread:p/T-a": {"last_msg_id": msg, "posted_at": T0.isoformat()}}

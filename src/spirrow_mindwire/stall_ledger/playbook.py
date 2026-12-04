@@ -249,7 +249,8 @@ PLAYBOOK: dict[str, Play] = {
         _LOG + " の candidate の行で、起動されない理由 (予算・slot・lane) を確かめる",
     ),
     "deferred_pre_loop_budget": Play(
-        "起動前の処理が launch 予算を超え、tick が何も起動できていない ({detail}、{since} から)",
+        "起動前の処理の時間が launch 予算に近づいている (near) か超えている (over): "
+        "{detail}、{since} から。超えた tick は何も起動できない",
         Who.DIRECT,
         _LOG + " の pre-loop の行で遅い段を確かめて直す。"
         "予算の見直しなら MINDWIRE_SWEEP_LAUNCH_BUDGET_SEC",

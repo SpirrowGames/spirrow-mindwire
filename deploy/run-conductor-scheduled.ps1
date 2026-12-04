@@ -3515,10 +3515,13 @@ function Send-StopNotificationIfChanged {
 # per-thread threshold sees that only after 6h, and as 理由不明. So the sweep writes each such cause
 # to $launchDeferredStatePath and the ledger reports it from its next tick (stall_ledger/standing.py,
 # Takahito 2026-12-04). One flat map:
-#   "thread:<project>/<thread>" -> { cause, since, last_at, detail }  a candidate held back
-#   "host:<cause>"              -> { cause, since, last_at, detail }  the whole sweep held back
-# `since` is when the cause began and is kept while it holds; a thread row goes when the thread gets
-# any other outcome, or leaves the candidate list; a host row goes when its cause clears.
+#   "thread:<project>/<thread>" -> { cause, since, last_at, detail, head }  a candidate held back
+#   "host:<cause>"              -> { cause, since, last_at, detail }        the whole sweep held back
+# The thread part is the candidate key (Read-SweepConfig: "<project>/<thread_id>"), which is the
+# stall-ledger's own thread key. `head` is the thread's head msg id when it was held back. `since`
+# is when the cause began and is kept while the cause and the head hold; a thread row goes when the
+# thread gets any other outcome, when its head moves, or when it leaves the candidate list; a host
+# row goes when its cause clears.
 # Candidate disposition -> the cause the stall-ledger names (stall_ledger/playbook.py `deferred_*`),
 # '' for an outcome that clears the row, $null for one that says nothing new (the row stays).
 # Functions, not script variables, so the AST-lift tests see the same table.
@@ -3549,7 +3552,7 @@ function ConvertTo-LaunchDeferred {
         $v = $State[$k]
         if ($null -eq $v -or -not ("$k".StartsWith('thread:') -or "$k".StartsWith('host:'))) { continue }
         $row = @{}
-        foreach ($f in 'cause', 'since', 'last_at', 'detail') {
+        foreach ($f in 'cause', 'since', 'last_at', 'detail', 'head') {
             $val = if ($v -is [hashtable]) { $v[$f] } elseif ($v.PSObject.Properties.Name -contains $f) { $v.$f } else { $null }
             $row[$f] = if ($val -is [datetime]) { $val.ToUniversalTime().ToString('o') }
                        elseif ($null -ne $val) { "$val" } else { $null }
@@ -3574,20 +3577,24 @@ function ConvertTo-LaunchDeferredIso {
 
 function Set-LaunchDeferredRow {
     param([hashtable]$State, [string]$Unit, [string]$Cause, [string]$Detail = '', [string]$NowIso,
-          $Since = '')
+          $Since = '', [string]$Head = '')
     $Since = ConvertTo-LaunchDeferredIso $Since
     $prev = $State[$Unit]
+    $same = $null -ne $prev -and $prev.cause -eq $Cause -and "$($prev.head)" -eq $Head
     $start = if ($Since) { $Since }
-             elseif ($null -ne $prev -and $prev.cause -eq $Cause -and $prev.since) { $prev.since }
+             elseif ($same -and $prev.since) { $prev.since }
              else { $NowIso }
-    $State[$Unit] = @{ cause = $Cause; since = $start; last_at = $NowIso; detail = $Detail }
+    $row = @{ cause = $Cause; since = $start; last_at = $NowIso; detail = $Detail }
+    if ($Head) { $row.head = $Head }
+    $State[$Unit] = $row
 }
 
 # Fold one sweep's candidate outcomes into the thread rows.
 #   $Details / $Since : candidate key -> the cause's detail / start, where the sweep had one
+#   $Heads            : candidate key -> the head msg id this sweep read ('' / absent = not read)
 function Update-LaunchDeferredThreads {
     param([hashtable]$State, [hashtable]$Dispositions, [string[]]$CandidateKeys, [string]$NowIso,
-          [hashtable]$Details = @{}, [hashtable]$Since = @{})
+          [hashtable]$Details = @{}, [hashtable]$Since = @{}, [hashtable]$Heads = @{})
     $live = @{}
     foreach ($k in @($CandidateKeys)) { if ($k) { $live["thread:$k"] = $true } }
     foreach ($unit in @($State.Keys)) {
@@ -3597,11 +3604,16 @@ function Update-LaunchDeferredThreads {
         $unit = "thread:$key"
         $disposition = "$($Dispositions[$key])"
         $cause = Get-LaunchDeferredCause -Disposition $disposition
+        $head = "$($Heads[$key])"
         if ($cause) {
             Set-LaunchDeferredRow -State $State -Unit $unit -Cause $cause -Detail "$($Details[$key])" `
-                -NowIso $NowIso -Since $Since[$key]
+                -NowIso $NowIso -Since $Since[$key] -Head $head
         }
         elseif ($null -ne $cause) { $State.Remove($unit) }
+        elseif ($head -and $State.ContainsKey($unit) -and $State[$unit].head -and "$($State[$unit].head)" -ne $head) {
+            # Not launched this tick, but the thread moved on: the reason it was held back is old.
+            $State.Remove($unit)
+        }
     }
 }
 
@@ -3620,7 +3632,8 @@ function Update-LaunchDeferredHost {
 #                  open until a sweep runs a role to the end without hitting K again.
 function Save-LaunchDeferred {
     param([hashtable]$State, [string]$Path, [datetime]$NowUtc, [hashtable]$Dispositions, $Candidates,
-          [hashtable]$Details = @{}, [hashtable]$Since = @{}, $Starved = @(), [string]$SystemicHit = '')
+          [hashtable]$Details = @{}, [hashtable]$Since = @{}, $Starved = @(), [string]$SystemicHit = '',
+          [hashtable]$Heads = @{})
     $nowIso = $NowUtc.ToString('o')
     $rows = @($Starved | Where-Object { $null -ne $_ })
     $starvedSince = ''
@@ -3638,7 +3651,7 @@ function Save-LaunchDeferred {
     }
     Update-LaunchDeferredThreads -State $State -Dispositions $Dispositions `
         -CandidateKeys @($Candidates | Where-Object { $null -ne $_ } | ForEach-Object { "$($_.key)" }) `
-        -NowIso $nowIso -Details $Details -Since $Since
+        -NowIso $nowIso -Details $Details -Since $Since -Heads $Heads
     Save-JsonState -Path $Path -State $State
 }
 
@@ -8059,7 +8072,7 @@ try {
         [DateTimeOffset]::FromUnixTimeSeconds([long]$preLoopBudgetState.streak_started_at).UtcDateTime.ToString('o') } else { '' }
     Update-LaunchDeferredHost -State $launchDeferred -Cause 'pre_loop_budget' -Active $preLoopActive `
         -NowIso $loopStartUtc.ToString('o') -Since $preLoopSince `
-        -Detail ("pre-loop={0:N1}s launch budget={1}s" -f $preLoopSeconds, $sweepBudgets.launch)
+        -Detail ("{0}: pre-loop={1:N1}s launch budget={2}s" -f $preLoopBudgetState.notified_level, $preLoopSeconds, $sweepBudgets.launch)
     if ($null -ne $preLoopAlert) {
         Confirm-LogWorthKeeping
         Write-Log "pre-loop budget alert: $($preLoopAlert.kind) (level=$preLoopLevel, signature=$($preLoopAlert.signature))"
@@ -9304,9 +9317,15 @@ try {
     # PR-2b: this sweep's held-back launches, for the stall-ledger. A throw here must not sink the
     # rest of the sweep; the next tick writes the file again.
     try {
+        $deferralHeads = @{}
+        foreach ($c in @($candidates)) {
+            if ($null -eq $c) { continue }
+            $h = $headsByProject[$c.project]
+            if ($null -ne $h -and $h.ContainsKey($c.thread_id)) { $deferralHeads["$($c.key)"] = "$($h[$c.thread_id])" }
+        }
         Save-LaunchDeferred -State $launchDeferred -Path $launchDeferredStatePath -NowUtc $nowUtc `
             -Dispositions $dispositions -Candidates $candidates -Details $deferralDetail -Since $deferralSince `
-            -Starved $launchWaitStarved -SystemicHit $systemicHit
+            -Starved $launchWaitStarved -SystemicHit $systemicHit -Heads $deferralHeads
     }
     catch { Write-Log "WARN launch-deferred: not written this tick — $($_.Exception.Message)" }
     # PR-3 (msg-7863 §1): alert the discards the launches above (or earlier ticks) recorded. After
