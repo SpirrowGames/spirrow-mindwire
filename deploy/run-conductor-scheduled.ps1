@@ -248,8 +248,9 @@ $SlotFinishTimeoutSeconds = 300
 # A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
 # also covers the uv start-up and the one file or 1 MiB a step can overrun by.
 $QuarantineGcTimeoutSeconds = 90
-# wip_gc (T-unified-stop-watchdog, msg-10652): scripts/wip_gc.py stops starting new items after
-# 40 s (wip_gc.RUN_BUDGET_S); this outer bound also covers the uv start-up. Once per day, post-loop.
+# wip_gc (T-unified-stop-watchdog, msg-10652): scripts/wip_gc.py ends by itself 45 s after it starts
+# (wip_gc.RUN_DEADLINE_S; every git / gh call is bounded by the time left); this outer bound also
+# covers the uv start-up. Once per day, post-loop.
 $WipGcTimeoutSeconds = 60
 $SlotLeaseTimeoutSeconds = 60
 

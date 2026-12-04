@@ -87,7 +87,7 @@ def _wip(clone: Path, name: str, file: str = "wip.txt") -> str:
 def _prs(heads: list[tuple[str, str]] | None) -> Any:
     calls: list[str] = []
 
-    def lister(slug: str) -> list[tuple[str, str]] | None:
+    def lister(slug: str, _timeout: float) -> list[tuple[str, str]] | None:
         calls.append(slug)
         return heads
 
@@ -164,16 +164,65 @@ def test_name_facts() -> None:
 # -- criteria -----
 
 
-def test_a_content_in_main_deletes_without_a_bundle(clone: Path, state: Path) -> None:
+def test_a_patch_equivalent_still_bundles_before_delete(clone: Path, state: Path) -> None:
     sha = _wip(clone, f"T-x-{STAMP}", file="same.txt")
-    _commit(clone, "same.txt", f"T-x-{STAMP}\n")  # the same patch lands on main
+    # The same patch lands on main as a different commit (another message).
+    (clone / "same.txt").write_text(f"T-x-{STAMP}\n", encoding="utf-8")
+    _git(clone, "add", "same.txt")
+    _git(clone, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "same change, landed")
     _git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
     gc = _gc(clone, state)
     summary = gc.run()
     d = _decision(gc, f"T-x-{STAMP}")
-    assert d.criteria == ["A"] and d.action == "deleted" and d.export is None
+    assert d.criteria == ["A"] and d.action == "deleted", d.reason
+    assert d.export is not None and Path(d.export).is_file()  # gate objection 1: always export
+    assert _git(clone, "bundle", "list-heads", d.export).split()[0] == sha
     assert not _ref_exists(clone, f"refs/heads/wip/T-x-{STAMP}")
-    assert summary["deleted"] == 1 and d.sha == sha
+    assert summary["deleted"] == 1
+
+
+def test_a_tip_reachable_from_main_needs_no_export(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-x-{STAMP}")
+    _git(clone, "update-ref", "refs/remotes/origin/main", sha)
+    gc = _gc(clone, state)
+    gc.run()
+    d = _decision(gc, f"T-x-{STAMP}")
+    assert d.criteria == ["A"] and d.action == "deleted" and d.export is None
+
+
+def test_a_is_false_for_a_merge_with_its_own_edits(clone: Path, state: Path) -> None:
+    """Gate objection 1: both parents are in main, the merge's conflict-resolution edit is not.
+    git cherry ignores merges, so A must not hold, and the branch is kept."""
+    base = _git(clone, "rev-parse", "main")
+    _git(clone, "switch", "-q", "-c", "side")
+    (clone / "base.txt").write_text("side\n", encoding="utf-8")
+    _git(clone, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "side edit")
+    _git(clone, "switch", "-q", "main")
+    (clone / "base.txt").write_text("main\n", encoding="utf-8")
+    _git(clone, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "main edit")
+    main_before = _git(clone, "rev-parse", "main")
+    _git(clone, "switch", "-q", "-c", f"wip/T-m-{STAMP}")
+    proc = subprocess.run(
+        ["git", "-C", str(clone), "merge", "-q", "--no-commit", "side"],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode != 0  # a real conflict
+    (clone / "base.txt").write_text("resolved by hand, only here\n", encoding="utf-8")
+    _git(clone, "add", "base.txt")
+    _git(clone, "-c", "commit.gpgsign=false", "commit", "-q", "--no-edit")
+    _git(clone, "switch", "-q", "main")
+    # origin/main holds both parents (main and side), but not the resolution.
+    _git(clone, "merge", "-q", "-s", "ours", "--no-edit", "side")
+    _git(clone, "update-ref", "refs/remotes/origin/main", "main")
+    assert base != main_before
+    cherry = _git(clone, "cherry", "main", f"wip/T-m-{STAMP}")
+    assert "+" not in cherry  # what made the old A unsafe
+    gc = _gc(clone, state)
+    gc.run()
+    d = _decision(gc, f"T-m-{STAMP}")
+    assert "A" not in d.criteria and d.action == "kept"
+    assert _ref_exists(clone, f"refs/heads/wip/T-m-{STAMP}")
 
 
 def test_a_is_false_without_origin_main(clone: Path, state: Path) -> None:
@@ -251,8 +300,8 @@ def test_c_idle_bundles_then_deletes_and_the_bundle_restores(clone: Path, state:
     assert d.criteria == ["C"] and d.action == "deleted"
     assert d.export is not None
     export = Path(d.export)
-    assert export.name == f"wip-T-old-{STAMP}-{sha[:8]}.bundle"
-    assert export.parent == state / "wip-exports" / "proj-impl"
+    assert export.name == f"wip-T-old-{STAMP}-{sha}.bundle"
+    assert export.parent == state / "wip-exports" / wip_gc.clone_id(PROJECT, clone)
     assert not _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}")
     assert _git(clone, "for-each-ref", "refs/wip-gc/") == ""  # temporary ref removed
     heads = _git(clone, "bundle", "list-heads", str(export)).split()
@@ -304,7 +353,7 @@ def test_failed_pr_listing_keeps_every_ref(clone: Path, state: Path) -> None:
         clones={PROJECT: clone},
         state_dir=state,
         mode="on",
-        list_prs=lambda _slug: None,
+        list_prs=lambda _slug, _t: None,
         now=lambda: LATER,
     )
     gc.run()
@@ -320,10 +369,11 @@ class _Spy:
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
+        self.timeouts: list[float] = []
         self.fail_prefix: list[str] | None = None
         self.before: dict[str, Any] = {}
 
-    def __call__(self, repo: Path, args: Sequence[str]) -> GitResult:
+    def __call__(self, repo: Path, args: Sequence[str], timeout: float) -> GitResult:
         argv = list(args)
         self.calls.append(argv)
         key = " ".join(argv[:2])
@@ -332,7 +382,8 @@ class _Spy:
             hook(repo)
         if self.fail_prefix is not None and argv[: len(self.fail_prefix)] == self.fail_prefix:
             return GitResult(1, "", "injected failure")
-        return wip_gc._subprocess_git(repo, argv)
+        self.timeouts.append(timeout)
+        return wip_gc._subprocess_git(repo, argv, timeout)
 
 
 def test_bundle_failure_keeps_the_branch(clone: Path, state: Path) -> None:
@@ -387,8 +438,9 @@ def test_stashes_drop_from_the_highest_index(clone: Path, state: Path) -> None:
     assert drops == ["stash@{2}", "stash@{1}", "stash@{0}"]
     assert _git(clone, "stash", "list") == ""
     assert summary["deleted"] == 3
-    exports = sorted(p.name for p in (state / "wip-exports" / "proj-impl").iterdir())
-    assert exports == sorted(f"stash-{s[:8]}.bundle" for s in shas)
+    export_dir = state / "wip-exports" / wip_gc.clone_id(PROJECT, clone)
+    exports = sorted(p.name for p in export_dir.iterdir())
+    assert exports == sorted(f"stash-{s}.bundle" for s in shas)
 
 
 def test_stash_sha_mismatch_stops_the_clone(clone: Path, state: Path) -> None:
@@ -400,9 +452,9 @@ def test_stash_sha_mismatch_stops_the_clone(clone: Path, state: Path) -> None:
     gc.run()
     assert not [c for c in spy.calls if c[:2] == ["stash", "drop"]]
     assert len(_git(clone, "stash", "list").splitlines()) == 3
-    stash = [d for d in gc.decisions if d.kind == "stash"]
-    assert stash[0].action == "kept" and "not reached" in stash[0].reason
-    assert stash[1].action == "error" and "moved" in stash[1].reason
+    stash = {d.ref: d for d in gc.decisions if d.kind == "stash"}
+    assert stash["stash@{0}"].action == "kept" and "not reached" in stash["stash@{0}"].reason
+    assert stash["stash@{1}"].action == "error" and "moved" in stash["stash@{1}"].reason
 
 
 def test_stash_b_needs_a_thread_token(clone: Path, state: Path) -> None:
@@ -508,8 +560,10 @@ def test_every_decision_is_logged(clone: Path, state: Path) -> None:
     _wip(clone, f"T-new-{datetime.now(UTC):%Y%m%dT%H%M%SZ}", file="k.txt")
     gc = _gc(clone, state, now=datetime.now(UTC) + timedelta(days=31))
     gc.run()
-    rows = _log(state)
+    rows = [r for r in _log(state) if r["action"] != "intent"]
     assert len(rows) == len(gc.decisions) == 2
+    intents = [r for r in _log(state) if r["action"] == "intent"]
+    assert len(intents) == 2  # one before each delete
     keys = {"at", "mode", "kind", "repo", "ref", "sha", "criteria", "action", "export", "reason"}
     assert all(keys <= set(r) for r in rows)
     assert {r["action"] for r in rows} == {"deleted"}  # both idle 31 days from now
@@ -526,7 +580,7 @@ def test_unreadable_clone_is_an_error_row(tmp_path: Path, state: Path) -> None:
         clones={PROJECT: tmp_path / "missing"},
         state_dir=state,
         mode="on",
-        list_prs=lambda _s: [],
+        list_prs=lambda _s, _t: [],
     )
     summary = gc.run()
     assert summary["errors"] == 1 and gc.decisions[0].kind == "clone"
@@ -540,3 +594,179 @@ def test_main_prints_one_json_line(
     code = wip_gc.main(["--sweep-config", str(sweep), "--state-dir", str(state), "--mode", "off"])
     out = capsys.readouterr().out.strip().splitlines()
     assert code == 0 and len(out) == 1 and json.loads(out[0])["mode"] == "off"
+
+
+# -- PR #647 gate round 1: listing cap, export collisions, durable audit --------------------------
+
+
+class _Proc:
+    def __init__(self, stdout: str, returncode: int = 0) -> None:
+        self.stdout, self.stderr, self.returncode = stdout, "", returncode
+
+
+@pytest.mark.parametrize(
+    ("rows", "complete"), [(wip_gc.PR_LIST_LIMIT - 1, True), (wip_gc.PR_LIST_LIMIT, False)]
+)
+def test_pr_listing_at_the_limit_is_treated_as_unknown(
+    monkeypatch: pytest.MonkeyPatch, rows: int, complete: bool
+) -> None:
+    payload = json.dumps([{"headRefName": f"b{i}", "headRefOid": f"{i:040x}"} for i in range(rows)])
+    seen: dict[str, Any] = {}
+
+    def fake_run(argv: list[str], **kw: Any) -> _Proc:
+        seen["argv"], seen["timeout"] = argv, kw.get("timeout")
+        return _Proc(payload)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    got = wip_gc.gh_list_open_prs(SLUG, 7.0)
+    assert (got is not None) is complete
+    if got is not None:
+        assert len(got) == rows
+    assert seen["argv"][seen["argv"].index("--limit") + 1] == str(wip_gc.PR_LIST_LIMIT)
+    assert seen["timeout"] == 7.0
+
+
+def _target(state: Path, clone: Path, name: str, sha: str) -> Path:
+    stem = f"{wip_gc.safe_name(name)}-{sha}"
+    return state / "wip-exports" / wip_gc.clone_id(PROJECT, clone) / f"{stem}.bundle"
+
+
+@pytest.mark.parametrize("occupant", ["garbage", "other-commit"])
+def test_an_existing_export_is_never_replaced(clone: Path, state: Path, occupant: str) -> None:
+    sha = _wip(clone, f"T-old-{STAMP}")
+    target = _target(state, clone, f"wip/T-old-{STAMP}", sha)
+    target.parent.mkdir(parents=True)
+    if occupant == "garbage":
+        target.write_bytes(b"not a bundle")
+    else:
+        _git(clone, "bundle", "create", str(target), "main")
+    before = target.read_bytes()
+    gc = _gc(clone, state, now=LATER)
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "error" and "not replaced" in d.reason
+    assert target.read_bytes() == before
+    assert _ref_exists(clone, f"refs/heads/wip/T-old-{STAMP}")
+    assert any("not replaced" in r["reason"] for r in _log(state))
+
+
+def test_an_existing_export_with_exactly_the_sha_is_reused(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-old-{STAMP}")
+    target = _target(state, clone, f"wip/T-old-{STAMP}", sha)
+    target.parent.mkdir(parents=True)
+    _git(clone, "bundle", "create", str(target), f"wip/T-old-{STAMP}", "--not", "main")
+    before = target.read_bytes()
+    gc = _gc(clone, state, now=LATER)
+    gc.run()
+    d = _decision(gc, f"T-old-{STAMP}")
+    assert d.action == "deleted" and d.export == str(target)
+    assert target.read_bytes() == before
+
+
+def test_clones_sharing_a_basename_do_not_share_exports(tmp_path: Path) -> None:
+    a = wip_gc.clone_id("p1", tmp_path / "x" / "impl")
+    b = wip_gc.clone_id("p2", tmp_path / "y" / "impl")
+    c = wip_gc.clone_id("p1", tmp_path / "y" / "impl")
+    assert len({a, b, c}) == 3
+
+
+def test_stashes_with_one_short_prefix_get_distinct_exports(clone: Path, state: Path) -> None:
+    """The export name carries the full object id, so two stash commits that share an 8-char
+    prefix cannot land in one file (gate objection 3)."""
+    s1, s2 = "ab12cd34" + "0" * 32, "ab12cd34" + "1" * 32
+    t1 = _target(state, clone, "stash", s1)
+    t2 = _target(state, clone, "stash", s2)
+    assert t1 != t2 and t1.parent == t2.parent
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _two_old_branches(clone: Path) -> tuple[str, str]:
+    return _wip(clone, f"T-a-{STAMP}", file="a.txt"), _wip(clone, f"T-b-{STAMP}", file="b.txt")
+
+
+def test_out_of_time_after_a_deletion_leaves_its_row_on_disk(clone: Path, state: Path) -> None:
+    _two_old_branches(clone)
+    clock = _Clock()
+    spy = _Spy()
+
+    def git(repo: Path, args: Sequence[str], timeout: float) -> GitResult:
+        res = spy(repo, args, timeout)
+        if list(args[:3]) == ["update-ref", "-d", f"refs/heads/wip/T-a-{STAMP}"]:
+            clock.t += wip_gc.RUN_DEADLINE_S - 1  # the first delete used up the run's time
+        return res
+
+    gc = WipGc(
+        clones={PROJECT: clone},
+        state_dir=state,
+        mode="on",
+        list_prs=_prs([]),
+        now=lambda: LATER,
+        clock=clock,
+        git=git,
+    )
+    summary = gc.run()
+    assert summary["budget_exhausted"] and summary["deleted"] == 1
+    rows = _log(state)
+    assert [r["action"] for r in rows if r["ref"].endswith(f"T-a-{STAMP}")] == ["intent", "deleted"]
+    assert not any(r["ref"].endswith(f"T-b-{STAMP}") for r in rows)
+    assert _ref_exists(clone, f"refs/heads/wip/T-b-{STAMP}")
+
+
+def test_a_kill_mid_run_keeps_the_earlier_deletion_row(clone: Path, state: Path) -> None:
+    _two_old_branches(clone)
+    clock = _Clock()
+    spy = _Spy()
+    after_jump: list[float] = []
+
+    def git(repo: Path, args: Sequence[str], timeout: float) -> GitResult:
+        if clock.t > 1000.0:
+            after_jump.append(timeout)
+        if list(args[:2]) == ["bundle", "create"] and f"T-b-{STAMP}" in args[2]:
+            raise SystemExit("killed by the wrapper's outer timeout")
+        res = spy(repo, args, timeout)
+        if list(args[:3]) == ["update-ref", "-d", f"refs/heads/wip/T-a-{STAMP}"]:
+            clock.t += 30  # 15 s left: enough to start the next item, which then dies
+        return res
+
+    gc = WipGc(
+        clones={PROJECT: clone},
+        state_dir=state,
+        mode="on",
+        list_prs=_prs([]),
+        now=lambda: LATER,
+        clock=clock,
+        git=git,
+    )
+    with pytest.raises(SystemExit):
+        gc.run()
+    rows = _log(state)
+    deleted = [r for r in rows if r["action"] == "deleted"]
+    assert [r["ref"] for r in deleted] == [f"refs/heads/wip/T-a-{STAMP}"]
+    assert deleted[0]["export"] and Path(deleted[0]["export"]).is_file()
+    # Every call after the jump was bounded by the time left, not the 20 s default.
+    assert after_jump and all(t <= wip_gc.RUN_DEADLINE_S - 30 for t in after_jump)
+
+
+def test_subprocess_timeouts_never_exceed_the_time_left(clone: Path, state: Path) -> None:
+    _wip(clone, f"T-old-{STAMP}")
+    clock = _Clock()
+    spy = _Spy()
+    gc = WipGc(
+        clones={PROJECT: clone},
+        state_dir=state,
+        mode="on",
+        list_prs=_prs([]),
+        now=lambda: LATER,
+        clock=clock,
+        git=spy,
+    )
+    clock.t += wip_gc.RUN_DEADLINE_S - 12  # 12 s left when the run starts
+    gc.run()
+    assert spy.timeouts and max(spy.timeouts) <= 12

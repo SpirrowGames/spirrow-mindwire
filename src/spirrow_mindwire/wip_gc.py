@@ -13,7 +13,9 @@ Nothing ever removed them. This module does, for each clone in ``sweep.json`` ``
 
 An item is deletable when one of these holds:
 
-* **A (content in main)** - ``git cherry <origin/main> <tip>`` prints no ``+`` line. The clone's own
+* **A (content in main)** - ``git cherry <origin/main> <tip>`` prints no ``+`` line **and**
+  ``<origin/main>..<tip>`` holds no merge commit (``git cherry`` skips merges, so a merge carrying
+  its own conflict-resolution edits would otherwise pass; PR #647 gate objection 1). The clone's own
   ``refs/remotes/origin/main`` is used; nothing is fetched. Unknown means false. Not for stashes.
 * **B (thread resolved, PR done)** - the item's thread (from the ``clone-retreats.jsonl`` row, the
   name, or a ``T-...`` token in a stash message) is ``resolved`` in
@@ -24,25 +26,36 @@ An item is deletable when one of these holds:
   the file mtime is more than 30 days old.
 
 Always kept: a branch checked out in any worktree of the clone, an item whose sha is an open PR
-head, and anything whose facts could not be read (fail closed; this includes every ref of a repo
-whose open-PR listing failed).
+head, and anything whose facts could not be read (fail closed). This includes every ref and stash
+of a repo whose open-PR listing failed or came back at the listing limit (it may be truncated).
 
 Actions by ``MINDWIRE_WIP_GC`` (``off`` / ``shadow`` / ``on``; default and fallback ``shadow``):
 
-* local ``refs/heads/wip/*`` - unless A holds, bundle first
-  (``state/wip-exports/<repo>/<safe-name>-<sha8>.bundle`` through a temporary ``refs/wip-gc/*``
-  ref, ``git bundle verify``, temporary ref removed); a failed bundle keeps the branch. Delete with
-  ``git update-ref -d refs/heads/<name> <expected sha>`` so a ref that moved is not deleted.
-* stash - bundle each entry, then drop from the highest index down, re-reading ``stash@{i}`` right
-  before each drop; a mismatch stops the clone.
+* local ``refs/heads/wip/*`` and stash entries - **always** bundled first, whatever criterion
+  holds. The one exception is a branch tip that is an ancestor of origin/main: its exact commits
+  are already there, and its bundle would be empty. The export is
+  ``state/wip-exports/<clone-id>/<safe-name>-<full sha>.bundle``, made through a temporary
+  ``refs/wip-gc/*`` ref and a temporary file, checked with ``git bundle verify`` and
+  ``list-heads``, then moved into place without ever replacing a file. ``<clone-id>`` is the
+  sweep.json key plus a hash of the clone's full path. An existing target is reused only when it
+  lists exactly the expected sha; otherwise the item is kept. A failed bundle keeps the item.
+* local branch delete: ``git update-ref -d refs/heads/<name> <expected sha>``, so a ref that moved
+  is not deleted.
+* stash: drop from the highest index down, re-reading ``stash@{i}`` right before each drop; a
+  mismatch stops the clone.
 * ``*.patch`` / ``.untracked.txt`` - deleted when B or C holds (A does not apply; no export).
 * ``origin`` ``wip/*`` and ``rescue/*`` - **never deleted** (remote ref deletion is Tier C,
   ADR-2026-05-23-07; see the P3 note in :mod:`spirrow_mindwire.preflight`). Evaluated with the
   same criteria from the clone's ``refs/remotes/origin/*`` and reported as ``remote_candidate``.
 
-Every decision is one row in ``state/wip-gc.jsonl``. :func:`main` prints one JSON summary line; its
-``notice`` is the one Discord message the wrapper sends for the run, or ``null``. The wrapper
-(``deploy/run-conductor-scheduled.ps1``) runs this at most once per day.
+Audit: every decision is one row in ``state/wip-gc.jsonl``, appended (flush + fsync) the moment it
+is decided; a destructive action also gets an ``intent`` row right before it runs, and its final
+row right after. Every git / gh call is bounded by the time left before :data:`RUN_DEADLINE_S`, so
+the run ends by itself well before the wrapper's 60 s kill (PR #647 gate objection 4).
+
+:func:`main` prints one JSON summary line; its ``notice`` is the one Discord message the wrapper
+sends for the run, or ``null``. The wrapper (``deploy/run-conductor-scheduled.ps1``) runs this at
+most once per day.
 
 Restore: ``git bundle list-heads <bundle>`` then
 ``git fetch <bundle> <listed ref>:refs/heads/<name>`` (for a stash entry:
@@ -52,6 +65,8 @@ Restore: ``git bundle list-heads <bundle>`` then
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -72,10 +87,17 @@ MODES = ("off", "shadow", "on")
 DEFAULT_MODE = "shadow"
 
 IDLE_DAYS = 30
-# Stop starting new items after this many seconds; the wrapper's bound is 60 s.
-RUN_BUDGET_S = 40.0
-GIT_TIMEOUT_S = 20
-GH_TIMEOUT_S = 30
+# The run ends by itself this many seconds after it starts. The wrapper kills it at 60 s; the gap
+# covers uv's start-up and the summary (PR #647 gate objection 4).
+RUN_DEADLINE_S = 45.0
+# No new item starts with less time than this left: one item is a few bounded git calls.
+ITEM_MIN_S = 8.0
+# No subprocess starts with less time than this left.
+CALL_MIN_S = 1.0
+GIT_TIMEOUT_S = 20.0
+GH_TIMEOUT_S = 30.0
+# A listing that comes back with this many rows may be truncated: treated as unknown.
+PR_LIST_LIMIT = 1000
 # Bounds on the summary line and the Discord notice.
 SUMMARY_LIST_CAP = 50
 NOTICE_LINE_CAP = 10
@@ -88,8 +110,8 @@ RETREATS_NAME = "clone-retreats.jsonl"
 TEMP_REF_PREFIX = "refs/wip-gc/"
 MAIN_REF = "refs/remotes/origin/main"
 
-LOCAL_PREFIX = "refs/heads/wip/"
-REMOTE_PREFIXES = ("refs/remotes/origin/wip/", "refs/remotes/origin/rescue/")
+LOCAL_PREFIX = "refs/heads/wip"
+REMOTE_PREFIXES = ("refs/remotes/origin/wip", "refs/remotes/origin/rescue")
 
 KIND_LOCAL = "local_branch"
 KIND_STASH = "stash"
@@ -102,6 +124,7 @@ ACTION_WOULD = "would_delete"
 ACTION_DELETED = "deleted"
 ACTION_REMOTE = "remote_candidate"
 ACTION_ERROR = "error"
+ACTION_INTENT = "intent"  # log-only: written right before a destructive step
 
 _STAMP_FMT = "%Y%m%dT%H%M%SZ"
 _WIP_NAME = re.compile(r"^(?P<body>.+)-(?P<ts>\d{8}T\d{6}Z)$")
@@ -109,9 +132,11 @@ _RESCUE_NAME = re.compile(r"^(?P<thread>[^/]+)/(?P<ts>\d{8}T\d{6}Z)-[0-9a-fA-F]{
 _PATCH_NAME = re.compile(r"^(?P<repo>.+?)-discarded-(?P<thread>.+)-(?P<ts>\d{8}T\d{6}Z)\.patch$")
 _THREAD_TOKEN = re.compile(r"(?<![A-Za-z0-9])T-[A-Za-z0-9][A-Za-z0-9._-]*")
 
-GitRun = Callable[[Path, Sequence[str]], GitResult]
-# owner/repo -> [(head_ref_name, head_sha)], or None when the listing failed.
-PrLister = Callable[[str], list[tuple[str, str]] | None]
+# (repo, argv, timeout seconds) -> result. A timeout raises subprocess.TimeoutExpired.
+GitRun = Callable[[Path, Sequence[str], float], GitResult]
+# (owner/repo, timeout seconds) -> [(head_ref_name, head_sha)], or None when the listing failed or
+# may be incomplete.
+PrLister = Callable[[str, float], list[tuple[str, str]] | None]
 
 
 def safe_name(text: str) -> str:
@@ -124,7 +149,18 @@ def mode_from_env(env: Mapping[str, str] | None = None) -> str:
     return value if value in MODES else DEFAULT_MODE
 
 
-def _subprocess_git(repo_dir: Path, args: Sequence[str]) -> GitResult:
+def _norm_path(text: str) -> str:
+    return os.path.normcase(os.path.normpath(text.replace("\\", "/")))
+
+
+def clone_id(project: str, path: Path) -> str:
+    """The export directory of one clone: its sweep.json key plus a hash of its full path, so two
+    clones that share a basename never share exports (PR #647 gate objection 3)."""
+    digest = hashlib.sha256(_norm_path(str(path)).encode("utf-8")).hexdigest()[:12]
+    return f"{safe_name(project)}-{digest}"
+
+
+def _subprocess_git(repo_dir: Path, args: Sequence[str], timeout: float) -> GitResult:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_EDITOR"] = "true"
@@ -135,14 +171,15 @@ def _subprocess_git(repo_dir: Path, args: Sequence[str]) -> GitResult:
         encoding="utf-8",
         errors="replace",
         check=False,
-        timeout=GIT_TIMEOUT_S,
+        timeout=timeout,
         env=env,
     )
     return GitResult(proc.returncode, proc.stdout or "", proc.stderr or "")
 
 
-def gh_list_open_prs(slug: str) -> list[tuple[str, str]] | None:
-    """One ``gh pr list`` for ``slug``; ``None`` on any failure (callers fail closed)."""
+def gh_list_open_prs(slug: str, timeout: float = GH_TIMEOUT_S) -> list[tuple[str, str]] | None:
+    """One ``gh pr list`` for ``slug``. ``None`` on any failure, and when the listing reaches
+    :data:`PR_LIST_LIMIT` rows, because it may then be truncated (PR #647 gate objection 2)."""
     try:
         proc = subprocess.run(
             [
@@ -156,14 +193,14 @@ def gh_list_open_prs(slug: str) -> list[tuple[str, str]] | None:
                 "--json",
                 "headRefName,headRefOid",
                 "--limit",
-                "500",
+                str(PR_LIST_LIMIT),
             ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
-            timeout=GH_TIMEOUT_S,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -173,7 +210,7 @@ def gh_list_open_prs(slug: str) -> list[tuple[str, str]] | None:
         rows = json.loads(proc.stdout or "")
     except ValueError:
         return None
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or len(rows) >= PR_LIST_LIMIT:
         return None
     out: list[tuple[str, str]] = []
     for row in rows:
@@ -227,10 +264,6 @@ def rescue_name_facts(name: str) -> tuple[str | None, datetime | None]:
 def stash_thread(message: str) -> str | None:
     m = _THREAD_TOKEN.search(message)
     return m.group(0).rstrip("._-") if m else None
-
-
-def _norm_path(text: str) -> str:
-    return os.path.normcase(os.path.normpath(text.replace("\\", "/")))
 
 
 # -- facts that do not come from git --------------------------------------------------------------
@@ -329,7 +362,7 @@ class Decision:
     export: str | None = None
     reason: str = ""
 
-    def row(self, at: str, mode: str) -> dict[str, Any]:
+    def row(self, at: str, mode: str, action: str | None = None) -> dict[str, Any]:
         return {
             "at": at,
             "mode": mode,
@@ -340,7 +373,7 @@ class Decision:
             "project": self.project,
             "thread_id": self.thread_id,
             "criteria": list(self.criteria),
-            "action": self.action,
+            "action": action or self.action,
             "export": self.export,
             "reason": self.reason,
         }
@@ -361,11 +394,12 @@ class _CloneFacts:
     repo: str
     project: str
     path: Path
+    export_id: str
     main_sha: str | None
     checked_out: frozenset[str] | None
     slug: str | None
-    pr_heads: list[tuple[str, str]] | None
-    pr_error: str | None
+    pr_heads: list[tuple[str, str]] | None = None
+    pr_error: str | None = None
 
 
 class WipGc:
@@ -379,7 +413,7 @@ class WipGc:
         list_prs: PrLister = gh_list_open_prs,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         clock: Callable[[], float] = time.monotonic,
-        budget_s: float = RUN_BUDGET_S,
+        deadline_s: float = RUN_DEADLINE_S,
         idle_days: int = IDLE_DAYS,
     ) -> None:
         self._clones = dict(clones)
@@ -391,19 +425,59 @@ class WipGc:
         self._at = self._now.isoformat()
         self._clock = clock
         self._started = clock()
-        self._budget_s = budget_s
+        self._deadline = self._started + deadline_s
         self._idle = timedelta(days=idle_days)
         self._statuses = ThreadStatuses(state_dir / CACHE_NAME)
         self._retreats = load_retreat_rows(state_dir / RETREATS_NAME)
         self._pr_cache: dict[str, tuple[list[tuple[str, str]] | None, str | None]] = {}
         self.decisions: list[Decision] = []
         self.budget_exhausted = False
+        self.log_errors = 0
 
-    # -- small helpers ----------------------------------------------------------------------------
+    # -- time -------------------------------------------------------------------------------------
+
+    def _remaining(self) -> float:
+        return self._deadline - self._clock()
+
+    def _no_time_for_item(self) -> bool:
+        if self._remaining() < ITEM_MIN_S:
+            self.budget_exhausted = True
+        return self.budget_exhausted
+
+    # -- audit ------------------------------------------------------------------------------------
+
+    def _append(self, row: dict[str, Any]) -> bool:
+        """Append one row to ``wip-gc.jsonl`` and fsync it. ``False`` when it could not."""
+        try:
+            self._state.mkdir(parents=True, exist_ok=True)
+            with (self._state / LOG_NAME).open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            self.log_errors += 1
+            print(f"wip_gc: could not append {LOG_NAME}: {exc}", file=sys.stderr)
+            return False
+        return True
+
+    def _record(self, d: Decision) -> None:
+        """The decision is final: keep it for the summary and put it on disk now."""
+        self.decisions.append(d)
+        self._append(d.row(self._at, self._mode))
+
+    def _intent(self, d: Decision) -> bool:
+        """The row written right before a destructive step. No row, no step (fail closed)."""
+        return self._append(d.row(self._at, self._mode, ACTION_INTENT))
+
+    # -- git --------------------------------------------------------------------------------------
 
     def _run(self, repo: Path, args: Sequence[str]) -> GitResult | None:
+        left = self._remaining()
+        if left < CALL_MIN_S:
+            self.budget_exhausted = True
+            return None
         try:
-            return self._git(repo, args)
+            return self._git(repo, args, min(GIT_TIMEOUT_S, left))
         except (OSError, subprocess.TimeoutExpired):
             return None
 
@@ -414,10 +488,7 @@ class WipGc:
             return None
         return res.stdout
 
-    def _over_budget(self) -> bool:
-        if self._clock() - self._started > self._budget_s:
-            self.budget_exhausted = True
-        return self.budget_exhausted
+    # -- facts ------------------------------------------------------------------------------------
 
     def _idle_enough(self, times: Iterable[datetime | None]) -> bool:
         known = [t for t in times if t is not None]
@@ -428,13 +499,17 @@ class WipGc:
             return None, "origin is not a GitHub remote"
         key = slug.casefold()
         if key not in self._pr_cache:
+            left = self._remaining()
+            if left < CALL_MIN_S:
+                self.budget_exhausted = True
+                return None, "no time left for the open PR listing"
             try:
-                heads = self._list_prs(slug)
+                heads = self._list_prs(slug, min(GH_TIMEOUT_S, left))
             except Exception as exc:  # an injected lister must not sink the run
                 heads = None
                 err: str | None = f"open PR listing failed: {exc}"
             else:
-                err = None if heads is not None else "open PR listing failed"
+                err = None if heads is not None else "open PR listing failed or may be truncated"
             self._pr_cache[key] = (heads, err)
         return self._pr_cache[key]
 
@@ -463,6 +538,11 @@ class WipGc:
     def _criterion_a(self, facts: _CloneFacts, sha: str) -> bool:
         if facts.main_sha is None:
             return False
+        merges = self._ok(
+            facts.path, ["rev-list", "--merges", "-n", "1", f"{facts.main_sha}..{sha}"]
+        )
+        if merges is None or merges.strip():
+            return False  # git cherry cannot see a merge's own edits (gate objection 1)
         out = self._ok(facts.path, ["cherry", facts.main_sha, sha])
         if out is None:
             return False
@@ -472,64 +552,93 @@ class WipGc:
         out = self._ok(repo, ["worktree", "list", "--porcelain"])
         if out is None:
             return None
+        prefix = "branch "
         return frozenset(
-            line[len("branch ") :].strip()
-            for line in out.splitlines()
-            if line.startswith("branch ")
+            line[len(prefix) :].strip() for line in out.splitlines() if line.startswith(prefix)
         )
 
+    def _bundle_heads(self, facts: _CloneFacts, bundle: Path) -> list[str] | None:
+        if self._ok(facts.path, ["bundle", "verify", str(bundle)]) is None:
+            return None
+        out = self._ok(facts.path, ["bundle", "list-heads", str(bundle)])
+        if out is None:
+            return None
+        return [line.split()[0] for line in out.splitlines() if line.strip()]
+
     def _bundle(self, facts: _CloneFacts, name: str, sha: str) -> tuple[str | None, str]:
-        """Write and verify ``state/wip-exports/<repo>/<safe-name>-<sha8>.bundle``."""
-        stem = f"{safe_name(name)}-{sha[:8]}"
-        target = self._state / EXPORT_DIR / facts.repo / f"{stem}.bundle"
-        temp_ref = f"{TEMP_REF_PREFIX}{stem}"
+        """Write and verify ``state/wip-exports/<clone-id>/<safe-name>-<sha>.bundle``.
+
+        An existing file is reused only when it verifies and lists exactly ``sha``; it is never
+        replaced (PR #647 gate objection 3)."""
+        stem = f"{safe_name(name)}-{sha}"
+        target = self._state / EXPORT_DIR / facts.export_id / f"{stem}.bundle"
+        if target.exists():
+            if self._bundle_heads(facts, target) == [sha]:
+                return str(target), "reused"
+            return None, f"existing export {target.name} does not hold exactly {sha}; not replaced"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             return None, f"export dir: {exc}"
+        temp_file = target.with_name(f"{stem}.tmp-{os.getpid()}.bundle")
+        temp_ref = f"{TEMP_REF_PREFIX}{stem}"
         if self._ok(facts.path, ["update-ref", temp_ref, sha]) is None:
             return None, f"could not create {temp_ref}"
         try:
-            args = ["bundle", "create", str(target), temp_ref]
+            args = ["bundle", "create", str(temp_file), temp_ref]
             if facts.main_sha is not None:
                 args += ["--not", facts.main_sha]
             if self._ok(facts.path, args) is None:
                 return None, "git bundle create failed"
-            if self._ok(facts.path, ["bundle", "verify", str(target)]) is None:
-                return None, "git bundle verify failed"
+            if self._bundle_heads(facts, temp_file) != [sha]:
+                return None, "git bundle verify / list-heads failed"
+            try:
+                # O_EXCL claims the name, so a file that appeared meanwhile is never replaced.
+                os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                return None, f"export {target.name} appeared meanwhile; not replaced"
+            except OSError as exc:
+                return None, f"export: {exc}"
+            try:
+                os.replace(temp_file, target)
+            except OSError as exc:
+                target.unlink(missing_ok=True)
+                return None, f"export move: {exc}"
         finally:
             self._run(facts.path, ["update-ref", "-d", temp_ref])
+            with contextlib.suppress(OSError):
+                temp_file.unlink(missing_ok=True)
         return str(target), ""
 
     # -- per clone --------------------------------------------------------------------------------
 
-    def _clone_facts(self, project: str, path: Path) -> _CloneFacts | None:
-        repo = safe_name(path.name)
-        if self._ok(path, ["rev-parse", "--absolute-git-dir"]) is None:
-            self.decisions.append(
-                Decision(
-                    KIND_CLONE,
-                    repo,
-                    str(path),
-                    project=project,
-                    action=ACTION_ERROR,
-                    reason="not a readable git repository",
-                )
+    def _clone_error(self, project: str, path: Path, reason: str) -> None:
+        self._record(
+            Decision(
+                KIND_CLONE,
+                safe_name(path.name),
+                str(path),
+                project=project,
+                action=ACTION_ERROR,
+                reason=reason,
             )
+        )
+
+    def _clone_facts(self, project: str, path: Path) -> _CloneFacts | None:
+        if self._ok(path, ["rev-parse", "--absolute-git-dir"]) is None:
+            self._clone_error(project, path, "not a readable git repository")
             return None
         main = self._ok(path, ["rev-parse", "--verify", "-q", f"{MAIN_REF}^{{commit}}"])
         url = self._ok(path, ["remote", "get-url", "origin"])
         parsed = parse_remote_url(url) if url else None
-        slug = f"{parsed[0]}/{parsed[1]}" if parsed else None
         return _CloneFacts(
-            repo=repo,
+            repo=safe_name(path.name),
             project=project,
             path=path,
+            export_id=clone_id(project, path),
             main_sha=main.strip() if main else None,
             checked_out=self._checked_out(path),
-            slug=slug,
-            pr_heads=None,
-            pr_error=None,
+            slug=f"{parsed[0]}/{parsed[1]}" if parsed else None,
         )
 
     def _list_refs(
@@ -578,55 +687,81 @@ class WipGc:
         facts = self._clone_facts(project, path)
         if facts is None:
             return
-        local = self._list_refs(facts, [LOCAL_PREFIX.rstrip("/")])
-        remote = self._list_refs(facts, [p.rstrip("/") for p in REMOTE_PREFIXES])
+        local = self._list_refs(facts, [LOCAL_PREFIX])
+        remote = self._list_refs(facts, list(REMOTE_PREFIXES))
         stash = self._list_stash(facts)
         for label, got in (("local wip refs", local), ("remote refs", remote), ("stash", stash)):
             if got is None:
-                self.decisions.append(
-                    Decision(
-                        KIND_CLONE,
-                        facts.repo,
-                        str(path),
-                        project=project,
-                        action=ACTION_ERROR,
-                        reason=f"could not list {label}; kept (fail closed)",
-                    )
-                )
+                self._clone_error(project, path, f"could not list {label}; kept (fail closed)")
         if not (local or remote or stash):
             return
         facts.pr_heads, facts.pr_error = self._prs(facts.slug)
         for ref, sha, ct in local or []:
-            if self._over_budget():
-                break
-            self._local(facts, ref, sha, ct)
+            if self._no_time_for_item():
+                return
+            d = Decision(KIND_LOCAL, facts.repo, ref, sha, facts.project)
+            try:
+                self._local(facts, d, ct)
+            finally:
+                self._record(d)
         for ref, sha, ct in remote or []:
-            if self._over_budget():
-                break
-            self._remote(facts, ref, sha, ct)
-        if stash and not self._over_budget():
+            if self._no_time_for_item():
+                return
+            d = Decision(KIND_REMOTE, facts.repo, ref, sha, facts.project)
+            try:
+                self._remote(facts, d, ct)
+            finally:
+                self._record(d)
+        if stash and not self._no_time_for_item():
             self._stashes(facts, stash)
 
-    def _local(self, facts: _CloneFacts, ref: str, sha: str, ct: str) -> None:
-        name = ref.removeprefix("refs/heads/")
+    def _reachable_from_main(self, facts: _CloneFacts, sha: str) -> bool:
+        """The tip's exact commits are in origin/main. Then there is nothing to export: a bundle
+        that excludes origin/main would be empty, and git refuses to write one."""
+        if facts.main_sha is None:
+            return False
+        res = self._run(facts.path, ["merge-base", "--is-ancestor", sha, facts.main_sha])
+        return res is not None and res.returncode == 0
+
+    def _delete_local(self, facts: _CloneFacts, d: Decision) -> None:
+        if not self._reachable_from_main(facts, str(d.sha)):
+            export, why = self._bundle(facts, d.ref.removeprefix("refs/heads/"), str(d.sha))
+            if export is None:
+                d.action, d.reason = ACTION_ERROR, f"{why}; kept"
+                return
+            d.export = export
+        now_out = self._checked_out(facts.path)
+        if now_out is None or d.ref in now_out:
+            d.action = ACTION_ERROR
+            d.reason = "checked out (or unreadable) right before delete; kept"
+            return
+        d.reason = "about to delete"
+        if not self._intent(d):
+            d.action, d.reason = ACTION_ERROR, "audit row not written; kept"
+            return
+        if self._ok(facts.path, ["update-ref", "-d", d.ref, str(d.sha)]) is None:
+            d.action, d.reason = ACTION_ERROR, "update-ref -d refused (ref moved?); kept"
+            return
+        d.action, d.reason = ACTION_DELETED, "deleted"
+
+    def _local(self, facts: _CloneFacts, d: Decision, ct: str) -> None:
+        sha = str(d.sha)
+        name = d.ref.removeprefix("refs/heads/")
         name_thread, stamp = wip_name_facts(name.removeprefix("wip/"))
-        thread = self._thread_for(facts, name, sha) or name_thread
-        d = Decision(KIND_LOCAL, facts.repo, ref, sha, facts.project, thread)
-        self.decisions.append(d)
+        d.thread_id = self._thread_for(facts, name, sha) or name_thread
         if facts.checked_out is None:
             d.reason = "checked-out branches unreadable; kept (fail closed)"
             return
-        if ref in facts.checked_out:
+        if d.ref in facts.checked_out:
             d.reason = "checked out"
             return
         keep = self._keep_reason(facts, sha)
         if keep is not None:
             d.reason = keep
             return
-        a = self._criterion_a(facts, sha)
-        if a:
+        if self._criterion_a(facts, sha):
             d.criteria.append("A")
-        if self._criterion_b(facts.project, thread, sha, facts.pr_heads):
+        if self._criterion_b(facts.project, d.thread_id, sha, facts.pr_heads):
             d.criteria.append("B")
         if self._idle_enough([stamp, _from_epoch(ct)]):
             d.criteria.append("C")
@@ -636,40 +771,23 @@ class WipGc:
         if self._mode != "on":
             d.action, d.reason = ACTION_WOULD, "shadow"
             return
-        if not a:
-            export, why = self._bundle(facts, name, sha)
-            if export is None:
-                d.action, d.reason = ACTION_ERROR, f"{why}; kept"
-                return
-            d.export = export
-        now_out = self._checked_out(facts.path)
-        if now_out is None or ref in now_out:
-            d.action, d.reason = (
-                ACTION_ERROR,
-                "checked out (or unreadable) right before delete; kept",
-            )
-            return
-        if self._ok(facts.path, ["update-ref", "-d", ref, sha]) is None:
-            d.action, d.reason = ACTION_ERROR, "update-ref -d refused (ref moved?); kept"
-            return
-        d.action, d.reason = ACTION_DELETED, "deleted"
+        self._delete_local(facts, d)
 
-    def _remote(self, facts: _CloneFacts, ref: str, sha: str, ct: str) -> None:
-        name = ref.removeprefix("refs/remotes/origin/")
+    def _remote(self, facts: _CloneFacts, d: Decision, ct: str) -> None:
+        sha = str(d.sha)
+        name = d.ref.removeprefix("refs/remotes/origin/")
         if name.startswith("rescue/"):
             thread, stamp = rescue_name_facts(name.removeprefix("rescue/"))
         else:
             thread, stamp = wip_name_facts(name.removeprefix("wip/"))
-        thread = self._thread_for(facts, name, sha) or thread
-        d = Decision(KIND_REMOTE, facts.repo, ref, sha, facts.project, thread)
-        self.decisions.append(d)
+        d.thread_id = self._thread_for(facts, name, sha) or thread
         keep = self._keep_reason(facts, sha)
         if keep is not None:
             d.reason = keep
             return
         if self._criterion_a(facts, sha):
             d.criteria.append("A")
-        if self._criterion_b(facts.project, thread, sha, facts.pr_heads):
+        if self._criterion_b(facts.project, d.thread_id, sha, facts.pr_heads):
             d.criteria.append("B")
         if self._idle_enough([stamp, _from_epoch(ct)]):
             d.criteria.append("C")
@@ -683,101 +801,126 @@ class WipGc:
         for index, sha, ct, message in entries:
             thread = stash_thread(message)
             d = Decision(KIND_STASH, facts.repo, f"stash@{{{index}}}", sha, facts.project, thread)
-            self.decisions.append(d)
             keep = self._keep_reason(facts, sha)
             if keep is not None:
                 d.reason = keep
-                continue
-            if self._criterion_b(facts.project, thread, sha, facts.pr_heads):
-                d.criteria.append("B")
-            if self._idle_enough([_from_epoch(ct)]):
-                d.criteria.append("C")
-            if not d.criteria:
-                d.reason = "no criterion holds"
-                continue
-            if self._mode != "on":
-                d.action, d.reason = ACTION_WOULD, "shadow"
-                continue
-            todo.append((index, sha, d))
+            else:
+                if self._criterion_b(facts.project, thread, sha, facts.pr_heads):
+                    d.criteria.append("B")
+                if self._idle_enough([_from_epoch(ct)]):
+                    d.criteria.append("C")
+                if not d.criteria:
+                    d.reason = "no criterion holds"
+                elif self._mode != "on":
+                    d.action, d.reason = ACTION_WOULD, "shadow"
+                else:
+                    todo.append((index, sha, d))
+                    continue
+            self._record(d)
         stopped = False
         for index, sha, d in sorted(todo, key=lambda t: t[0], reverse=True):
-            if stopped or self._over_budget():
-                d.reason = "not reached (stopped or out of budget); kept"
-                continue
-            export, why = self._bundle(facts, "stash", sha)
-            if export is None:
-                d.action, d.reason = ACTION_ERROR, f"{why}; kept"
-                continue
-            d.export = export
-            current = self._ok(facts.path, ["rev-parse", "-q", "--verify", f"stash@{{{index}}}"])
-            if current is None or current.strip() != sha:
-                d.action, d.reason = ACTION_ERROR, "stash moved before drop; clone stopped"
-                stopped = True
-                continue
-            if self._ok(facts.path, ["stash", "drop", "-q", f"stash@{{{index}}}"]) is None:
-                d.action, d.reason = ACTION_ERROR, "git stash drop failed; clone stopped"
-                stopped = True
-                continue
-            d.action, d.reason = ACTION_DELETED, "dropped"
+            try:
+                if stopped or self._no_time_for_item():
+                    d.reason = "not reached (stopped or out of time); kept"
+                    continue
+                if not self._drop_stash(facts, d, index, sha):
+                    stopped = True
+            finally:
+                self._record(d)
+
+    def _drop_stash(self, facts: _CloneFacts, d: Decision, index: int, sha: str) -> bool:
+        """Bundle, re-read, drop one entry. ``False`` stops the clone."""
+        export, why = self._bundle(facts, "stash", sha)
+        if export is None:
+            d.action, d.reason = ACTION_ERROR, f"{why}; kept"
+            return True
+        d.export = export
+        current = self._ok(facts.path, ["rev-parse", "-q", "--verify", f"stash@{{{index}}}"])
+        if current is None or current.strip() != sha:
+            d.action, d.reason = ACTION_ERROR, "stash moved before drop; clone stopped"
+            return False
+        d.reason = "about to drop"
+        if not self._intent(d):
+            d.action, d.reason = ACTION_ERROR, "audit row not written; kept"
+            return False
+        if self._ok(facts.path, ["stash", "drop", "-q", f"stash@{{{index}}}"]) is None:
+            d.action, d.reason = ACTION_ERROR, "git stash drop failed; clone stopped"
+            return False
+        d.action, d.reason = ACTION_DELETED, "dropped"
+        return True
 
     # -- patches ----------------------------------------------------------------------------------
 
     def _patches(self) -> None:
-        by_repo: dict[str, tuple[str, Path]] = {
-            safe_name(path.name): (project, path) for project, path in self._clones.items()
-        }
+        by_repo: dict[str, tuple[str, Path] | None] = {}
+        for project, path in self._clones.items():
+            key = safe_name(path.name)
+            # Two clones with one basename cannot say whose patch it is: no project, so no B.
+            by_repo[key] = None if key in by_repo else (project, path)
         try:
             patches = sorted(self._state.glob("*-discarded-*.patch"))
         except OSError as exc:
-            self.decisions.append(
+            self._record(
                 Decision(KIND_PATCH, "-", str(self._state), action=ACTION_ERROR, reason=f"{exc}")
             )
             return
         for patch in patches:
-            if self._over_budget():
-                break
+            if self._no_time_for_item():
+                return
             m = _PATCH_NAME.match(patch.name)
             if m is None:
                 continue
-            repo, thread = m.group("repo"), m.group("thread")
-            listed = patch.with_name(patch.name[: -len(".patch")] + ".untracked.txt")
-            d = Decision(KIND_PATCH, repo, str(patch), thread_id=thread)
-            self.decisions.append(d)
-            mapping = by_repo.get(repo)
-            project = mapping[0] if mapping else None
-            d.project = project
-            heads: list[tuple[str, str]] | None = None
-            if mapping is not None:
-                url = self._ok(mapping[1], ["remote", "get-url", "origin"])
-                parsed = parse_remote_url(url) if url else None
-                heads, _ = self._prs(f"{parsed[0]}/{parsed[1]}" if parsed else None)
+            d = Decision(KIND_PATCH, m.group("repo"), str(patch), thread_id=m.group("thread"))
             try:
-                mtimes = [
-                    datetime.fromtimestamp(p.stat().st_mtime, UTC)
-                    for p in (patch, listed)
-                    if p.exists()
-                ]
-            except OSError as exc:
-                d.action, d.reason = ACTION_ERROR, f"stat failed: {exc}; kept"
-                continue
-            if self._criterion_b(project, thread, None, heads):
-                d.criteria.append("B")
-            if self._idle_enough([_parse_stamp(m.group("ts")), *mtimes]):
-                d.criteria.append("C")
-            if not d.criteria:
-                d.reason = "no criterion holds"
-                continue
-            if self._mode != "on":
-                d.action, d.reason = ACTION_WOULD, "shadow"
-                continue
-            try:
-                patch.unlink()
-                if listed.exists():
-                    listed.unlink()
-            except OSError as exc:
-                d.action, d.reason = ACTION_ERROR, f"delete failed: {exc}"
-                continue
-            d.action, d.reason = ACTION_DELETED, "deleted"
+                self._patch(d, patch, by_repo.get(m.group("repo")), _parse_stamp(m.group("ts")))
+            finally:
+                self._record(d)
+
+    def _patch(
+        self,
+        d: Decision,
+        patch: Path,
+        mapping: tuple[str, Path] | None,
+        stamp: datetime | None,
+    ) -> None:
+        listed = patch.with_name(patch.name[: -len(".patch")] + ".untracked.txt")
+        d.project = mapping[0] if mapping else None
+        heads: list[tuple[str, str]] | None = None
+        if mapping is not None:
+            url = self._ok(mapping[1], ["remote", "get-url", "origin"])
+            parsed = parse_remote_url(url) if url else None
+            heads, _ = self._prs(f"{parsed[0]}/{parsed[1]}" if parsed else None)
+        try:
+            mtimes = [
+                datetime.fromtimestamp(p.stat().st_mtime, UTC)
+                for p in (patch, listed)
+                if p.exists()
+            ]
+        except OSError as exc:
+            d.action, d.reason = ACTION_ERROR, f"stat failed: {exc}; kept"
+            return
+        if self._criterion_b(d.project, d.thread_id, None, heads):
+            d.criteria.append("B")
+        if self._idle_enough([stamp, *mtimes]):
+            d.criteria.append("C")
+        if not d.criteria:
+            d.reason = "no criterion holds"
+            return
+        if self._mode != "on":
+            d.action, d.reason = ACTION_WOULD, "shadow"
+            return
+        d.reason = "about to delete"
+        if not self._intent(d):
+            d.action, d.reason = ACTION_ERROR, "audit row not written; kept"
+            return
+        try:
+            patch.unlink()
+            if listed.exists():
+                listed.unlink()
+        except OSError as exc:
+            d.action, d.reason = ACTION_ERROR, f"delete failed: {exc}"
+            return
+        d.action, d.reason = ACTION_DELETED, "deleted"
 
     # -- entry ------------------------------------------------------------------------------------
 
@@ -785,39 +928,15 @@ class WipGc:
         if self._mode == "off":
             return self.summary()
         for project, path in self._clones.items():
-            if self._over_budget():
+            if self._no_time_for_item():
                 break
             try:
                 self._run_clone(project, path)
             except Exception as exc:  # one clone must never sink the others
-                self.decisions.append(
-                    Decision(
-                        KIND_CLONE,
-                        safe_name(path.name),
-                        str(path),
-                        project=project,
-                        action=ACTION_ERROR,
-                        reason=f"unexpected: {exc}",
-                    )
-                )
-        if not self._over_budget():
+                self._clone_error(project, path, f"unexpected: {exc}")
+        if not self._no_time_for_item():
             self._patches()
-        self._write_log()
         return self.summary()
-
-    def _write_log(self) -> None:
-        if not self.decisions:
-            return
-        try:
-            self._state.mkdir(parents=True, exist_ok=True)
-            with (self._state / LOG_NAME).open("a", encoding="utf-8", newline="\n") as fh:
-                for d in self.decisions:
-                    fh.write(
-                        json.dumps(d.row(self._at, self._mode), ensure_ascii=True, sort_keys=True)
-                    )
-                    fh.write("\n")
-        except OSError as exc:
-            print(f"wip_gc: could not append {LOG_NAME}: {exc}", file=sys.stderr)
 
     def _by_action(self, action: str) -> list[Decision]:
         return [d for d in self.decisions if d.action == action]
@@ -837,6 +956,7 @@ class WipGc:
             "deleted": len(deleted),
             "remote_candidates": len(remote),
             "errors": len(self._by_action(ACTION_ERROR)),
+            "log_errors": self.log_errors,
             "cache_error": self._statuses.error,
             "budget_exhausted": self.budget_exhausted,
             "seconds": round(self._clock() - self._started, 1),
