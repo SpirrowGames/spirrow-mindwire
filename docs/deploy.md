@@ -180,24 +180,18 @@ batch 1, V-4: **feature → develop → release → main**.
   develop→main release PR — `pull_request` triggers read the workflow from the merge ref.
 - **Operational consequence for this loop: the implementer's PRs must target `develop`, not
   `main`.** Through #150–#167 (…2026-07-29) they targeted `main` directly; a PR opened that way
-  after the guard is live goes red. Where the base branch is decided (implementer adapter / prompt)
-  is a code-side follow-up, not covered by this doc.
+  after the guard is live goes red.
 - D-5 is unchanged: merges to `main` are never automated — the human's manual merge remains the
   authoritative guard, now CI-backed.
-- **`develop` is ephemeral: after each develop→main release it is deleted and re-cut from `main`**
-  (Takahito, 2026-08-02 — the same rule his global CLAUDE.md already sets for MindWire, confirmed
-  here as the target repo's rule too). The current branch matches it: `merge-base(main, develop)`
-  is exactly `15883c1`, i.e. develop carries no history of its own from before the V-4 sync.
-  Two consequences worth stating, because both look like bugs otherwise:
-  - **A back-merge `main` → `develop` is never needed.** Re-cutting from `main` achieves it. Do not
-    cherry-pick release commits backwards.
-  - **`main` may legitimately sit ahead of `develop` between releases**, and that self-heals at the
-    re-cut. It happened on 2026-08-02: bot PR #174 (`0be6a7e`, the nightly baseline refresh) was
-    merged straight into `main` — wrong under V-4, and only possible because the guard is not live
-    on `main` yet. The next release merge keeps `main`'s newer baseline (develop never touched those
-    files after the merge-base, so there is no conflict), and the re-cut then clears the divergence.
-    The interim cost is real but bounded: `develop` carries the stale May baseline — the `null`
-    `chunk_memory_kb` / `seam_octree_leaf_usage` that #174 filled in — until the next release.
+- **`develop` is kept across releases: after each develop→main release it is fast-forwarded onto
+  the new `main` tip in place, never deleted and never re-cut from `main`.** The earlier rule
+  (delete and re-cut, 2026-08-02) was replaced because deleting the base branch made GitHub move
+  open PRs onto `main` (voxelworld PRs #204 / #207, 2026-08-30 / 08-31). The procedure is written
+  in exactly one place: the section of voxelworld `docs/branching.md` marked
+  `EPHEMERAL-DEVELOP-PROCEDURE-V1`. Do not copy it here; link to it.
+- **The implementer opens its PRs against `develop`.** This is now fixed in its system prompt
+  (`adapters/implementer.py`), so every repository the loop works in needs a `develop` branch
+  (see [`onboarding-a-project.md`](onboarding-a-project.md)).
 
 > **Where this rule has to live.** The implementer runs with `setting_sources=[]` (SDK isolation, a
 > deliberate credential-surface fix — see the adapter), so it does **not** read any `CLAUDE.md`. A
@@ -598,17 +592,25 @@ the P4-3 v4.1 fail-closed policy skips the flush path that would invoke
 
 ### Which thread gets driven
 
-The sweep list lives in **`<data_dir>/config/sweep.json`** (template: `deploy/sweep.json.example`),
-not in the script. Each entry is a `(project, thread_id, repo_dir)` triple, and order is priority:
+The sweep config lives in **`<data_dir>/config/sweep.json`** (template: `deploy/sweep.json.example`,
+whose comment block documents every key), not in the script. **Discovery is the default:** every
+live thread of a project listed under `clones` becomes a candidate on each tick, unless it is in
+`exclude` or has been idle longer than `intake.max_idle_days` (production runs `intake.mode: on`).
+`candidates` holds only the exceptions: threads that need priority, or that discovery would not
+pick up. Each candidate is a `(project, thread_id, repo_dir)` triple:
 
 ```json
-{"candidates": [
-  {"project": "spirrow-voxelworld", "thread_id": "T-…", "repo_dir": "C:/workspace/sandbox/voxelworld-impl"},
-  {"project": "spirrow-mindwire",   "thread_id": "T-…", "repo_dir": "C:/workspace/sandbox/mindwire-impl"}
+{"clones": {"spirrow-voxelworld": "C:/workspace/sandbox/voxelworld-impl"},
+ "intake": {"mode": "on"},
+ "candidates": [
+  {"project": "spirrow-voxelworld", "thread_id": "T-…", "repo_dir": "C:/workspace/sandbox/voxelworld-impl"}
 ]}
 ```
 
-Two things follow from it being config:
+To put a new project under the loop, follow [`onboarding-a-project.md`](onboarding-a-project.md):
+`clones` is the one entry it needs in this file.
+
+Three things follow from it being config:
 
 - **The loop is not single-project.** The wrapper rewrites `[loop].project`, `[loop].repo_dir` and
   `[conductor].task_thread_id` per candidate, so MindWire's own threads can be driven alongside the
@@ -621,7 +623,8 @@ Two things follow from it being config:
 
 > Originally this list was a literal in the script. That meant adding one thread cost a PR, and — worse
 > — a thread that was simply *not listed* was never picked up **at all, silently**. That is how
-> `T-pr-gate-adr-index-scope` sat stranded after being opened. State keys are `project/thread_id` for
+> `T-pr-gate-adr-index-scope` sat stranded after being opened. Moving the list to config fixed the
+> first; discovery (`clones` + `intake`) fixed the second. State keys are `project/thread_id` for
 > the same reason: thread ids are only unique within a project.
 
 The wrapper **advances past any candidate the conductor reports no work for**, so one settled thread
