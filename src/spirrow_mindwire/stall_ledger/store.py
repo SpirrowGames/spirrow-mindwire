@@ -139,7 +139,8 @@ def _str_list(value: object, name: str) -> list[str]:
 def _parse_attempt(raw: object) -> RemedyAttempt:
     """A stored remedy attempt, read only far enough for ``origin()`` (msg-4687 §3-2).
 
-    D-16ab never writes attempts; the refire unit owns their format. The fields
+    D-16ab never writes attempts; their format is the one the (never wired, now removed) refire
+    unit was to write. The fields
     ``origin()`` reads (``at``, ``state``, ``emitted_event_ids``) are required; the rest
     fall back to neutral values, since D-16ab never interprets them.
     """
