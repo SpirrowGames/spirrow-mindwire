@@ -35,7 +35,12 @@ from typing import Any
 from spirrow_mindwire.stall_ledger.adapters import ProjectControl
 from spirrow_mindwire.stall_ledger.notify import OpenStop
 from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK, detail_words, one
-from spirrow_mindwire.stall_ledger.reasons import StateFiles, deferred_finding, explain_thread
+from spirrow_mindwire.stall_ledger.reasons import (
+    StateFiles,
+    deferral_applies,
+    deferred_finding,
+    explain_thread,
+)
 from spirrow_mindwire.stall_ledger.scope import LoopScope
 
 #: A hold older than this is notified (the board shows every hold from the start).
@@ -222,8 +227,7 @@ def early_thread_stops(
         if not project or not thread_id:
             continue  # not a "<project>/<thread>" key: it names no thread the ledger knows
         head = heads.get(unit)
-        at = row.get("head")
-        if at and isinstance(head, dict) and head.get("last_msg_id") not in (None, at):
+        if not deferral_applies(row, head if isinstance(head, dict) else None):
             continue
         diagnosis = explain_thread(
             project,

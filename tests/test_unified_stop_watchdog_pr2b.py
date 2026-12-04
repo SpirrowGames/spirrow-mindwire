@@ -22,7 +22,7 @@ from spirrow_mindwire.conductor.head_skip import TERMINAL_STOP_REASONS
 from spirrow_mindwire.stall_ledger import standing
 from spirrow_mindwire.stall_ledger.notify import NoticeState, OpenStop, plan
 from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK
-from spirrow_mindwire.stall_ledger.reasons import load_state_files
+from spirrow_mindwire.stall_ledger.reasons import explain_thread, load_state_files
 from spirrow_mindwire.stall_ledger.scope import LoopScope
 
 T0 = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
@@ -311,6 +311,17 @@ def test_a_reason_recorded_on_an_older_head_is_dropped(tmp_path: Path) -> None:
     # ... and the sweep drops it on its next tick, even without launching.
     rows = _sweep(tmp_path, T0 + timedelta(minutes=2), {"p/T-a": "held"}, heads={"p/T-a": "msg-2"})
     assert rows == {}
+
+
+def test_the_ledgers_own_diagnosis_drops_an_old_heads_reason_too(tmp_path: Path) -> None:
+    """Round 2: the ordinary (6h) stop of the thread must not name the old reason either."""
+    _sweep(tmp_path, T0, {"p/T-a": "env-terminal"}, heads={"p/T-a": "msg-1"})
+    files = load_state_files(tmp_path)
+    for msg, named in (("msg-1", True), ("msg-2", False)):
+        head = _head_of(msg)["thread:p/T-a"]
+        assert isinstance(head, dict)
+        got = explain_thread("p", "T-a", head=head, files=files, scope=SCOPE, now=T0)
+        assert ("認証" in got.reason) is named, msg
 
 
 def test_the_same_cause_on_a_new_head_starts_a_new_stop(tmp_path: Path) -> None:

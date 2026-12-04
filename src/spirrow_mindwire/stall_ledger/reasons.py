@@ -121,6 +121,15 @@ def _head_finding(detail: str) -> Finding:
     return Finding("head_unreadable", {"detail": detail_words(detail)})
 
 
+def deferral_applies(row: Mapping[str, Any], head: Mapping[str, Any] | None) -> bool:
+    """Does a thread's ``launch-deferred.json`` row still explain it? Not once the thread's head
+    has moved past the head it was held back on (PR #640 gate rounds 1-2): that reason is old.
+    A row or a head without the msg id cannot be compared, and still applies."""
+    at = row.get("head")
+    current = head.get("last_msg_id") if head is not None else None
+    return not at or current is None or current == at
+
+
 def deferred_finding(entry: Mapping[str, Any]) -> Finding:
     """The finding of one ``launch-deferred.json`` row (a thread's or the whole sweep's)."""
     cause = str(entry.get("cause") or "")
@@ -192,7 +201,7 @@ def explain_thread(
         }
         found.append(Finding("spawn_refused_thread", params))
     deferred = files.launch_deferred.get(f"thread:{key}")
-    if isinstance(deferred, dict):
+    if isinstance(deferred, dict) and deferral_applies(deferred, head):
         found.append(deferred_finding(deferred))
     for run in files.inflight.values():
         if isinstance(run, dict) and run.get("key") == key:
@@ -275,6 +284,7 @@ def explain(
 __all__ = [
     "UNKNOWN",
     "StateFiles",
+    "deferral_applies",
     "deferred_finding",
     "explain",
     "explain_thread",
