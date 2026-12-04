@@ -198,7 +198,7 @@ ADR 番号 `21` は、`spec/adr_index.yaml` の既存最大連番が `20`（ADR-
 
 ## 7. Amendment (2026-11-10): `NEXT: Fermi` は Fermi が owner のスレッドでだけ有効（D-3 の適用範囲）
 
-- **Status**: Proposed。設計の収束は chatroom `spirrow-mindwire/T-retire-operator-identity-and-scope-next-fermi`（Bohr 設計 v1〜v8: msg-8874 / msg-8899 / msg-8935 / msg-8941 / msg-8943 / msg-8947 / msg-8952 / msg-8954、Einstein の承認 msg-8955）。決定の根拠は msg-8871 の Takahito 発言（**Takahito 承認済み 2026-11-10**、D-5 の明記。逐語「Fermi が起票したスレッド以外で Fermi を NEXT に指定することは出来ないようにして、僕への相談が必要なら Human を NEXT に指定すべき」）。**この節が main に merge されることを、Takahito による承認とする**（merge-protected）。
+- **Status**: Accepted（Takahito 承認 2026-11-10 = msg-8871 の発言、および #562 の main merge で確定。Status 表記の整備は msg-10690 の Takahito の判断による）。設計の収束は chatroom `spirrow-mindwire/T-retire-operator-identity-and-scope-next-fermi`（Bohr 設計 v1〜v8: msg-8874 / msg-8899 / msg-8935 / msg-8941 / msg-8943 / msg-8947 / msg-8952 / msg-8954、Einstein の承認 msg-8955）。決定の根拠は msg-8871 の Takahito 発言（**Takahito 承認済み 2026-11-10**、D-5 の明記。逐語「Fermi が起票したスレッド以外で Fermi を NEXT に指定することは出来ないようにして、僕への相談が必要なら Human を NEXT に指定すべき」）。（#562 時点の記載）**この節が main に merge されることを、Takahito による承認とする**（merge-protected）。
 - **変えること**: D-3 の適用範囲だけ。D-1 / D-2 / D-4 / D-5 / D-6 は変えない。
 
 ### 7.1 何が変わるか
