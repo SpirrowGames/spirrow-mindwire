@@ -43,12 +43,54 @@ $assign = $ast.FindAll({ param($n)
         $n.Left.Extent.Text -eq '$DirtyCloneExitCode' }, $true) | Select-Object -First 1
 $DirtyCloneExitCode = [int]$assign.Right.Extent.Text
 
+# --- host env isolation (T-retire-operator-identity-and-scope-next-fermi PR-5, msg-10737/10739) ---
+# The lifted Test-StallLedgerNotifies reads $env:MINDWIRE_STALL_NOTIFY, and the sweep's notifier
+# reads $env:MINDWIRE_NOTIFY_DISCORD_WEBHOOK; a host that sets them (the loop host does) changed
+# the notification counts below. Each is saved (set-or-not and its value) and cleared here, and
+# put back in the `finally` at the end of this file: a variable that was set gets its own value
+# back, one that was unset stays unset. The save/restore helpers are pinned by the
+# 'env isolation:' checks just below (tests/Test-DirtyCloneStagedAlerts.ps1).
+$script:isolatedEnvNames = @('MINDWIRE_NOTIFY_DISCORD_WEBHOOK', 'MINDWIRE_STALL_NOTIFY')
+function Save-IsolatedEnv {
+    param([string[]]$Names)
+    $saved = @{}
+    foreach ($n in $Names) {
+        $isSet = Test-Path -LiteralPath "Env:$n"
+        $saved[$n] = @{ set = $isSet; value = $(if ($isSet) { (Get-Item -LiteralPath "Env:$n").Value } else { $null }) }
+        if ($isSet) { Remove-Item -LiteralPath "Env:$n" }
+    }
+    return $saved
+}
+function Restore-IsolatedEnv {
+    param([hashtable]$Saved)
+    foreach ($n in $Saved.Keys) {
+        if ($Saved[$n].set) { Set-Item -LiteralPath "Env:$n" -Value $Saved[$n].value }
+        elseif (Test-Path -LiteralPath "Env:$n") { Remove-Item -LiteralPath "Env:$n" }
+    }
+}
+
 $script:failures = 0
 function Check {
     param([string]$Name, $Expected, $Actual)
     if ($Expected -eq $Actual) { Write-Host ("  PASS  {0}" -f $Name) }
     else { $script:failures++; Write-Host ("  FAIL  {0} — expected '{1}', got '{2}'" -f $Name, $Expected, $Actual) }
 }
+
+# --- env isolation helpers (PR-5) ---------------------------------------------------------------
+$probeSet = 'MINDWIRE_TEST_DIRTYCLONE_ISO_SET'; $probeUnset = 'MINDWIRE_TEST_DIRTYCLONE_ISO_UNSET'
+Set-Item -LiteralPath "Env:$probeSet" -Value 'v1'
+if (Test-Path -LiteralPath "Env:$probeUnset") { Remove-Item -LiteralPath "Env:$probeUnset" }
+$probeSaved = Save-IsolatedEnv -Names @($probeSet, $probeUnset)
+Check 'env isolation: a set variable is cleared' $false (Test-Path -LiteralPath "Env:$probeSet")
+Set-Item -LiteralPath "Env:$probeUnset" -Value 'leaked'
+Restore-IsolatedEnv -Saved $probeSaved
+Check 'env isolation: a set variable gets its own value back' 'v1' (Get-Item -LiteralPath "Env:$probeSet").Value
+Check 'env isolation: an unset variable is unset again' $false (Test-Path -LiteralPath "Env:$probeUnset")
+Remove-Item -LiteralPath "Env:$probeSet"
+
+$script:hostEnvSaved = Save-IsolatedEnv -Names $script:isolatedEnvNames
+Check 'env isolation: host notify variables are cleared for this run' 0 @($script:isolatedEnvNames | Where-Object { Test-Path -LiteralPath "Env:$_" }).Count
+try {
 
 function New-Payload {
     param([string]$Reason, [string]$Head)
@@ -337,6 +379,9 @@ try {
 finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+}
+finally { Restore-IsolatedEnv -Saved $script:hostEnvSaved }
 
 if ($script:failures -gt 0) { Write-Host "$($script:failures) check(s) FAILED"; exit 1 }
 Write-Host "all staged-alert checks passed"
