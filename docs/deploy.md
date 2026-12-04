@@ -1379,7 +1379,10 @@ repo, ref or path, sha, criteria, action, export path and reason. Each row is ap
 the moment the decision is made; a delete or drop also gets an `intent` row right before it runs,
 so a run killed half-way still leaves every finished deletion on disk. Every git / gh call is
 bounded by the time left before the script's own 45 s deadline, and no item starts with less than
-8 s left, so the run ends by itself before the wrapper's 60 s bound. The sweep log gets one
+8 s left, so the run ends by itself before the wrapper's 60 s bound, whatever the number of items.
+When time runs out, each loop stops walking and writes one `not_reached` row with the count of
+items it did not reach (never one row per item); the summary carries `not_reached`,
+`clones_not_visited` and `patches_skipped`. The sweep log gets one
 `wip-gc: mode=... deleted=... would_delete=... remote_candidates=...` line.
 
 **Notice.** One Discord message per run, only when mode `on` deleted something or an origin ref is

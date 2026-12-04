@@ -466,8 +466,11 @@ def test_stash_sha_mismatch_stops_the_clone(clone: Path, state: Path) -> None:
     assert not [c for c in spy.calls if c[:2] == ["stash", "drop"]]
     assert len(_git(clone, "stash", "list").splitlines()) == 3
     stash = {d.ref: d for d in gc.decisions if d.kind == "stash"}
-    assert stash["stash@{0}"].action == "kept" and "not reached" in stash["stash@{0}"].reason
     assert stash["stash@{1}"].action == "error" and "moved" in stash["stash@{1}"].reason
+    # The entry after the stop is not walked: one count row, not a row of its own.
+    assert "stash@{0}" not in stash and gc.not_reached == 1
+    counts = [r for r in _log(state) if r["action"] == "not_reached"]
+    assert [r["reason"] for r in counts] == ["not_reached: 1 stash entries to drop (clone stopped)"]
 
 
 def test_stash_b_needs_a_thread_token(clone: Path, state: Path) -> None:
@@ -783,3 +786,95 @@ def test_subprocess_timeouts_never_exceed_the_time_left(clone: Path, state: Path
     clock.t += wip_gc.RUN_DEADLINE_S - 12  # 12 s left when the run starts
     gc.run()
     assert spy.timeouts and max(spy.timeouts) <= 12
+
+
+# -- PR #647 gate round 2: every loop stops on time, whatever the number of items ---------------
+
+
+class _SlowAudit(WipGc):
+    """Every audit append (an fsync in production) advances the fake clock by ``step``."""
+
+    def __init__(self, *, clock: _Clock, step: float, **kw: Any) -> None:
+        super().__init__(clock=clock, **kw)
+        self._fake = clock
+        self._step = step
+        self.appends = 0
+
+    def _append(self, row: dict[str, Any]) -> bool:
+        self.appends += 1
+        self._fake.t += self._step
+        return super()._append(row)
+
+
+def _slow(clone: Path, state: Path, *, step: float, mode: str, now: datetime, **kw: Any) -> Any:
+    clock = _Clock()
+    gc = _SlowAudit(
+        clones=kw.pop("clones", {PROJECT: clone}),
+        state_dir=state,
+        mode=mode,
+        list_prs=_prs([]),
+        now=lambda: now,
+        clock=clock,
+        step=step,
+    )
+    return gc, clock
+
+
+def _many_stashes(clone: Path, n: int) -> None:
+    # Distinct commits: the stash reflog drops a repeated sha, so `stash store` cannot fake it.
+    for i in range(n):
+        _stash(clone, f"edit {i}")
+
+
+def _assert_bounded(gc: Any, clock: _Clock, summary: dict[str, Any], total: int) -> None:
+    assert summary["kind"] == "wip_gc" and summary["budget_exhausted"]
+    # The run stopped walking: it ends within one item's time of the deadline.
+    assert clock.t - 1000.0 <= wip_gc.RUN_DEADLINE_S
+    decided = len([d for d in gc.decisions if d.kind != "clone"])
+    assert 0 < decided < total and summary["not_reached"] == total - decided
+    counts = [
+        r for r in _log(gc._state) if r["action"] == "not_reached" and "clones" not in r["reason"]
+    ]
+    assert len(counts) == 1 and counts[0]["reason"].startswith(f"not_reached: {total - decided} ")
+
+
+def test_stash_evaluation_stops_on_time(clone: Path, state: Path) -> None:
+    _many_stashes(clone, 25)
+    gc, clock = _slow(clone, state, step=3.0, mode="shadow", now=datetime.now(UTC))
+    summary = gc.run()
+    _assert_bounded(gc, clock, summary, 25)
+    assert gc.appends < 16  # not one fsync per entry
+
+
+def test_stash_deletion_stops_on_time(clone: Path, state: Path) -> None:
+    _many_stashes(clone, 10)
+    gc, clock = _slow(clone, state, step=5.0, mode="on", now=LATER)
+    summary = gc.run()
+    _assert_bounded(gc, clock, summary, 10)
+    assert summary["deleted"] == 10 - summary["not_reached"]
+    assert len(_git(clone, "stash", "list").splitlines()) == summary["not_reached"]
+
+
+def test_ref_loops_stop_on_time_and_skip_the_rest(clone: Path, state: Path) -> None:
+    sha = _wip(clone, f"T-r-{datetime.now(UTC):%Y%m%dT%H%M%SZ}")
+    for i in range(30):
+        _git(clone, "update-ref", f"refs/heads/wip/T-l{i:02d}-{STAMP}", sha)
+        _git(clone, "update-ref", f"refs/remotes/origin/wip/T-r{i:02d}-{STAMP}", sha)
+    _patch(state)
+    clones = {PROJECT: clone, "second": clone.parent / "never-visited"}
+    gc, clock = _slow(clone, state, step=2.0, mode="shadow", now=datetime.now(UTC), clones=clones)
+    summary = gc.run()
+    _assert_bounded(gc, clock, summary, 61)
+    assert summary["clones_not_visited"] == 1 and summary["patches_skipped"]
+    clone_rows = [
+        r for r in _log(state) if r["action"] == "not_reached" and "clones" in r["reason"]
+    ]
+    assert len(clone_rows) == 1 and "second" in clone_rows[0]["ref"]
+
+
+def test_patch_loop_stops_on_time(clone: Path, state: Path) -> None:
+    for i in range(40):
+        _patch(state, thread=f"T-p{i:02d}")
+    gc, clock = _slow(clone, state, step=2.0, mode="shadow", now=datetime.now(UTC))
+    summary = gc.run()
+    _assert_bounded(gc, clock, summary, 40)

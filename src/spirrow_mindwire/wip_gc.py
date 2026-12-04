@@ -125,6 +125,8 @@ ACTION_DELETED = "deleted"
 ACTION_REMOTE = "remote_candidate"
 ACTION_ERROR = "error"
 ACTION_INTENT = "intent"  # log-only: written right before a destructive step
+# log-only: one row for the items a loop did not reach when time ran out (never one row each)
+ACTION_NOT_REACHED = "not_reached"
 
 _STAMP_FMT = "%Y%m%dT%H%M%SZ"
 _WIP_NAME = re.compile(r"^(?P<body>.+)-(?P<ts>\d{8}T\d{6}Z)$")
@@ -433,6 +435,9 @@ class WipGc:
         self.decisions: list[Decision] = []
         self.budget_exhausted = False
         self.log_errors = 0
+        self.not_reached = 0
+        self.clones_not_visited = 0
+        self.patches_skipped = False
 
     # -- time -------------------------------------------------------------------------------------
 
@@ -464,6 +469,25 @@ class WipGc:
         """The decision is final: keep it for the summary and put it on disk now."""
         self.decisions.append(d)
         self._append(d.row(self._at, self._mode))
+
+    def _not_reached(
+        self, repo: str, where: str, count: int, what: str, *, items: bool = True
+    ) -> None:
+        """Out of time (or stopped): ONE row for the ``count`` items not walked, never one row per
+        item, so the run ends whatever the number of items (PR #647 gate round 2)."""
+        if count <= 0:
+            return
+        if items:
+            self.not_reached += count
+        self._append(
+            Decision(
+                KIND_CLONE,
+                repo,
+                where,
+                action=ACTION_NOT_REACHED,
+                reason=f"not_reached: {count} {what}",
+            ).row(self._at, self._mode)
+        )
 
     def _intent(self, d: Decision) -> bool:
         """The row written right before a destructive step. No row, no step (fail closed)."""
@@ -696,23 +720,24 @@ class WipGc:
         if not (local or remote or stash):
             return
         facts.pr_heads, facts.pr_error = self._prs(facts.slug)
-        for ref, sha, ct in local or []:
+        items: list[tuple[str, str, str, str]] = [
+            *((KIND_LOCAL, ref, sha, ct) for ref, sha, ct in local or []),
+            *((KIND_REMOTE, ref, sha, ct) for ref, sha, ct in remote or []),
+        ]
+        for pos, (kind, ref, sha, ct) in enumerate(items):
             if self._no_time_for_item():
+                left = len(items) - pos + len(stash or [])
+                self._not_reached(facts.repo, str(path), left, "refs / stash entries (out of time)")
                 return
-            d = Decision(KIND_LOCAL, facts.repo, ref, sha, facts.project)
+            d = Decision(kind, facts.repo, ref, sha, facts.project)
             try:
-                self._local(facts, d, ct)
+                if kind == KIND_LOCAL:
+                    self._local(facts, d, ct)
+                else:
+                    self._remote(facts, d, ct)
             finally:
                 self._record(d)
-        for ref, sha, ct in remote or []:
-            if self._no_time_for_item():
-                return
-            d = Decision(KIND_REMOTE, facts.repo, ref, sha, facts.project)
-            try:
-                self._remote(facts, d, ct)
-            finally:
-                self._record(d)
-        if stash and not self._no_time_for_item():
+        if stash:
             self._stashes(facts, stash)
 
     def _reachable_from_main(self, facts: _CloneFacts, sha: str) -> bool:
@@ -798,7 +823,11 @@ class WipGc:
 
     def _stashes(self, facts: _CloneFacts, entries: list[tuple[int, str, str, str]]) -> None:
         todo: list[tuple[int, str, Decision]] = []
-        for index, sha, ct, message in entries:
+        for pos, (index, sha, ct, message) in enumerate(entries):
+            if self._no_time_for_item():
+                left = len(entries) - pos + len(todo)
+                self._not_reached(facts.repo, str(facts.path), left, "stash entries (out of time)")
+                return
             thread = stash_thread(message)
             d = Decision(KIND_STASH, facts.repo, f"stash@{{{index}}}", sha, facts.project, thread)
             keep = self._keep_reason(facts, sha)
@@ -817,12 +846,17 @@ class WipGc:
                     todo.append((index, sha, d))
                     continue
             self._record(d)
+        ordered = sorted(todo, key=lambda t: t[0], reverse=True)
         stopped = False
-        for index, sha, d in sorted(todo, key=lambda t: t[0], reverse=True):
+        for pos, (index, sha, d) in enumerate(ordered):
+            if stopped or self._no_time_for_item():
+                why = "clone stopped" if stopped else "out of time"
+                left = len(ordered) - pos
+                self._not_reached(
+                    facts.repo, str(facts.path), left, f"stash entries to drop ({why})"
+                )
+                return
             try:
-                if stopped or self._no_time_for_item():
-                    d.reason = "not reached (stopped or out of time); kept"
-                    continue
                 if not self._drop_stash(facts, d, index, sha):
                     stopped = True
             finally:
@@ -864,8 +898,10 @@ class WipGc:
                 Decision(KIND_PATCH, "-", str(self._state), action=ACTION_ERROR, reason=f"{exc}")
             )
             return
-        for patch in patches:
+        for pos, patch in enumerate(patches):
             if self._no_time_for_item():
+                left = len(patches) - pos
+                self._not_reached("-", str(self._state), left, "patch files (out of time)")
                 return
             m = _PATCH_NAME.match(patch.name)
             if m is None:
@@ -927,14 +963,21 @@ class WipGc:
     def run(self) -> dict[str, Any]:
         if self._mode == "off":
             return self.summary()
-        for project, path in self._clones.items():
+        clones = list(self._clones.items())
+        for pos, (project, path) in enumerate(clones):
             if self._no_time_for_item():
+                self.clones_not_visited = len(clones) - pos
+                names = ", ".join(p for p, _ in clones[pos:])
+                skipped = self.clones_not_visited
+                self._not_reached("-", names, skipped, "clones (out of time)", items=False)
                 break
             try:
                 self._run_clone(project, path)
             except Exception as exc:  # one clone must never sink the others
                 self._clone_error(project, path, f"unexpected: {exc}")
-        if not self._no_time_for_item():
+        if self._no_time_for_item():
+            self.patches_skipped = True
+        else:
             self._patches()
         return self.summary()
 
@@ -957,6 +1000,9 @@ class WipGc:
             "remote_candidates": len(remote),
             "errors": len(self._by_action(ACTION_ERROR)),
             "log_errors": self.log_errors,
+            "not_reached": self.not_reached,
+            "clones_not_visited": self.clones_not_visited,
+            "patches_skipped": self.patches_skipped,
             "cache_error": self._statuses.error,
             "budget_exhausted": self.budget_exhausted,
             "seconds": round(self._clock() - self._started, 1),
