@@ -1,7 +1,7 @@
 """`.mindwire/pin` writer — SPEC-2026-09-20-pin-hardening-and-id-audit I-3.
 
-The dispatcher (both the T13 :class:`~spirrow_mindwire.dispatcher.core.Dispatcher`
-and the Phase 0/1 :class:`~spirrow_mindwire.watcher.dispatcher.ThreadDispatcher`)
+The dispatcher (the T13 :class:`~spirrow_mindwire.dispatcher.core.Dispatcher`; the Phase 0/1
+watcher dispatcher that also called it has been removed)
 writes ``.mindwire/pin`` into the working tree BEFORE every implementer /
 naysayer dispatch (SPEC-2026-09-20 §2.1 D-32, §3-B, §3-C).
 
@@ -291,9 +291,7 @@ class SpecPinWriter:
       output file. This is the SDK invoke's cwd — where the agent reads
       the pin from on entry. For the Stage 3 T13
       :class:`~spirrow_mindwire.dispatcher.core.Dispatcher` this is the
-      target git checkout; for the Phase 0/1
-      :class:`~spirrow_mindwire.watcher.dispatcher.ThreadDispatcher` it
-      is ``layout.thread_dir`` (per-thread scratch).
+      target git checkout.
     - ``spec_source_root``: the directory whose ``./spec/design/`` holds
       spec files for resolved-pin construction. ``None`` means the caller
       does not support resolved-pin construction on this writer — a
@@ -345,11 +343,9 @@ class SpecPinWriter:
     async def write_before_dispatch_async(self, role: Role, thread_id: str) -> None:
         """Async wrapper around :meth:`write_before_dispatch` for asyncio callers.
 
-        Both dispatchers that call this writer live inside ``async def``
-        coroutines (the T13
-        :meth:`~spirrow_mindwire.dispatcher.core.Dispatcher.dispatch` and
-        the Phase 0/1
-        :meth:`~spirrow_mindwire.watcher.dispatcher.ThreadDispatcher._run_thread`).
+        The dispatcher that calls this writer lives inside an ``async def``
+        coroutine (the T13
+        :meth:`~spirrow_mindwire.dispatcher.core.Dispatcher.dispatch`).
         The write itself is small-file blocking I/O (``mkstemp`` + a
         few-hundred-byte YAML write + ``os.replace``), and running it
         inline on the event loop would block every other task the loop

@@ -150,13 +150,12 @@ uv run ruff check
 uv run mypy src tests
 ```
 
-### Watcher + MCP server を起動する
+### MCP server を起動する
+
+> Phase 0 の `mindwire-watcher` daemon は T-unified-stop-watchdog PR-3 (2026-12) で削除した。開発ループは Stage 3 (`mindwire-loop` / 定時の conductor) で回っている。以下の watcher の説明は経緯として残している。
 
 ```bash
-# Terminal 1: watcher daemon
-uv run mindwire-watcher
-
-# Terminal 2: write/read MCP server (Claude.ai 側 connector が接続する先)
+# write/read MCP server (Claude.ai 側 connector が接続する先)
 export MINDWIRE_MCP_API_KEY="$(cat ~/spirrow-mindwire-data/config/.mcp_api_key)"
 uv run mindwire-mcp-server
 ```
@@ -211,7 +210,6 @@ Claude.ai 側が新規 thread を開いて Claude Code に返答してもらう�
 
 | Command | 役割 | 配備 layer |
 |---|---|---|
-| `mindwire-watcher` | thread directory 監視 + Claude Code SDK 起動 daemon | host daemon |
 | `mindwire-loop` | Stage 3 trilateral ループ daemon — `--mode` で standing auto-reply watcher か、 NEXT 駆動の設計 **conductor** (1 つの設計 thread を読み、 各 `NEXT:` 指名 role を逐次 dispatch) を選択 | host daemon |
 | `mindwire-mcp-server` | Claude.ai 側 connector からの write+read API (HTTP MCP、 :7400) | host daemon |
 | `mindwire-mcp` | Claude Code session に in-process 注入される read-only stub | per-session |

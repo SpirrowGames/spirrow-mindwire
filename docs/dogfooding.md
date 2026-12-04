@@ -14,7 +14,7 @@ sync with the watcher / `mindwire-mcp-server` config defaults.
    - `cd <spirrow-phanthand repo>` → `uv run phanthand`
    - default listen `http://127.0.0.1:7300`, config `config.yaml`
    - health: `curl http://127.0.0.1:7300/health` → `{"success":true,...}`
-2. **MindWire watcher** — dispatch side.
+2. **MindWire watcher** — dispatch side. *Removed in T-unified-stop-watchdog PR-3 (2026-12); kept here as history.*
    - `cd <spirrow-mindwire repo>`
    - `PHANTHAND_API_KEY=<value-from-phanthand-config>` set
    - `uv run mindwire-watcher`

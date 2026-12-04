@@ -137,9 +137,9 @@ class WatcherConfig(_StrictModel):
     window are gated by :attr:`dedup_ttl_seconds` (=5s default — much
     shorter than the retry duration, so duplicate events that arrive
     *while a retry sleep is in progress* are not deduped by
-    :class:`~spirrow_mindwire.watcher.dedup.DedupCache` alone; the
-    per-thread asyncio lock in :class:`~spirrow_mindwire.watcher.dispatcher.ThreadDispatcher`
-    serializes them, so they wait until the retry session ends).
+    the dedup cache alone; the per-thread asyncio lock in the Phase 0/1
+    dispatcher (removed in T-unified-stop-watchdog PR-3) serialized them,
+    so they waited until the retry session ended).
 
     Validation (sub-PR 3 O-2 (b) audit): the tuple must be non-strictly
     monotonic (each element ≥ the previous one) to keep backoff
