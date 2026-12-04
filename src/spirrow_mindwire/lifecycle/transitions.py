@@ -192,11 +192,8 @@ def transition_state(
             )
 
     # Inline meta read (semantically equivalent to
-    # ``spirrow_mindwire.watcher.loader.load_thread_meta``). Duplicated
-    # here to keep the lifecycle layer free of a watcher dependency
-    # (lifecycle is lower in the layering than watcher). Promoting
-    # ``load_thread_meta`` into ``filesystem/`` so both layers can share
-    # it is a follow-up clean-up tracked separately, not in scope here.
+    # ``spirrow_mindwire.filesystem.thread_loader.load_thread_meta``).
+    # Sharing that function here is a separate clean-up, not in scope.
     old_meta_text = layout.meta_path.read_text(encoding="utf-8")
     old_meta = ThreadMeta.model_validate(yaml.safe_load(old_meta_text))
 

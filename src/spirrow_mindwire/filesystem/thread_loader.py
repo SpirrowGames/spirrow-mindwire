@@ -3,8 +3,10 @@
 architecture.md §3 fixes the layout. The loader is read-only: it
 parses YAML / Markdown and returns validated pydantic models. Atomic-
 write guarantees from ``filesystem.atomic_write_text`` mean we never
-observe a partially-written file (the watcher patterns ignore
-``*.tmp`` anyway).
+observe a partially-written file.
+
+Moved here from the Phase 0/1 ``watcher`` package when that package was
+removed (T-unified-stop-watchdog PR-3); the MCP write server reads with it.
 """
 
 from __future__ import annotations
@@ -32,9 +34,7 @@ def load_messages(layout: ThreadDirLayout) -> list[Message]:
     """Load every ``NNN-from-{cai|cc}.md`` under the thread, sorted by seq.
 
     Files that don't match the canonical filename pattern are skipped
-    silently — the watcher's pattern filter is supposed to keep them
-    out, but we belt-and-suspender here so a stray file in the dir
-    doesn't crash the loader.
+    silently, so a stray file in the dir doesn't crash the loader.
     """
     if not layout.messages_dir.is_dir():
         return []
