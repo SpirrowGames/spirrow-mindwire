@@ -50,6 +50,19 @@ def _gitb(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
+@pytest.fixture(autouse=True)
+def _autocrlf_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # T-pytest-host-locale-and-autocrlf-dependence (Bohr msg-10759 §2(i)): Git for Windows ships
+    # `core.autocrlf=true` in its system config, and every git call here inherits os.environ
+    # (git_env() copies it; the plain clones use it directly). These variables outrank system,
+    # global and local config, so the byte comparisons below do not depend on the host. Unlike
+    # GIT_CONFIG_NOSYSTEM this keeps the rest of the system config (core.longpaths and the like).
+    # The one test that needs `true` overrides GIT_CONFIG_VALUE_0 itself.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+
+
 @pytest.fixture
 def origin(tmp_path: Path) -> Path:
     seed = tmp_path / "seed"
