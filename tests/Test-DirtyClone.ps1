@@ -37,6 +37,11 @@ foreach ($name in 'ConvertTo-DirtyCloneRepoKey', 'Test-DirtyCloneSkip', 'Get-Dir
     Invoke-Expression $fn.Extent.Text
 }
 
+# The host's notify settings must not decide what these checks count (CI sets neither). Clearing
+# them is enough: .mindwire-gate runs this file with `pwsh -NoProfile -File`, a separate process.
+Remove-Item Env:MINDWIRE_NOTIFY_DISCORD_WEBHOOK -ErrorAction SilentlyContinue
+Remove-Item Env:MINDWIRE_STALL_NOTIFY -ErrorAction SilentlyContinue
+
 $script:failures = 0
 function Check {
     param([string]$Name, $Expected, $Actual)
