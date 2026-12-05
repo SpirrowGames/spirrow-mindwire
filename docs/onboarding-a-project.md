@@ -187,10 +187,17 @@ The slot's base branch is whatever the bare mirror's `HEAD` names (`clone_slot_p
 the slot preparation only runs `fetch --prune origin` on it (`_ensure_mirror`). Measured on the
 `latchkey` mirror on 2026-12-05 after GitHub's default changed from `develop` to `main`:
 `fetch --prune origin` brought in `refs/heads/main` and left `HEAD` on `develop`. So when the default branch changes on GitHub, the shared clone, the mirror and any
-existing slot keep the old one until you change them. The order used for `latchkey` (2026-12-05):
+existing slot keep the old one until you change them.
 
-1. Take the project out of `clones` in `sweep.json` (backup and atomic write, as in step 4), so no
-   turn starts halfway through.
+Do this only inside the stop window of [`clone-slot-enable.md`](clone-slot-enable.md) →
+*The stop window*, steps 1–3: the scheduled conductor task disabled with no wrapper left, no
+`mindwire-loop` or `claude` process of the conductor left, and every lease in `slot-leases.json`
+free. Taking the project out of `clones` stops new turns only; it does not stop a turn already
+running, and that turn may be using the shared clone, the mirror or a slot that the steps below
+change. Keep the task disabled until step 6 is done.
+
+1. Take the project out of `clones` in `sweep.json` (backup and atomic write, as in step 4), so the
+   first tick after the window does not start a turn before the steps below are finished.
 2. Shared clone: `fetch`, `remote set-head origin -a`, check out the new default branch, clean.
 3. Mirror (`<slots_root>/<repo>.git`): run `git -C <mirror> fetch --prune origin` in the mirror
    itself (the shared clone's fetch does not touch it). Confirm that
@@ -199,7 +206,12 @@ existing slot keep the old one until you change them. The order used for `latchk
    `HEAD` at a ref the mirror has not fetched leaves it naming a branch that does not exist.
 4. Each existing slot: clean, not leased. The next borrow branches from the mirror's new default.
 5. Re-run preflight against the shared clone; P1 must pass on the new default branch.
-6. Put the `clones` line back.
+6. Put the `clones` line back, then re-enable the scheduled task.
+
+History: the `latchkey` switch on 2026-12-05 was done without this stop window. It relied on the
+project's only slot being untrusted, so a turn would park at `workspace-untrusted` (measured on the
+loop host on 2026-12-05: slot-01 unleased and untrusted when checked during the switch).
+Do not rely on that for a project whose slots are trusted.
 
 If the repository was renamed (GitHub redirects the old URL), update `origin` in the shared clone,
 the mirror and each slot in the same pass.
