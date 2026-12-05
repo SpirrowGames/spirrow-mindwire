@@ -217,7 +217,7 @@ def test_lf_line_numbering_matches_grep(tmp_path: Path) -> None:
         r, "hash-object", "-w", "--stdin", stdin="a\vb\fc\u2028d\nneedle here\ncrlf\r\n".encode()
     )
     odd_oid = _git(r, "hash-object", "-w", "--stdin", stdin=b"x\nneedle in odd name\n")
-    # The index refuses an LF in a path, but a tree object may hold one; build the tree directly.
+    # Build a tree holding an LF-bearing filename directly with mktree -z (no work tree needed).
     tree = _git(
         r,
         "mktree",
