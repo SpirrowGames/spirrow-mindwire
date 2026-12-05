@@ -135,7 +135,7 @@ def validate_path(path: str, *, allow_empty: bool = False) -> str | None:
     return "/".join(parts)
 
 
-def _default_runner(git_dir: Path) -> GitRunner:
+def git_runner(git_dir: Path) -> GitRunner:
     import os
 
     env = {**os.environ, **_GIT_ENV}
@@ -177,7 +177,7 @@ class RepoReader:
                 raise RepoReadConfigError(f"{src.source_id}: sha must be 40 lowercase hex")
             if src.source_id in self._sources:
                 raise RepoReadConfigError(f"duplicate source {src.source_id}")
-            runner = (runners or {}).get(src.source_id) or _default_runner(src.git_dir)
+            runner = (runners or {}).get(src.source_id) or git_runner(src.git_dir)
             probe = runner(["cat-file", "-e", f"{src.sha}^{{commit}}"])
             if probe.returncode != 0:
                 raise RepoReadConfigError(f"{src.source_id}: commit {src.sha} not in clone")
