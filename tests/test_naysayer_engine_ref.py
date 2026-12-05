@@ -215,3 +215,36 @@ def test_parse_empty_and_shape() -> None:
     (case,) = parse_engine_cases([_raw_case("f" * 40)])
     assert case.build_version == BuildVersion(5, 4, 4, 12345)
     assert case.basis.observed == BuildVersion(5, 4, 4, 12345)
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [4.9, 4.0, "4", True, -4, None],
+)
+def test_build_version_fields_are_strict(tmp_path: Path, patch: object) -> None:
+    """Gate round 1 Obj 3: Build.version fields are never coerced to match the config."""
+    r = tmp_path / "ue"
+    (r / "Engine" / "Build").mkdir(parents=True)
+    _git(r, "init", "-q")
+    build: dict[str, object] = {
+        "MajorVersion": 5,
+        "MinorVersion": 4,
+        "Changelist": 12345,
+        "PatchVersion": patch,
+    }
+    if patch is None:
+        del build["PatchVersion"]
+    (r / "Engine" / "Build" / "Build.version").write_bytes(json.dumps(build).encode())
+    _git(r, "add", ".")
+    _git(r, "commit", "-qm", "release")
+    release = _git(r, "rev-parse", "HEAD")
+    _git(r, "tag", "-a", "5.4.4-release", "-m", "release")
+    got = resolve_engine_ref(
+        mode="comparison",
+        repo=REPO,
+        commit=TARGET,
+        cases=_cases(release),
+        engine_git_dir=r / ".git",
+    )
+    assert got.source is None
+    assert got.footer == "refs=ue:unverified(build_version_unreadable)"

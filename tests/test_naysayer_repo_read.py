@@ -189,3 +189,63 @@ def test_received_ranges_record(repo: tuple[Path, str]) -> None:
     reader.read_file("head", "../x")
     reader.read_file("head", "nope.py")
     assert received.paths() == [("base", "src/a.py"), ("head", "src/a.py")]
+
+
+def test_replace_refs_are_ignored(repo: tuple[Path, str]) -> None:
+    """Gate round 1 Obj 1: a refs/replace entry must not change what the pinned sha reads."""
+    r, sha = repo
+    (r / "src" / "a.py").write_bytes(b"REPLACED\n")
+    _git(r, "commit", "-qam", "other")
+    other = _git(r, "rev-parse", "HEAD")
+    _git(r, "replace", sha, other)
+    # Sanity: plain git does follow the replacement.
+    assert _git(r, "show", f"{sha}:src/a.py").startswith("REPLACED")
+    reader = _reader((r, sha))
+    rows = _rows(reader.read_file("head", "src/a.py", 1, 1), "lines")
+    assert rows == [{"n": 1, "text": "line 1"}]
+    got = reader.grep("head", "REPLACED")
+    assert isinstance(got, dict) and got["total_hits"] == 0
+
+
+def test_lf_line_numbering_matches_grep(tmp_path: Path) -> None:
+    """Gate round 1 Obj 2: read_file and grep agree on line numbers; LF-bearing names parse."""
+    r = tmp_path / "r"
+    r.mkdir()
+    _git(r, "init", "-q")
+    _git(r, "config", "core.autocrlf", "false")
+    v_oid = _git(
+        r, "hash-object", "-w", "--stdin", stdin="a\vb\fc\u2028d\nneedle here\ncrlf\r\n".encode()
+    )
+    odd_oid = _git(r, "hash-object", "-w", "--stdin", stdin=b"x\nneedle in odd name\n")
+    # The index refuses an LF in a path, but a tree object may hold one; build the tree directly.
+    tree = _git(
+        r,
+        "mktree",
+        "-z",
+        stdin=f"100644 blob {v_oid}\tv.txt\x00100644 blob {odd_oid}\todd\nname.txt\x00".encode(),
+    )
+    sha = _git(r, "commit-tree", "-m", "init", tree)
+    reader = _reader((r, sha))
+    got = reader.grep("head", "needle")
+    hits = _rows(got, "hits")
+    assert {"path": "v.txt", "n": 2, "text": "needle here"} in hits
+    assert {"path": "odd\nname.txt", "n": 2, "text": "needle in odd name"} in hits
+    assert len(hits) == 2
+    rows = _rows(reader.read_file("head", "v.txt"), "lines")
+    assert [x["n"] for x in rows] == [1, 2, 3]
+    assert rows[0]["text"] == "a\vb\fc\u2028d"
+    assert rows[1]["text"] == "needle here"
+    assert rows[2]["text"] == "crlf"
+    vt = reader.grep("head", "b.c")  # "." is the form feed; git runs grep under LC_ALL=C
+    assert _rows(vt, "hits") == [{"path": "v.txt", "n": 1, "text": "a\vb\fc\u2028d"}]
+
+
+def test_split_lf_and_parse_grep_z_units() -> None:
+    assert rr._split_lf(b"") == []
+    assert rr._split_lf(b"a\n") == ["a"]
+    assert rr._split_lf(b"a\n\n") == ["a", ""]
+    assert rr._split_lf(b"a") == ["a"]
+    assert rr._parse_grep_z(b"s:p\nq\x002\x00t\vx\ns:z\x001\x00y") == [
+        ("s:p\nq", 2, "t\vx"),
+        ("s:z", 1, "y"),
+    ]

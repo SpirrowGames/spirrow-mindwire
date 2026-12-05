@@ -16,7 +16,9 @@ Contract (each clause pinned by a test in ``tests/test_naysayer_engine_ref.py``)
   2. ``basis.built_commit`` equals ``target.commit``;
   3. ``sha`` is a commit in the Engine clone and equals ``refs/tags/<tag>^{commit}``, where
      ``tag`` is a ``<x.y.z>-release`` tag;
-  4. ``Engine/Build/Build.version`` at ``sha`` matches ``build_version``;
+  4. ``Engine/Build/Build.version`` at ``sha`` matches ``build_version``; its four version
+     fields must be JSON non-negative integers (no bool, float or string is coerced), otherwise
+     the reason is ``build_version_unreadable`` (``test_build_version_fields_are_strict``);
   5. ``kind=launcher``: ``observed`` matches ``build_version``; ``kind=source_build``:
      ``observed`` equals ``sha``.
 - A returned source excludes ``Engine/Plugins/Marketplace/`` (msg-10568, v3 §1'')
@@ -171,14 +173,18 @@ def _read_build_version(run: GitRunner, sha: str) -> BuildVersion | None:
         return None
     try:
         data = json.loads(out.stdout.decode("utf-8-sig"))
-        return BuildVersion(
-            int(data["MajorVersion"]),
-            int(data["MinorVersion"]),
-            int(data["PatchVersion"]),
-            int(data["Changelist"]),
-        )
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, UnicodeDecodeError):
         return None
+    if not isinstance(data, dict):
+        return None
+    fields = []
+    for key in ("MajorVersion", "MinorVersion", "PatchVersion", "Changelist"):
+        value = data.get(key)
+        # Strict: no bool, float or numeric string is coerced (PR #655 gate round 1, Obj 3).
+        if type(value) is not int or value < 0:
+            return None
+        fields.append(value)
+    return BuildVersion(*fields)
 
 
 def resolve_engine_ref(
@@ -209,7 +215,10 @@ def resolve_engine_ref(
     tag = run(["rev-parse", "--verify", "--quiet", f"refs/tags/{case.tag}^{{commit}}"])
     if tag.returncode != 0 or tag.stdout.decode().strip() != case.sha:
         return _unverified("tag_mismatch")  # check 3
-    if _read_build_version(run, case.sha) != case.build_version:
+    stored = _read_build_version(run, case.sha)
+    if stored is None:
+        return _unverified("build_version_unreadable")  # check 4
+    if stored != case.build_version:
         return _unverified("build_version_mismatch")  # check 4
     if case.basis.kind == "launcher":
         if case.basis.observed != case.build_version:

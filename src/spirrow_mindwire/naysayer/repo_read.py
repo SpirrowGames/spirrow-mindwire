@@ -11,7 +11,13 @@ by S0 and lives elsewhere; nothing here talks to a network or a model.
 Contract (each clause pinned by a test in ``tests/test_naysayer_repo_read.py``):
 
 - Only the tree of the commit a source was pinned to is read; there is no checkout and no working
-  tree access (``test_reads_objects_not_working_tree``).
+  tree access (``test_reads_objects_not_working_tree``). Every git call runs with
+  ``--no-replace-objects``, so a ``refs/replace`` entry cannot substitute another object for the
+  pinned one (``test_replace_refs_are_ignored``).
+- Lines are numbered by LF only, the way ``git grep`` numbers them, so ``read_file`` and ``grep``
+  agree on coordinates even when a line holds ``\\v`` / ``\\f`` / U+2028; grep records are parsed
+  by their NUL-delimited name and line number, so a filename containing LF is returned intact
+  (``test_lf_line_numbering_matches_grep``).
 - Paths are repository-relative. Absolute paths, ``..`` / ``.`` / empty components, backslashes and
   a leading ``:`` (git pathspec magic) are refused as ``out_of_scope`` before git runs
   (``test_path_validation_refuses``).
@@ -48,6 +54,7 @@ _GIT_ENV = {
     "GIT_CONFIG_GLOBAL": "",
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_PAGER": "cat",
+    "GIT_NO_REPLACE_OBJECTS": "1",
     "LC_ALL": "C",
 }
 
@@ -135,6 +142,47 @@ def validate_path(path: str, *, allow_empty: bool = False) -> str | None:
     return "/".join(parts)
 
 
+def _line_text(raw: bytes) -> str:
+    if raw.endswith(b"\r"):
+        raw = raw[:-1]
+    return raw.decode("utf-8", "replace")
+
+
+def _split_lf(data: bytes) -> list[str]:
+    """Split on LF only, as git numbers lines; a final LF does not open an extra line."""
+    if not data:
+        return []
+    parts = data.split(b"\n")
+    if parts[-1] == b"":
+        parts.pop()
+    return [_line_text(p) for p in parts]
+
+
+def _parse_grep_z(out: bytes) -> list[tuple[str, int, str]]:
+    """Parse ``git grep -n -z`` records: ``<name>NUL<line>NUL<text>LF``.
+
+    The name is NUL-terminated and may itself contain LF; the text cannot contain LF (git
+    splits on it) but may hold any other separator. A record that does not parse is dropped.
+    """
+    hits: list[tuple[str, int, str]] = []
+    pos = 0
+    while pos < len(out):
+        n1 = out.find(b"\x00", pos)
+        n2 = out.find(b"\x00", n1 + 1) if n1 >= 0 else -1
+        if n2 < 0:
+            break
+        eol = out.find(b"\n", n2 + 1)
+        if eol < 0:
+            eol = len(out)
+        name = out[pos:n1].decode("utf-8", "replace")
+        num = out[n1 + 1 : n2]
+        text = out[n2 + 1 : eol]
+        pos = eol + 1
+        if num.isdigit():
+            hits.append((name, int(num), _line_text(text)))
+    return hits
+
+
 def git_runner(git_dir: Path) -> GitRunner:
     import os
 
@@ -142,7 +190,14 @@ def git_runner(git_dir: Path) -> GitRunner:
 
     def run(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
-            ["git", f"--git-dir={git_dir}", "-c", "core.quotepath=off", *args],
+            [
+                "git",
+                "--no-replace-objects",
+                f"--git-dir={git_dir}",
+                "-c",
+                "core.quotepath=off",
+                *args,
+            ],
             capture_output=True,
             env=env,
             check=False,
@@ -263,7 +318,7 @@ class RepoReader:
             }
         if b"\x00" in data:
             return ToolError("not_text", f"{norm} is binary")
-        lines = data.decode("utf-8", "replace").splitlines()
+        lines = _split_lf(data)
         total = len(lines)
         last = min(end if end is not None else total, total, start + READ_MAX_LINES - 1)
         chunk = lines[start - 1 : last] if start <= total else []
@@ -303,14 +358,13 @@ class RepoReader:
             return ToolError("bad_argument", out.stderr.decode("utf-8", "replace").strip()[:300])
         prefix = f"{src.sha}:"
         hits: list[tuple[str, int, str]] = []
-        for raw in out.stdout.decode("utf-8", "replace").splitlines():
-            parts = raw.split("\x00", 2)
-            if len(parts) != 3 or not parts[0].startswith(prefix):
+        for path, line, text in _parse_grep_z(out.stdout):
+            if not path.startswith(prefix):
                 continue
-            path = parts[0][len(prefix) :]
+            path = path[len(prefix) :]
             if self._excluded(src, path):
                 continue
-            hits.append((path, int(parts[1]), parts[2]))
+            hits.append((path, line, text))
         page = hits[cursor : cursor + GREP_MAX_HITS]
         for path, line, _ in page:
             self.received.record(src.source_id, path, line, line)
