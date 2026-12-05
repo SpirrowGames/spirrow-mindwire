@@ -10,7 +10,16 @@ by the borrow-time check (``clone_slot_prep``) or by the turn end (``clone_slot_
 * ``<stem>.patch`` — ``git diff --binary HEAD`` (the work tree against HEAD);
 * ``<stem>.index.patch`` — ``git diff --cached --binary HEAD`` (the index against HEAD), so a
   staged version the work tree no longer has is kept too (#600 gate Obj-1). Restore: check out
-  HEAD, ``git apply --cached`` the index patch, ``git apply`` the patch, extract the tar;
+  HEAD, ``git apply --cached`` the index patch, ``git apply`` the patch, extract the tar.
+  Restore with ``core.autocrlf=false`` on every command (``git -c core.autocrlf=false …`` for the
+  clone, fetch, checkout and both applies; ``-c`` outranks config files and ``GIT_CONFIG_*``).
+  When no ``.gitattributes`` conversion (``text`` / ``eol`` / ``filter`` /
+  ``working-tree-encoding``) applies to a path, its patch lands byte-for-byte and the restored
+  path diffs identically to the export under any ``core.autocrlf``. Paths with such attributes
+  are converted by git and this procedure does not neutralise them. Work-tree line-ending bytes
+  are not preserved: files come back as their git-side bytes (T-pytest-host-locale-and-autocrlf-
+  dependence, Bohr msg-10766; pinned by tests/test_clone_slot_gc.py::
+  test_autocrlf_true_restore_matches_in_git_content_not_bytes);
 * ``<stem>.untracked.tar`` — the CONTENT of every untracked, not ignored file (``tarfile``); the
   manifest records each entry's type (file / symlink) and execute bit next to its sha256;
 * ``<stem>.bundle`` — only when there are commits no remote ref has: ``git bundle create`` of
