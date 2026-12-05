@@ -110,10 +110,16 @@ def _select(
 
 def test_inv0_implicit_ledger_dispatches_a_requires_candidate_locally() -> None:
     ledger = implicit_ledger("sg-tomtebo-01")
+    local_obs = Observation(
+        name="sg-tomtebo-01",
+        observed_at=NOW,
+        free_slots=1,
+        clones={"spirrow-playproof": _clean()},
+    )
     out = select_executor(
         ledger,
         _ue(),
-        {},
+        {"sg-tomtebo-01": local_obs},
         now=NOW,
         liveness_ttl_s=None,
         want_version=None,
@@ -154,7 +160,7 @@ def test_non_implementer_never_goes_remote() -> None:
 
 
 def test_non_implementer_without_requires_runs_local() -> None:
-    out = _select(_ue(role="naysayer", requires=frozenset()), {})
+    out = _select(_ue(role="naysayer", requires=frozenset()), {LOCAL.name: _obs(LOCAL.name)})
     assert isinstance(out, Dispatch) and out.executor is LOCAL
 
 
@@ -167,7 +173,7 @@ def test_remote_disabled_requires_candidate_waits_and_is_not_run_locally() -> No
 
 
 def test_remote_disabled_local_capable_candidate_still_runs_local() -> None:
-    out = _select(_ue(requires=frozenset()), {}, remote_enabled=False)
+    out = _select(_ue(requires=frozenset()), {LOCAL.name: _obs(LOCAL.name)}, remote_enabled=False)
     assert isinstance(out, Dispatch) and out.executor is LOCAL
 
 
@@ -243,6 +249,57 @@ def test_all_slots_leased_is_busy_not_dirty() -> None:
     assert isinstance(out, Wait) and out.reason == "busy"
 
 
+def test_free_executor_slot_with_every_project_clone_leased_is_busy() -> None:
+    leased = ProjectClones(slots_total=1, leased=1, free_clean=0, free_dirty=0)
+    ledger = Ledger(executors=(LOCAL, PROOF), implicit=False)
+    out = _select(
+        _ue(),
+        {PROOF.name: _obs(PROOF.name, clones={"spirrow-playproof": leased}, free=1)},
+        ledger=ledger,
+    )
+    assert isinstance(out, Wait) and out.reason == "busy"
+
+
+def test_local_with_every_project_clone_leased_is_busy() -> None:
+    ledger = implicit_ledger("h")
+    leased = ProjectClones(slots_total=1, leased=1, free_clean=0, free_dirty=0)
+    obs = {"h": Observation(name="h", observed_at=NOW, free_slots=1, clones={"p": leased})}
+    out = select_executor(
+        ledger,
+        Candidate(thread_id="T", project="p", role="implementer"),
+        obs,
+        now=NOW,
+        liveness_ttl_s=None,
+        want_version=None,
+        remote_enabled=False,
+    )
+    assert isinstance(out, Wait) and out.reason == "busy"
+
+
+def test_local_without_observation_is_not_assumed_free() -> None:
+    out = select_executor(
+        implicit_ledger("h"),
+        Candidate(thread_id="T", project="p", role="implementer"),
+        {},
+        now=NOW,
+        liveness_ttl_s=None,
+        want_version=None,
+        remote_enabled=False,
+    )
+    assert isinstance(out, Wait) and out.reason == "busy"
+    assert "h excluded: no observation this tick" in out.notes
+
+
+def test_rank_caps_free_slots_by_free_clean_project_clones() -> None:
+    two_slots_one_clean = ProjectClones(slots_total=2, leased=1, free_clean=1, free_dirty=0)
+    obs = {
+        PROOF.name: _obs(PROOF.name, free=3, clones={"spirrow-playproof": two_slots_one_clean}),
+        PROOF2.name: _obs(PROOF2.name, free=2, clones={"spirrow-playproof": _clean(2)}),
+    }
+    out = _select(_ue(), obs)
+    assert isinstance(out, Dispatch) and out.executor is PROOF2
+
+
 # --- §7 (c) selection side -----------------------------------------------------------------
 
 
@@ -289,7 +346,10 @@ def test_stranded_on_offline_waits_offline_naming_it() -> None:
 
 
 def test_d3_previous_executor_first_then_most_free_slots() -> None:
-    obs = {PROOF.name: _obs(PROOF.name, free=1), PROOF2.name: _obs(PROOF2.name, free=2)}
+    obs = {
+        PROOF.name: _obs(PROOF.name, free=1),
+        PROOF2.name: _obs(PROOF2.name, free=2, clones={"spirrow-playproof": _clean(2)}),
+    }
     assert _select(_ue(), obs).executor is PROOF2  # type: ignore[attr-defined]
     out = _select(_ue(last_executor=PROOF.name), obs)
     assert isinstance(out, Dispatch) and out.executor is PROOF

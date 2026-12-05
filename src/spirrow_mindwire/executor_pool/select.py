@@ -123,9 +123,14 @@ def select_executor(
     6. The live remote must report the project's clones (else excluded, with a note — §7 (f)),
        must not report a sync failure, and must report ``want_version`` (§7 (c)). None left
        → ``no_version_match``.
-    7. Resource: reserved (D13), no free slot, or ``clone_dirty`` (§7 (a)) → excluded; none left
-       → ``busy``.
-    8. Rank: the thread's previous executor, then most free slots, then name (D3).
+    7. Resource: no observation this tick (local included — there is no assumed free slot),
+       reserved (D13), no free execution slot, ``clone_dirty`` (§7 (a)), or — when the project's
+       clones are reported — no free clean clone (every clone leased) → excluded; none left →
+       ``busy``. Pinned by
+       ``tests/test_executor_pool_select.py::test_free_executor_slot_with_every_project_clone_leased_is_busy``
+       and ``::test_local_without_observation_is_not_assumed_free``.
+    8. Rank: the thread's previous executor, then most free slots (execution slots capped by
+       free clean clones of the project), then name (D3).
     """
     notes: list[str] = []
     if not ledger.implicit:
@@ -232,21 +237,28 @@ def select_executor(
     ready: list[tuple[Executor, int]] = []
     for e, obs in matched:
         if obs is None:
-            # A local executor with no observation this tick: the caller found nothing to say
-            # against it, so it counts as one free slot (the implicit-ledger shape).
-            ready.append((e, 1))
+            # One availability path only: a local executor needs an observation this tick too
+            # (the caller builds it from the clone guard). Without one, nothing says it is free.
+            notes.append(f"{e.name} excluded: no observation this tick")
             continue
         if obs.reserved or obs.free_slots <= 0:
             continue
+        free = obs.free_slots
         clones = obs.clones.get(candidate.project)
-        if clones is not None and clones.clone_dirty:
-            notes.append(f"{e.name} x {candidate.project} excluded: clone_dirty")
-            continue
-        ready.append((e, obs.free_slots))
+        if clones is not None:
+            # Executor capacity and project clone capacity are separate resources: a free
+            # execution slot with every project clone leased is busy, not ready.
+            if clones.clone_dirty:
+                notes.append(f"{e.name} x {candidate.project} excluded: clone_dirty")
+                continue
+            if clones.free_clean <= 0:
+                continue
+            free = min(free, clones.free_clean)
+        ready.append((e, free))
     if not ready:
         return Wait(
             reason="busy",
-            detail="every matching executor is full, reserved or clone_dirty",
+            detail="every matching executor is full, reserved, clone_dirty or unobserved",
             notes=tuple(notes),
         )
 
