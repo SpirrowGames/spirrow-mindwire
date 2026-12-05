@@ -50,6 +50,19 @@ def _gitb(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
+@pytest.fixture(autouse=True)
+def _autocrlf_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # T-pytest-host-locale-and-autocrlf-dependence (Bohr msg-10759 §2(i)): Git for Windows ships
+    # `core.autocrlf=true` in its system config, and every git call here inherits os.environ
+    # (git_env() copies it; the plain clones use it directly). These variables outrank system,
+    # global and local config, so the byte comparisons below do not depend on the host. Unlike
+    # GIT_CONFIG_NOSYSTEM this keeps the rest of the system config (core.longpaths and the like).
+    # The one test that needs `true` overrides GIT_CONFIG_VALUE_0 itself.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+
+
 @pytest.fixture
 def origin(tmp_path: Path) -> Path:
     seed = tmp_path / "seed"
@@ -599,6 +612,85 @@ def test_textconv_driver_does_not_hide_changes_from_the_patch(tmp_path: Path, or
     assert (restored / "doc.doc").read_bytes() == (target / "doc.doc").read_bytes()
     assert _git(restored, "show", ":a.txt") == "staged\n"
     res = _gc(tmp_path).run()  # and the verification agrees, so it is deletable
+    assert res.notices == [] and not target.exists()
+
+
+def _gitf(repo: Path, *args: str) -> bytes:
+    # The documented restore: every command under `-c core.autocrlf=false`, which outranks the
+    # GIT_CONFIG_* variables the fixtures set.
+    return subprocess.run(
+        ["git", "-c", "core.autocrlf=false", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        env=git_env(),
+    ).stdout
+
+
+def _lf(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
+def test_autocrlf_true_restore_matches_in_git_content_not_bytes(
+    tmp_path: Path, origin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # T-pytest-host-locale-and-autocrlf-dependence (Einstein msg-10760 Obj-1-1, msg-10765
+    # Obj-2-1; Bohr msg-10764 / msg-10766): on an autocrlf=true host, LF content can land in the
+    # work tree (an editor or generator writing LF), against an LF blob or a CRLF blob. Restored
+    # with conversion off, git's view of the content must equal the export under either
+    # core.autocrlf, and GC verification must pass. Work-tree line-ending BYTES are not
+    # guaranteed by a patch restore, so they are only compared after CRLF -> LF normalisation.
+    setup = _slot(tmp_path, origin, "setup")
+    (setup / "lf.txt").write_bytes(b"x\n")
+    (setup / "crlf.txt").write_bytes(b"x\r\n")
+    _git(setup, "add", "lf.txt", "crlf.txt")  # the autouse fixture has autocrlf=false here
+    _git(setup, "commit", "-q", "-m", "blobs")
+    _git(setup, "push", "-q", "origin", "HEAD:main")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    slot = _slot(tmp_path, origin)
+    assert _gitb(slot, "show", "HEAD:lf.txt") == b"x\n"  # the setup itself
+    assert _gitb(slot, "show", "HEAD:crlf.txt") == b"x\r\n"
+    for n in ("lf.txt", "crlf.txt"):
+        (slot / n).write_bytes(b"lf edit\nline2\n")
+    (slot / "s.txt").write_bytes(b"staged one\n")
+    _git(slot, "add", "s.txt")
+    (slot / "s.txt").write_bytes(b"staged one\nworktree two\n")
+    staged = _gitb(slot, "show", ":s.txt")
+    target, m = _quarantine(tmp_path, slot)
+    assert m["complete"] is True, m["incomplete_reasons"]
+    # Kept past GC, which deletes the target: the bytes to compare against.
+    kept = {n: (target / n).read_bytes() for n in ("lf.txt", "crlf.txt", "s.txt")}
+    base = tmp_path / "state" / EXPORTS_DIR / REPO
+    restored = tmp_path / "restored"
+    subprocess.run(
+        ["git", "-c", "core.autocrlf=false", "clone", "-q", str(origin), str(restored)],
+        check=True,
+        env=git_env(),
+    )
+    if m.get("bundle"):
+        _gitf(restored, "fetch", "-q", str(base / m["bundle"]["file"]), "HEAD")
+    _gitf(restored, "checkout", "-q", "--detach", str(m["head"]))
+    for key, flags in (("index_patch", ("--cached",)), ("patch", ())):
+        p = base / m[key]["file"]
+        if p.stat().st_size:
+            _gitf(restored, "apply", *flags, "--binary", str(p))
+    # Git content (guaranteed): each whole diff, with the product's own arguments, hashes as the
+    # manifest records — the work-tree patch under both settings, the index patch under true.
+    checks = (
+        ("true", "patch", clone_slot_gc._DIFF),
+        ("false", "patch", clone_slot_gc._DIFF),
+        ("true", "index_patch", clone_slot_gc._DIFF_INDEX),
+    )
+    for value, key, args in checks:
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", value)
+        got = hashlib.sha256(_gitb(restored, *args)).hexdigest()
+        assert got == m[key]["sha256"], (value, key)
+        assert _gitb(restored, "show", ":s.txt") == staged, value
+    # Bytes (not guaranteed): equal once CRLF is normalised to LF. Which side carries CRLF is
+    # git's conversion behaviour and is deliberately not pinned.
+    for n, data in kept.items():
+        assert _lf((restored / n).read_bytes()) == _lf(data), n
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    res = _gc(tmp_path).run()  # the product's verification agrees under autocrlf=true
     assert res.notices == [] and not target.exists()
 
 

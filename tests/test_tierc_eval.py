@@ -342,7 +342,9 @@ def test_max_calls_stops_before_exceeding(monkeypatch: pytest.MonkeyPatch, tmp_p
     )
     assert rc == 0
     assert calls == [0, 1]
-    assert [json.loads(line)["round_index"] for line in out.read_text().splitlines()] == [0, 1]
+    assert [
+        json.loads(line)["round_index"] for line in out.read_text(encoding="utf-8").splitlines()
+    ] == [0, 1]
 
 
 def test_resume_skips_done_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -353,7 +355,9 @@ def test_resume_skips_done_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     calls.clear()
     replay.run_tierc_replay(fixture=fx, out=out, mode="dry-run", endpoint="http://x", resume=True)
     assert calls == [2, 3, 4]
-    keys = [json.loads(line)["round_index"] for line in out.read_text().splitlines()]
+    keys = [
+        json.loads(line)["round_index"] for line in out.read_text(encoding="utf-8").splitlines()
+    ]
     assert keys == [0, 1, 2, 3, 4]
 
 
