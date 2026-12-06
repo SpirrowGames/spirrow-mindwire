@@ -161,6 +161,12 @@ from .principles import (
     objection_classes,
     principles_version,
 )
+from .review_outbox import (
+    DanglingIntentError,
+    OutboxSession,
+    ReviewOutbox,
+    ReviewOutboxError,
+)
 from .review_rounds import (
     OBJECTION_ELEMENT_KEYS,
     OBJECTIONS_SENTINEL,
@@ -2673,6 +2679,58 @@ class _PrBodyRead:
     error: Exception | None
 
 
+class _AttemptRecorder:
+    """The submit loop's handle on the review outbox (a no-op when ``session`` is ``None``).
+
+    Holds the one open attempt. :meth:`begin` while an attempt is open supersedes it (the
+    same-identity COMMENT fallback is a new attempt). The id recorded is only ever the ``id`` in
+    the response to OUR POST; a response without a usable one is recorded ``unrecorded``.
+    """
+
+    def __init__(self, session: OutboxSession | None) -> None:
+        self._session = session
+        self._attempt: str | None = None
+
+    def begin(self, *, pr: str, head_sha: str, event: ReviewEvent) -> None:
+        if self._session is None:
+            return
+        previous = self._attempt
+        if previous is not None:
+            # Superseded before the new intent: a stop in between leaves no open attempt.
+            new_id = self._session.intent_id()
+            self._session.superseded(previous, by=new_id)
+            self._attempt = self._session.intent(
+                pr=pr, head_sha=head_sha, event=event.value, attempt_id=new_id
+            )
+        else:
+            self._attempt = self._session.intent(pr=pr, head_sha=head_sha, event=event.value)
+
+    def submitted(self, response: Mapping[str, Any]) -> None:
+        if self._session is None or self._attempt is None:
+            return
+        review_id = response.get("id")
+        if isinstance(review_id, int) and not isinstance(review_id, bool) and review_id > 0:
+            self._session.submitted(self._attempt, review_id=review_id)
+        else:
+            logger.error("review outbox: GitHub's response carried no usable review id")
+            self._session.unrecorded(self._attempt, reason="response-without-id")
+        self._attempt = None
+
+    def unrecorded(self, reason: str) -> None:
+        if self._session is None or self._attempt is None:
+            return
+        logger.error("review outbox: attempt %s marked unrecorded (%s)", self._attempt, reason)
+        self._session.unrecorded(self._attempt, reason=reason)
+        self._attempt = None
+
+    def abandon(self, reason: str) -> None:
+        """Best effort after the POST raised; a failed append is left to the next run."""
+        try:
+            self.unrecorded(reason)
+        except ReviewOutboxError as exc:
+            logger.error("review outbox: could not mark the failed attempt unrecorded: %s", exc)
+
+
 class NaysayerPrReviewDriver:
     """Independent PR-diff code review via Lexora (one-shot) + GitHub (T20 → ADR-19 driver)."""
 
@@ -2695,7 +2753,11 @@ class NaysayerPrReviewDriver:
         turn_rows: TurnRowReader | None = None,
         widened_input: WidenedInputSettings | None = None,
         syntax_client: SyntaxUnitsClient | None = None,
+        review_outbox: ReviewOutbox | None = None,
     ) -> None:
+        # T-gate-records-submitted-review-id C: where the submitted review ids are recorded.
+        # ``None`` records nothing (tests / callers that never submit for real).
+        self._outbox = review_outbox
         # Widened gate input (T-gate-diff-context-truncates-branch-bodies). Off by default, and
         # ``WidenedInputSettings`` refuses ``enabled=True`` unless EN holds, so the default path
         # is the U=3 review exactly as before.
@@ -3955,6 +4017,59 @@ class NaysayerPrReviewDriver:
         return receipt
 
     async def _submit_review(self, pr: PrRef, *, receipt: ReviewReceipt) -> None:
+        """Submit the review and, when an outbox is wired, record what GitHub returned.
+
+        T-gate-records-submitted-review-id C (msg-11042 Obj-12-1, msg-11044 Obj-13-1). Inside one
+        :meth:`ReviewOutbox.session` (the lock is held from validation to the last append):
+
+        * every open intent left by an earlier run is closed as ``unrecorded``; when one of them
+          is for this PR head, this run raises :class:`DanglingIntentError` and does not POST
+          (pinned by test_dangling_intent_same_head_is_unrecorded_and_not_reposted);
+        * ``intent`` is appended before the POST; if it cannot be, nothing is POSTed
+          (test_intent_write_failure_blocks_submit);
+        * the ``id`` in GitHub's response becomes ``submitted`` (test_submit_records_review_id);
+          the COMMENT fallback supersedes the first attempt and records its own
+          (test_comment_fallback_supersedes_and_records);
+        * a retry whose guard finds the review LANDED, a response with no usable id, or a POST
+          that raises becomes ``unrecorded`` — no id is read back from GitHub
+          (test_retry_guard_landed_is_unrecorded_not_adopted, test_submit_error_is_unrecorded);
+        * a failed ``submitted`` append raises :class:`ReviewOutboxError`; the open intent is
+          closed as ``unrecorded`` by the next run (test_submitted_write_failure_raises).
+        """
+        if self._outbox is None:
+            await self._submit_attempts(pr, receipt=receipt, rec=_AttemptRecorder(None))
+            return
+        async with self._outbox.session() as session:
+            same_head = False
+            for stale in session.open_intents():
+                session.unrecorded(stale.attempt_id, reason="no-terminal-record-at-restart")
+                logger.error(
+                    "review outbox: attempt %s (%s head=%s) has no terminal record; marked "
+                    "unrecorded — its review id, if any, is not known",
+                    stale.attempt_id,
+                    stale.pr,
+                    stale.head_sha[:12],
+                )
+                if stale.pr == pr.slug and stale.head_sha == receipt.head_sha:
+                    same_head = True
+            if same_head:
+                raise DanglingIntentError(
+                    f"an earlier attempt for {pr.slug} head={receipt.head_sha[:12]} stopped "
+                    "before its review id was recorded; not re-posting"
+                )
+            rec = _AttemptRecorder(session)
+            rec.begin(pr=pr.slug, head_sha=receipt.head_sha, event=receipt.event)
+            try:
+                await self._submit_attempts(pr, receipt=receipt, rec=rec)
+            except ReviewOutboxError:
+                raise
+            except BaseException as exc:
+                rec.abandon(f"submit-raised:{type(exc).__name__}")
+                raise
+
+    async def _submit_attempts(
+        self, pr: PrRef, *, receipt: ReviewReceipt, rec: _AttemptRecorder
+    ) -> None:
         """Submit the PR review from a receipt, classify + probe on a terminal, raise as needed.
 
         The receipt (DESIGN v3 Q4-A) is the caller's proof that ``post_critique`` fired
@@ -4021,13 +4136,13 @@ class NaysayerPrReviewDriver:
         # _SUBMIT_MAX_ATTEMPTS`` is false), so it always reaches that raise.
         for attempt in range(1, _SUBMIT_MAX_ATTEMPTS + 1):
             try:
-                await self._github.submit_review(
+                response = await self._github.submit_review(
                     pr, event=receipt.event, body=receipt.body, commit_id=commit_id
                 )
-                return
             except GitHubHTTPError as exc:
                 if exc.status_code == 422 and "own pull request" in str(exc).lower():
-                    await self._submit_same_identity_fallback(pr, receipt=receipt)
+                    rec.begin(pr=pr.slug, head_sha=receipt.head_sha, event=ReviewEvent.COMMENT)
+                    await self._submit_same_identity_fallback(pr, receipt=receipt, rec=rec)
                     return
                 if (
                     commit_id is not None
@@ -4063,11 +4178,15 @@ class NaysayerPrReviewDriver:
                                 pr.slug,
                                 commit_id[:12],
                             )
+                            rec.unrecorded("landed-response-lost")
                             return
                         if state is LandedState.NOT_LANDED:
                             continue
                         # UNKNOWN: fail closed — re-raise the original error below.
                 raise await self._classify_exception(pr, exc, origin="submit")  # noqa: B904 — chained by helper
+            else:
+                rec.submitted(response)
+                return
         raise AssertionError(  # pragma: no cover - the last attempt always returns or raises
             "unreachable: _submit_review's final attempt returns or raises"
         )
@@ -4092,7 +4211,9 @@ class NaysayerPrReviewDriver:
             states=_ALL_LANDED_STATES,
         )
 
-    async def _submit_same_identity_fallback(self, pr: PrRef, *, receipt: ReviewReceipt) -> None:
+    async def _submit_same_identity_fallback(
+        self, pr: PrRef, *, receipt: ReviewReceipt, rec: _AttemptRecorder
+    ) -> None:
         """T22 same-identity 422 → re-submit the receipt body once as a COMMENT (no retry).
 
         Same body carries the ORIGINAL verdict footer; that is intentional (msg-1987 Q5-A
@@ -4103,7 +4224,7 @@ class NaysayerPrReviewDriver:
         (PR-gate #280 objection 2026-09-17: unclassified fallback fell through).
         """
         try:
-            await self._github.submit_review(
+            response = await self._github.submit_review(
                 pr,
                 event=ReviewEvent.COMMENT,
                 body=receipt.body,
@@ -4113,6 +4234,7 @@ class NaysayerPrReviewDriver:
             raise await self._classify_exception(  # noqa: B904 — chained by helper
                 pr, fallback_exc, origin="submit-comment-fallback"
             )
+        rec.submitted(response)
 
     async def _classify_exception(
         self, pr: PrRef, exc: GitHubHTTPError, *, origin: str

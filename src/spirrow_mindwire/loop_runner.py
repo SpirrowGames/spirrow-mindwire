@@ -168,6 +168,7 @@ from .magickit.gateway import MagickitChatroomGateway
 from .magickit.ledger_notes import JOURNAL_DIR_NAME, LedgerJournal
 from .magickit.watcher import ChatroomWatcher, WatchSpec
 from .naysayer.pr_review import NaysayerPrReviewDriver
+from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
@@ -627,17 +628,26 @@ def _load_obligations_or_exit() -> ObligationsManifest:
         ) from exc
 
 
+def review_outbox_path(settings: MindwireSettings) -> Path:
+    """Where the PR gate records the reviews it submitted (T-gate-records-submitted-review-id C)."""
+    return settings.paths.data_dir / "pr-gate" / "review-outbox.jsonl"
+
+
 def build_pr_review_driver(
     gating: NaysayerGatingConfig | None = None,
+    *,
+    outbox_path: Path | None = None,
 ) -> NaysayerPrReviewDriver:
     """The Tier B develop→main PR-review driver (Lexora one-shot + GitHub T22, env-resolved).
 
     ``gating`` (default-off when ``None``) supplies the PR-review debounce knobs
     (``[naysayer_gating]``): skip a re-review of an unchanged head, and cap the re-review rounds.
+    ``outbox_path`` wires the review outbox; ``None`` records nothing.
     """
     g = gating or NaysayerGatingConfig()
     knobs = functools.partial(
         NaysayerPrReviewDriver,
+        review_outbox=ReviewOutbox(outbox_path) if outbox_path is not None else None,
         skip_if_head_unchanged=g.skip_if_head_unchanged,
         max_review_rounds=g.max_review_rounds,
         review_login=g.review_login,
@@ -1011,7 +1021,9 @@ def build_loop(
         settings, mcp=mcp, proposer=proposer, implementer=implementer, naysayer=naysayer
     )
     if pr_review_driver is None:
-        pr_review_driver = build_pr_review_driver(settings.naysayer_gating)
+        pr_review_driver = build_pr_review_driver(
+            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+        )
 
     watches = build_watches(cfg)
     # Constructor watches=() — each watch is added via add_watch() in run_loop so
@@ -1221,7 +1233,9 @@ def build_conductor(
         roster=dict(cond_cfg.roster),
     )
     if pr_review_driver is None:
-        pr_review_driver = build_pr_review_driver(settings.naysayer_gating)
+        pr_review_driver = build_pr_review_driver(
+            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+        )
     # PR-gate (PR-2b-2): the conductor fires the Tier B independent naysayer review synchronously on
     # a ``NEXT: pr-review <ref>`` via this orchestrator (the same one build_loop wires for the
     # watcher path) — driver-化 unify, ADR-19 N-1; no parallel watcher is added.
