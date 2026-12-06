@@ -205,6 +205,7 @@ Drive→Git 移行（Phase 2）は 2026-09-11 に完了し、`spec/adr_index.yam
   足したサーバーが chatroom を経由しない通信経路を開かないことを説明し、あわせて T43 の `spawn.ready`
   （connect 完了 = ready）の条件を設計し直すこと。
 - 記録: chatroom thread `T-agmsg-transport-lessons-readiness-session-claim-board`（Bohr msg-4957、Einstein msg-4956 ほか）。
+- 注記 (2026-12-06): proposer / implementer に in-process の読み取り専用サーバー `mindwire-readonly` を足した。→ [ADR-2026-12-06-26](ADR-2026-12-06-26-role-readonly-magickit-tools.md)
 
 ---
 

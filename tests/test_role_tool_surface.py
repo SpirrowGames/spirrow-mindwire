@@ -15,9 +15,11 @@ stop a session from inheriting anything else from the host. So those three thing
 per role, from the production builders:
 
 (a) the ``tools=`` built-in set holds nothing from the out-of-band communication family;
-(b) ``mcp_servers`` holds only in-process SDK servers (``type: "sdk"``) — today, only the
-    implementer's ``mindwire-ledger`` server, whose tools are exactly ``ledger_get_task`` and
-    ``ledger_append_note`` (pinned below by equality, not by a list of excluded names);
+(b) ``mcp_servers`` holds only in-process SDK servers (``type: "sdk"``) — today the implementer's
+    ``mindwire-ledger`` server (exactly ``ledger_get_task`` and ``ledger_append_note``) and, for the
+    proposer and the implementer, the ``mindwire-readonly`` server of ADR-2026-12-06-26 (exactly
+    the read allowlist); the naysayer has none. Pinned below by equality, not by a list of excluded
+    names;
 (c) the session carries :func:`session_isolation_kwargs` (``setting_sources=[]`` and
     ``strict_mcp_config=True``), so no host connector, plugin or ``.mcp.json`` can widen (a)/(b).
 
@@ -43,11 +45,13 @@ from claude_agent_sdk.types import McpSdkServerConfig
 from mcp.types import ListToolsRequest
 
 from spirrow_mindwire.adapters._session_isolation import session_isolation_kwargs
+from spirrow_mindwire.adapters.claude_code_sdk import _PathScopeGuard
 from spirrow_mindwire.claude_code.tools.mindwire_server import build_mindwire_mcp_server
 from spirrow_mindwire.config import MindwireSettings, Stage3LoopConfig
 from spirrow_mindwire.loop_runner import _build_dispatcher, build_naysayer, build_proposer
 from spirrow_mindwire.obligations import load_manifest
 from spirrow_mindwire.ports import SpawnContext
+from spirrow_mindwire.source_marker import render_source_marker
 from spirrow_mindwire.value_objects import ReplyDraft, Role, ThreadRef
 
 #: Built-in tools that move a message, or a unit of work, to another agent without the chatroom.
@@ -66,9 +70,23 @@ async def _noop_log(_event: Any) -> None:
     return None
 
 
+def _production_registry(tmp_path: Path) -> Any:
+    """The adapters exactly as the composition root builds them, with a Magickit client handed in.
+
+    Built through :func:`_build_dispatcher` (not the per-role builders directly) so the Magickit
+    client the root hands each role is part of what is pinned — that hand-off is what attaches the
+    ledger and read-only servers.
+    """
+    settings = MindwireSettings(loop=Stage3LoopConfig(repo_dir=tmp_path))
+    _, registry, _ = _build_dispatcher(
+        settings, mcp=_InertMcp(), proposer=None, implementer=None, naysayer=None
+    )
+    return registry
+
+
 def _proposer_options(tmp_path: Path) -> Any:
     """The options the production proposer actually hands the SDK (it builds them in ``spawn``)."""
-    adapter = build_proposer(tmp_path)
+    adapter = _production_registry(tmp_path).get("stage3-proposer")
     captured: list[Any] = []
 
     class _Client:
@@ -119,17 +137,8 @@ class _InertMcp:
 
 
 def _implementer_options(tmp_path: Path) -> Any:
-    """The implementer's options as production builds them: composition root, then spawn's path.
-
-    Built through :func:`_build_dispatcher` (not ``build_implementer`` directly) so the Magickit
-    client the root hands the implementer is part of what is pinned — that hand-off is what
-    attaches the ledger server.
-    """
-    settings = MindwireSettings(loop=Stage3LoopConfig(repo_dir=tmp_path))
-    _, registry, _ = _build_dispatcher(
-        settings, mcp=_InertMcp(), proposer=None, implementer=None, naysayer=None
-    )
-    adapter: Any = registry.qualified_for(Role.IMPLEMENTER)[0]
+    """The implementer's options as production builds them: composition root, then spawn's path."""
+    adapter: Any = _production_registry(tmp_path).qualified_for(Role.IMPLEMENTER)[0]
     ctx = SpawnContext(
         on_reply=_noop_reply,
         on_event_log=_noop_log,
@@ -138,7 +147,15 @@ def _implementer_options(tmp_path: Path) -> Any:
     )
     ref = ThreadRef(project_id="p", thread_id="t", chatroom_uri="chatroom://p/t")
     ledger = adapter._ledger_for(ref, ctx)
-    return adapter._make_options(ledger_server=None if ledger is None else ledger[1])
+    return adapter._make_options(
+        ledger_server=None if ledger is None else ledger[1],
+        readonly_server=adapter._readonly_for(Role.IMPLEMENTER, ctx),
+    )
+
+
+def _naysayer_options(tmp_path: Path) -> Any:
+    """The naysayer's options from the composition root — which was handed a Magickit client."""
+    return _production_registry(tmp_path).qualified_for(Role.NAYSAYER)[0]._make_options()
 
 
 def _role_options(role: str, tmp_path: Path) -> Any:
@@ -147,7 +164,7 @@ def _role_options(role: str, tmp_path: Path) -> Any:
     if role == "implementer":
         return _implementer_options(tmp_path)
     if role == "naysayer":
-        return build_naysayer(tmp_path, obligations=_OBLIGATIONS)._make_options()
+        return _naysayer_options(tmp_path)
     raise AssertionError(role)
 
 
@@ -210,30 +227,140 @@ def _listed_tool_names(server_cfg: Any) -> set[str]:
     return {t.name for t in result.root.tools}
 
 
-def test_b_production_mcp_servers_are_exactly_the_ledger_today(tmp_path: Path) -> None:
-    """Today's measured fact behind (b): the implementer attaches one server, the others none.
+#: The ``mindwire-readonly`` allowlist (ADR-2026-12-06-26), written out so that any change to it
+#: is a visible diff here.
+_READONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "chatroom_get_thread",
+        "chatroom_list_threads",
+        "chatroom_list_events",
+        "get_identity",
+        "get_task",
+        "list_tasks",
+        "deploy_targets",
+        "deploy_status",
+        "deploy_history",
+        "service_health",
+        "host_task_targets",
+    }
+)
+_READONLY_ALLOWED: list[str] = sorted(f"mcp__mindwire-readonly__{t}" for t in _READONLY_TOOLS)
+
+
+def test_b_production_mcp_servers_are_exactly_these_today(tmp_path: Path) -> None:
+    """Today's measured fact behind (b): which in-process servers each role attaches.
 
     Pinned separately so that adding any further server, even in-process, is a visible diff to
-    this test, not a silent pass of the ``type: "sdk"`` check above. The implementer's server is
-    pinned by the exact set of tools it lists (Bohr msg-5296 §5: enumerate what is allowed and
-    compare, rather than check that ``loop_control_*`` / ``delete_*`` are absent).
+    this test, not a silent pass of the ``type: "sdk"`` check above. Each server is pinned by the
+    exact set of tools it lists (Bohr msg-5296 §5: enumerate what is allowed and compare, rather
+    than check that ``loop_control_*`` / ``delete_*`` are absent).
     """
-    assert dict(_role_options("proposer", tmp_path).mcp_servers or {}) == {}
     assert dict(_role_options("naysayer", tmp_path).mcp_servers or {}) == {}
+    proposer = dict(_role_options("proposer", tmp_path).mcp_servers or {})
+    assert set(proposer) == {"mindwire-readonly"}
+    assert _listed_tool_names(proposer["mindwire-readonly"]) == _READONLY_TOOLS
     servers = dict(_role_options("implementer", tmp_path).mcp_servers or {})
-    assert set(servers) == {"mindwire-ledger"}
+    assert set(servers) == {"mindwire-ledger", "mindwire-readonly"}
     assert _listed_tool_names(servers["mindwire-ledger"]) == {
         "ledger_get_task",
         "ledger_append_note",
     }
+    assert _listed_tool_names(servers["mindwire-readonly"]) == _READONLY_TOOLS
 
 
-def test_b_implementer_allowed_tools_name_only_the_two_ledger_tools(tmp_path: Path) -> None:
+def test_b_implementer_allowed_tools_name_only_the_ledger_and_read_tools(tmp_path: Path) -> None:
     allowed = _role_options("implementer", tmp_path).allowed_tools
     assert [t for t in allowed if t.startswith("mcp__")] == [
         "mcp__mindwire-ledger__ledger_append_note",
         "mcp__mindwire-ledger__ledger_get_task",
+        *_READONLY_ALLOWED,
     ]
+
+
+def test_b_proposer_allowed_tools_name_only_the_read_tools(tmp_path: Path) -> None:
+    allowed = _role_options("proposer", tmp_path).allowed_tools
+    assert [t for t in allowed if t.startswith("mcp__")] == _READONLY_ALLOWED
+    assert [t for t in allowed if not t.startswith("mcp__")] == ["Read", "Glob", "Grep"]
+
+
+def _guard_verdict(guard: Any, tool_name: str, tool_input: dict[str, Any]) -> str:
+    result = asyncio.run(guard(tool_name, tool_input, None))
+    return type(result).__name__
+
+
+@pytest.mark.parametrize("tool_name", _READONLY_ALLOWED)
+def test_b_proposer_guard_admits_each_read_tool(tool_name: str, tmp_path: Path) -> None:
+    guard = _role_options("proposer", tmp_path).can_use_tool
+    assert isinstance(guard, _PathScopeGuard)
+    assert _guard_verdict(guard, tool_name, {"project": "p"}) == "PermissionResultAllow"
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "mcp__mindwire-readonly__chatroom_post_message",
+        "mcp__mindwire-readonly__host_probe",
+        "mcp__mindwire-ledger__ledger_append_note",
+        "mcp__magickit__chatroom_get_thread",
+        "mcp__mindwire-readonly__chatroom_get_thread_x",
+        "Bash",
+        "Write",
+    ],
+)
+def test_b_proposer_guard_refuses_everything_else(tool_name: str, tmp_path: Path) -> None:
+    guard = _role_options("proposer", tmp_path).can_use_tool
+    assert _guard_verdict(guard, tool_name, {}) == "PermissionResultDeny"
+
+
+def test_b_proposer_guard_still_scopes_reads_to_the_repo(tmp_path: Path) -> None:
+    guard = _role_options("proposer", tmp_path).can_use_tool
+    outside = str(tmp_path.parent / "elsewhere.txt")
+    assert _guard_verdict(guard, "Read", {"file_path": outside}) == "PermissionResultDeny"
+    assert _guard_verdict(guard, "Read", {"file_path": "x.py"}) == "PermissionResultAllow"
+
+
+def test_b_a_proposer_built_without_a_client_has_no_read_tools(tmp_path: Path) -> None:
+    """``build_proposer`` without ``readonly_mcp`` is the proposer as it was before."""
+    guard = build_proposer(tmp_path)._can_use_tool
+    assert isinstance(guard, _PathScopeGuard)
+    assert guard.mcp_tools == frozenset()
+    assert build_proposer(tmp_path)._readonly_mcp is None
+
+
+def test_b_implementer_cannot_reach_a_write_tool(tmp_path: Path) -> None:
+    """No permission guard on the implementer: the bound is that no server lists a write tool."""
+    options = _role_options("implementer", tmp_path)
+    listed = set().union(*(_listed_tool_names(cfg) for cfg in options.mcp_servers.values()))
+    assert "chatroom_post_message" not in listed
+    assert not any(t.endswith("chatroom_post_message") for t in options.allowed_tools)
+
+
+def test_naysayer_options_are_unchanged_by_the_read_tools(tmp_path: Path) -> None:
+    """ADR-2026-12-06-26: Einstein's surface is identical whether or not the root holds a client.
+
+    ``build_naysayer`` takes no Magickit client at all; the composition root, which does hold one,
+    must still hand the naysayer the same surface.
+    """
+    from_root = _naysayer_options(tmp_path)
+    direct = build_naysayer(tmp_path, obligations=_OBLIGATIONS)._make_options()
+    assert from_root.tools == [] == direct.tools
+    assert from_root.mcp_servers == {} == direct.mcp_servers
+    for key in ("allowed_tools", "can_use_tool", "permission_mode", "setting_sources"):
+        assert getattr(from_root, key) == getattr(direct, key), key
+    assert from_root.strict_mcp_config is True is direct.strict_mcp_config
+
+
+@pytest.mark.parametrize(
+    "role, marker",
+    [
+        ("proposer", "tools=3 · mcp=1"),
+        ("implementer", "tools=11 · mcp=2"),
+        ("naysayer", "tools=0 · mcp=0"),
+    ],
+)
+def test_source_marker_counts(role: str, marker: str, tmp_path: Path) -> None:
+    """``mcp=`` counts attached servers, not tools (``source_marker``)."""
+    assert f"<!-- source: {marker} · " in render_source_marker(_role_options(role, tmp_path))
 
 
 def test_b_watcher_mcp_server_is_an_sdk_server() -> None:

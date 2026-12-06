@@ -49,6 +49,11 @@ from claude_agent_sdk import (
     ToolPermissionContext,
 )
 
+from ..claude_code.tools.readonly_server import (
+    READONLY_ALLOWED_TOOLS,
+    READONLY_SERVER_NAME,
+    build_readonly_mcp_server,
+)
 from ..conductor.handoff import build_handoff_protocol_block
 from ..dispatcher.event_log import cc_session_uuid_event, spawn_ready_event
 from ..exceptions import (
@@ -59,6 +64,7 @@ from ..exceptions import (
     AdapterSpawnTimeoutError,
 )
 from ..gh_write_guard import P1_PROMPT_BLOCK
+from ..magickit.client import McpToolCaller
 from ..ports import SpawnContext
 from ..thread_context import build_turn_prompt
 from ..ulid_util import new_ulid
@@ -406,12 +412,20 @@ class _PathScopeGuard:
     #: (Tier B, PR #157 round 3.)
     scopeable_tools: frozenset[str] = frozenset({"Read", "Glob", "Grep"})
 
+    #: SDK-qualified MCP tool names admitted by exact name, with no path check: the role
+    #: read-only Magickit tools (ADR-2026-12-06-26), which take no filesystem path and whose
+    #: server exposes only read tools. Empty by default, so a guard built without it still admits
+    #: nothing but ``scopeable_tools``. Every other name, MCP or built-in, is still refused.
+    mcp_tools: frozenset[str] = frozenset()
+
     async def __call__(
         self,
         tool_name: str,
         tool_input: dict[str, Any],
         context: ToolPermissionContext,
     ) -> PermissionResultAllow | PermissionResultDeny:
+        if tool_name in self.mcp_tools:
+            return PermissionResultAllow()
         if tool_name not in self.scopeable_tools:
             return self._refuse(tool_name, tool_name, "this guard cannot bound that tool")
         root = self.root.resolve()
@@ -478,8 +492,14 @@ class ClaudeCodeSdkAdapter:
         cli_path: str | Path | None = None,
         client_factory: Callable[[Any], _SdkClient] | None = None,
         spawn_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        readonly_mcp: McpToolCaller | None = None,
     ) -> None:
         self._cwd = cwd
+        # ADR-2026-12-06-26: when a Magickit client is given, each session gets the in-process
+        # ``mindwire-readonly`` server (read-only allowlist, results redacted) and its tool names
+        # in ``allowed_tools``. ``None`` attaches nothing. The ``can_use_tool`` guard must admit
+        # the same names; the composition root (``build_proposer``) wires both together.
+        self._readonly_mcp = readonly_mcp
         self._system_prompt = system_prompt
         self._builtin_tools = list(builtin_tools)
         # The budget for ``connect()`` in ``spawn``. The implementer's number, and a constructor
@@ -509,6 +529,14 @@ class ClaudeCodeSdkAdapter:
         ctx: SpawnContext,
     ) -> SessionHandle:
         telemetry = TurnTelemetryState()
+        mcp_servers = dict(self._mcp_servers)
+        allowed_tools = list(self._allowed_tools)
+        if self._readonly_mcp is not None:
+            # Built per session: its read events go to this session's ``on_event_log``.
+            mcp_servers[READONLY_SERVER_NAME] = build_readonly_mcp_server(
+                self._readonly_mcp, role=role, on_event=ctx.on_event_log
+            )
+            allowed_tools.extend(READONLY_ALLOWED_TOOLS)
         options = ClaudeAgentOptions(
             cwd=self._cwd,
             # Through a file, as the other two roles do (see ``_command_line``).
@@ -520,8 +548,8 @@ class ClaudeCodeSdkAdapter:
             # all. The composition root decides what a role may see; the default
             # stays empty so text-only remains text-only unless asked otherwise.
             tools=self._builtin_tools,
-            allowed_tools=self._allowed_tools,
-            mcp_servers=self._mcp_servers,
+            allowed_tools=allowed_tools,
+            mcp_servers=mcp_servers,
             # Exposure is not approval: `allowed_tools` auto-approves, so any
             # bound has to be a guard. Which bound is the caller's call.
             can_use_tool=self._can_use_tool,

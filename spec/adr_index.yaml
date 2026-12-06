@@ -113,3 +113,6 @@ adrs:
   - id: ADR-2026-11-28-25
     title: "role `product_owner` の新設と role `human` の段階的退役（ADR-2026-05-29-10 partial-supersede）"
     body: repo:docs/adr/ADR-2026-11-28-25-product-owner-role-and-human-role-retirement.md
+  - id: ADR-2026-12-06-26
+    title: "Bohr / Heisenberg に Magickit の読み取り専用 tool を渡す（in-process proxy・読み取り時の redaction）"
+    body: repo:docs/adr/ADR-2026-12-06-26-role-readonly-magickit-tools.md
