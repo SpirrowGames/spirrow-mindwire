@@ -21,10 +21,12 @@ from typing import Any
 
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
 
 from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
 from spirrow_mindwire.claude_code.tools.ledger_server import (
     LEDGER_TOOL_NAMES,
+    build_ledger_mcp_server,
     build_ledger_tools,
 )
 from spirrow_mindwire.loop_runner import _LEDGER_LOG_FIELDS, _log_event_sink
@@ -338,7 +340,7 @@ async def test_every_append_error_returns_is_error_and_emits_note_failed(
 
     result = await tools["ledger_append_note"].handler({"task_id": task, "text": text})
 
-    assert result.get("isError") is True
+    assert result.get("is_error") is True
     assert reason.value in result["content"][0]["text"]
     assert [e.kind for e in events] == [EVENT_KIND_LEDGER_NOTE_FAILED]
     assert events[0].fields["reason"] == reason.value
@@ -357,7 +359,7 @@ async def test_every_get_error_returns_is_error_and_emits_note_failed(
 
     result = await tools["ledger_get_task"].handler({"task_id": task})
 
-    assert result.get("isError") is True
+    assert result.get("is_error") is True
     assert [e.kind for e in events] == [EVENT_KIND_LEDGER_NOTE_FAILED]
     assert events[0].fields["reason"] == reason.value
     assert events[0].fields["operation"] == "get"
@@ -369,11 +371,83 @@ async def test_get_tool_returns_the_task_and_emits_nothing(journal: LedgerJourna
     events: list[Event] = []
     tools = {t.name: t for t in build_ledger_tools(_notes(mcp, events, journal))}
     result = await tools["ledger_get_task"].handler({"task_id": "T42"})
-    assert "isError" not in result
+    assert "is_error" not in result
     payload = json.loads(result["content"][0]["text"])
     assert payload["task"]["notes"] == "notes here"
     assert payload["project"] == _PROJECT
     assert events == []
+
+
+async def _call_through_sdk(
+    notes: LedgerNotes, name: str, arguments: dict[str, Any]
+) -> CallToolResult:
+    """Call a tool the way the session does: through the SDK's in-process server.
+
+    The handler's dict is not what the session sees; the SDK turns it into a ``CallToolResult``
+    and only carries the error flag across when it is spelled ``is_error``
+    (thread ``T-ledger-tool-errors-reach-session-as-success``).
+    """
+    server = build_ledger_mcp_server(notes)
+    handler = server["instance"].request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments)
+    )
+    result = (await handler(request)).root
+    assert isinstance(result, CallToolResult)
+    return result
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", _FAILURES)
+async def test_an_append_error_reaches_the_session_as_an_error(
+    case: str, journal: LedgerJournal
+) -> None:
+    mcp, task, text, reason = _setup_failure(case)
+    notes = _notes(mcp, [], journal)
+
+    result = await _call_through_sdk(notes, "ledger_append_note", {"task_id": task, "text": text})
+
+    assert result.isError is True
+    assert reason.value in result.content[0].text  # type: ignore[union-attr]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["get_transport", "not_found", "empty_task"])
+async def test_a_get_error_reaches_the_session_as_an_error(
+    case: str, journal: LedgerJournal
+) -> None:
+    mcp, task, _, reason = _setup_failure(case)
+    notes = _notes(mcp, [], journal)
+
+    result = await _call_through_sdk(notes, "ledger_get_task", {"task_id": task})
+
+    assert result.isError is True
+    assert reason.value in result.content[0].text  # type: ignore[union-attr]
+
+
+@pytest.mark.anyio
+async def test_a_successful_get_reaches_the_session_as_a_success(journal: LedgerJournal) -> None:
+    notes = _notes(_FakeMagickit({"T42": "notes here"}), [], journal)
+
+    result = await _call_through_sdk(notes, "ledger_get_task", {"task_id": "T42"})
+
+    assert result.isError is False
+    payload = json.loads(result.content[0].text)  # type: ignore[union-attr]
+    assert payload["task"]["notes"] == "notes here"
+
+
+@pytest.mark.anyio
+async def test_a_successful_append_reaches_the_session_as_a_success(
+    journal: LedgerJournal,
+) -> None:
+    mcp = _FakeMagickit({"T42": "x"})
+
+    result = await _call_through_sdk(
+        _notes(mcp, [], journal), "ledger_append_note", {"task_id": "T42", "text": "y"}
+    )
+
+    assert result.isError is False
+    assert mcp.notes["T42"] != "x"
 
 
 @pytest.mark.anyio
@@ -593,7 +667,7 @@ async def test_an_unwritable_record_means_no_append_and_no_tmp_left(
 
     result = await tools["ledger_append_note"].handler({"task_id": "T42", "text": "y"})
 
-    assert result.get("isError") is True
+    assert result.get("is_error") is True
     assert LedgerFailure.JOURNAL_UNAVAILABLE.value in result["content"][0]["text"]
     assert [name for name, _ in mcp.calls] == ["get_task"]  # update_task never called
     assert mcp.notes["T42"] == "x"
@@ -629,7 +703,7 @@ async def test_a_path_unsafe_task_id_is_refused_before_anything_is_touched(
 
     result = await tools["ledger_append_note"].handler({"task_id": task_id, "text": "y"})
 
-    assert result.get("isError") is True
+    assert result.get("is_error") is True
     assert [e.fields["reason"] for e in events] == [LedgerFailure.INVALID_IDENTIFIER.value]
     assert mcp.calls == []
     assert [p for p in tmp_path.rglob("*") if p.is_file()] == []

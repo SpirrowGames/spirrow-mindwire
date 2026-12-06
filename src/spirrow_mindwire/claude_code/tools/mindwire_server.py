@@ -12,7 +12,7 @@ architecture.md §6.3 fixes the surface:
 - ``mcp__mindwire__file_info(path)`` — Phanthand ``/files/info``.
 
 The four Phanthand-backed tools follow ``feedback_trust_llm_for_tool_errors``:
-``PhanthandError`` becomes an ``isError=True`` tool result with the
+``PhanthandError`` becomes an error tool result (``is_error``) with the
 server-side message preserved verbatim. The LLM gets to decide how to
 react.
 
@@ -47,7 +47,10 @@ def _ok(text: str) -> dict[str, Any]:
 
 
 def _error(text: str) -> dict[str, Any]:
-    return {"content": [{"type": "text", "text": text}], "isError": True}
+    # ``is_error``, not ``isError``: the SDK's in-process server reads ``result.get("is_error")``
+    # when it builds the ``CallToolResult`` (claude_agent_sdk ``create_sdk_mcp_server``), and
+    # silently drops any other spelling.
+    return {"content": [{"type": "text", "text": text}], "is_error": True}
 
 
 def build_mindwire_tools(
