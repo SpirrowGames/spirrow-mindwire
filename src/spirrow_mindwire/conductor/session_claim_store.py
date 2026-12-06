@@ -10,10 +10,12 @@ on disk, next to the facts an operator needs to tell whether the row's turn is g
 * written **before** ``session_declare kind=start`` is sent, so a crash after the start committed
   cannot leave a row without a record (v1 D-1) — and written durably: the file is fsynced, the
   rename is committed (POSIX: fsync of the directory; Windows: ``MOVEFILE_WRITE_THROUGH``), and
-  the directory chain up to the state dir is flushed, before :meth:`ClaimStore.write` returns, so
-  a power loss after the start cannot take the record's directory entry with it (PR #657 gate
-  round 1 objection 2). A flush that fails refuses the write, and the start is not sent. Pinned by
-  ``tests/test_session_claim_store.py::test_write_commits_the_rename_and_directories`` and
+  every directory it may have created is flushed into an ancestor that already existed (at
+  least through the state dir's parent), before :meth:`ClaimStore.write` returns, so a power loss
+  after the start cannot take the record's directory entry, or a new directory above it, with it
+  (PR #657 gate rounds 1 and 2). A flush that fails refuses the write, and the start is not sent.
+  Pinned by ``tests/test_session_claim_store.py::test_write_commits_the_rename_and_directories``,
+  ``::test_new_state_dir_is_committed_into_its_existing_parent`` and
   ``::test_a_failed_flush_refuses_the_write``;
 * removed only when the board confirmed the row ended — ``declared``, or ``conflict
   field=ended_at reason=already_set`` after the token check (v3 Obj-2-2);
@@ -144,7 +146,17 @@ class ClaimEntry:
 
 
 def _sync_dir(path: Path) -> None:
-    """Flush ``path``'s own directory entries to disk. Raises ``OSError`` on failure."""
+    """Flush ``path``'s own directory entries to disk. Raises ``OSError`` on failure.
+
+    Windows: a directory handle opened with ``GENERIC_WRITE`` and ``FILE_FLAG_BACKUP_SEMANTICS``,
+    then ``FlushFileBuffers``. Measured at 2abf554 on 2026-12-06 on the loop host (Windows 11 Pro
+    10.0.26200, NTFS, Python 3.13, pywin32): the call succeeds on an existing directory and on
+    one just created under the store's protected DACL. The real write path on Windows, through a
+    freshly created hierarchy with the real access guard, is pinned by
+    ``tests/test_session_claim_store.py::test_windows_real_write_into_a_new_hierarchy`` (runs
+    in the local gate on the Windows host; CI is Linux). If the call fails on some host, the
+    write is refused and no start is sent (fail closed), never silently undurable.
+    """
     if sys.platform == "win32":
         import pywintypes
         import win32con
@@ -373,12 +385,18 @@ class ClaimStore:
         """Write ``record`` atomically under verified owner-only access, or raise.
 
         The temporary file is created with ``O_CREAT | O_EXCL`` (never an existing name, never
-        through a link) in the same directory, fsynced, renamed over the final name, and then the
-        claims directory, ``session-board`` and the state dir are flushed — so the rename and any
-        directory :meth:`AccessGuard.secure_dir` just created are on disk before this returns.
+        through a link) in the same directory, fsynced, renamed over the final name, and then
+        :meth:`_dirs_to_sync` are flushed — the claims directory (commits the rename) and every
+        directory up to and including the first ancestor that existed before this write (commits
+        the entry of each directory :meth:`AccessGuard.secure_dir` created, through an ancestor
+        that was already there), and never less than up to the state dir's parent. So the record
+        and its whole path are on disk before this returns (PR #657 gate round 2 objection 2;
+        pinned by ``tests/test_session_claim_store.py::test_new_state_dir_is_committed_into_its_
+        existing_parent``).
         """
         guard = self._guard()
         final = self._path(record.cc_session_uuid)
+        to_sync = self._dirs_to_sync()
         try:
             guard.secure_dir(self._dir)
         except ClaimStoreRefused:
@@ -398,7 +416,7 @@ class ClaimStore:
                 os.close(fd)
             self._replace(tmp, final)
             guard.verify_file(final)
-            for directory in (self._dir, self._dir.parent, self._state_dir):
+            for directory in to_sync:
                 self._sync_dir(directory)
         except ClaimStoreRefused:
             self._discard(tmp)
@@ -410,6 +428,19 @@ class ClaimStore:
             self._discard(final)
             # The type only: an OSError's text names paths, never the token, but keep it terse.
             raise ClaimStoreRefused(f"claim record not written ({type(exc).__name__})") from None
+
+    def _dirs_to_sync(self) -> list[Path]:
+        """From the claims directory upwards, through the first ancestor that exists now (before
+        ``secure_dir`` may create the rest) and at least through the state dir's parent."""
+        claims = Path(os.path.abspath(self._dir))
+        chain = [claims, *claims.parents]
+        state_parent = Path(os.path.abspath(self._state_dir)).parent
+        last = chain.index(state_parent) if state_parent in chain else len(chain) - 1
+        for i, directory in enumerate(chain):
+            if directory.exists():
+                last = max(last, i)
+                break
+        return chain[: last + 1]
 
     def load(self, cc_uuid: str) -> ClaimRecord | None:
         """The record for ``cc_uuid``, ``None`` when there is none. Raises when it is unreadable."""

@@ -138,15 +138,36 @@ def test_write_commits_the_rename_and_directories(tmp_path: Path) -> None:
     def sync(path: Path) -> None:
         events.append(("sync", str(path)))
 
-    ClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=sync, replace=replace).write(_record())
+    store = ClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=sync, replace=replace)
+    store.write(_record())
     claims = tmp_path / CLAIMS_RELATIVE
     # The rename first, then the claims directory (commits the rename on POSIX) and every
-    # directory secure_dir may have created, up to the state dir.
+    # directory secure_dir created, through the state dir's parent.
     assert events == [
         ("replace", "u-1.json"),
         ("sync", str(claims)),
         ("sync", str(claims.parent)),
         ("sync", str(tmp_path)),
+        ("sync", str(tmp_path.parent)),
+    ]
+    events.clear()
+    store.write(_record())  # everything exists now: still through the state dir's parent
+    assert [e for e in events if e[0] == "sync"][-1] == ("sync", str(tmp_path.parent))
+
+
+def test_new_state_dir_is_committed_into_its_existing_parent(tmp_path: Path) -> None:
+    synced: list[Path] = []
+    state = tmp_path / "a" / "b" / "state"  # none of a, b, state exists yet
+    ClaimStore(state, guard=_OpenGuard(), sync_dir=synced.append).write(_record())
+    claims = state / CLAIMS_RELATIVE
+    # Every created directory's entry is flushed through tmp_path, which already existed.
+    assert synced == [
+        claims,
+        claims.parent,
+        state,
+        state.parent,
+        state.parent.parent,
+        tmp_path,
     ]
 
 
@@ -158,6 +179,17 @@ def test_a_failed_flush_refuses_the_write(tmp_path: Path) -> None:
         ClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=sync).write(_record())
     assert TOKEN not in str(info.value)
     assert list((tmp_path / CLAIMS_RELATIVE).iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows durability path")
+def test_windows_real_write_into_a_new_hierarchy(tmp_path: Path) -> None:
+    """The real guard, the real directory flush and the write-through rename, into a state dir
+    that does not exist yet: the write succeeds (no refusal) and the record reads back."""
+    state = tmp_path / "fresh" / "state"
+    store = ClaimStore(state, guard=default_guard())
+    store.write(_record())
+    store.write(_record())
+    assert store.load("u-1") == _record()
 
 
 def test_the_real_flush_and_rename_work_here(tmp_path: Path) -> None:
