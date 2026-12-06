@@ -81,6 +81,7 @@ from .adapters.decider_lexora import build_decider
 from .adapters.decider_lexora import resolve_backend as resolve_decider_backend
 from .adapters.implementer import ImplementerSdkAdapter, implementer_turn_timeout_s
 from .adapters.naysayer_sdk import NaysayerSdkAdapter
+from .claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
 from .clone_guard import (
     DIRTY_CLONE_EXIT_CODE,
     CloneGuard,
@@ -397,7 +398,9 @@ def _assert_role_resolution(
 # the IMPLEMENTER slot resolves unambiguously to ImplementerSdkAdapter;
 # (b) the ``can_use_tool`` guard injected at :func:`build_proposer` (currently
 # :class:`_PathScopeGuard`, whose ``scopeable_tools`` frozenset admits only
-# ``Read`` / ``Glob`` / ``Grep``) refuses anything it cannot bound; (c) the
+# ``Read`` / ``Glob`` / ``Grep``, plus — by exact name, via ``mcp_tools`` — the
+# read-only ``mindwire-readonly`` Magickit tools of ADR-2026-12-06-26) refuses
+# anything it cannot bound; (c) the
 # tests at :file:`tests/test_loop_runner.py` that assert Bohr's built-in tool
 # 面 today does not include write/execute tools. Widening this list to add a
 # new tool therefore does *not* by itself widen the role — the guard still has
@@ -417,6 +420,7 @@ def build_proposer(
     *,
     model: str | None = None,
     cli_path: Path | None = None,
+    readonly_mcp: McpToolCaller | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -436,6 +440,11 @@ def build_proposer(
     are passed as a pair because naming a model the vendored CLI is too old for
     fails at the API, not here; ``adapters/_cli_selection`` carries the measured
     versions, and the reason the naysayer is not offered the same pair.
+
+    ``readonly_mcp`` (ADR-2026-12-06-26) is the Magickit client the ``mindwire-readonly`` tools
+    forward through. When given, the adapter attaches that in-process server and lists its tools
+    in ``allowed_tools``, and the guard admits exactly those names — both from this one argument,
+    so the two cannot disagree. ``None`` leaves the proposer as it was.
     """
     return Stage3ProposerAdapter(
         cwd=repo_dir,
@@ -447,7 +456,13 @@ def build_proposer(
         # way to tell a filesystem path from an MCP tool's URI-shaped ``path``,
         # so it is not asked to guess. `allowed_tools` auto-approves, which is
         # what makes a guard the only place a bound can live.
-        can_use_tool=_PathScopeGuard(root=repo_dir),
+        can_use_tool=_PathScopeGuard(
+            root=repo_dir,
+            mcp_tools=frozenset(READONLY_ALLOWED_TOOLS)
+            if readonly_mcp is not None
+            else frozenset(),
+        ),
+        readonly_mcp=readonly_mcp,
     )
 
 
@@ -460,6 +475,7 @@ def build_implementer(
     ledger_mcp: McpToolCaller | None = None,
     ledger_journal_dir: Path | None = None,
     turn_launch_factory: TurnLaunchFactory | None = None,
+    readonly_mcp: McpToolCaller | None = None,
 ) -> ImplementerSdkAdapter:
     """The implementer adapter; inference base URL from env/defaults.
 
@@ -496,6 +512,10 @@ def build_implementer(
     ``turn_launch_factory`` is the turn-isolation launcher route (msg-9439 W2), passed only when
     this launch's check passed (:func:`resolve_implementer_turn_launch`). ``None`` keeps the direct
     SDK spawn (INV-0).
+
+    ``readonly_mcp`` (ADR-2026-12-06-26) attaches the in-process ``mindwire-readonly`` server
+    (read-only Magickit allowlist, results redacted) next to the ledger server. ``None`` attaches
+    nothing.
     """
     from .adapters import _sdk_job_hook
 
@@ -508,6 +528,7 @@ def build_implementer(
         ledger_mcp=ledger_mcp,
         ledger_journal=None if ledger_journal_dir is None else LedgerJournal(ledger_journal_dir),
         turn_launch_factory=turn_launch_factory,
+        readonly_mcp=readonly_mcp,
     )
 
 
@@ -755,7 +776,9 @@ def _build_dispatcher(
         obligations = _load_obligations_or_exit()
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
-            proposer = build_proposer(repo_dir, model=cfg.role_model, cli_path=role_cli_path)
+            proposer = build_proposer(
+                repo_dir, model=cfg.role_model, cli_path=role_cli_path, readonly_mcp=mcp
+            )
         if implementer is None:
             implementer = build_implementer(
                 repo_dir,
@@ -765,6 +788,7 @@ def _build_dispatcher(
                 ledger_mcp=mcp,
                 ledger_journal_dir=settings.paths.logs_dir / JOURNAL_DIR_NAME,
                 turn_launch_factory=resolve_implementer_turn_launch(settings, repo_dir),
+                readonly_mcp=mcp,
             )
         if naysayer is None:
             # No model / cli_path here, by design: the naysayer's independence is

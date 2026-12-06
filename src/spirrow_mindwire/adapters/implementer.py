@@ -80,6 +80,11 @@ from ..claude_code.tools.ledger_server import (
     LEDGER_SERVER_NAME,
     build_ledger_mcp_server,
 )
+from ..claude_code.tools.readonly_server import (
+    READONLY_ALLOWED_TOOLS,
+    READONLY_SERVER_NAME,
+    build_readonly_mcp_server,
+)
 from ..conductor.handoff import build_handoff_protocol_block
 from ..dispatcher.event_log import spawn_ready_event
 from ..exceptions import (
@@ -549,8 +554,13 @@ class ImplementerSdkAdapter:
         ledger_locks: TaskLocks | None = None,
         ledger_journal: LedgerJournal | None = None,
         turn_launch_factory: Any = None,
+        readonly_mcp: McpToolCaller | None = None,
     ) -> None:
         self._cwd = Path(cwd)
+        # ADR-2026-12-06-26: when a Magickit client is given, each session also gets the
+        # in-process ``mindwire-readonly`` server (read-only allowlist, results redacted). ``None``
+        # attaches nothing.
+        self._readonly_mcp = readonly_mcp
         # Turn isolation (ADR-2026-10-09-23 unit 2a wiring, msg-9439 W2 / msg-9441). ``None``
         # (``[turn.isolation] user`` unset) keeps the direct SDK spawn exactly as before (INV-0).
         # When set, it is the launcher route the per-launch gate returned after the check passed
@@ -659,10 +669,17 @@ class ImplementerSdkAdapter:
         )
         return head, build_ledger_mcp_server(notes)
 
+    def _readonly_for(self, role: Role, ctx: SpawnContext) -> Any:
+        """This session's ``mindwire-readonly`` server, or ``None`` without a Magickit client."""
+        if self._readonly_mcp is None:
+            return None
+        return build_readonly_mcp_server(self._readonly_mcp, role=role, on_event=ctx.on_event_log)
+
     def _make_options(
         self,
         *,
         ledger_server: Any = None,
+        readonly_server: Any = None,
         telemetry: TurnTelemetryState | None = None,
         cc_session_uuid: str | None = None,
     ) -> ClaudeAgentOptions:
@@ -674,6 +691,10 @@ class ImplementerSdkAdapter:
             # session runs ``bypassPermissions`` with no ``can_use_tool`` (see the module
             # docstring), so what limits it is that the server exposes only these two tools.
             allowed_tools.extend(LEDGER_ALLOWED_TOOLS)
+        if readonly_server is not None:
+            # As for the ledger: the bound is that the server exposes only the read allowlist.
+            mcp_servers[READONLY_SERVER_NAME] = readonly_server
+            allowed_tools.extend(READONLY_ALLOWED_TOOLS)
         env = {
             # I-4 (T-gate-records-submitted-review-id msg-9923): blank the daemon's
             # MINDWIRE_*_TOKEN secrets first, so the explicit values below still win. The
@@ -780,6 +801,7 @@ class ImplementerSdkAdapter:
                 ) from exc
         options = self._make_options(
             ledger_server=None if ledger is None else ledger[1],
+            readonly_server=self._readonly_for(role, ctx),
             telemetry=telemetry,
             cc_session_uuid=chosen_uuid,
         )

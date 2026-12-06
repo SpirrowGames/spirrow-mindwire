@@ -2186,6 +2186,24 @@ _IMPLEMENTER_CONTINUE_GUIDANCE = (
     "commits cancels the continuation. Without a `CONTINUE:` line, a `NEXT:` to yourself is a stop."
 )
 
+# ADR-2026-12-06-26: the proposer and the implementer hold the in-process ``mindwire-readonly``
+# Magickit tools; the naysayer does not, so this text is added to those two roles' guidance only and
+# the naysayer's prompt is unchanged (pinned by tests/test_readonly_server.py).
+# The conductor still injects the thread history into each turn; the tools only fill gaps.
+READ_TOOLS_GUIDANCE = (
+    "Read tools: you have read-only Magickit tools (`mcp__mindwire-readonly__*`): chatroom "
+    "threads, messages and events of any project, identity records, tasks, deploy targets / "
+    "status / history, service health and the host target list. If a message, a tag, or a "
+    "parent, related or other-project thread you need is not in your context, read it yourself "
+    "with these tools; never ask a person to repost it. Check read-only facts (deploy status, "
+    "service or host state, identity) yourself the same way instead of raising a "
+    f"`{HUMAN_TASK_KEYWORD}:`. Keep `{HUMAN_TASK_KEYWORD}:` for operations only a person can do "
+    "(an approval, a merge, an irreversible operation, an observation outside this turn), and "
+    "hand decisions over as described above. Infrastructure values (hostnames, addresses, "
+    "endpoints, host paths, tokens) appear in tool results as placeholders such as `<HOST_1>` or "
+    "`<REDACTED>`: do not try to recover them and do not ask for them."
+)
+
 _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
     # A (T-human-terminal-overuse, human GO msg after Einstein ACCEPT msg-891): after you
     # DISPOSITION the naysayer's objections, hand BACK to the naysayer — not to the human. The
@@ -2217,6 +2235,8 @@ _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
         + _TIER_C_LABEL_GUIDANCE
         + "\n\n"
         + AUTHOR_OBJECTION_LINE_RULE
+        + "\n\n"
+        + READ_TOOLS_GUIDANCE
     ),
     # D-3 (T-human-terminal-overuse, Bohr msg-2540 §4 D-3 approved by Einstein msg-2539 Obj-3):
     # implementer receives the same TIER-C: <label> emission guidance the proposer already has (A
@@ -2252,6 +2272,8 @@ _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
         + AUTHOR_OBJECTION_LINE_RULE_PR
         + "\n\n"
         + _IMPLEMENTER_CONTINUE_GUIDANCE
+        + "\n\n"
+        + READ_TOOLS_GUIDANCE
     ),
     # T-naysayer-omits-tierc-label (Bohr msg-6658 spec, Einstein msg-6657 / go): D1 — `human` only
     # for a Tier-C type, labelled, with the shared label guidance; D2'-b — the TIER-C-CHECK is the

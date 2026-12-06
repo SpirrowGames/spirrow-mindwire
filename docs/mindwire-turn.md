@@ -112,3 +112,21 @@ The full list of thirteen halt codes lives in OBL-SPEC-PIN
 and, verbatim, in
 [`spec/design/T-spec-pin-hardening-and-id-audit.md`](../spec/design/T-spec-pin-hardening-and-id-audit.md)
 §4-1.
+
+## Reading what is not in context (Bohr / Heisenberg)
+
+Since ADR-2026-12-06-26 the proposer (Bohr) and the implementer (Heisenberg) sessions of the
+autonomous loop hold read-only Magickit tools through the in-process `mindwire-readonly` server
+(`src/spirrow_mindwire/claude_code/tools/readonly_server.py`); the naysayer (Einstein) does not.
+The rule they are taught, which a manual turn for those two roles follows as well:
+
+- If a message, a tag, or a parent / related / other-project thread is missing from the context,
+  read it yourself with the read tools. Never ask a person to repost it.
+- Check read-only facts (deploy status, service or host state, identity) yourself instead of
+  raising a `HUMAN-TASK:`. `HUMAN-TASK:` is for operations only a person can do (approval, merge,
+  irreversible operations, observation outside the turn); decisions go to `NEXT: human` with a
+  Tier-C label.
+- Infrastructure values in the tool results appear as placeholders (`<HOST_1>`, `<IP_1>`,
+  `<ENDPOINT_1>`, `<PATH_1>`, `<REDACTED>`). Do not try to recover them and do not ask for them.
+
+The conductor still injects the thread history into each turn; the tools only fill gaps.
