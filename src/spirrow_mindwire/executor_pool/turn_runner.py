@@ -56,7 +56,7 @@ from ..git_sync.errors import GitParkCode
 from ..git_sync.hook import GIT_NETWORK_TIMEOUT_S, GIT_TIMEOUT_S, GitRunner, GitSyncHook
 from .executor_port import TurnRequest, TurnResult
 from .executor_report import ExecutorReport, SlotCheck, classify_slot
-from .stranded import GitProbeError, has_commit, pre_turn_stranded
+from .stranded import GitProbeError, has_commit, pre_turn_stranded, probe_remote_branch
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +181,17 @@ class SlotTurnRunner:
             fetch = self._try(path, ["fetch", "--prune", self.remote], GIT_NETWORK_TIMEOUT_S)
             if fetch is not None:
                 return self._park(request, slot, GitParkCode.FETCH_FAILED, fetch)
+            # ``--prune`` cannot be trusted for the target: it prunes only inside the configured
+            # fetch refspec. Ask the remote, and refresh the tracking ref with an explicit refspec.
+            try:
+                present = probe_remote_branch(self.git, path, self.remote, branch.name)
+            except GitProbeError as exc:
+                return self._park(request, slot, GitParkCode.FETCH_FAILED, str(exc))
+            if present:
+                spec = f"+refs/heads/{branch.name}:refs/remotes/{self.remote}/{branch.name}"
+                refresh = self._try(path, ["fetch", self.remote, spec], GIT_NETWORK_TIMEOUT_S)
+                if refresh is not None:
+                    return self._park(request, slot, GitParkCode.FETCH_FAILED, refresh)
             hook = GitSyncHook(path, remote=self.remote, github_factory=_NoGitHub, git=self.git)
             step = pre_turn_stranded(
                 git=self.git,
@@ -191,6 +202,7 @@ class SlotTurnRunner:
                 stranded_on=on,
                 executor=self.config.name,
                 push=hook.push,
+                remote_present=present,
             )
             if step.code is not None:
                 return self._park(request, slot, step.code, step.summary)

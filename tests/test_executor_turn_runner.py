@@ -25,7 +25,12 @@ from spirrow_mindwire.executor_pool.executor_report import (
     SlotReport,
     build_report,
 )
-from spirrow_mindwire.executor_pool.stranded import GitProbeError, contains, has_commit
+from spirrow_mindwire.executor_pool.stranded import (
+    GitProbeError,
+    contains,
+    has_commit,
+    probe_remote_branch,
+)
 from spirrow_mindwire.executor_pool.turn_runner import SlotLeases, SlotTurnRunner
 from spirrow_mindwire.git_sync import ThreadBranch
 from spirrow_mindwire.git_sync.hook import GitRunner, _subprocess_git
@@ -361,7 +366,7 @@ def test_deleted_remote_branch_does_not_clear(env: Env, on: str) -> None:
     sha = _strand(env)
     _git(env.slot, "push", "-q", "origin", f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
     _git(env.slot, "fetch", "-q", "origin")
-    assert contains(_subprocess_git, env.slot, "origin", BRANCH, sha)  # stale-to-be ref holds it
+    assert contains(_subprocess_git, env.slot, "origin", BRANCH, sha, remote_present=True)
     _delete_remote_branch(env)
     ex = FakeExecutor()
     res = _runner(env, ex).run(_req(sha=sha, on=on), _report(env))
@@ -370,6 +375,66 @@ def test_deleted_remote_branch_does_not_clear(env: Env, on: str) -> None:
     assert res.git["code"] == expected
     assert (res.stranded_sha, res.stranded_on) == (sha, on)
     assert not _remote_has(env, sha)  # nothing was pushed: a new branch is not recreated
+    assert _lease_free(env)
+
+
+@pytest.mark.parametrize("on", [NAME, "sg-voxel-dev-01"])
+def test_deleted_branch_outside_fetch_refspec_does_not_clear(env: Env, on: str) -> None:
+    """A stale tracking ref that ``fetch --prune`` cannot reach (the configured refspec was
+    narrowed to ``main``) still holds the sha after the remote branch is deleted."""
+    sha = _strand(env)
+    _git(env.slot, "push", "-q", "origin", f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+    _git(env.slot, "fetch", "-q", "origin")
+    _git(env.slot, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    _delete_remote_branch(env)
+    _git(env.slot, "fetch", "-q", "--prune", "origin")
+    stale = _git(env.slot, "rev-parse", f"refs/remotes/origin/{BRANCH}")
+    assert stale == sha  # the precondition: prune left the stale ref in place
+    ex = FakeExecutor()
+    res = _runner(env, ex).run(_req(sha=sha, on=on), _report(env))
+    assert not res.ok and ex.calls == [] and "stranded_cleared" not in res.git
+    expected = "git.local_ahead" if on == NAME else "git.stranded_commits"
+    assert res.git["code"] == expected
+    assert (res.stranded_sha, res.stranded_on) == (sha, on)
+    assert not _remote_has(env, sha)
+    assert _lease_free(env)
+
+
+def test_present_branch_outside_fetch_refspec_is_refreshed(env: Env) -> None:
+    """The explicit refspec refreshes a tracking ref the configured refspec does not cover: a
+    remote branch that moved on is judged from its current tip, not the stale ref."""
+    sha = _strand(env)
+    _git(env.slot, "push", "-q", "origin", f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+    _git(env.slot, "fetch", "-q", "origin")
+    _git(env.slot, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    # The remote branch is rewound to main (sha no longer on it) behind the slot's back.
+    main = _git(env.origin, "rev-parse", "refs/heads/main")
+    _git(env.origin, "update-ref", f"refs/heads/{BRANCH}", main)
+    ex = FakeExecutor()
+    res = _runner(env, ex).run(_req(sha=sha, on="sg-voxel-dev-01"), _report(env))
+    assert res.git["code"] == "git.stranded_commits" and ex.calls == []
+    assert _git(env.slot, "rev-parse", f"refs/remotes/origin/{BRANCH}") == main
+
+
+def test_probe_remote_branch_maps_exit_codes(env: Env) -> None:
+    _strand(env)
+    assert probe_remote_branch(_subprocess_git, env.slot, "origin", BRANCH) is True
+    assert probe_remote_branch(_subprocess_git, env.slot, "origin", "loop/none") is False
+    # ``ls-remote`` matches patterns by tail: a longer ref ending in the name is not the branch.
+    _git(env.slot, "push", "-q", "origin", f"refs/heads/main:refs/heads/x/{BRANCH}")
+    _delete_remote_branch(env)
+    assert probe_remote_branch(_subprocess_git, env.slot, "origin", BRANCH) is False
+    with pytest.raises(GitProbeError):
+        probe_remote_branch(_git_failing("ls-remote", 128), env.slot, "origin", BRANCH)
+
+
+def test_remote_probe_failure_parks_fetch_failed(env: Env) -> None:
+    sha = _strand(env)
+    ex = FakeExecutor()
+    res = _runner(env, ex, git=_git_failing("ls-remote", 128)).run(
+        _req(sha=sha, on=NAME), _report(env)
+    )
+    assert res.git["code"] == "git.fetch_failed" and ex.calls == []
     assert _lease_free(env)
 
 
@@ -459,10 +524,13 @@ def test_contains_maps_exit_codes(env: Env, rc: int, expected: bool | None) -> N
 
     if expected is None:
         with pytest.raises(GitProbeError):
-            contains(git, env.slot, "origin", BRANCH, sha)
+            contains(git, env.slot, "origin", BRANCH, sha, remote_present=True)
     else:
-        assert contains(git, env.slot, "origin", BRANCH, sha) is expected
-    assert contains(_subprocess_git, env.slot, "origin", BRANCH, "2" * 40) is False  # no object
+        assert contains(git, env.slot, "origin", BRANCH, sha, remote_present=True) is expected
+    no_object = contains(_subprocess_git, env.slot, "origin", BRANCH, "2" * 40, remote_present=True)
+    assert no_object is False
+    # The remote's answer wins over a tracking ref that holds the sha.
+    assert contains(_subprocess_git, env.slot, "origin", BRANCH, sha, remote_present=False) is False
 
 
 def test_fetch_failure_parks_fetch_failed(env: Env) -> None:

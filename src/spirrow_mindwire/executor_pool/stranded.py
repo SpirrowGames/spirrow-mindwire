@@ -8,11 +8,15 @@ switch, no stash, no reset, no clean, no ``--force``. Pinned by
 * **Contains?** ``git rev-parse --verify -q <sha>^{commit}``: exit 1 is "no such commit here"
   (the usual answer on an executor that never made the commit); any other non-zero exit, a
   timeout or git not running is a failed probe, never "absent". Then
-  ``git rev-parse --verify -q refs/remotes/<remote>/<branch>``: exit 1 (the branch is gone from
-  the remote — the runner fetches with ``--prune``, so a deleted branch leaves no stale tracking
-  ref) is "does not contain". Then
-  ``git merge-base --is-ancestor <sha> refs/remotes/<remote>/<branch>``: 0 contains, 1 does not.
-  Any other exit of any of the three, or git not running at all, is
+  whether the remote has the branch *now*: :func:`probe_remote_branch` asks the remote itself
+  (``git ls-remote``), not the tracking ref, because a configured fetch refspec that does not
+  cover the branch leaves a stale tracking ref behind even under ``fetch --prune``. Absent on the
+  remote → "does not contain", whatever the tracking ref says. Present → the runner has just
+  refreshed ``refs/remotes/<remote>/<branch>`` with an explicit refspec, so that ref is current;
+  then ``git merge-base --is-ancestor <sha> refs/remotes/<remote>/<branch>``: 0 contains, 1 does
+  not. Pinned by
+  ``tests/test_executor_turn_runner.py::test_deleted_branch_outside_fetch_refspec_does_not_clear``.
+  Any other exit of any of these, or git not running at all, is
   ``git.branch_resolve_failed``, returned and never raised. Pinned by
   ``tests/test_executor_turn_runner.py::test_contains_maps_exit_codes``,
   ``::test_object_probe_failure_parks_branch_resolve_failed`` and
@@ -25,7 +29,7 @@ switch, no stash, no reset, no clean, no ``--force``. Pinned by
   :class:`~..git_sync.ThreadBranch` (explicit refspec, no ``--force``). Push ok → ``cleared`` and
   ``pushed``; push refused → ``git.push_failed`` (the record stays). Tip not ``stranded_sha``, or
   the remote branch absent or not an ancestor → nothing can be pushed mechanically:
-  ``git.local_ahead`` when the remote branch is absent or an ancestor of the local tip, else
+  ``git.local_ahead`` when the remote has no such branch or it is an ancestor of the local tip, else
   ``git.diverged``. Pinned by the ``test_own_*`` tests in that file.
 """
 
@@ -38,7 +42,7 @@ from pathlib import Path
 
 from ..git_sync import ThreadBranch
 from ..git_sync.errors import GitParkCode
-from ..git_sync.hook import GIT_TIMEOUT_S, GitRunner
+from ..git_sync.hook import GIT_NETWORK_TIMEOUT_S, GIT_TIMEOUT_S, GitRunner
 
 
 @dataclass(frozen=True)
@@ -55,9 +59,11 @@ class GitProbeError(Exception):
     """A git probe could not be completed (timeout, OS error, or an unexpected exit code)."""
 
 
-def _rc(git: GitRunner, repo: Path, args: list[str]) -> tuple[int, str]:
+def _rc(
+    git: GitRunner, repo: Path, args: list[str], timeout: float = GIT_TIMEOUT_S
+) -> tuple[int, str]:
     try:
-        res = git(repo, args, GIT_TIMEOUT_S)
+        res = git(repo, args, timeout)
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise GitProbeError(f"git {' '.join(args)}: {type(exc).__name__}: {exc}") from None
     return res.returncode, res.stdout.strip()
@@ -86,14 +92,38 @@ def remote_branch_exists(git: GitRunner, repo: Path, remote: str, branch: str) -
     raise GitProbeError(f"git {' '.join(args)}: exit {rc}")
 
 
-def contains(git: GitRunner, repo: Path, remote: str, branch: str, sha: str) -> bool:
-    """Whether ``refs/remotes/<remote>/<branch>`` exists and contains ``sha``.
+def probe_remote_branch(git: GitRunner, repo: Path, remote: str, branch: str) -> bool:
+    """Whether the remote itself has ``refs/heads/<branch>`` right now (``git ls-remote``).
 
-    Raises :class:`GitProbeError`."""
+    The tracking ref cannot answer this: ``fetch --prune`` only prunes refs inside the configured
+    fetch refspec, so a narrowed refspec keeps a deleted branch's tracking ref. Exit 0 with the
+    exact ref listed → present; exit 2 (no match) or exit 0 without the exact ref (``ls-remote``
+    patterns match by tail) → absent; anything else, a timeout or git not running → raises
+    :class:`GitProbeError`."""
+    ref = f"refs/heads/{branch}"
+    args = ["ls-remote", "--exit-code", remote, ref]
+    rc, out = _rc(git, repo, args, GIT_NETWORK_TIMEOUT_S)
+    if rc == 2:
+        return False
+    if rc != 0:
+        raise GitProbeError(f"git {' '.join(args)}: exit {rc}")
+    return any(line.split("\t", 1)[-1].strip() == ref for line in out.splitlines())
+
+
+def contains(
+    git: GitRunner, repo: Path, remote: str, branch: str, sha: str, *, remote_present: bool
+) -> bool:
+    """Whether the remote branch exists and contains ``sha``.
+
+    ``remote_present`` is :func:`probe_remote_branch`'s answer; when it is true the caller has
+    refreshed ``refs/remotes/<remote>/<branch>`` from the remote, and a missing tracking ref is a
+    failed probe. Raises :class:`GitProbeError`."""
     if not has_commit(git, repo, sha):
         return False
-    if not remote_branch_exists(git, repo, remote, branch):
+    if not remote_present:
         return False
+    if not remote_branch_exists(git, repo, remote, branch):
+        raise GitProbeError(f"refs/remotes/{remote}/{branch} missing after refresh")
     args = ["merge-base", "--is-ancestor", sha, f"refs/remotes/{remote}/{branch}"]
     rc, _ = _rc(git, repo, args)
     if rc == 0:
@@ -113,11 +143,14 @@ def pre_turn_stranded(
     stranded_on: str,
     executor: str,
     push: Callable[[ThreadBranch], None],
+    remote_present: bool,
 ) -> StrandedStep:
-    """Decide the §7 (e) step for one leased slot. Never raises for a git outcome."""
+    """Decide the §7 (e) step for one leased slot. Never raises for a git outcome.
+
+    ``remote_present``: :func:`probe_remote_branch`'s answer, with the tracking ref refreshed."""
     b = branch.name
     try:
-        if contains(git, repo, remote, b, sha):
+        if contains(git, repo, remote, b, sha, remote_present=remote_present):
             return StrandedStep(None, f"{remote}/{b} contains {sha}", cleared=True)
     except GitProbeError as exc:
         return StrandedStep(GitParkCode.BRANCH_RESOLVE_FAILED, str(exc))
@@ -127,7 +160,7 @@ def pre_turn_stranded(
             f"{remote}/{b} does not contain {sha}; stranded_on={stranded_on}",
         )
     try:
-        return _recover_own(git, repo, remote, branch, sha, push)
+        return _recover_own(git, repo, remote, branch, sha, push, remote_present)
     except GitProbeError as exc:
         return StrandedStep(GitParkCode.BRANCH_RESOLVE_FAILED, str(exc))
 
@@ -139,16 +172,17 @@ def _recover_own(
     branch: ThreadBranch,
     sha: str,
     push: Callable[[ThreadBranch], None],
+    remote_present: bool,
 ) -> StrandedStep:
     b = branch.name
     local_ref, remote_ref = f"refs/heads/{b}", f"refs/remotes/{remote}/{b}"
     rc, tip = _rc(git, repo, ["rev-parse", "--verify", "-q", local_ref])
     if rc not in (0, 1):
         raise GitProbeError(f"git rev-parse {local_ref}: exit {rc}")
-    rc_remote, _ = _rc(git, repo, ["rev-parse", "--verify", "-q", remote_ref])
-    if rc_remote not in (0, 1):
-        raise GitProbeError(f"git rev-parse {remote_ref}: exit {rc_remote}")
-    remote_exists = rc_remote == 0
+    # Existence is the remote's answer, never the (possibly stale) tracking ref's.
+    remote_exists = remote_present
+    if remote_exists and not remote_branch_exists(git, repo, remote, b):
+        raise GitProbeError(f"{remote_ref} missing after refresh")
     if rc == 0 and tip == sha and remote_exists:
         rc_anc, _ = _rc(git, repo, ["merge-base", "--is-ancestor", remote_ref, sha])
         if rc_anc == 0:
@@ -180,5 +214,6 @@ __all__ = [
     "contains",
     "has_commit",
     "pre_turn_stranded",
+    "probe_remote_branch",
     "remote_branch_exists",
 ]
