@@ -43,6 +43,7 @@ from typing import Any, Literal
 import yaml
 
 from spirrow_mindwire.github.client import ReviewEvent
+from spirrow_mindwire.naysayer.gate_input.hunks import header_path
 from spirrow_mindwire.naysayer.pr_review import Objection, ObjectionParse, ObjectionReport
 from spirrow_mindwire.naysayer.principles import build_preamble
 from spirrow_mindwire.naysayer.repo_read import ReceivedRanges, RepoReader
@@ -254,23 +255,50 @@ class DiffBaseline:
 
 
 def _header_path(text: str) -> str | None:
-    text = text.split("\t", 1)[0]
-    if text == "/dev/null":
-        return None
-    return text[2:] if text[:2] in ("a/", "b/") else text
+    """The repository path a ``---``/``+++`` header names, ``None`` for ``/dev/null``.
+
+    A quoted spelling (``"b/src/\\tname.py"``; non-ASCII bytes as octal escapes under Git's default
+    ``core.quotePath``) is decoded by :func:`gate_input.hunks.header_path` *before* the ``a/`` /
+    ``b/`` prefix is removed, so the key is the path the pinned tree holds. Pinned by
+    ``tests/test_naysayer_repo_read_verify.py::test_quoted_path_diff_verifies_and_blocks``.
+    """
+    if text.startswith('"'):
+        decoded = header_path(text)  # raises ValueError on a malformed quoted spelling
+    else:
+        decoded = text.split("\t", 1)[0]
+        if decoded == "/dev/null":
+            return None
+    return decoded[2:] if decoded[:2] in ("a/", "b/") else decoded
+
+
+def _hunk_follower_ok(lines: Sequence[str], i: int) -> bool:
+    """Whether line ``i`` may follow a hunk whose counts reached zero (EOF, next hunk or file)."""
+    if i >= len(lines) or (i == len(lines) - 1 and lines[i] == ""):
+        return True
+    line = lines[i]
+    if line.startswith(("@@ ", "diff ")):
+        return True
+    return line.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ ")
 
 
 def diff_baseline(diff_text: str) -> DiffBaseline:
     """Read a unified diff (``git diff`` / GitHub compare form).
 
-    Raises ``ValueError`` if malformed.
+    Every hunk must deliver exactly the rows its header declares: a diff that ends before a hunk's
+    counts reach zero (truncated), a row that would drive a count below zero, or a hunk-shaped row
+    after the counts reach zero (overfull) raises ``ValueError`` and nothing is returned, so no
+    declared-but-undelivered line is ever recorded as received. A quoted path header is decoded
+    (see :func:`_header_path`). Pinned by
+    ``tests/test_naysayer_repo_read_verify.py::test_diff_baseline_rejects_malformed_hunks``.
     """
     out = DiffBaseline()
     old_path: str | None = None
     new_path: str | None = None
     lines = diff_text.split("\n")
+    # A final LF leaves one empty element; it is the end of input, never a context row.
+    last = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
     i = 0
-    while i < len(lines):
+    while i < last:
         line = lines[i]
         if line.startswith("--- "):
             old_path = _header_path(line[4:])
@@ -283,26 +311,35 @@ def diff_baseline(diff_text: str) -> DiffBaseline:
             old, new = int(m.group(1)), int(m.group(3))
             old_left = int(m.group(2)) if m.group(2) is not None else 1
             new_left = int(m.group(4)) if m.group(4) is not None else 1
-            if new_path is not None and new_left:
-                out.head_hunks.setdefault(new_path, []).append((new, new + new_left - 1))
+            hunk_start, hunk_len = new, new_left
+            removed: dict[int, str] = {}
+            added: set[int] = set()
             i += 1
-            while i < len(lines) and (old_left > 0 or new_left > 0):
+            while old_left > 0 or new_left > 0:
+                if i >= last:
+                    raise ValueError(
+                        f"truncated hunk {line!r}: {old_left} old / {new_left} new rows missing"
+                    )
                 row = lines[i]
                 kind = row[:1]
                 if kind == "\\":
                     i += 1
                     continue
                 if kind == "-":
-                    if old_path is not None:
-                        out.base_lines.setdefault(old_path, {})[old] = row[1:]
+                    if old_left == 0:
+                        raise ValueError(f"hunk {line!r} overruns its old count: {row[:80]!r}")
+                    removed[old] = row[1:]
                     old += 1
                     old_left -= 1
                 elif kind == "+":
-                    if new_path is not None:
-                        out.head_changed.setdefault(new_path, set()).add(new)
+                    if new_left == 0:
+                        raise ValueError(f"hunk {line!r} overruns its new count: {row[:80]!r}")
+                    added.add(new)
                     new += 1
                     new_left -= 1
                 elif kind == " " or row == "":
+                    if old_left == 0 or new_left == 0:
+                        raise ValueError(f"hunk {line!r} overruns its counts: {row[:80]!r}")
                     old += 1
                     new += 1
                     old_left -= 1
@@ -310,6 +347,19 @@ def diff_baseline(diff_text: str) -> DiffBaseline:
                 else:
                     raise ValueError(f"bad hunk row: {row[:80]!r}")
                 i += 1
+            while i < last and lines[i].startswith("\\"):
+                i += 1
+            if not _hunk_follower_ok(lines[:last], i):
+                raise ValueError(f"hunk {line!r} is followed by an extra row: {lines[i][:80]!r}")
+            # Recorded only now, after the hunk delivered exactly what its header declared.
+            if new_path is not None and hunk_len:
+                out.head_hunks.setdefault(new_path, []).append(
+                    (hunk_start, hunk_start + hunk_len - 1)
+                )
+                if added:
+                    out.head_changed.setdefault(new_path, set()).update(added)
+            if old_path is not None and removed:
+                out.base_lines.setdefault(old_path, {}).update(removed)
             continue
         i += 1
     return out

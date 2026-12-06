@@ -331,3 +331,87 @@ def test_repo_read_preamble_appends_after_sot() -> None:
     assert full.startswith(sot)
     assert full.endswith(text)
     assert "repo_read_rules_version=1" in full
+
+
+_HDR = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "@@ -1,4 +1,4 @@\n",  # truncated right after the header: no row delivered
+        "@@ -1,4 +1,4 @@",  # same, without a final LF
+        "@@ -1,4 +1,4 @@\n def f():\n-    init()\n",  # truncated mid-hunk
+        "@@ -1,0 +1,1 @@\n-gone\n",  # removed row with an old count of zero (underflow)
+        "@@ -1,1 +1,0 @@\n+new\n",  # added row with a new count of zero (underflow)
+        "@@ -1,1 +1,1 @@\n-a\n+b\n+extra\n",  # overfull: one row more than declared
+        "@@ -1,1 +1,1 @@\n-a\n+b\n context\n",  # overfull by a context row
+    ],
+)
+def test_diff_baseline_rejects_malformed_hunks(body: str) -> None:
+    with pytest.raises(ValueError):
+        diff_baseline(_HDR + body)
+
+
+def test_diff_baseline_accepts_exact_hunks() -> None:
+    two = (
+        _HDR
+        + "@@ -1,1 +1,1 @@\n-a\n+b\n\\ No newline at end of file\n"
+        + "diff --git a/src/b.py b/src/b.py\n--- a/src/b.py\n+++ b/src/b.py\n"
+        + "@@ -3,2 +3,3 @@\n x\n+y\n z\n"
+    )
+    b = diff_baseline(two)
+    assert b.head_hunks == {"src/a.py": [(1, 1)], "src/b.py": [(3, 5)]}
+    assert b.head_changed == {"src/a.py": {1}, "src/b.py": {4}}
+    assert b.base_lines == {"src/a.py": {1: "a"}}
+    assert diff_baseline(DIFF.rstrip("\n")).head_hunks == {"src/a.py": [(1, 4)]}
+
+
+def test_header_path_decodes_quoted_spellings() -> None:
+    assert rv._header_path('"b/src/\\tname.py"') == "src/\tname.py"
+    assert rv._header_path('"a/src/\\346\\227\\245.py"') == "src/日.py"
+    assert rv._header_path("b/src/sp ace.py\t") == "src/sp ace.py"
+    assert rv._header_path("/dev/null") is None
+    with pytest.raises(ValueError):
+        rv._header_path('"b/unterminated')
+
+
+def test_quoted_path_diff_verifies_and_blocks(tmp_path: Path) -> None:
+    r = tmp_path / "q"
+    (r / "src").mkdir(parents=True)
+    _git(r, "init", "-q")
+    _git(r, "config", "core.autocrlf", "false")
+    name = "src/日本.py"
+    (r / name).write_bytes(b"def g():\n    return 1\n")
+    _git(r, "add", ".")
+    _git(r, "commit", "-qm", "base")
+    (r / name).write_bytes(b"def g():\n    return 2\n")
+    _git(r, "commit", "-qam", "head")
+    sha = _git(r, "rev-parse", "HEAD")
+    diff = subprocess.run(
+        ["git", "-C", str(r), "-c", "core.quotePath=true", "diff", "HEAD~1", "HEAD"],
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8")
+    assert '+++ "b/src/\\346\\227\\245\\346\\234\\254.py"' in diff  # Git really quoted it
+
+    received = ReceivedRanges()
+    reader = RepoReader([RepoSource("head", r / ".git", sha)], received=received)
+    baseline = diff_baseline(diff)
+    baseline.record_into(received)
+    assert baseline.head_changed == {name: {2}}
+    assert baseline.base_lines == {name: {2: "    return 1"}}
+
+    item = EvidenceItem("head", name, 2, 2, "return 2")
+    assert check_evidence(item, reader=reader, baseline=baseline, received=received) == "ok"
+    element = {
+        "class": "correctness",
+        "where": f"{name}:2",
+        "evidence": [
+            {"source": "head", "path": name, "line_start": 2, "line_end": 2, "quote": "return 2"}
+        ],
+    }
+    report, raw = _report([element])
+    d = dispose(report, raw, reader=reader, baseline=baseline, received=received)
+    assert (d.items[0].disposition, d.items[0].reason) == ("blocking", "evidence_ok")
+    assert derive_verdict_disposed(d) is ReviewEvent.REQUEST_CHANGES
