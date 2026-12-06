@@ -170,6 +170,17 @@ def test_requires_override_parsing() -> None:
     assert requires_override("> REQUIRES: ue\n  REQUIRES: ue") is None
 
 
+def test_requires_override_parses_crlf_and_cr() -> None:
+    """A CRLF (or bare CR) line ending must not drop the directive (PR #659 round-1 finding)."""
+    assert requires_override("handoff\r\nREQUIRES: ue\r\n") == frozenset({"ue"})
+    assert requires_override("handoff\r\nREQUIRES: ue, gpu \r\nmore\r\n") == frozenset(
+        {"ue", "gpu"}
+    )
+    assert requires_override("handoff\rREQUIRES: ue\r") == frozenset({"ue"})
+    assert requires_override("REQUIRES: ue\r\nREQUIRES: none\r\n") == frozenset()
+    assert requires_override("text\r\n  REQUIRES: ue\r\n") is None
+
+
 # --------------------------------------------------------------------------- INV-0 (§7 (d))
 
 
@@ -220,6 +231,24 @@ async def test_unsatisfied_requires_is_refused_before_pin_and_delivery(
     handle = await disp.spawn_instance(_thread(), Role.IMPLEMENTER, "implementer-1")
     with pytest.raises(ExecutorNotSelectedError) as ei:
         await disp.dispatch(handle, _event("e1", "REQUIRES: ue"))
+    assert isinstance(ei.value.outcome, Park)
+    assert ei.value.outcome.code == "executor.no_capable"
+    assert adapter.delivered == 0
+    assert not (repo / ".mindwire" / "pin").exists()
+
+
+@pytest.mark.anyio
+async def test_unsatisfied_crlf_requires_is_refused_before_pin_and_delivery(
+    repo: Path, tmp_path: Path
+) -> None:
+    """The gate's CRLF case: an explicit local row without ``ue`` must not get the turn."""
+    adapter = _Adapter()
+    disp = _dispatcher(
+        repo, adapter, _explicit_gate(tmp_path / "s", ("build",)), _CountingGateway()
+    )
+    handle = await disp.spawn_instance(_thread(), Role.IMPLEMENTER, "implementer-1")
+    with pytest.raises(ExecutorNotSelectedError) as ei:
+        await disp.dispatch(handle, _event("e1", "handoff\r\nREQUIRES: ue\r\n"))
     assert isinstance(ei.value.outcome, Park)
     assert ei.value.outcome.code == "executor.no_capable"
     assert adapter.delivered == 0

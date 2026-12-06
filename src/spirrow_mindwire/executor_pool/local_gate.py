@@ -31,7 +31,7 @@ from .select import Candidate, Dispatch, Observation, Outcome, ProjectClones, se
 from .state import ExecutorStateStore, ThreadExecState, TimerPark, advance_timers
 
 REQUIRES_NONE = "none"
-_REQUIRES_LINE = re.compile(r"^REQUIRES:[ \t]*(?P<caps>[^\r\n]*?)[ \t]*$", re.MULTILINE)
+_REQUIRES_PREFIX = "REQUIRES:"
 
 
 class ExecutorNotSelectedError(RuntimeError):
@@ -52,13 +52,15 @@ def requires_override(body: str) -> frozenset[str] | None:
 
     A line that starts at column 0 with ``REQUIRES:`` overrides; the last such line wins.
     ``REQUIRES: none`` (or an empty list) is an explicit "no requirement". Capabilities are
-    comma- or space-separated and lower-cased. Pinned by
-    ``tests/test_executor_pool_local_gate.py::test_requires_override_parsing``.
+    comma- or space-separated and lower-cased. Lines are split with :meth:`str.splitlines`, so a
+    CRLF- or CR-terminated directive is read the same as an LF one. Pinned by
+    ``tests/test_executor_pool_local_gate.py::test_requires_override_parsing`` and
+    ``tests/test_executor_pool_local_gate.py::test_requires_override_parses_crlf_and_cr``.
     """
-    matches = list(_REQUIRES_LINE.finditer(body))
-    if not matches:
+    lines = [ln for ln in body.splitlines() if ln.startswith(_REQUIRES_PREFIX)]
+    if not lines:
         return None
-    raw = matches[-1].group("caps").strip().lower()
+    raw = lines[-1][len(_REQUIRES_PREFIX) :].strip().lower()
     caps = {c for c in re.split(r"[,\s]+", raw) if c}
     if caps == {REQUIRES_NONE}:
         return frozenset()
