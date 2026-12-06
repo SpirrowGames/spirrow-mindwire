@@ -69,6 +69,10 @@ class RepoReadConfigError(ValueError):
     """A source could not be pinned (bad sha, commit missing from the clone)."""
 
 
+class RepoReadGitError(RuntimeError):
+    """A git call failed while the driver was checking a citation."""
+
+
 @dataclass(frozen=True)
 class ToolError:
     code: ErrorCode
@@ -283,6 +287,34 @@ class RepoReader:
         if norm is None or self._excluded(src, norm):
             return ToolError("out_of_scope", f"path {path!r} is outside the readable tree")
         return src, norm
+
+    def pinned_lines(self, source_id: str, path: str) -> list[str] | None:
+        """The LF-split lines of a text blob at the pinned commit, for the driver's own checks.
+
+        Unlike :meth:`read_file` this records nothing in :attr:`received`: the driver reading a
+        file to verify a citation is not the naysayer receiving it (pinned by
+        ``tests/test_naysayer_repo_read_verify.py::test_driver_reads_are_not_received``).
+        ``None`` for anything ``read_file`` would refuse or that is not a regular text file.
+        A git failure raises :class:`RepoReadGitError` instead of reading as "not there", so
+        the driver can tell a broken check from a wrong citation (msg-10571 §2''; pinned by
+        ``tests/test_naysayer_repo_read_verify.py::test_check_exception_is_review_failed``).
+        """
+        checked = self._checked(source_id, path)
+        if isinstance(checked, ToolError):
+            return None
+        src, norm = checked
+        run = self._runners[src.source_id]
+        if run(["ls-tree", "-z", src.sha, "--", norm]).returncode != 0:
+            raise RepoReadGitError(f"ls-tree failed for {src.label}:{norm}")
+        entry = self._entry(src, norm)
+        if entry is None or entry.kind != "blob" or entry.mode == "120000":
+            return None
+        blob = run(["cat-file", "blob", entry.oid])
+        if blob.returncode != 0:
+            raise RepoReadGitError(f"cat-file failed for {src.label}:{norm}")
+        if b"\x00" in blob.stdout:
+            return None
+        return _split_lf(blob.stdout)
 
     # ── operations ───────────────────────────────────────────────────────────────────────────
 
