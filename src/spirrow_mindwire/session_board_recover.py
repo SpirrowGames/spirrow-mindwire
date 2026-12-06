@@ -233,14 +233,30 @@ async def recover_turn_rows(
     """Every row whose record names ``turn_id``, for ``slot-recover`` after it returned the slot.
 
     A claims directory that exists but cannot be verified is one ``refused`` result (uuid ``*``),
-    never a silent nothing.
+    never a silent nothing. So is a record file that cannot be read: its turn is unknown, so it
+    may be this turn's row, and complete recovery of the turn is not established — it is a
+    ``refused`` result under its uuid, never skipped (PR #657 gate round 1 objection 3; pinned by
+    ``tests/test_session_board_recover.py::test_turn_rows_reports_an_unreadable_record``).
     """
     try:
         store.verify()
     except ClaimStoreRefused as exc:
         return [RecoverResult(RecoverOutcome.REFUSED, "*", f"claim records not usable: {exc}")]
     results = []
-    for record in list(store.records()):
+    for entry in store.entries():
+        record = entry.record
+        if record is None:
+            results.append(
+                RecoverResult(
+                    RecoverOutcome.REFUSED,
+                    entry.cc_session_uuid,
+                    f"claim record not usable ({entry.error}); its turn is unknown, so recovery "
+                    f"of every row of turn {turn_id} is not established — check the row on "
+                    "Conclair's session board",
+                    turn_id=None,
+                )
+            )
+            continue
         if record.turn_id != turn_id:
             continue
         results.append(

@@ -276,6 +276,79 @@ def test_turn_rows_reports_an_unverifiable_directory(tmp_path: Path) -> None:
     assert [(r.uuid, r.outcome) for r in results] == [("*", RecoverOutcome.REFUSED)]
 
 
+def test_turn_rows_reports_an_unreadable_record(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    bad = "33333333-3333-4333-8333-333333333333"
+    store.directory.mkdir(parents=True, exist_ok=True)
+    (store.directory / f"{bad}.json").write_text("{not json", encoding="utf-8")
+    results = asyncio.run(
+        recover_turn_rows(store=store, turn_id="turn-1", mcp_factory=Board, checks=_checks())
+    )
+    assert [(r.uuid, r.outcome) for r in results] == [(bad, RecoverOutcome.REFUSED)]
+    assert "turn-1" in results[0].detail and "not established" in results[0].detail
+    assert (store.directory / f"{bad}.json").exists()
+
+
+def test_slot_recover_board_half_fails_on_an_unreadable_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = ClaimStore(tmp_path, guard=_OpenGuard())
+    store.directory.mkdir(parents=True, exist_ok=True)
+    (store.directory / f"{UUID}.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(sbr, "ClaimStore", lambda d: ClaimStore(d, guard=_OpenGuard()))
+    monkeypatch.setattr(sbr, "_production_mcp", Board)
+    assert sbr.recover_after_slot(tmp_path, "turn-1") == 1
+    assert "not established" in capsys.readouterr().err
+
+
+def test_real_cli_does_not_refuse_on_its_own_command_line(tmp_path: Path) -> None:
+    """The documented invocation names the uuid; with the real process scan it is not refused
+    as "still named" — here it goes on to end the row on a fake board and succeeds."""
+    import socket
+    import subprocess
+    import sys
+
+    from spirrow_mindwire.conductor.session_claim_store import default_guard
+
+    try:
+        guard = default_guard()
+    except Exception:
+        pytest.skip("owner-only access cannot be checked here")
+    ClaimStore(tmp_path, guard=guard).write(
+        _record(hostname=socket.gethostname(), conductor_pid=None, turn_id=None)
+    )
+    inner = (
+        "import sys\n"
+        "from spirrow_mindwire import session_board_recover as sbr\n"
+        "class B:\n"
+        "    async def call_tool(self, name, arguments):\n"
+        "        return {'status': 'declared'}\n"
+        "sbr._production_mcp = B\n"
+        "from spirrow_mindwire.cli import main\n"
+        "main(sys.argv[1:])\n"
+    )
+    launcher = (
+        "import subprocess, sys; "
+        f"sys.exit(subprocess.call([sys.executable, '-c', {inner!r}] + sys.argv[1:]))"
+    )
+    argv = [
+        "session-board-recover",
+        "--state-dir",
+        str(tmp_path),
+        "--uuid",
+        UUID,
+        "--confirm-no-process",
+    ]
+    out = subprocess.run(
+        [sys.executable, "-c", launcher, *argv], capture_output=True, text=True, timeout=120
+    )
+    line = next(x for x in out.stdout.splitlines() if x.startswith(sbr.RECOVER_PREFIX))
+    res = json.loads(line[len(sbr.RECOVER_PREFIX) :])
+    assert res["outcome"] == "recovered", (res, out.stderr)
+    assert out.returncode == 0
+    assert ClaimStore(tmp_path, guard=guard).load(UUID) is None
+
+
 def test_turn_rows_with_no_directory_is_empty(tmp_path: Path) -> None:
     results = asyncio.run(
         recover_turn_rows(

@@ -106,7 +106,9 @@ a maintenance window in which this stop holds.
    sends one Discord notice per such holder (`⚠ session board の重複で起動できません`):
    - `class=local_dead`: this host has the row's claim record and the conductor is gone.
      `slot-recover` above also closes the board rows of the same turn after it returns the slot (its
-     output adds one `MINDWIRE_SESSION_BOARD_RECOVER` line per row). For a turn without a slot,
+     output adds one `MINDWIRE_SESSION_BOARD_RECOVER` line per row). A claim record it cannot read
+     is reported as `refused` under its uuid and makes `slot-recover` exit 1, because that row
+     may be this turn's: check it on Conclair's session board. For a turn without a slot,
      run `mindwire session-board-recover --state-dir S --uuid <holder> --confirm-no-process`.
    - `class=unknown`: this host has no record of that row (another host, a row from before claim
      records existed, or a host without `[turn.isolation] user`, where the token is never written to
@@ -116,7 +118,8 @@ a maintenance window in which this stop holds.
    conductor, the claude CLI and everything it started, not only the wrapper. Even with the flag
    the command refuses (exit 2, nothing changed) when the record is missing or from another host,
    the claiming conductor is alive, a process command line still names the uuid, or the turn's slot
-   lease is still held. Exit 0 means the board confirmed the row ended (`declared`, or `already_set`
+   lease is still held (the command's own command line, and the launcher above it, do not count
+  as "still naming" the uuid). Exit 0 means the board confirmed the row ended (`declared`, or `already_set`
    after the token check: safe to run again). Exit 1 means it did not, and the record is kept so
    you can run it again. See `src/spirrow_mindwire/session_board_recover.py`.
 4. **Change the config, then re-enable the task** (`$t | Enable-ScheduledTask`), and check the first

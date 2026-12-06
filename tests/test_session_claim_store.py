@@ -104,13 +104,67 @@ def test_token_absent_from_repr_and_errors(tmp_path: Path) -> None:
     assert TOKEN not in repr(info.value)
 
 
-def test_unreadable_record_is_skipped_by_records(tmp_path: Path) -> None:
+def test_unreadable_record_is_an_entry_with_its_reason(tmp_path: Path) -> None:
     store = ClaimStore(tmp_path, guard=_OpenGuard())
     store.write(_record("u-1"))
     (tmp_path / CLAIMS_RELATIVE / "u-2.json").write_text("{not json", encoding="utf-8")
+    entries = store.entries()
+    assert [(e.cc_session_uuid, e.record is not None) for e in entries] == [
+        ("u-1", True),
+        ("u-2", False),
+    ]
+    assert entries[1].error and "u-2.json" in entries[1].error
     assert [r.cc_session_uuid for r in store.records()] == ["u-1"]
     with pytest.raises(ClaimStoreRefused):
         store.load("u-2")
+
+
+def test_a_file_failing_its_access_check_is_an_entry_too(tmp_path: Path) -> None:
+    guard = _OpenGuard()
+    store = ClaimStore(tmp_path, guard=guard)
+    store.write(_record("u-1"))
+    guard.refuse_file = True
+    [entry] = store.entries()
+    assert entry.cc_session_uuid == "u-1" and entry.record is None and entry.error
+
+
+def test_write_commits_the_rename_and_directories(tmp_path: Path) -> None:
+    events: list[tuple[str, str]] = []
+
+    def replace(src: Path, dst: Path) -> None:
+        os.replace(src, dst)
+        events.append(("replace", dst.name))
+
+    def sync(path: Path) -> None:
+        events.append(("sync", str(path)))
+
+    ClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=sync, replace=replace).write(_record())
+    claims = tmp_path / CLAIMS_RELATIVE
+    # The rename first, then the claims directory (commits the rename on POSIX) and every
+    # directory secure_dir may have created, up to the state dir.
+    assert events == [
+        ("replace", "u-1.json"),
+        ("sync", str(claims)),
+        ("sync", str(claims.parent)),
+        ("sync", str(tmp_path)),
+    ]
+
+
+def test_a_failed_flush_refuses_the_write(tmp_path: Path) -> None:
+    def sync(path: Path) -> None:
+        raise OSError(f"cannot flush {path}")
+
+    with pytest.raises(ClaimStoreRefused) as info:
+        ClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=sync).write(_record())
+    assert TOKEN not in str(info.value)
+    assert list((tmp_path / CLAIMS_RELATIVE).iterdir()) == []
+
+
+def test_the_real_flush_and_rename_work_here(tmp_path: Path) -> None:
+    store = ClaimStore(tmp_path, guard=_OpenGuard())
+    store.write(_record())
+    store.write(_record())  # the durable rename replaces an existing record
+    assert store.load("u-1") == _record()
 
 
 def test_record_json_carries_the_token_and_version(tmp_path: Path) -> None:
@@ -197,3 +251,47 @@ def test_process_matches_errs_toward_alive() -> None:
     assert process_matches(2**31 - 2, None) is False
     named = processes_naming("this-text-names-no-process-0f3a9c")
     assert named is not None and os.getpid() not in named
+
+
+_NAMING_UUID = "5ee0a1f2-0c3d-4e5f-8a9b-0c1d2e3f4a5b"
+
+
+def test_processes_naming_skips_itself_but_finds_another() -> None:
+    """The recover command names the uuid on its own command line, and so does a launcher above
+    it (``mindwire.exe`` on Windows): neither counts. A separate process naming it does."""
+    import subprocess
+
+    inner = (
+        "import sys; from spirrow_mindwire.conductor.session_claim_store import processes_naming;"
+        " print(processes_naming(sys.argv[2]))"
+    )
+    launcher = (
+        "import subprocess, sys; "
+        f"sys.exit(subprocess.call([sys.executable, '-c', {inner!r}] + sys.argv[1:]))"
+    )
+    argv = ["session-board-recover", _NAMING_UUID, "--confirm-no-process"]
+    out = subprocess.run(
+        [sys.executable, "-c", launcher, *argv], capture_output=True, text=True, timeout=60
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "[]"
+
+    other = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", f"--session-id={_NAMING_UUID}"]
+    )
+    try:
+        from spirrow_mindwire.conductor.session_claim_store import processes_naming
+
+        named = None
+        for _ in range(50):
+            named = processes_naming(_NAMING_UUID)
+            if named and other.pid in named:
+                break
+            import time
+
+            time.sleep(0.1)
+        assert named is not None and other.pid in named
+        assert os.getpid() not in named
+    finally:
+        other.kill()
+        other.wait(timeout=30)

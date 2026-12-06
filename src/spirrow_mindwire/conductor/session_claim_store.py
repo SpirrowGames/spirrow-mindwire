@@ -8,7 +8,13 @@ later claim for the same thread and identity stopped as ``duplicate``. This modu
 on disk, next to the facts an operator needs to tell whether the row's turn is gone:
 
 * written **before** ``session_declare kind=start`` is sent, so a crash after the start committed
-  cannot leave a row without a record (v1 D-1);
+  cannot leave a row without a record (v1 D-1) — and written durably: the file is fsynced, the
+  rename is committed (POSIX: fsync of the directory; Windows: ``MOVEFILE_WRITE_THROUGH``), and
+  the directory chain up to the state dir is flushed, before :meth:`ClaimStore.write` returns, so
+  a power loss after the start cannot take the record's directory entry with it (PR #657 gate
+  round 1 objection 2). A flush that fails refuses the write, and the start is not sent. Pinned by
+  ``tests/test_session_claim_store.py::test_write_commits_the_rename_and_directories`` and
+  ``::test_a_failed_flush_refuses_the_write``;
 * removed only when the board confirmed the row ended — ``declared``, or ``conflict
   field=ended_at reason=already_set`` after the token check (v3 Obj-2-2);
 * written only where only the conductor's own OS account can read it (v2 Obj-1-1): the directory
@@ -37,7 +43,7 @@ import secrets
 import socket
 import stat
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -126,6 +132,65 @@ class ClaimRecord:
             repo_dir=opt_str(raw.get("repo_dir")),
             created_at=str(raw.get("created_at") or ""),
         )
+
+
+@dataclass(frozen=True)
+class ClaimEntry:
+    """One file in the claims directory: its record, or why it could not be read."""
+
+    cc_session_uuid: str
+    record: ClaimRecord | None
+    error: str | None = None
+
+
+def _sync_dir(path: Path) -> None:
+    """Flush ``path``'s own directory entries to disk. Raises ``OSError`` on failure."""
+    if sys.platform == "win32":
+        import pywintypes
+        import win32con
+        import win32file
+
+        try:
+            handle = win32file.CreateFile(
+                str(path),
+                win32con.GENERIC_WRITE,
+                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+                None,
+                win32con.OPEN_EXISTING,
+                win32con.FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            try:
+                win32file.FlushFileBuffers(handle)
+            finally:
+                handle.Close()
+        except pywintypes.error as exc:
+            raise OSError(f"could not flush {path}") from exc
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace_durably(src: Path, dst: Path) -> None:
+    """Rename ``src`` over ``dst`` and return only once the rename is on disk (Windows); POSIX
+    commits it through the caller's fsync of the directory. Raises ``OSError`` on failure."""
+    if sys.platform == "win32":
+        import pywintypes
+        import win32file
+
+        try:
+            win32file.MoveFileEx(
+                str(src),
+                str(dst),
+                win32file.MOVEFILE_REPLACE_EXISTING | win32file.MOVEFILE_WRITE_THROUGH,
+            )
+        except pywintypes.error as exc:
+            raise OSError("could not rename the claim record") from exc
+        return
+    os.replace(src, dst)
 
 
 class AccessGuard(Protocol):
@@ -273,9 +338,19 @@ def default_guard() -> AccessGuard:
 class ClaimStore:
     """The claim records under ``<state_dir>/session-board/claims``."""
 
-    def __init__(self, state_dir: Path, *, guard: AccessGuard | None = None) -> None:
-        self._dir = Path(state_dir) / CLAIMS_RELATIVE
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        guard: AccessGuard | None = None,
+        sync_dir: Callable[[Path], None] = _sync_dir,
+        replace: Callable[[Path, Path], None] = _replace_durably,
+    ) -> None:
+        self._state_dir = Path(state_dir)
+        self._dir = self._state_dir / CLAIMS_RELATIVE
         self._guard_value = guard
+        self._sync_dir = sync_dir
+        self._replace = replace
 
     @property
     def directory(self) -> Path:
@@ -298,7 +373,9 @@ class ClaimStore:
         """Write ``record`` atomically under verified owner-only access, or raise.
 
         The temporary file is created with ``O_CREAT | O_EXCL`` (never an existing name, never
-        through a link) in the same directory and renamed over the final name.
+        through a link) in the same directory, fsynced, renamed over the final name, and then the
+        claims directory, ``session-board`` and the state dir are flushed — so the rename and any
+        directory :meth:`AccessGuard.secure_dir` just created are on disk before this returns.
         """
         guard = self._guard()
         final = self._path(record.cc_session_uuid)
@@ -319,14 +396,18 @@ class ClaimStore:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            os.replace(tmp, final)
+            self._replace(tmp, final)
             guard.verify_file(final)
+            for directory in (self._dir, self._dir.parent, self._state_dir):
+                self._sync_dir(directory)
         except ClaimStoreRefused:
             self._discard(tmp)
             self._discard(final)
             raise
         except Exception as exc:
             self._discard(tmp)
+            # Not durable means not written: the start must not be sent on its strength.
+            self._discard(final)
             # The type only: an OSError's text names paths, never the token, but keep it terse.
             raise ClaimStoreRefused(f"claim record not written ({type(exc).__name__})") from None
 
@@ -352,15 +433,28 @@ class ClaimStore:
             return
         self._guard().verify_dir(self._dir)
 
-    def records(self) -> Iterator[ClaimRecord]:
-        """Every readable record. An unreadable one is skipped (the caller reports by uuid)."""
+    def entries(self) -> list[ClaimEntry]:
+        """Every record file, readable or not: an unreadable one is an entry with ``record=None``
+        and the reason, never skipped (PR #657 gate round 1 objection 3). Pinned by
+        ``tests/test_session_claim_store.py::test_unreadable_record_is_an_entry_with_its_reason``.
+        """
         if not self._dir.is_dir():
-            return
+            return []
+        out: list[ClaimEntry] = []
         for path in sorted(self._dir.glob(f"*{_SUFFIX}")):
             if path.name.startswith(_TMP_PREFIX):
                 continue
-            with contextlib.suppress(ClaimStoreRefused):
-                yield self._read(path)
+            uuid = path.name[: -len(_SUFFIX)]
+            try:
+                out.append(ClaimEntry(uuid, self._read(path)))
+            except ClaimStoreRefused as exc:
+                out.append(ClaimEntry(uuid, None, str(exc)))
+        return out
+
+    def records(self) -> list[ClaimRecord]:
+        """The readable records only. A caller that acts on "all of a turn's rows" must use
+        :meth:`entries`, which reports the unreadable ones too."""
+        return [e.record for e in self.entries() if e.record is not None]
 
     def delete(self, cc_uuid: str) -> None:
         self._path(cc_uuid).unlink(missing_ok=True)
@@ -426,21 +520,43 @@ def process_matches(pid: int, create_time: float | None) -> bool:
         return True
 
 
+def _self_and_ancestors() -> set[int] | None:
+    """This process and every process above it; ``None`` when the chain cannot be read."""
+    import psutil
+
+    try:
+        proc = psutil.Process(os.getpid())
+        return {proc.pid, *(p.pid for p in proc.parents())}
+    except Exception:
+        return None
+
+
 def processes_naming(text: str) -> list[int] | None:
     """The pids whose command line contains ``text``; ``None`` when they cannot be listed.
 
     The implementer's CLI runs with ``--session-id <cc_session_uuid>`` (claude_agent_sdk
-    ``subprocess_cli.py``), so a live turn process names its row's uuid. A process whose
-    command line cannot be read is skipped; a failure to enumerate at all is ``None``.
+    ``subprocess_cli.py``), so a live turn process names its row's uuid. The caller itself and
+    its ancestors are left out: ``mindwire session-board-recover --uuid <uuid>`` names the uuid in
+    its own command line, and on Windows so does the ``mindwire.exe`` launcher above it (and any
+    shell that ran it) — none of them is the turn (PR #657 gate round 1 objection 1; pinned by
+    ``tests/test_session_claim_store.py::test_processes_naming_skips_itself_but_finds_another``).
+    A process whose command line cannot be read is skipped; a failure to enumerate at all, or to
+    read our own ancestry, is ``None``.
     """
     import psutil
 
+    mine = _self_and_ancestors()
+    if mine is None:
+        return None
     found: list[int] = []
     try:
         for proc in psutil.process_iter(["pid", "cmdline"]):
+            pid = int(proc.info["pid"])
+            if pid in mine:
+                continue
             cmdline = proc.info.get("cmdline") or []
             if any(text in str(part) for part in cmdline):
-                found.append(int(proc.info["pid"]))
+                found.append(pid)
     except Exception:
         return None
     return found
@@ -457,6 +573,7 @@ __all__ = [
     "CLAIMS_RELATIVE",
     "ENV_SLOT_TURN_ID",
     "AccessGuard",
+    "ClaimEntry",
     "ClaimRecord",
     "ClaimStore",
     "ClaimStoreRefused",
