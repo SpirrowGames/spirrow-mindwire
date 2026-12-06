@@ -1,0 +1,33 @@
+# Layer-A fixture for the rules catalog conversion pin (T-material-put-sends-rules-list, Bohr
+# msg-11055 §1'). DO NOT EDIT: its sha256 and the catalog built from it are pinned in
+# tests/test_decision_request.py::TestRulesCatalogConversionPin.
+
+[[rule]]
+id = "rule_1"
+text = "   leading and trailing spaces   "
+note = "a note that must not reach the catalog"
+
+[[rule]]
+id = "rule_2"
+text = """
+multi-line text
+second line
+"""
+
+[[rule]]
+id = "rule_3"
+text = "日本語の条文：取り消せない操作の承認。二文目もある。"
+note = "日本語の補足"
+
+[[rule]]
+id = "rule_4"
+text = "\ttab-led and newline-trailed\n"
+
+[[rule]]
+id = "rule_5"
+text = 'literal string with "quotes" and \backslash'
+
+[[rule]]
+id = "rule_6"
+text = "   全角を含む 末尾空白 　"
+note = "   padded note   "
