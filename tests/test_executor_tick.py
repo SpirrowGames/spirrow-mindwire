@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -10,7 +10,11 @@ import pytest
 
 from spirrow_mindwire.config import ExecutorLocalConfig
 from spirrow_mindwire.executor_pool.executor_port import TurnRequest, TurnResult
-from spirrow_mindwire.executor_pool.executor_report import ExecutorReport, inspect_project
+from spirrow_mindwire.executor_pool.executor_report import (
+    OUTSIDE_POOL,
+    ExecutorReport,
+    inspect_project,
+)
 from spirrow_mindwire.executor_pool.executor_tick import (
     ExecutorTick,
     VersionSyncError,
@@ -310,3 +314,74 @@ def test_unpublished_report_takes_no_request(tmp_path: Path) -> None:
     out = _tick(tmp_path, port=port).run()
     assert out.status == "report_failed" and out.alerts
     assert "next_request" not in port.names()
+
+
+# -- PR #662 gate round 1, Obj-1-2: one turn at a time -------------------------------------------
+
+
+def test_busy_executor_does_not_claim_a_matching_request(tmp_path: Path) -> None:
+    s1, _s2 = _slots(tmp_path, n=2)
+    port, runner = FakePort(requests=[_req()]), FakeRunner()
+    out = _tick(
+        tmp_path, port=port, runner=runner, leased={PROJECT: {s1.name}}, slots_per_repo=2
+    ).run()
+    assert out.status == "busy" and port.reports[0].free_slots == 0
+    assert port.names() == ["publish_report"] and runner.ran == []
+
+
+# -- PR #662 gate round 1, Obj-1-3: links out of the pool are never inspected ----------------------
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:  # Windows without symlink privilege
+        pytest.skip(f"cannot create a directory symlink here: {exc}")
+
+
+def _recording_check(seen: list[Path]) -> Callable[[Path], str | None]:
+    def check(p: Path) -> str | None:
+        seen.append(p)
+        return None
+
+    return check
+
+
+def test_slot_symlink_outside_pool_is_not_inspected(tmp_path: Path) -> None:
+    root = tmp_path / "slots"
+    personal = tmp_path / "work" / "clone"
+    personal.mkdir(parents=True)
+    (root / PROJECT).mkdir(parents=True)
+    _link(root / PROJECT / "slot-01", personal)
+    (root / PROJECT / "slot-02").mkdir()
+    seen: list[Path] = []
+    rep = inspect_project(
+        slots_root=root,
+        project=PROJECT,
+        repo=PROJECT,
+        slots_per_repo=2,
+        leased_slots=(),
+        check=_recording_check(seen),
+    )
+    assert [(s.state, s.detail) for s in rep.slots] == [("dirty", OUTSIDE_POOL), ("clean", None)]
+    assert seen == [root / PROJECT / "slot-02"]
+
+
+def test_repo_dir_symlink_outside_pool_is_not_inspected(tmp_path: Path) -> None:
+    root = tmp_path / "slots"
+    root.mkdir()
+    personal = tmp_path / "work"
+    (personal / "slot-01").mkdir(parents=True)
+    _link(root / PROJECT, personal)
+    seen: list[Path] = []
+    rep = inspect_project(
+        slots_root=root,
+        project=PROJECT,
+        repo=PROJECT,
+        slots_per_repo=2,
+        leased_slots=(),
+        check=_recording_check(seen),
+    )
+    # Both slots resolve under the link target — the present one and the absent one alike.
+    assert [(s.state, s.detail) for s in rep.slots] == [("dirty", OUTSIDE_POOL)] * 2
+    assert seen == [] and rep.free_clean == 0

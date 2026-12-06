@@ -30,16 +30,26 @@ Git = Callable[[Path, Sequence[str]], "subprocess.CompletedProcess[str]"]
 
 
 def _run_git(cwd: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
-        check=False,
-    )
+    """Run git; a timeout or an OS error (no git, no directory) becomes :class:`VersionSyncError`.
+
+    A non-zero exit is returned, not raised; the caller decides what it means. Pinned by
+    ``tests/test_executor_git_version_sync.py::test_git_timeout_and_os_error_are_sync_errors``.
+    """
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise VersionSyncError(f"git {' '.join(args[:2])} timed out after {exc.timeout}s") from exc
+    except OSError as exc:
+        raise VersionSyncError(f"git {' '.join(args[:2])} could not run: {exc}") from exc
 
 
 class GitVersionSync:
@@ -47,7 +57,16 @@ class GitVersionSync:
         self._dir = code_dir
         self._git = git
         self._remote = remote
-        self._running = self._exact_tag()
+        # A failure to read the running version is kept, not raised, so the tick can report it
+        # as a sync failure (latest_tag raises it) instead of crashing before it starts. Pinned by
+        # ``tests/test_executor_git_version_sync.py::
+        # test_construction_git_failure_is_reported_by_latest_tag``.
+        self._discovery_error: str | None = None
+        try:
+            self._running = self._exact_tag()
+        except VersionSyncError as exc:
+            self._running = None
+            self._discovery_error = f"running version unknown: {exc}"
 
     def _exact_tag(self) -> str | None:
         r = self._git(
@@ -60,6 +79,8 @@ class GitVersionSync:
         return self._running
 
     def latest_tag(self) -> str | None:
+        if self._discovery_error is not None:
+            raise VersionSyncError(self._discovery_error)
         fetch = self._git(
             self._dir,
             ["fetch", "--no-tags", self._remote, "+refs/tags/executor/*:refs/tags/executor/*"],

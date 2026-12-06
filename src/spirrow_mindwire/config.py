@@ -857,7 +857,10 @@ class ExecutorLocalConfig(_StrictModel):
     clone on the same machine can never be inspected, retreated or handed a turn. ``projects``
     therefore maps a project to the repo directory *name* under ``slots_root``; a value that is
     not one plain path component is refused at load. Pinned by
-    ``tests/test_executor_tick_config.py::test_repo_name_must_stay_under_slots_root``.
+    ``tests/test_executor_tick_config.py::test_repo_name_must_stay_under_slots_root``. The name
+    check is lexical; the filesystem side (a repo or slot directory that is a link resolving
+    outside the pool) is refused at inspection time, see
+    :func:`spirrow_mindwire.executor_pool.executor_report.inspect_project`.
 
     Absent (the default) means this host is not an executor and ``mindwire executor-tick`` does
     nothing (INV-0).

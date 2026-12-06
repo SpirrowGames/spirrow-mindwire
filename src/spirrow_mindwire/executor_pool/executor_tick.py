@@ -10,8 +10,12 @@ Order inside one tick:
    visible tag, is the executor's own fault: it takes no request, puts the failure in the
    report and says so loudly. It never parks a thread (§2.1 D11).
 3. Report (§7 (a)): inspect every slot and replace the whole dynamic report, request or not.
-4. Request: only when accepting, the version step neither failed nor switched, and the report
-   was published. A request whose tag is not this process's running version, or whose project
+4. Request: only when accepting, the version step neither failed nor switched, the report
+   was published, and the report shows a free execution slot (``free_slots > 0``; phase 1 runs
+   one turn at a time, so any lease makes the executor ``busy`` and it does not even look at
+   the queue — pinned by
+   ``tests/test_executor_tick.py::test_busy_executor_does_not_claim_a_matching_request``).
+   A request whose tag is not this process's running version, or whose project
    this executor does not serve, is rejected *before* it is claimed (a pre-claim failure, D5).
    Otherwise it is claimed; a lost claim (withdrawn or taken) does nothing. A claimed request
    is run and its result returned — a runner that raises still returns a failed result, so a
@@ -40,6 +44,7 @@ TickStatus = Literal[
     "sync_failed",
     "report_failed",
     "idle",
+    "busy",
     "rejected",
     "claim_lost",
     "ran",
@@ -133,6 +138,8 @@ class ExecutorTick:
             return self._out("switched", report)
         if not self.accept_requests:
             return self._out("idle", report)
+        if report.free_slots <= 0:
+            return self._out("busy", report)
         return self._take_request(cfg, running, report)
 
     # -- version (D11 / D12) -------------------------------------------------------------------

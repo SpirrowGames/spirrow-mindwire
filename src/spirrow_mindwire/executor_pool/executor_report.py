@@ -24,6 +24,9 @@ from .select import ProjectClones
 
 SlotState = Literal["leased", "clean", "dirty", "absent"]
 
+OUTSIDE_POOL = "outside_pool"
+"""Detail of a slot whose real path is not ``<slots_root>/<repo>/<slot>`` (a link elsewhere)."""
+
 SlotCheck = Callable[[Path], "str | None"]
 """Clone-guard check of one slot: ``None`` when clean, else the reason it is not."""
 
@@ -119,11 +122,22 @@ def inspect_project(
 
     A leased slot is not inspected — a turn is working in it, and busy is not dirty (design v2
     §4). Pinned by ``tests/test_executor_tick.py::test_report_counts_leased_absent_clean_dirty``.
+
+    Before anything else touches a slot path, its real location is checked: a slot (or the repo
+    directory above it) that is a symlink / junction resolving anywhere other than
+    ``<slots_root>/<repo>/<slot>`` is reported ``dirty`` with detail ``outside_pool`` and is
+    neither tested for existence nor inspected, so a link to a person's working clone is never
+    read. A dirty slot is never a candidate. Pinned by
+    ``tests/test_executor_tick.py::test_slot_symlink_outside_pool_is_not_inspected`` and
+    ``tests/test_executor_tick.py::test_repo_dir_symlink_outside_pool_is_not_inspected``.
     """
     reports: list[SlotReport] = []
+    pool = slots_root.resolve() / repo
     for path in slot_dirs(slots_root, repo, slots_per_repo):
         if path.name in leased_slots:
             reports.append(SlotReport(path.name, "leased"))
+        elif path.resolve() != pool / path.name:
+            reports.append(SlotReport(path.name, "dirty", OUTSIDE_POOL))
         elif not path.exists():
             reports.append(SlotReport(path.name, "absent"))
         else:

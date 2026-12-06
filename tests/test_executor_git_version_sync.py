@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from spirrow_mindwire.executor_pool.executor_tick import VersionSyncError
+from spirrow_mindwire.config import ExecutorLocalConfig
+from spirrow_mindwire.executor_pool.executor_report import ExecutorReport
+from spirrow_mindwire.executor_pool.executor_tick import ExecutorTick, VersionSyncError
 from spirrow_mindwire.executor_pool.git_version_sync import GitVersionSync
 
 
@@ -97,3 +99,72 @@ def test_unknown_tag_is_a_sync_error(repos: tuple[Path, Path]) -> None:
     _, code = repos
     with pytest.raises(VersionSyncError):
         GitVersionSync(code).sync_to("executor/v9.9.9")
+
+
+# -- PR #662 gate round 1, Obj-1-1: subprocess failures are sync errors ---------------------------
+
+
+def _raise_timeout(*_a: object, **_k: object) -> object:
+    raise subprocess.TimeoutExpired(cmd=["git", "fetch"], timeout=300)
+
+
+def _raise_no_git(*_a: object, **_k: object) -> object:
+    raise FileNotFoundError("git")
+
+
+@pytest.mark.parametrize("boom", [_raise_timeout, _raise_no_git])
+def test_git_timeout_and_os_error_are_sync_errors(
+    repos: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, boom: object
+) -> None:
+    _, code = repos
+    sync = GitVersionSync(code)  # built with working git
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(VersionSyncError):
+        sync.latest_tag()
+    with pytest.raises(VersionSyncError):
+        sync.sync_to("executor/v1.0.0")
+
+
+@pytest.mark.parametrize("boom", [_raise_timeout, _raise_no_git])
+def test_construction_git_failure_is_reported_by_latest_tag(
+    repos: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, boom: object
+) -> None:
+    _, code = repos
+    monkeypatch.setattr(subprocess, "run", boom)
+    sync = GitVersionSync(code)  # does not raise
+    assert sync.running_version() is None
+    with pytest.raises(VersionSyncError, match="running version unknown"):
+        sync.latest_tag()
+
+
+def test_tick_reports_a_git_timeout_as_sync_failed(
+    repos: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, code = repos
+    sync = GitVersionSync(code)
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    published: list[ExecutorReport] = []
+
+    class Port:
+        def publish_report(self, report: ExecutorReport) -> None:
+            published.append(report)
+
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"unexpected port call {name}")
+
+    root = tmp_path / "slots"
+    (root / "p" / "slot-01").mkdir(parents=True)
+    out = ExecutorTick(
+        config=ExecutorLocalConfig(name="x", projects={"p": "p"}),
+        slots_root=root,
+        slots_per_repo=1,
+        port=Port(),  # type: ignore[arg-type]
+        sync=sync,
+        runner=None,  # type: ignore[arg-type]
+        check=lambda _p: None,
+        leased=dict,
+        clock=lambda: 1.0,
+    ).run()
+    assert out.status == "sync_failed" and out.alerts
+    assert "timed out" in (out.detail or "")
+    assert len(published) == 1 and published[0].sync_failed is True
