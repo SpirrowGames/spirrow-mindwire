@@ -138,6 +138,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .clone_slot_cli import add_parsers as add_slot_parsers
 
     add_slot_parsers(sub)
+    from .session_board_recover import add_parser as add_board_recover_parser
+
+    add_board_recover_parser(sub)
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -269,6 +272,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             "quarantine-gc": run_gc,
         }
         raise SystemExit(runner[args.command](args))
+    if args.command == "session-board-recover":
+        from .session_board_recover import run as run_board_recover
+
+        raise SystemExit(run_board_recover(args))
     if args.command == "continue-report":
         from .conductor.continuation_ledger import report_text
         from .config import resolve_continuation_ledger_path

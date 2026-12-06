@@ -310,6 +310,21 @@ class LeaseStore:
                 if isinstance(v, dict) and "state" in v
             ]
 
+    def all_leases(self) -> list[Lease]:
+        """Every held lease of every repo (``mindwire session-board-recover``'s turn check)."""
+        with self._locked() as data:
+            out: list[Lease] = []
+            for repo, r in sorted(data["repos"].items()):
+                slots = r.get("slots") if isinstance(r, dict) else None
+                if not isinstance(slots, dict):
+                    continue
+                out.extend(
+                    Lease.from_json(repo, v)
+                    for _, v in sorted(slots.items())
+                    if isinstance(v, dict) and "state" in v
+                )
+            return out
+
     # -- transitions ------------------------------------------------------------------------
 
     def acquire(

@@ -346,6 +346,12 @@ class ClaimStore:
         except Exception as exc:
             raise ClaimStoreRefused(f"{path.name} is not a readable claim record") from exc
 
+    def verify(self) -> None:
+        """Raise unless the claims directory is absent or carries verified owner-only access."""
+        if not self._dir.exists() and not _is_link(self._dir):
+            return
+        self._guard().verify_dir(self._dir)
+
     def records(self) -> Iterator[ClaimRecord]:
         """Every readable record. An unreadable one is skipped (the caller reports by uuid)."""
         if not self._dir.is_dir():
