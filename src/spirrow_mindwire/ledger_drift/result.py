@@ -161,6 +161,10 @@ _TITLES = {
         "(c) close 候補 (関連タスクの完了は, スレッドの役目が終わったことを保証しない)"
     ),
     Section.STALE_BLOCKED_BY.value: "(d) completed を指す blocked_by",
+    Section.PLANNED_WRITES.value: (
+        "書き込み予定 (status 更新と記録行。ledger_drift は読み取り専用で, 送信しない)"
+    ),
+    Section.RELEASED.value: "(b) 最新の正式 release に含まれたか (PR ごと, 報告のみ)",
 }
 
 

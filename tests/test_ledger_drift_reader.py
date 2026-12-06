@@ -13,12 +13,13 @@ import pytest
 
 from spirrow_mindwire.ledger_drift.__main__ import main
 from spirrow_mindwire.ledger_drift.config import LedgerDriftConfig, parse_ledger_drift_config
-from spirrow_mindwire.ledger_drift.detect import Section
+from spirrow_mindwire.ledger_drift.detect import MergedPr, Section
 from spirrow_mindwire.ledger_drift.reader import (
     PAGE_SIZE,
     READ_TOOLS,
     list_merged_prs,
     read_inputs,
+    release_verdicts,
 )
 from spirrow_mindwire.magickit.client import MagickitMcpError
 from spirrow_mindwire.repo_projects import RepoProjectMap, RepoTarget
@@ -39,8 +40,20 @@ def _pr(number: int, merged: datetime | None, updated: datetime, body: str = "")
     }
 
 
-def _http(pages: dict[int, Any], status: dict[int, int] | None = None) -> httpx.AsyncClient:
+def _http(
+    pages: dict[int, Any],
+    status: dict[int, int] | None = None,
+    releases: dict[str, httpx.Response] | None = None,
+) -> httpx.AsyncClient:
+    """Pull listing pages, plus (b)'s release / compare paths (default: no release at all)."""
+    routes = {
+        "/repos/o/r/releases/latest": httpx.Response(404, json={"message": "Not Found"}),
+        "/repos/o/r/releases": httpx.Response(200, json=[]),
+    } | (releases or {})
+
     def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/pulls"):
+            return routes.get(request.url.path) or httpx.Response(599, json={})
         page = int(request.url.params["page"])
         assert request.url.params["base"] == "develop"
         assert request.url.params["sort"] == "updated"
@@ -249,6 +262,127 @@ def test_thread_listing_failure_blanks_close_candidates_only() -> None:
     out = _read(FakeMcp(_threads(), _tasks(), fail_listing=True), _http({}))
     assert out[Section.CLOSE_CANDIDATES]["complete"] is False
     assert out[Section.STALE_BLOCKED_BY]["complete"] is True
+
+
+def test_read_tools_stay_read_only() -> None:
+    """Human ruling B (T-ledger-writeback-after-conditional-update): planned writes are only
+    reported. The allowlist is the four reads; no write tool is on it."""
+    assert (
+        frozenset({"list_tasks", "get_task", "chatroom_list_threads", "chatroom_get_thread"})
+        == READ_TOOLS
+    )
+    for write in ("update_task", "append_task_notes", "complete_task", "get_identity"):
+        assert write not in READ_TOOLS
+
+
+def test_end_to_end_planned_writes_and_released() -> None:
+    http = _http({1: [_pr(517, NOW, NOW, "Thread: T-a")]})
+    out = _read(FakeMcp(_threads(), _tasks()), http)
+    ops = [(r["task"], r["op"]) for r in out[Section.PLANNED_WRITES]["rows"]]
+    assert ops == [("T243", "update_status"), ("T243", "append_note")]
+    (rel,) = out[Section.RELEASED]["rows"]
+    assert rel["pr"] == "o/r#517" and rel["verdict"] == "no-release"
+
+
+def test_no_token_blanks_planned_writes_and_released() -> None:
+    out = _read(FakeMcp(_threads(), _tasks()), None)
+    for s in (Section.PLANNED_WRITES, Section.RELEASED):
+        assert out[s] == {"complete": False, "incomplete_reasons": ["prs: no GitHub token"]}
+
+
+# --- (b) release inclusion -------------------------------------------------------------------
+
+
+def _merged(number: int, sha: str = "abc") -> MergedPr:
+    return MergedPr(
+        repo="o/r",
+        number=number,
+        merged_at=NOW.isoformat(),
+        base="develop",
+        body="",
+        project=P,
+        merge_commit_sha=sha,
+    )
+
+
+def _verdicts(routes: dict[str, httpx.Response], *prs: MergedPr) -> dict[str, dict[str, Any]]:
+    return asyncio.run(release_verdicts(_http({}, releases=routes), TARGET, prs))
+
+
+LATEST = {"/repos/o/r/releases/latest": httpx.Response(200, json={"tag_name": "v1.2.0"})}
+
+
+@pytest.mark.parametrize(
+    ("compare", "verdict"),
+    [
+        ("behind", "included"),
+        ("identical", "included"),
+        ("ahead", "not-included"),
+        ("diverged", "not-included"),
+    ],
+)
+def test_compare_status_decides_inclusion(compare: str, verdict: str) -> None:
+    routes = LATEST | {
+        "/repos/o/r/compare/v1.2.0...abc": httpx.Response(200, json={"status": compare})
+    }
+    row = _verdicts(routes, _merged(7))["o/r#7"]
+    assert row["verdict"] == verdict and row["tag"] == "v1.2.0"
+
+
+def test_no_release_only_on_a_proven_empty_listing() -> None:
+    assert _verdicts({}, _merged(7))["o/r#7"]["verdict"] == "no-release"
+
+
+@pytest.mark.parametrize(
+    ("routes", "reason"),
+    [
+        # latest 404 while releases exist (prereleases / drafts only): not "no release".
+        ({"/repos/o/r/releases": httpx.Response(200, json=[{"id": 1}])}, "releases exist"),
+        # latest 404 and the listing fails too (auth / rate limit): cannot tell.
+        ({"/repos/o/r/releases": httpx.Response(403, json={})}, "HTTP 403"),
+        ({"/repos/o/r/releases/latest": httpx.Response(401, json={})}, "HTTP 401"),
+        ({"/repos/o/r/releases/latest": httpx.Response(429, json={})}, "HTTP 429"),
+        # compare unreadable.
+        (LATEST | {"/repos/o/r/compare/v1.2.0...abc": httpx.Response(404, json={})}, "HTTP 404"),
+        (
+            LATEST | {"/repos/o/r/compare/v1.2.0...abc": httpx.Response(200, json={"x": 1})},
+            "no status",
+        ),
+    ],
+)
+def test_failed_reads_are_undetermined_never_no_release(
+    routes: dict[str, httpx.Response], reason: str
+) -> None:
+    row = _verdicts(routes, _merged(7))["o/r#7"]
+    assert row["verdict"] == "undetermined"
+    assert reason in row["reason"]
+
+
+def test_transport_failure_and_missing_sha_are_undetermined() -> None:
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    http = httpx.AsyncClient(base_url="https://x", transport=httpx.MockTransport(boom))
+    row = asyncio.run(release_verdicts(http, TARGET, [_merged(7)]))["o/r#7"]
+    assert row["verdict"] == "undetermined" and "failed" in row["reason"]
+    row = _verdicts(LATEST, _merged(8, sha=""))["o/r#8"]
+    assert row == {
+        "pr": "o/r#8",
+        "merged_at": NOW.isoformat(),
+        "tag": "v1.2.0",
+        "verdict": "undetermined",
+        "reason": "no merge_commit_sha",
+    }
+
+
+def test_listing_keeps_merge_commit_sha() -> None:
+    row = _pr(517, NOW, NOW) | {"merge_commit_sha": "deadbeef"}
+    prs, why = asyncio.run(
+        list_merged_prs(
+            _http({1: [row]}), TARGET, base="develop", since=SINCE, until=NOW, repo_map=REPO_MAP
+        )
+    )
+    assert why is None and prs[0].merge_commit_sha == "deadbeef"
 
 
 # --- config --------------------------------------------------------------------------------

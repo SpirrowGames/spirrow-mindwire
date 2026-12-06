@@ -9,6 +9,12 @@ client in :class:`~spirrow_mindwire.magickit.read_only.ReadOnlyMcp`, so no write
 GitHub is read with ``GET /repos/{o}/{r}/pulls?state=closed&base=<base>`` sorted by ``updated``
 descending, every page, until a page's last ``updated_at`` falls before the window: a PR merged
 inside the window was updated no earlier than its merge, so nothing older can be in it.
+
+(b) (T-ledger-writeback-after-conditional-update v0.3 R-5 / v0.2 Obj-1-3) reads, per repo,
+``GET /releases/latest`` (the latest formal release: no draft, no prerelease) and, per PR,
+``GET /compare/{tag}...{merge_commit_sha}``. ``no-release`` is said only when ``latest`` is 404
+*and* ``GET /releases?per_page=1`` answers 200 with an empty list; every other failure is
+``undetermined`` with its reason (see :func:`release_verdicts`).
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from .detect import (
     COMPLETED,
     MergedPr,
     PrLink,
+    ReleaseVerdict,
     Section,
     SectionResult,
     TaskInfo,
@@ -60,6 +67,8 @@ class Inputs:
     incomplete: dict[str, str] = field(default_factory=dict)
     #: The report's own project (scopes (c) / (d) in :func:`detect`).
     project: str | None = None
+    #: (b) rows keyed by PR ref (see :func:`release_verdicts`).
+    releases: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def gap(self, name: str, why: str) -> None:
         self.incomplete[name] = (
@@ -74,6 +83,7 @@ class Inputs:
             tasks=self.tasks,
             incomplete=self.incomplete,
             project=self.project,
+            releases=self.releases,
         )
 
 
@@ -132,6 +142,7 @@ async def list_merged_prs(
             if merged is None or not (since <= merged <= until):
                 continue
             body = row.get("body")
+            sha = row.get("merge_commit_sha")
             out.append(
                 MergedPr(
                     repo=target.slug,
@@ -140,11 +151,106 @@ async def list_merged_prs(
                     base=base,
                     body=body if isinstance(body, str) else "",
                     project=repo_map.resolve(target.owner, target.repo).project,
+                    merge_commit_sha=sha if isinstance(sha, str) else "",
                 )
             )
         if len(rows) < PAGE_SIZE or (oldest_updated is not None and oldest_updated < since):
             return out, None
     return out, f"{target.slug} {base}: more than {MAX_PR_PAGES} pages"
+
+
+async def latest_release(
+    http: httpx.AsyncClient, target: RepoTarget
+) -> tuple[ReleaseVerdict | None, str]:
+    """``(None, tag)`` for the latest formal release, or ``(verdict, reason)`` when there is
+    none to compare with: ``no-release`` only on a proven-empty listing, else ``undetermined``."""
+    base = f"/repos/{target.owner}/{target.repo}/releases"
+    try:
+        resp = await http.get(f"{base}/latest")
+    except httpx.HTTPError as exc:
+        return ReleaseVerdict.UNDETERMINED, f"releases/latest failed: {exc!r}"
+    if resp.status_code == 200:
+        body = resp.json()
+        tag = body.get("tag_name") if isinstance(body, dict) else None
+        if isinstance(tag, str) and tag:
+            return None, tag
+        return ReleaseVerdict.UNDETERMINED, "releases/latest: no tag_name"
+    if resp.status_code != 404:
+        return ReleaseVerdict.UNDETERMINED, f"releases/latest: HTTP {resp.status_code}"
+    # 404 is "no formal release" *or* an unreadable repo: tell them apart by the listing.
+    try:
+        listing = await http.get(base, params={"per_page": 1})
+    except httpx.HTTPError as exc:
+        return ReleaseVerdict.UNDETERMINED, f"releases list failed: {exc!r}"
+    if listing.status_code != 200:
+        return ReleaseVerdict.UNDETERMINED, f"releases list: HTTP {listing.status_code}"
+    rows = listing.json()
+    if rows == []:
+        return ReleaseVerdict.NO_RELEASE, ""
+    if isinstance(rows, list):
+        # Releases exist but none is a formal latest (drafts / prereleases only).
+        return ReleaseVerdict.UNDETERMINED, "releases/latest 404 but releases exist"
+    return ReleaseVerdict.UNDETERMINED, "releases list: not a list"
+
+
+_COMPARE_VERDICT = {
+    "behind": ReleaseVerdict.INCLUDED,
+    "identical": ReleaseVerdict.INCLUDED,
+    "ahead": ReleaseVerdict.NOT_INCLUDED,
+    "diverged": ReleaseVerdict.NOT_INCLUDED,
+}
+
+
+async def release_verdicts(
+    http: httpx.AsyncClient, target: RepoTarget, prs: Iterable[MergedPr]
+) -> dict[str, dict[str, Any]]:
+    """(b) rows for ``prs`` of ``target``, keyed by PR ref. Never raises for a failed read."""
+    prs = list(prs)
+    if not prs:
+        return {}
+    verdict, tag_or_reason = await latest_release(http, target)
+    out: dict[str, dict[str, Any]] = {}
+    for pr in prs:
+        row: dict[str, Any] = {"pr": pr.ref, "merged_at": pr.merged_at}
+        if verdict is not None:
+            row["verdict"] = verdict.value
+            if tag_or_reason:
+                row["reason"] = tag_or_reason
+            out[pr.ref] = row
+            continue
+        tag = tag_or_reason
+        row["tag"] = tag
+        out[pr.ref] = row | _compare(await _compare_status(http, target, tag, pr))
+    return out
+
+
+async def _compare_status(
+    http: httpx.AsyncClient, target: RepoTarget, tag: str, pr: MergedPr
+) -> tuple[str | None, str]:
+    if not pr.merge_commit_sha:
+        return None, "no merge_commit_sha"
+    try:
+        resp = await http.get(
+            f"/repos/{target.owner}/{target.repo}/compare/{tag}...{pr.merge_commit_sha}"
+        )
+    except httpx.HTTPError as exc:
+        return None, f"compare failed: {exc!r}"
+    if resp.status_code != 200:
+        return None, f"compare: HTTP {resp.status_code}"
+    body = resp.json()
+    status = body.get("status") if isinstance(body, dict) else None
+    return (status, "") if isinstance(status, str) else (None, "compare: no status")
+
+
+def _compare(result: tuple[str | None, str]) -> dict[str, Any]:
+    status, reason = result
+    verdict = _COMPARE_VERDICT.get(status or "")
+    if verdict is None:
+        return {
+            "verdict": ReleaseVerdict.UNDETERMINED.value,
+            "reason": reason or f"compare: unexpected status {status!r}",
+        }
+    return {"verdict": verdict.value, "compare_status": status}
 
 
 async def read_thread(mcp: ToolCaller, project: str, thread_id: str) -> ThreadInfo | None:
@@ -253,6 +359,7 @@ async def read_inputs(
                     http, target, base=base, since=since, until=until, repo_map=repo_map
                 )
                 inputs.prs.extend(link_pr(pr) for pr in prs)
+                inputs.releases.update(await release_verdicts(http, target, prs))
                 if why:
                     inputs.gap("prs", why)
     for link in inputs.prs:
