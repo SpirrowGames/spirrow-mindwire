@@ -1,0 +1,178 @@
+"""The executor's dynamic report — built from scratch every tick (ADR-2026-10-09-23 §2.2, §7 (a)).
+
+The executor inspects every slot of every project in its ``[executor_local]`` config with the
+same check the clone guard applies before a dispatch, and the result is sent to Magickit as the
+*whole* report, overwriting the previous one. Nothing here remembers an earlier tick: a slot an
+operator cleaned by hand reads clean on the very next tick, which is what lets a dirty clone
+return to the candidates (§7 (a)). Nothing here cleans a slot either — the inspection only reads.
+
+Only the dynamic facts are reported: alive (the report's timestamp), the running version, the
+free execution slots, per-project slot counts and the sync failure. ``capabilities`` / ``slots`` /
+``wol`` belong to the Conductor's ledger and are deliberately absent (§2.2: "台帳と報告に同じ
+情報を二重に持たない").
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from ..clone_slot import slot_dirs
+from .select import ProjectClones
+
+SlotState = Literal["leased", "clean", "dirty", "absent"]
+
+SlotCheck = Callable[[Path], "str | None"]
+"""Clone-guard check of one slot: ``None`` when clean, else the reason it is not."""
+
+
+@dataclass(frozen=True)
+class SlotReport:
+    slot: str
+    state: SlotState
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class ProjectReport:
+    """One project's slots on this executor, with the per-slot breakdown (design v2 §4)."""
+
+    project: str
+    repo: str
+    slots: tuple[SlotReport, ...]
+
+    @property
+    def slots_total(self) -> int:
+        return len(self.slots)
+
+    @property
+    def leased(self) -> int:
+        return sum(1 for s in self.slots if s.state == "leased")
+
+    @property
+    def free_clean(self) -> int:
+        # An absent slot is provisioned from the bare mirror when it is borrowed (clone_slot
+        # A1), so it is as available as a clean one; a provisioning failure parks that turn.
+        return sum(1 for s in self.slots if s.state in ("clean", "absent"))
+
+    @property
+    def free_dirty(self) -> int:
+        return sum(1 for s in self.slots if s.state == "dirty")
+
+    def as_clones(self) -> ProjectClones:
+        return ProjectClones(
+            slots_total=self.slots_total,
+            leased=self.leased,
+            free_clean=self.free_clean,
+            free_dirty=self.free_dirty,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        clones = self.as_clones()
+        return {
+            "project": self.project,
+            "slots_total": clones.slots_total,
+            "leased": clones.leased,
+            "free_clean": clones.free_clean,
+            "free_dirty": clones.free_dirty,
+            "clone_dirty": clones.clone_dirty,
+            "slots": [{"slot": s.slot, "state": s.state, "detail": s.detail} for s in self.slots],
+        }
+
+
+@dataclass(frozen=True)
+class ExecutorReport:
+    """The whole dynamic report for one tick. ``to_json`` is what replaces the previous one."""
+
+    name: str
+    observed_at: float
+    version: str | None
+    free_slots: int
+    projects: tuple[ProjectReport, ...]
+    sync_failed: bool = False
+    sync_detail: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "observed_at": self.observed_at,
+            "version": self.version,
+            "free_slots": self.free_slots,
+            "sync_failed": self.sync_failed,
+            "sync_detail": self.sync_detail,
+            "projects": [p.to_json() for p in self.projects],
+        }
+
+
+def inspect_project(
+    *,
+    slots_root: Path,
+    project: str,
+    repo: str,
+    slots_per_repo: int,
+    leased_slots: Collection[str],
+    check: SlotCheck,
+) -> ProjectReport:
+    """Classify every slot of ``repo``: leased (busy), absent, clean or dirty.
+
+    A leased slot is not inspected — a turn is working in it, and busy is not dirty (design v2
+    §4). Pinned by ``tests/test_executor_tick.py::test_report_counts_leased_absent_clean_dirty``.
+    """
+    reports: list[SlotReport] = []
+    for path in slot_dirs(slots_root, repo, slots_per_repo):
+        if path.name in leased_slots:
+            reports.append(SlotReport(path.name, "leased"))
+        elif not path.exists():
+            reports.append(SlotReport(path.name, "absent"))
+        else:
+            reason = check(path)
+            if reason is None:
+                reports.append(SlotReport(path.name, "clean"))
+            else:
+                reports.append(SlotReport(path.name, "dirty", reason))
+    return ProjectReport(project=project, repo=repo, slots=tuple(reports))
+
+
+def build_report(
+    *,
+    name: str,
+    now: float,
+    version: str | None,
+    slots_root: Path,
+    projects: Mapping[str, str],
+    slots_per_repo: int,
+    leased: Mapping[str, Collection[str]],
+    check: SlotCheck,
+    sync_failed: bool,
+    sync_detail: str | None,
+) -> ExecutorReport:
+    """Inspect every configured project and assemble the full report.
+
+    ``free_slots`` is 1 when no slot of any project is leased and 0 otherwise: phase 1 runs one
+    turn at a time per executor (ADR-2026-10-09-23 §4, "フェーズ 1 では並列化しない"); unit 5
+    revisits it. Pinned by
+    ``tests/test_executor_tick.py::test_free_slots_zero_while_any_slot_leased``.
+    """
+    reports = tuple(
+        inspect_project(
+            slots_root=slots_root,
+            project=project,
+            repo=repo,
+            slots_per_repo=slots_per_repo,
+            leased_slots=leased.get(repo, ()),
+            check=check,
+        )
+        for project, repo in sorted(projects.items())
+    )
+    busy = any(p.leased for p in reports)
+    return ExecutorReport(
+        name=name,
+        observed_at=now,
+        version=version,
+        free_slots=0 if busy else 1,
+        projects=reports,
+        sync_failed=sync_failed,
+        sync_detail=sync_detail,
+    )

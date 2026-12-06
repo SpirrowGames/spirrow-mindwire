@@ -1,0 +1,70 @@
+"""The executor's one boundary to Magickit (ADR-2026-10-09-23 D6, D11, D12; unit 4b).
+
+Everything the executor tick exchanges with Magickit goes through :class:`ExecutorPort`:
+publishing the dynamic report, reporting a version switch to ``deploy_history``, and taking,
+claiming, rejecting and completing a turn request. Unit 4b ships no implementation that calls
+the real Magickit API: the request API's current shape was read only in a local clone not
+confirmed against Magickit's ``main`` (thread T-adr23-unit4-..., Bohr msg-10850 §2), and the
+idempotent create / tombstone withdraw / status / ack contract that unit 4c needs is not in
+Magickit yet. The tests drive this port with a fake; the real adapter comes with that dependency.
+
+What the executor never does through this port: post into a chatroom thread. The turn's reply
+is returned as the request's result and the Conductor posts it (design v1 §4), so no chatroom
+credential is needed on an executor.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from .executor_report import ExecutorReport
+
+
+@dataclass(frozen=True)
+class TurnRequest:
+    """A turn the Conductor asked a remote executor to run. ``tag`` is the ``executor/v*`` tag
+    the request was made for (D11: "依頼にはタグ名を載せ")."""
+
+    request_id: str
+    thread_id: str
+    project: str
+    role: str
+    tag: str
+    handoff_msg_id: str
+    payload: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """What the executor returns after running a claimed turn (body, git outcome, stranded_*)."""
+
+    request_id: str
+    ok: bool
+    body: str
+    git: Mapping[str, Any] = field(default_factory=dict)
+    stranded_sha: str | None = None
+    stranded_on: str | None = None
+    error: str | None = None
+
+
+class ExecutorPort(Protocol):
+    def publish_report(self, report: ExecutorReport) -> None:
+        """Replace this executor's whole dynamic report (§7 (a))."""
+
+    def report_switch(self, *, executor: str, from_version: str | None, to_version: str) -> None:
+        """Record in ``deploy_history`` that this executor switched versions (D12)."""
+
+    def next_request(self, executor: str) -> TurnRequest | None:
+        """The oldest pending request addressed to ``executor``, or ``None``."""
+
+    def claim(self, request_id: str, executor: str) -> bool:
+        """Atomically take a pending request. ``False`` means it was withdrawn or taken."""
+
+    def reject(self, request_id: str, executor: str, reason: str) -> None:
+        """Refuse a request *before* claiming it — a pre-claim failure (D5) the Conductor may
+        route to another executor. The executor never parks a thread (§2.1 D11)."""
+
+    def complete(self, result: TurnResult) -> None:
+        """Return the result of a claimed request."""

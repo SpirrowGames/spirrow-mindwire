@@ -847,6 +847,45 @@ class ExecutorPoolConfig(_StrictModel):
     version_match_park_after_s: float | None = Field(default=None, gt=0)
 
 
+class ExecutorLocalConfig(_StrictModel):
+    """``[executor_local]`` — this machine's own settings as an executor (ADR-2026-10-09-23 §2.2).
+
+    §2.2 gives the executor-local config exactly two things: the executor's own name and the
+    project -> clone mapping. The clones are never named as paths here: every clone the executor
+    inspects or runs a turn in is a pooled slot ``<loop.slots_root>/<repo>/slot-NN`` (design v1 §5,
+    thread T-adr23-unit4-remote-executors-voxel-dev-and-proof-dev), so a person's own working
+    clone on the same machine can never be inspected, retreated or handed a turn. ``projects``
+    therefore maps a project to the repo directory *name* under ``slots_root``; a value that is
+    not one plain path component is refused at load. Pinned by
+    ``tests/test_executor_tick_config.py::test_repo_name_must_stay_under_slots_root``.
+
+    Absent (the default) means this host is not an executor and ``mindwire executor-tick`` does
+    nothing (INV-0).
+    """
+
+    name: str = Field(min_length=1)
+    projects: dict[str, str] = Field(min_length=1)
+
+    @field_validator("projects")
+    @classmethod
+    def _repo_names_stay_under_slots_root(cls, v: dict[str, str]) -> dict[str, str]:
+        for project, repo in v.items():
+            if not project:
+                raise ValueError("[executor_local].projects has an empty project name")
+            if (
+                not repo
+                or repo in {".", ".."}
+                or any(ch in repo for ch in "/\\:")
+                or repo != repo.strip()
+            ):
+                raise ValueError(
+                    f"[executor_local].projects[{project!r}] = {repo!r} is not a plain repo "
+                    "directory name: executor clones live only under loop.slots_root "
+                    "(ADR-2026-10-09-23 §2.2, unit 4 design v1 §5)"
+                )
+        return v
+
+
 class ModelPolicyConfig(_StrictModel):
     """``[model_policy]`` — the per-turn ``--model`` allow-list (T-spawn-via-claude-bg PR-A).
 
@@ -939,6 +978,16 @@ class MindwireSettings(BaseSettings):
     model_policy: ModelPolicyConfig = Field(default_factory=ModelPolicyConfig)
     executors: dict[str, ExecutorConfig] = Field(default_factory=dict)
     executor_pool: ExecutorPoolConfig = Field(default_factory=ExecutorPoolConfig)
+    executor_local: ExecutorLocalConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_executor_local(self) -> Self:
+        if self.executor_local is not None and self.loop.slots_root is None:
+            raise ValueError(
+                "[executor_local] is set, so loop.slots_root must be set: executor clones live "
+                "only under slots_root (ADR-2026-10-09-23 §2.2, unit 4 design v1 §5)"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_executor_ledger(self) -> Self:

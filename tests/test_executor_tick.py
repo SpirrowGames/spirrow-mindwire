@@ -1,0 +1,312 @@
+"""Executor tick (ADR-2026-10-09-23 D11 / D12 / §7 (a) / §7 (c) executor side; unit 4b)."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from spirrow_mindwire.config import ExecutorLocalConfig
+from spirrow_mindwire.executor_pool.executor_port import TurnRequest, TurnResult
+from spirrow_mindwire.executor_pool.executor_report import ExecutorReport, inspect_project
+from spirrow_mindwire.executor_pool.executor_tick import (
+    ExecutorTick,
+    VersionSyncError,
+    version_mismatch_reason,
+)
+
+NAME = "sg-proof-dev-01"
+PROJECT = "spirrow-playproof"
+
+
+@dataclass
+class FakePort:
+    requests: list[TurnRequest] = field(default_factory=list)
+    claimable: bool = True
+    publish_raises: bool = False
+    calls: list[tuple[str, object]] = field(default_factory=list)
+    reports: list[ExecutorReport] = field(default_factory=list)
+    results: list[TurnResult] = field(default_factory=list)
+
+    def publish_report(self, report: ExecutorReport) -> None:
+        self.calls.append(("publish_report", report.name))
+        if self.publish_raises:
+            raise RuntimeError("magickit down")
+        self.reports.append(report)
+
+    def report_switch(self, *, executor: str, from_version: str | None, to_version: str) -> None:
+        self.calls.append(("report_switch", (executor, from_version, to_version)))
+
+    def next_request(self, executor: str) -> TurnRequest | None:
+        self.calls.append(("next_request", executor))
+        return self.requests[0] if self.requests else None
+
+    def claim(self, request_id: str, executor: str) -> bool:
+        self.calls.append(("claim", request_id))
+        return self.claimable
+
+    def reject(self, request_id: str, executor: str, reason: str) -> None:
+        self.calls.append(("reject", (request_id, reason)))
+
+    def complete(self, result: TurnResult) -> None:
+        self.calls.append(("complete", result.request_id))
+        self.results.append(result)
+
+    def names(self) -> list[str]:
+        return [c[0] for c in self.calls]
+
+
+@dataclass
+class FakeSync:
+    running: str | None = "executor/v1.0.0"
+    latest: str | None = "executor/v1.0.0"
+    fetch_raises: bool = False
+    sync_raises: bool = False
+    synced_to: list[str] = field(default_factory=list)
+
+    def running_version(self) -> str | None:
+        return self.running
+
+    def latest_tag(self) -> str | None:
+        if self.fetch_raises:
+            raise VersionSyncError("network")
+        return self.latest
+
+    def sync_to(self, tag: str) -> None:
+        if self.sync_raises:
+            raise VersionSyncError("ff refused")
+        self.synced_to.append(tag)
+
+
+@dataclass
+class FakeRunner:
+    raises: bool = False
+    ran: list[str] = field(default_factory=list)
+
+    def run(self, request: TurnRequest) -> TurnResult:
+        self.ran.append(request.request_id)
+        if self.raises:
+            raise RuntimeError("boom")
+        return TurnResult(request_id=request.request_id, ok=True, body="done")
+
+
+def _req(tag: str = "executor/v1.0.0", project: str = PROJECT) -> TurnRequest:
+    return TurnRequest(
+        request_id="r1",
+        thread_id="T-x",
+        project=project,
+        role="implementer",
+        tag=tag,
+        handoff_msg_id="msg-1",
+    )
+
+
+def _slots(root: Path, repo: str = PROJECT, n: int = 1) -> list[Path]:
+    out = []
+    for i in range(1, n + 1):
+        p = root / repo / f"slot-{i:02d}"
+        p.mkdir(parents=True)
+        out.append(p)
+    return out
+
+
+def _tick(
+    root: Path,
+    *,
+    port: FakePort,
+    sync: FakeSync | None = None,
+    runner: FakeRunner | None = None,
+    dirty: Collection[Path] = (),
+    leased: Mapping[str, Collection[str]] | None = None,
+    configured: bool = True,
+    accept: bool = True,
+    slots_per_repo: int = 1,
+) -> ExecutorTick:
+    dirty_set = {p.resolve() for p in dirty}
+    return ExecutorTick(
+        config=ExecutorLocalConfig(name=NAME, projects={PROJECT: PROJECT}) if configured else None,
+        slots_root=root,
+        slots_per_repo=slots_per_repo,
+        port=port,
+        sync=sync or FakeSync(),
+        runner=runner or FakeRunner(),
+        check=lambda p: "dirty_tree" if p.resolve() in dirty_set else None,
+        leased=lambda: leased or {},
+        clock=lambda: 1000.0,
+        accept_requests=accept,
+    )
+
+
+# -- INV-0 -------------------------------------------------------------------------------------
+
+
+def test_not_configured_does_nothing(tmp_path: Path) -> None:
+    port, sync = FakePort(requests=[_req()]), FakeSync(latest="executor/v2.0.0")
+    out = _tick(tmp_path, port=port, sync=sync, configured=False).run()
+    assert out.status == "not_configured"
+    assert port.calls == [] and sync.synced_to == []
+
+
+# -- §7 (a): the full report every tick ----------------------------------------------------------
+
+
+def test_report_counts_leased_absent_clean_dirty(tmp_path: Path) -> None:
+    s1, _s2, s3 = _slots(tmp_path, n=3)
+    rep = inspect_project(
+        slots_root=tmp_path,
+        project=PROJECT,
+        repo=PROJECT,
+        slots_per_repo=4,
+        leased_slots={s1.name},
+        check=lambda p: "dirty_tree" if p == s3 else None,
+    )
+    assert [s.state for s in rep.slots] == ["leased", "clean", "dirty", "absent"]
+    assert (rep.slots_total, rep.leased, rep.free_clean, rep.free_dirty) == (4, 1, 2, 1)
+    assert rep.as_clones().clone_dirty is False
+
+
+def test_all_slots_leased_reports_busy_not_dirty(tmp_path: Path) -> None:
+    (s1,) = _slots(tmp_path)
+    port = FakePort()
+    _tick(tmp_path, port=port, leased={PROJECT: {s1.name}}).run()
+    p = port.reports[0].projects[0]
+    assert p.as_clones().clone_dirty is False and p.leased == 1
+
+
+def test_free_slots_zero_while_any_slot_leased(tmp_path: Path) -> None:
+    (s1,) = _slots(tmp_path)
+    port = FakePort()
+    _tick(tmp_path, port=port, leased={PROJECT: {s1.name}}).run()
+    _tick(tmp_path, port=port).run()
+    assert [r.free_slots for r in port.reports] == [0, 1]
+
+
+def test_dirty_flag_drops_on_the_next_tick_after_manual_cleanup_without_requests(
+    tmp_path: Path,
+) -> None:
+    (s1,) = _slots(tmp_path)
+    port = FakePort()
+    _tick(tmp_path, port=port, dirty=[s1]).run()
+    _tick(tmp_path, port=port).run()  # operator cleaned the slot by hand; no request came
+    flags = [r.projects[0].as_clones().clone_dirty for r in port.reports]
+    assert flags == [True, False]
+    assert port.reports[1].to_json()["projects"][0]["clone_dirty"] is False
+
+
+def test_report_published_every_tick_even_with_no_request_and_not_accepting(
+    tmp_path: Path,
+) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+    out = _tick(tmp_path, port=port, accept=False).run()
+    assert out.status == "idle"
+    assert port.names() == ["publish_report"]
+
+
+def test_report_carries_no_ledger_fields(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port = FakePort()
+    _tick(tmp_path, port=port).run()
+    keys = set(port.reports[0].to_json())
+    assert not keys & {"capabilities", "slots", "wol"}
+
+
+# -- D11 / D12: following the tag ---------------------------------------------------------------
+
+
+def test_switch_syncs_reports_history_and_takes_no_request_this_tick(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    sync = FakeSync(running="executor/v1.0.0", latest="executor/v1.1.0")
+    port, runner = FakePort(requests=[_req(tag="executor/v1.1.0")]), FakeRunner()
+    out = _tick(tmp_path, port=port, sync=sync, runner=runner).run()
+    assert out.status == "switched"
+    assert sync.synced_to == ["executor/v1.1.0"]
+    assert ("report_switch", (NAME, "executor/v1.0.0", "executor/v1.1.0")) in port.calls
+    # The process still runs the old code: it reports that version and takes nothing.
+    assert port.reports[0].version == "executor/v1.0.0"
+    assert "next_request" not in port.names() and runner.ran == []
+
+
+@pytest.mark.parametrize(
+    ("sync", "needle"),
+    [
+        (FakeSync(fetch_raises=True), "tag fetch failed"),
+        (FakeSync(latest=None), "no executor/v* tag"),
+        (FakeSync(latest="executor/v2.0.0", sync_raises=True), "sync to executor/v2.0.0 failed"),
+    ],
+)
+def test_sync_failure_is_reported_alerted_and_takes_no_request(
+    tmp_path: Path, sync: FakeSync, needle: str
+) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+    out = _tick(tmp_path, port=port, sync=sync).run()
+    assert out.status == "sync_failed"
+    assert port.reports[0].sync_failed is True and needle in (port.reports[0].sync_detail or "")
+    assert out.alerts and needle in out.alerts[0]
+    # The executor never parks a thread and never touches a request on its own failure.
+    assert port.names() == ["publish_report"]
+
+
+# -- §7 (c) executor side ------------------------------------------------------------------------
+
+
+def test_old_tag_request_right_after_new_tag_is_rejected_pre_claim(tmp_path: Path) -> None:
+    """A new tag was just created and this executor already runs it; a request made for the old
+    tag arrives. It is rejected before claiming (a pre-claim failure the Conductor reroutes) and
+    nothing parks."""
+    _slots(tmp_path)
+    sync = FakeSync(running="executor/v1.1.0", latest="executor/v1.1.0")
+    port, runner = FakePort(requests=[_req(tag="executor/v1.0.0")]), FakeRunner()
+    out = _tick(tmp_path, port=port, sync=sync, runner=runner).run()
+    reason = version_mismatch_reason("executor/v1.1.0", "executor/v1.0.0")
+    assert out.status == "rejected" and out.detail == reason
+    assert reason == "実行機バージョン不一致: 手元 executor/v1.1.0 / 依頼 executor/v1.0.0"
+    assert ("reject", ("r1", reason)) in port.calls
+    assert "claim" not in port.names() and runner.ran == []
+
+
+def test_unserved_project_is_rejected_pre_claim(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req(project="spirrow-voxelworld")])
+    out = _tick(tmp_path, port=port).run()
+    assert out.status == "rejected" and "claim" not in port.names()
+
+
+# -- claim / run / complete ----------------------------------------------------------------------
+
+
+def test_matching_request_is_claimed_run_and_completed(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port, runner = FakePort(requests=[_req()]), FakeRunner()
+    out = _tick(tmp_path, port=port, runner=runner).run()
+    assert out.status == "ran" and runner.ran == ["r1"]
+    assert port.names() == ["publish_report", "next_request", "claim", "complete"]
+    assert port.results[0].ok is True
+
+
+def test_lost_claim_starts_no_turn(tmp_path: Path) -> None:
+    """Withdraw won the race: the claim fails and the executor does not start the turn."""
+    _slots(tmp_path)
+    port, runner = FakePort(requests=[_req()], claimable=False), FakeRunner()
+    out = _tick(tmp_path, port=port, runner=runner).run()
+    assert out.status == "claim_lost" and runner.ran == []
+    assert "complete" not in port.names()
+
+
+def test_runner_that_raises_still_returns_a_failed_result(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+    out = _tick(tmp_path, port=port, runner=FakeRunner(raises=True)).run()
+    assert out.status == "ran"
+    assert port.results[0].ok is False and "boom" in (port.results[0].error or "")
+
+
+def test_unpublished_report_takes_no_request(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], publish_raises=True)
+    out = _tick(tmp_path, port=port).run()
+    assert out.status == "report_failed" and out.alerts
+    assert "next_request" not in port.names()
