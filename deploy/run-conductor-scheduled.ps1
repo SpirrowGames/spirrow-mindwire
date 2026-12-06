@@ -384,6 +384,9 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # ledger_drift (T-ledger-writeback-on-merge-and-thread-close-on-task-done): read-only ledger drift
 # report per project. Off unless sweep.json sets ledger_drift.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/LedgerDrift.ps1')
+# Session board duplicate holders (T-session-board-row-orphaned-by-host-crash-blocks-thread-forever
+# D-4): the conductor's MINDWIRE_SESSION_BOARD_HOLDER lines become one operator notice per holder.
+. (Join-Path $PSScriptRoot 'lib/SessionBoardHolder.ps1')
 # In-flight launch ledger + the sweep's own hold acknowledgement when nothing launches (T-role-exit-
 # leaves-clone-off-default-branch PR-B, generalised by T-hold-observed-freshness-and-unlaunched-tick-
 # ack F1): Read-/Update-InflightLedger, Add-/Remove-InflightMark, Invoke-HoldAckViaPark. Calls
@@ -8559,10 +8562,22 @@ try {
                 -SlotName $slotLease.slot_name -TurnId $slotLease.turn_id
             if ($rc -ne 0) { Write-Log "WARN slot $($cand.key): spawning mark not written (exit=$rc) — launching anyway" }
         }
+        # The slot's turn id reaches the conductor, which writes it into its session-board claim
+        # record so `mindwire slot-recover` can close that turn's row (T-session-board-row-orphaned-
+        # by-host-crash v2 Obj-1-3). Every launch sets or clears it right here, so a value left by
+        # an earlier launch that threw is never seen by this one (no try here: the `& $inner` span
+        # is pinned outside any try by tests/Test-HoldAckViaPark.ps1).
+        if ($null -ne $slotLease) { $env:MINDWIRE_SLOT_TURN_ID = "$($slotLease.turn_id)" }
+        else { Remove-Item Env:MINDWIRE_SLOT_TURN_ID -ErrorAction SilentlyContinue }
         $slotFinished = $false
         if ($null -ne $script:slotOpen) { $script:slotOpen.spawned = $true }
         $output = (& $inner @stallArgs @laneArgs @summonArgs *>&1) | ForEach-Object { "$_" }
         $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+        Remove-Item Env:MINDWIRE_SLOT_TURN_ID -ErrorAction SilentlyContinue
+        foreach ($holderNotice in @(Get-SessionBoardHolderNotices -Output $output)) {
+            Send-NotificationIfChanged -State $notifyState -Key $holderNotice.key `
+                -Signature $holderNotice.signature -Message $holderNotice.message
+        }
         # A3 (msg-8047 D-4, msg-9400 §1-§2, msg-9402 Obj-36-4): once the run's end is confirmed —
         # including the hard budget's confirmed kill (exit 6) — the slot is checked, recorded, and
         # only then released or quarantined. Exit 7 is a kill that could not be confirmed: a session

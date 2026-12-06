@@ -99,6 +99,31 @@ a maintenance window in which this stop holds.
    `mindwire slot-recover --slots-root R --repo r --slot slot-NN --project p --state-dir S --confirm-no-process`
    (see `src/spirrow_mindwire/clone_slot_cli.py`). A `quarantine_failed` lease needs a person:
    leave it held, stop, and report it in the thread. Never edit `slot-leases.json` by hand.
+
+   **Session-board rows of a dead turn.** A conductor that died with a turn running (power loss,
+   BSOD, a kill) also leaves that turn's row open on Conclair's session board, and every later
+   claim for the same thread and identity then stops as `duplicate` and spawns nothing. The sweep
+   sends one Discord notice per such holder (`⚠ session board の重複で起動できません`):
+   - `class=local_dead`: this host has the row's claim record and the conductor is gone.
+     `slot-recover` above also closes the board rows of the same turn after it returns the slot (its
+     output adds one `MINDWIRE_SESSION_BOARD_RECOVER` line per row). A claim record it cannot read
+     is reported as `refused` under its uuid and makes `slot-recover` exit 1, because that row
+     may be this turn's: check it on Conclair's session board. For a turn without a slot,
+     run `mindwire session-board-recover --state-dir S --uuid <holder> --confirm-no-process`.
+   - `class=unknown`: this host has no record of that row (another host, a row from before claim
+     records existed, or a host without `[turn.isolation] user`, where the token is never written to
+     disk). It cannot be closed from mindwire; look at the row on Conclair's session board.
+
+   `--confirm-no-process` means you checked that the turn's whole process tree is gone: the
+   conductor, the claude CLI and everything it started, not only the wrapper. Even with the flag
+   the command refuses (exit 2, nothing changed) when the record is missing or from another host,
+   the claiming conductor is alive, a process command line still names the uuid, or the turn's slot
+   lease is still held (the command's own command line, and the launcher above it, do not count
+  as "still naming" the uuid). Exit 0 means the board confirmed the row ended (`declared`, or `already_set`
+   after the token check: safe to run again). Exit 1 means it did not, and the record is kept so
+   you can run it again. See `src/spirrow_mindwire/session_board_recover.py`.
+   On Windows a record survives power loss only once its directories exist (they are created on
+   the first claim and not flushed); POSIX flushes them too.
 4. **Change the config, then re-enable the task** (`$t | Enable-ScheduledTask`), and check the first
    turn as described under the direction below.
 

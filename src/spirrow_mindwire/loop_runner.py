@@ -66,6 +66,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import json
 import logging
 import os
 import sys
@@ -107,7 +108,8 @@ from .conductor.run_budget import (
     run_with_budget,
     validate_budgets,
 )
-from .conductor.session_board import SessionBoard
+from .conductor.session_board import HolderNotice, SessionBoard
+from .conductor.session_claim_store import ENV_SLOT_TURN_ID, ClaimStore
 from .conductor.spawn_refused import (
     SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
     chain_has_spawn_refusal,
@@ -1158,6 +1160,10 @@ def build_conductor(
             "can recognise a naysayer turn"
         )
 
+    # Whether this launch ran the turn-isolation check itself: only then did
+    # ``resolve_implementer_turn_launch`` pass for a set ``[turn.isolation] user`` (it raises
+    # otherwise), and only then may the session board keep its token on disk (v2 Obj-1-1).
+    isolation_checked = implementer is None and bool(settings.turn.isolation.user)
     mcp, registry, dispatcher = _build_dispatcher(
         settings,
         mcp=mcp,
@@ -1347,11 +1353,55 @@ def build_conductor(
             # Duplicate-dispatch detection (design v8, T-duplicate-dispatch-onto-one-thread-has-
             # no-detector): implementer sessions are declared on Conclair's session board through
             # magickit's MCP tools before spawn. Keyed on this thread's own project.
-            session_board=SessionBoard(mcp, project=thread_ref.project_id),
+            session_board=build_session_board(
+                settings, mcp, project=thread_ref.project_id, isolation_checked=isolation_checked
+            ),
         )
     except ValueError as exc:
         raise SystemExit(f"conductor misconfigured ([conductor] in mindwire.toml): {exc}") from exc
     return Stage3Conductor(mcp=mcp, registry=registry, dispatcher=dispatcher, conductor=conductor)
+
+
+#: The stdout prefix of one duplicate holder a person should look at (D-4). The sweep turns each
+#: line into an operator notification, once per holder (deploy/run-conductor-scheduled.ps1).
+SESSION_BOARD_HOLDER_PREFIX = "MINDWIRE_SESSION_BOARD_HOLDER "
+
+
+def print_holder_notice(notice: HolderNotice) -> None:
+    """Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to a
+    chatroom thread. The reader is the operator; the surface is the sweep's Discord notice built
+    from this stdout line (fallback surface (1), the tick's own output). No token is in it."""
+    print(SESSION_BOARD_HOLDER_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
+
+
+def build_session_board(
+    settings: MindwireSettings,
+    mcp: McpToolCaller,
+    *,
+    project: str,
+    isolation_checked: bool,
+    environ: Mapping[str, str] | None = None,
+) -> SessionBoard:
+    """The conductor's session board (design v8; claim records per T-session-board-row-orphaned-
+    by-host-crash v3).
+
+    The claim record store — the row's private token on disk — is wired only when
+    ``isolation_checked``: ``[turn.isolation] user`` is set and this launch's check passed, so the
+    turn runs as another account that the store's owner-only access shuts out (v2 Obj-1-1). Any
+    other host keeps the token in memory, as before. Pinned by
+    ``tests/test_session_board_loop_wiring.py::test_store_only_when_isolation_checked``.
+    """
+    env = os.environ if environ is None else environ
+    store = ClaimStore(settings.paths.data_dir / "state") if isolation_checked else None
+    repo_dir = settings.loop.repo_dir
+    return SessionBoard(
+        mcp,
+        project=project,
+        claim_store=store,
+        turn_id=(env.get(ENV_SLOT_TURN_ID) or "").strip() or None,
+        repo_dir=str(repo_dir) if repo_dir is not None else None,
+        holder_sink=print_holder_notice,
+    )
 
 
 def format_adapter_error_stop_line(snapshot: ConductorStopSnapshot) -> str:

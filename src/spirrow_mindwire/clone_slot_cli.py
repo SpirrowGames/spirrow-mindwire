@@ -325,7 +325,24 @@ def _finish_code(res: Any) -> int:
     }[res.outcome]
 
 
+def _lease_turn(state_dir: Path, repo: str, slot: str) -> str | None:
+    """The turn id of ``repo``/``slot``'s lease, read before ``recover`` returns it."""
+    try:
+        for lease in LeaseStore(state_dir).leases(repo):
+            if lease.slot == slot:
+                return lease.turn_id
+    except Exception:
+        return None
+    return None
+
+
 def run_recover(args: argparse.Namespace) -> int:
+    """``slot-recover``, then the session-board rows of the same turn (T-session-board-row-
+    orphaned-by-host-crash v2 Obj-1-3): once the slot is returned under ``--confirm-no-process``,
+    :func:`~.session_board_recover.recover_after_slot` closes every row whose claim record names
+    the lease's turn. A refused slot recover closes nothing. A row that could not be closed turns
+    a successful slot exit into exit 1, with the reason on stderr."""
+    turn_id = _lease_turn(args.state_dir, args.repo, args.slot) if args.confirm_no_process else None
     try:
         fin = SlotFinish(
             slots_root=args.slots_root,
@@ -342,4 +359,10 @@ def run_recover(args: argparse.Namespace) -> int:
         print(f"slot-recover failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_FAILED
     print(RECOVER_PREFIX + json.dumps(res.to_json(), ensure_ascii=False, sort_keys=True))
-    return _finish_code(res)
+    code = _finish_code(res)
+    if res.outcome is FinishOutcome.REFUSED or turn_id is None:
+        return code
+    from .session_board_recover import recover_after_slot
+
+    board_code = recover_after_slot(args.state_dir, turn_id)
+    return EXIT_FAILED if board_code != 0 and code == EXIT_READY else code
