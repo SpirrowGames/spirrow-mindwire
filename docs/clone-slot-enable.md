@@ -122,6 +122,8 @@ a maintenance window in which this stop holds.
   as "still naming" the uuid). Exit 0 means the board confirmed the row ended (`declared`, or `already_set`
    after the token check: safe to run again). Exit 1 means it did not, and the record is kept so
    you can run it again. See `src/spirrow_mindwire/session_board_recover.py`.
+   On Windows a record survives power loss only once its directories exist (they are created on
+   the first claim and not flushed); POSIX flushes them too.
 4. **Change the config, then re-enable the task** (`$t | Enable-ScheduledTask`), and check the first
    turn as described under the direction below.
 

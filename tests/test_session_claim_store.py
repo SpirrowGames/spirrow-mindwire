@@ -191,6 +191,23 @@ def test_windows_real_write_into_a_new_hierarchy(tmp_path: Path) -> None:
     assert store.load("u-1") == _record()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows durability path")
+def test_windows_sync_dir_opens_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 3 cut: no directory handle is opened or flushed on Windows, so a host where that is
+    unsupported still writes records, new hierarchy and existing one alike."""
+    import win32file
+
+    def refuse(*_a: object, **_k: object) -> None:
+        raise AssertionError("a directory handle was opened")
+
+    monkeypatch.setattr(win32file, "CreateFile", refuse)
+    monkeypatch.setattr(win32file, "FlushFileBuffers", refuse)
+    store = ClaimStore(tmp_path / "new" / "state", guard=default_guard())
+    store.write(_record())  # new hierarchy
+    store.write(_record())  # existing hierarchy, replacing the record
+    assert store.load("u-1") == _record()
+
+
 def test_the_real_flush_and_rename_work_here(tmp_path: Path) -> None:
     store = ClaimStore(tmp_path, guard=_OpenGuard())
     store.write(_record())

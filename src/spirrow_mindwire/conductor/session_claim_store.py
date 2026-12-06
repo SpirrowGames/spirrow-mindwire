@@ -8,12 +8,13 @@ later claim for the same thread and identity stopped as ``duplicate``. This modu
 on disk, next to the facts an operator needs to tell whether the row's turn is gone:
 
 * written **before** ``session_declare kind=start`` is sent, so a crash after the start committed
-  cannot leave a row without a record (v1 D-1) — and written durably: the file is fsynced, the
-  rename is committed (POSIX: fsync of the directory; Windows: ``MOVEFILE_WRITE_THROUGH``), and
-  every directory it may have created is flushed into an ancestor that already existed (at
-  least through the state dir's parent), before :meth:`ClaimStore.write` returns, so a power loss
-  after the start cannot take the record's directory entry, or a new directory above it, with it
-  (PR #657 gate rounds 1 and 2). A flush that fails refuses the write, and the start is not sent.
+  cannot leave a row without a record (v1 D-1) — and written durably: the file is fsynced and
+  the rename committed before :meth:`ClaimStore.write` returns. POSIX fsyncs the claims dir and
+  every directory it may have created, into an ancestor that already existed (at least the state
+  dir's parent), so a power loss cannot take the record's entry or a new directory above it
+  (PR #657 gate rounds 1 and 2); a flush that fails refuses the write and no start is sent.
+  Windows uses ``MOVEFILE_WRITE_THROUGH`` for the rename and flushes no directory (round 3): the
+  power-loss guarantee there does not cover directories created on first use.
   Pinned by ``tests/test_session_claim_store.py::test_write_commits_the_rename_and_directories``,
   ``::test_new_state_dir_is_committed_into_its_existing_parent`` and
   ``::test_a_failed_flush_refuses_the_write``;
@@ -146,32 +147,15 @@ class ClaimEntry:
 
 
 def _sync_dir(path: Path) -> None:
-    """Flush ``path``'s directory entries to disk, or raise ``OSError`` (the write is refused).
+    """Flush ``path``'s directory entries to disk (POSIX), or raise ``OSError`` (write refused).
 
-    Windows path pinned by ``tests/test_session_claim_store.py::test_windows_real_write_into_a_
-    new_hierarchy`` (local gate on the Windows host; CI is Linux).
+    Windows: a no-op (PR #657 gate round 3, fix_cut). Flushing a directory handle is not a
+    documented Windows procedure, so it is not made a precondition of starting a turn; there the
+    record rests on the file's flush and the ``MOVEFILE_WRITE_THROUGH`` rename, and a directory
+    created on first use is not flushed (power-loss limitation, see the module docstring).
+    Pinned by ``tests/test_session_claim_store.py::test_windows_sync_dir_opens_nothing``.
     """
     if sys.platform == "win32":
-        import pywintypes
-        import win32con
-        import win32file
-
-        try:
-            handle = win32file.CreateFile(
-                str(path),
-                win32con.GENERIC_WRITE,
-                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
-                None,
-                win32con.OPEN_EXISTING,
-                win32con.FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-            try:
-                win32file.FlushFileBuffers(handle)
-            finally:
-                handle.Close()
-        except pywintypes.error as exc:
-            raise OSError(f"could not flush {path}") from exc
         return
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
