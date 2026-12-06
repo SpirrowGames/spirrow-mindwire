@@ -193,8 +193,7 @@ def test_windows_real_write_into_a_new_hierarchy(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the Windows durability path")
 def test_windows_sync_dir_opens_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Round 3 cut: no directory handle is opened or flushed on Windows, so a host where that is
-    unsupported still writes records, new hierarchy and existing one alike."""
+    """Round 3: no directory handle is opened or flushed; new and existing hierarchies."""
     import win32file
 
     def refuse(*_a: object, **_k: object) -> None:

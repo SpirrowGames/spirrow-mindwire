@@ -147,14 +147,9 @@ class ClaimEntry:
 
 
 def _sync_dir(path: Path) -> None:
-    """Flush ``path``'s directory entries to disk (POSIX), or raise ``OSError`` (write refused).
-
-    Windows: a no-op (PR #657 gate round 3, fix_cut). Flushing a directory handle is not a
-    documented Windows procedure, so it is not made a precondition of starting a turn; there the
-    record rests on the file's flush and the ``MOVEFILE_WRITE_THROUGH`` rename, and a directory
-    created on first use is not flushed (power-loss limitation, see the module docstring).
-    Pinned by ``tests/test_session_claim_store.py::test_windows_sync_dir_opens_nothing``.
-    """
+    """Flush ``path``'s entries to disk, or raise ``OSError``. A no-op on Windows (gate round 3:
+    a directory flush is not a documented procedure there). Pinned by
+    ``tests/test_session_claim_store.py::test_windows_sync_dir_opens_nothing``."""
     if sys.platform == "win32":
         return
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
