@@ -183,8 +183,7 @@ def test_a_failed_flush_refuses_the_write(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the Windows durability path")
 def test_windows_real_write_into_a_new_hierarchy(tmp_path: Path) -> None:
-    """The real guard, the real directory flush and the write-through rename, into a state dir
-    that does not exist yet: the write succeeds (no refusal) and the record reads back."""
+    """Real guard, flush and rename into a state dir that does not exist yet."""
     state = tmp_path / "fresh" / "state"
     store = ClaimStore(state, guard=default_guard())
     store.write(_record())

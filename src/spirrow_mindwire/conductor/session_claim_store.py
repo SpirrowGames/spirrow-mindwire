@@ -146,16 +146,10 @@ class ClaimEntry:
 
 
 def _sync_dir(path: Path) -> None:
-    """Flush ``path``'s own directory entries to disk. Raises ``OSError`` on failure.
+    """Flush ``path``'s directory entries to disk, or raise ``OSError`` (the write is refused).
 
-    Windows: a directory handle opened with ``GENERIC_WRITE`` and ``FILE_FLAG_BACKUP_SEMANTICS``,
-    then ``FlushFileBuffers``. Measured at 2abf554 on 2026-12-06 on the loop host (Windows 11 Pro
-    10.0.26200, NTFS, Python 3.13, pywin32): the call succeeds on an existing directory and on
-    one just created under the store's protected DACL. The real write path on Windows, through a
-    freshly created hierarchy with the real access guard, is pinned by
-    ``tests/test_session_claim_store.py::test_windows_real_write_into_a_new_hierarchy`` (runs
-    in the local gate on the Windows host; CI is Linux). If the call fails on some host, the
-    write is refused and no start is sent (fail closed), never silently undurable.
+    Windows path pinned by ``tests/test_session_claim_store.py::test_windows_real_write_into_a_
+    new_hierarchy`` (local gate on the Windows host; CI is Linux).
     """
     if sys.platform == "win32":
         import pywintypes
@@ -386,13 +380,8 @@ class ClaimStore:
 
         The temporary file is created with ``O_CREAT | O_EXCL`` (never an existing name, never
         through a link) in the same directory, fsynced, renamed over the final name, and then
-        :meth:`_dirs_to_sync` are flushed — the claims directory (commits the rename) and every
-        directory up to and including the first ancestor that existed before this write (commits
-        the entry of each directory :meth:`AccessGuard.secure_dir` created, through an ancestor
-        that was already there), and never less than up to the state dir's parent. So the record
-        and its whole path are on disk before this returns (PR #657 gate round 2 objection 2;
-        pinned by ``tests/test_session_claim_store.py::test_new_state_dir_is_committed_into_its_
-        existing_parent``).
+        :meth:`_dirs_to_sync` are flushed, so the record and its whole path are on disk before
+        this returns.
         """
         guard = self._guard()
         final = self._path(record.cc_session_uuid)
@@ -430,8 +419,8 @@ class ClaimStore:
             raise ClaimStoreRefused(f"claim record not written ({type(exc).__name__})") from None
 
     def _dirs_to_sync(self) -> list[Path]:
-        """From the claims directory upwards, through the first ancestor that exists now (before
-        ``secure_dir`` may create the rest) and at least through the state dir's parent."""
+        """Claims dir upwards, through the first ancestor existing before ``secure_dir`` runs and
+        at least the state dir's parent."""
         claims = Path(os.path.abspath(self._dir))
         chain = [claims, *claims.parents]
         state_parent = Path(os.path.abspath(self._state_dir)).parent
