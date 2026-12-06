@@ -218,31 +218,30 @@ async def test_an_unknown_embodiment_blocks_rather_than_falling_through() -> Non
     assert disp.spawns == []
 
 
-@pytest.mark.anyio
-async def test_an_operator_entry_can_unblock_a_shipped_default() -> None:
-    """Config is merged OVER the defaults, so a shipped row can be corrected in place.
+def test_an_operator_entry_cannot_unblock_a_shipped_default() -> None:
+    """Config is merged OVER the defaults, but never to the spawnable value.
 
-    Fermi is put in the roster here too, because unblocking it only means anything if there is
-    a role to dispatch — which is exactly what a deployment that gave Fermi a terminal
-    embodiment would have had to do. The thread is Fermi's own, the one place ``NEXT: Fermi``
-    is valid (ADR-21 §7 Amendment).
+    This used to pin the opposite: ``Fermi = "terminal_coding_agent"`` plus Fermi in the roster
+    made the conductor spawn Fermi on its own thread. T-fermi-embodiment-redefinition (Bohr
+    msg-11036 v2) closed that: Fermi may work from a terminal session, but a person drives it, and
+    ADR-2026-09-14-21 D-2 says the conductor never starts it. So even this most permissive
+    configuration — Fermi rostered with a role, on Fermi's own thread — fails at construction,
+    before any spawn. A shipped row can still be corrected to another unspawnable value
+    (``tests/test_unspawnable_target_stop.py::test_an_unspawnable_fermi_override_still_loads_and_stops``).
     """
     mcp = _FakeChatroomMcp(owner="Fermi")
     mcp.seed(author="Bohr", content="hand over\n\nNEXT: Fermi")
     disp = _ScriptedDispatcher(mcp, {Role.PROPOSER: ["from fermi\n\nNEXT: none"]})
-    conductor = Conductor(
-        mcp=mcp,
-        dispatcher=disp,
-        thread_ref=_thread_ref(),
-        roster={**_ROSTER, "Fermi": Role.PROPOSER},
-        naysayer_identity="Einstein",
-        identity_embodiment={"Fermi": "terminal_coding_agent"},
-    )
-
-    outcome = await conductor.run()
-
-    assert outcome.stop_reason is StopReason.SETTLED
-    assert disp.spawns == [(Role.PROPOSER, "Fermi")]
+    with pytest.raises(ValueError, match="never spawn"):
+        Conductor(
+            mcp=mcp,
+            dispatcher=disp,
+            thread_ref=_thread_ref(),
+            roster={**_ROSTER, "Fermi": Role.PROPOSER},
+            naysayer_identity="Einstein",
+            identity_embodiment={"Fermi": "terminal_coding_agent"},
+        )
+    assert disp.spawns == []
 
 
 @pytest.mark.anyio
