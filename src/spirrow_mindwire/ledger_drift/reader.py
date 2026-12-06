@@ -23,6 +23,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import httpx
 
@@ -170,7 +171,9 @@ async def latest_release(
     except httpx.HTTPError as exc:
         return ReleaseVerdict.UNDETERMINED, f"releases/latest failed: {exc!r}"
     if resp.status_code == 200:
-        body = resp.json()
+        body, bad = _decode(resp, "releases/latest")
+        if bad:
+            return ReleaseVerdict.UNDETERMINED, bad
         tag = body.get("tag_name") if isinstance(body, dict) else None
         if isinstance(tag, str) and tag:
             return None, tag
@@ -184,7 +187,9 @@ async def latest_release(
         return ReleaseVerdict.UNDETERMINED, f"releases list failed: {exc!r}"
     if listing.status_code != 200:
         return ReleaseVerdict.UNDETERMINED, f"releases list: HTTP {listing.status_code}"
-    rows = listing.json()
+    rows, bad = _decode(listing, "releases list")
+    if bad:
+        return ReleaseVerdict.UNDETERMINED, bad
     if rows == []:
         return ReleaseVerdict.NO_RELEASE, ""
     if isinstance(rows, list):
@@ -229,17 +234,32 @@ async def _compare_status(
 ) -> tuple[str | None, str]:
     if not pr.merge_commit_sha:
         return None, "no merge_commit_sha"
+    # The tag is percent-encoded as one path segment (``safe=""``): a ``#`` / ``?`` / ``%`` /
+    # ``/`` in a git tag would otherwise end or split the path, so the request would compare
+    # some other ref. Pinned by tests/test_ledger_drift_reader.py::
+    # test_compare_percent_encodes_the_release_tag.
+    basehead = f"{quote(tag, safe='')}...{pr.merge_commit_sha}"
     try:
-        resp = await http.get(
-            f"/repos/{target.owner}/{target.repo}/compare/{tag}...{pr.merge_commit_sha}"
-        )
+        resp = await http.get(f"/repos/{target.owner}/{target.repo}/compare/{basehead}")
     except httpx.HTTPError as exc:
         return None, f"compare failed: {exc!r}"
     if resp.status_code != 200:
         return None, f"compare: HTTP {resp.status_code}"
-    body = resp.json()
+    body, bad = _decode(resp, "compare")
+    if bad:
+        return None, bad
     status = body.get("status") if isinstance(body, dict) else None
     return (status, "") if isinstance(status, str) else (None, "compare: no status")
+
+
+def _decode(resp: httpx.Response, what: str) -> tuple[Any, str]:
+    """``(body, "")`` or ``(None, reason)`` when a 200 body is not JSON (an intermediary's
+    HTML page, a truncated body): the caller turns the reason into ``undetermined``. Pinned by
+    tests/test_ledger_drift_reader.py::test_undecodable_body_is_undetermined."""
+    try:
+        return resp.json(), ""
+    except ValueError as exc:  # json.JSONDecodeError and UnicodeDecodeError both subclass it
+        return None, f"{what}: body is not JSON ({type(exc).__name__})"
 
 
 def _compare(result: tuple[str | None, str]) -> dict[str, Any]:

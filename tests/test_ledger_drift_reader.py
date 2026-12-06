@@ -428,3 +428,44 @@ def test_bad_config_exits_1(tmp_path: Path) -> None:
     sweep = tmp_path / "sweep.json"
     sweep.write_text(json.dumps({"ledger_drift": {"window_days": -1}}), encoding="utf-8")
     assert main(["--dry-run", "--sweep-config", str(sweep), "--projects", P]) == 1
+
+
+def test_compare_percent_encodes_the_release_tag() -> None:
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/o/r/releases/latest":
+            return httpx.Response(200, json={"tag_name": "v1#stable/x?y"})
+        seen.append(request.url.raw_path)
+        return httpx.Response(200, json={"status": "behind"})
+
+    http = httpx.AsyncClient(base_url="https://x", transport=httpx.MockTransport(handler))
+    row = asyncio.run(release_verdicts(http, TARGET, [_merged(7)]))["o/r#7"]
+    assert seen == [b"/repos/o/r/compare/v1%23stable%2Fx%3Fy...abc"]
+    assert row["verdict"] == "included" and row["tag"] == "v1#stable/x?y"
+
+
+NOT_JSON = httpx.Response(200, content=b"<html>proxy error</html>")
+
+
+@pytest.mark.parametrize(
+    ("routes", "reason"),
+    [
+        ({"/repos/o/r/releases/latest": NOT_JSON}, "releases/latest: body is not JSON"),
+        ({"/repos/o/r/releases": NOT_JSON}, "releases list: body is not JSON"),
+        (LATEST | {"/repos/o/r/compare/v1.2.0...abc": NOT_JSON}, "compare: body is not JSON"),
+        (
+            LATEST
+            | {
+                "/repos/o/r/compare/v1.2.0...abc": httpx.Response(
+                    200, content=bytes([255, 254, 123])
+                )
+            },
+            "compare: body is not JSON",
+        ),
+    ],
+)
+def test_undecodable_body_is_undetermined(routes: dict[str, httpx.Response], reason: str) -> None:
+    row = _verdicts(routes, _merged(7))["o/r#7"]
+    assert row["verdict"] == "undetermined"
+    assert reason in row["reason"]
