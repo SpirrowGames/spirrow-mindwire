@@ -786,6 +786,67 @@ class TurnConfig(_StrictModel):
     isolation: TurnIsolationConfig = Field(default_factory=TurnIsolationConfig)
 
 
+EXECUTOR_CAPABILITY_WILDCARD = "*"
+"""The capability only the implicit ledger may carry (ADR-2026-10-09-23 §7 (d))."""
+
+
+class ExecutorConfig(_StrictModel):
+    """One ``[executors.<name>]`` row — the static ledger (ADR-2026-10-09-23 D2 / §2.2).
+
+    The ledger holds only the static definition: ``capabilities``, ``slots``, the ``projects``
+    the executor serves, and ``wol``. Clone paths are not here — they live in the executor's own
+    local config (§2.2: "台帳は project 名しか知らない").
+
+    Unit 4a accepts ``transport = "local"`` only. A ``"remote"`` row is refused at load time
+    because 4a has no remote transport: accepting the row would leave a path on which a turn
+    selected for a remote executor flows to local instead (thread T-adr23-unit4-...,
+    Obj-1-6). Unit 4c lifts the refusal. Pinned by
+    ``tests/test_executor_pool_config.py::test_remote_row_is_refused_in_unit_4a``.
+    """
+
+    transport: Literal["local", "remote"] = "local"
+    capabilities: tuple[str, ...] = ()
+    slots: int = Field(default=1, ge=1)
+    projects: tuple[str, ...] = Field(min_length=1)
+    wol: str | None = Field(default=None, min_length=1)
+
+    @field_validator("capabilities")
+    @classmethod
+    def _no_wildcard(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if EXECUTOR_CAPABILITY_WILDCARD in v:
+            raise ValueError(
+                "capability '*' is reserved for the implicit ledger and is refused in an "
+                "explicit [executors] table (ADR-2026-10-09-23 §7 (d))"
+            )
+        if any(not c for c in v):
+            raise ValueError("capabilities must not contain an empty string")
+        return v
+
+    @field_validator("transport")
+    @classmethod
+    def _remote_not_yet(cls, v: str) -> str:
+        if v == "remote":
+            raise ValueError(
+                "transport = 'remote' is not supported yet: this build has no remote transport "
+                "(ADR-2026-10-09-23 unit 4a); a remote row would route its turns nowhere safe"
+            )
+        return v
+
+
+class ExecutorPoolConfig(_StrictModel):
+    """``[executor_pool]`` — the timing knobs the executor ledger needs.
+
+    Every value is an open number of ADR-2026-10-09-23 §5 ("計測してから決める"), so none has a
+    default: when ``[executors]`` is set, all three are required (checked by
+    :class:`MindwireSettings`), and an unset value is a config error rather than a number made up
+    in code. Without ``[executors]`` they are unused (INV-0).
+    """
+
+    liveness_ttl_s: float | None = Field(default=None, gt=0)
+    offline_park_after_s: float | None = Field(default=None, gt=0)
+    version_match_park_after_s: float | None = Field(default=None, gt=0)
+
+
 class ModelPolicyConfig(_StrictModel):
     """``[model_policy]`` — the per-turn ``--model`` allow-list (T-spawn-via-claude-bg PR-A).
 
@@ -876,6 +937,30 @@ class MindwireSettings(BaseSettings):
     tierc_gate: TierCGateConfig = Field(default_factory=TierCGateConfig)
     turn: TurnConfig = Field(default_factory=TurnConfig)
     model_policy: ModelPolicyConfig = Field(default_factory=ModelPolicyConfig)
+    executors: dict[str, ExecutorConfig] = Field(default_factory=dict)
+    executor_pool: ExecutorPoolConfig = Field(default_factory=ExecutorPoolConfig)
+
+    @model_validator(mode="after")
+    def _validate_executor_ledger(self) -> Self:
+        if not self.executors:
+            return self
+        locals_ = [n for n, e in self.executors.items() if e.transport == "local"]
+        if len(locals_) > 1:
+            raise ValueError(
+                f"[executors] may declare at most one transport='local' executor, got {locals_}"
+            )
+        pool = self.executor_pool
+        missing = [
+            k
+            for k in ("liveness_ttl_s", "offline_park_after_s", "version_match_park_after_s")
+            if getattr(pool, k) is None
+        ]
+        if missing:
+            raise ValueError(
+                f"[executors] is set, so [executor_pool] must set {missing}: these are open "
+                "numbers of ADR-2026-10-09-23 §5 and have no built-in default"
+            )
+        return self
 
     @field_validator("schema_version")
     @classmethod
