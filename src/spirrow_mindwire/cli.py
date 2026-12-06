@@ -179,6 +179,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="mindwire.toml to read [turn.isolation] from (default: the standard location)",
     )
+    xt = sub.add_parser(
+        "executor-tick",
+        help="ADR-23 unit 4b: one executor tick (report-only in this build); no-op if unconfigured",
+    )
+    from .executor_pool.executor_tick_cli import add_arguments as add_executor_tick_arguments
+
+    add_executor_tick_arguments(xt)
     return parser
 
 
@@ -291,6 +298,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         user = load_settings(args.config).turn.isolation.user
         raise SystemExit(run_isolation_check(user, args.clone))
+    if args.command == "executor-tick":
+        from .executor_pool.executor_tick_cli import run as run_executor_tick
+
+        raise SystemExit(run_executor_tick(args))
     raise SystemExit(2)  # unreachable: argparse rejects anything else
 
 
