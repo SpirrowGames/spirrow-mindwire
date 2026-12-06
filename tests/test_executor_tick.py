@@ -12,7 +12,9 @@ from spirrow_mindwire.config import ExecutorLocalConfig
 from spirrow_mindwire.executor_pool.executor_port import TurnRequest, TurnResult
 from spirrow_mindwire.executor_pool.executor_report import (
     OUTSIDE_POOL,
+    UNRESOLVABLE,
     ExecutorReport,
+    build_report,
     inspect_project,
 )
 from spirrow_mindwire.executor_pool.executor_tick import (
@@ -385,3 +387,65 @@ def test_repo_dir_symlink_outside_pool_is_not_inspected(tmp_path: Path) -> None:
     # Both slots resolve under the link target — the present one and the absent one alike.
     assert [(s.state, s.detail) for s in rep.slots] == [("dirty", OUTSIDE_POOL)] * 2
     assert seen == [] and rep.free_clean == 0
+
+
+# -- PR #662 gate round 2, Obj-2-1: a slot that cannot be resolved does not sink the report --------
+
+
+def test_unresolvable_slot_is_dirty_and_others_still_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "slots"
+    for slot in ("slot-01", "slot-02"):
+        (root / PROJECT / slot).mkdir(parents=True)
+    (root / "other" / "slot-01").mkdir(parents=True)
+    bad = root / PROJECT / "slot-01"
+    real_resolve = Path.resolve
+
+    for exc in (RuntimeError("Symlink loop"), OSError(40, "Too many levels of symbolic links")):
+
+        def resolve(self: Path, strict: bool = False, _exc: BaseException = exc) -> Path:
+            if self == bad:
+                raise _exc
+            return real_resolve(self, strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+        seen: list[Path] = []
+        rep = build_report(
+            name=NAME,
+            now=0.0,
+            version="executor/v1",
+            slots_root=root,
+            projects={PROJECT: PROJECT, "other": "other"},
+            slots_per_repo=2,
+            leased={},
+            check=_recording_check(seen),
+            sync_failed=False,
+            sync_detail=None,
+        )
+        by_project = {p.project: [(s.state, s.detail) for s in p.slots] for p in rep.projects}
+        assert by_project[PROJECT] == [("dirty", UNRESOLVABLE), ("clean", None)]
+        assert by_project["other"] == [("clean", None), ("absent", None)]
+        assert bad not in seen
+
+
+def test_cyclic_slot_symlink_is_dirty_and_others_reported(tmp_path: Path) -> None:
+    root = tmp_path / "slots"
+    (root / PROJECT).mkdir(parents=True)
+    _link(root / PROJECT / "slot-01", root / PROJECT / "slot-01")  # a link to itself
+    (root / PROJECT / "slot-02").mkdir()
+    seen: list[Path] = []
+    rep = inspect_project(
+        slots_root=root,
+        project=PROJECT,
+        repo=PROJECT,
+        slots_per_repo=2,
+        leased_slots=(),
+        check=_recording_check(seen),
+    )
+    # Depending on platform and Python version the loop either raises from resolve() or resolves
+    # to a path that does not exist; neither may become "absent" (a slot to clone into) or crash.
+    first, second = rep.slots
+    assert first.state == "dirty" and first.detail in (UNRESOLVABLE, OUTSIDE_POOL)
+    assert (second.state, second.detail) == ("clean", None)
+    assert seen == [root / PROJECT / "slot-02"]

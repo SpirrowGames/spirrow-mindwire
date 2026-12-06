@@ -14,6 +14,7 @@ free execution slots, per-project slot counts and the sync failure. ``capabiliti
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ from .select import ProjectClones
 SlotState = Literal["leased", "clean", "dirty", "absent"]
 
 OUTSIDE_POOL = "outside_pool"
+UNRESOLVABLE = "unresolvable"
 """Detail of a slot whose real path is not ``<slots_root>/<repo>/<slot>`` (a link elsewhere)."""
 
 SlotCheck = Callable[[Path], "str | None"]
@@ -109,6 +111,14 @@ class ExecutorReport:
         }
 
 
+def _resolve(path: Path) -> Path | None:
+    """``path.resolve()``, or ``None`` when resolution raises (a symlink loop and the like)."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def inspect_project(
     *,
     slots_root: Path,
@@ -130,16 +140,32 @@ def inspect_project(
     read. A dirty slot is never a candidate. Pinned by
     ``tests/test_executor_tick.py::test_slot_symlink_outside_pool_is_not_inspected`` and
     ``tests/test_executor_tick.py::test_repo_dir_symlink_outside_pool_is_not_inspected``.
+
+    A slot whose real location cannot be worked out — resolution raises (a symlink loop raises
+    ``RuntimeError`` or ``OSError`` depending on the Python version), or a link exists but leads
+    nowhere — is reported ``dirty`` with detail ``unresolvable`` for that slot alone; the other
+    slots and projects are still reported. Pinned by
+    ``tests/test_executor_tick.py::test_unresolvable_slot_is_dirty_and_others_still_reported``
+    and ``tests/test_executor_tick.py::test_cyclic_slot_symlink_is_dirty_and_others_reported``.
     """
     reports: list[SlotReport] = []
-    pool = slots_root.resolve() / repo
+    pool = _resolve(slots_root)
     for path in slot_dirs(slots_root, repo, slots_per_repo):
         if path.name in leased_slots:
             reports.append(SlotReport(path.name, "leased"))
-        elif path.resolve() != pool / path.name:
+            continue
+        real = _resolve(path)
+        if pool is None or real is None:
+            reports.append(SlotReport(path.name, "dirty", UNRESOLVABLE))
+        elif real != pool / repo / path.name:
             reports.append(SlotReport(path.name, "dirty", OUTSIDE_POOL))
         elif not path.exists():
-            reports.append(SlotReport(path.name, "absent"))
+            # A link that is there but leads nowhere (dangling, or a loop the platform resolves
+            # without raising) is not an empty slot a clone may be created in.
+            if os.path.lexists(path):
+                reports.append(SlotReport(path.name, "dirty", UNRESOLVABLE))
+            else:
+                reports.append(SlotReport(path.name, "absent"))
         else:
             reason = check(path)
             if reason is None:
