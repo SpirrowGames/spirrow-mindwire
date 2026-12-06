@@ -392,6 +392,54 @@ def current_process_facts() -> ProcessFacts:
     return ProcessFacts(socket.gethostname(), os.getpid(), create, boot)
 
 
+#: A recorded creation time and a live process's may differ by float rounding only.
+CREATE_TIME_TOLERANCE_S = 1.0
+
+
+def process_matches(pid: int, create_time: float | None) -> bool:
+    """Whether ``pid`` is alive AND is the process recorded (same creation time).
+
+    Errs toward "alive": a process that cannot be inspected, or a record without a creation
+    time, counts as the recorded one. Pinned by
+    ``tests/test_session_claim_store.py::test_process_matches_errs_toward_alive``.
+    """
+    import psutil
+
+    if pid <= 0:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if create_time is None:
+            return True
+        return abs(float(proc.create_time()) - create_time) <= CREATE_TIME_TOLERANCE_S
+    except psutil.NoSuchProcess:
+        return False
+    except Exception:
+        return True
+
+
+def processes_naming(text: str) -> list[int] | None:
+    """The pids whose command line contains ``text``; ``None`` when they cannot be listed.
+
+    The implementer's CLI runs with ``--session-id <cc_session_uuid>`` (claude_agent_sdk
+    ``subprocess_cli.py``), so a live turn process names its row's uuid. A process whose
+    command line cannot be read is skipped; a failure to enumerate at all is ``None``.
+    """
+    import psutil
+
+    found: list[int] = []
+    try:
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            cmdline = proc.info.get("cmdline") or []
+            if any(text in str(part) for part in cmdline):
+                found.append(int(proc.info["pid"]))
+    except Exception:
+        return None
+    return found
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -412,5 +460,7 @@ __all__ = [
     "WindowsAccessGuard",
     "current_process_facts",
     "default_guard",
+    "process_matches",
+    "processes_naming",
     "utc_now_iso",
 ]

@@ -179,3 +179,21 @@ def test_refuses_a_linked_directory(tmp_path: Path) -> None:
     with pytest.raises(ClaimStoreRefused):
         ClaimStore(tmp_path / "state", guard=default_guard()).write(_record())
     assert list(elsewhere.iterdir()) == []
+
+
+def test_process_matches_errs_toward_alive() -> None:
+    from spirrow_mindwire.conductor.session_claim_store import (
+        current_process_facts,
+        process_matches,
+        processes_naming,
+    )
+
+    me = current_process_facts()
+    assert process_matches(me.pid, me.create_time) is True
+    assert process_matches(me.pid, None) is True  # no recorded time: counts as the same process
+    assert me.create_time is not None
+    assert process_matches(me.pid, me.create_time - 3600) is False  # a reused pid
+    assert process_matches(0, None) is False
+    assert process_matches(2**31 - 2, None) is False
+    named = processes_naming("this-text-names-no-process-0f3a9c")
+    assert named is not None and os.getpid() not in named
