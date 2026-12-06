@@ -182,7 +182,24 @@ MAX_EMBED_LEVELS = 8
 MAX_JSON_CANDIDATES = 10_000
 """``{`` / ``[`` positions tried as JSON starts in one string."""
 
-_DECODER = json.JSONDecoder()
+
+def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook``: a duplicate key fails closed (PR #661 gate, round 2).
+
+    Python's decoder keeps only the LAST value of a repeated key, so an earlier value would never
+    be inspected. Embedded JSON is always re-serialised from what was inspected (see
+    :meth:`Redactor.string`), so a dropped value could not reach the session anyway; refusing the
+    duplicate makes the loss loud instead of silent, at every depth, keys included.
+    """
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise RedactionError("embedded JSON repeats a key")
+        out[key] = value
+    return out
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_refuse_duplicate_keys)
 
 # --- keys -----------------------------------------------------------------------------------------
 
@@ -320,7 +337,7 @@ class Redactor:
         A JSON value inside text (an MCP ``text`` envelope, a message body that quotes a config)
         is parsed and walked with the same key rules as the outer result, so ``{"host": "x"}``
         loses ``x`` even though the enclosing key is ``text`` or ``body``. The text around it gets
-        the plain-text rules. Re-serialised only where something changed.
+        the plain-text rules. The JSON is always re-serialised from the inspected value.
         """
         if "{" not in value and "[" not in value:
             return self.text(value)
@@ -350,10 +367,12 @@ class Redactor:
                 continue
             redacted = self.walk(parsed, depth=depth + 1, embed=embed + 1)
             pieces.append(self.text(value[plain_from:start]))
-            if redacted == parsed:
-                pieces.append(value[start:end])
-            else:
-                pieces.append(json.dumps(redacted, ensure_ascii=False))
+            # ALWAYS the re-serialised inspected value, never ``value[start:end]`` (PR #661 gate,
+            # round 2). Keeping the original substring is safe only if the decoder loses nothing it
+            # read, and it does lose things: an earlier duplicate key's value, number spellings,
+            # escape sequences, whitespace. Serialising what was walked makes the output a
+            # function of inspected values only. Cost: embedded JSON loses its original layout.
+            pieces.append(json.dumps(redacted, ensure_ascii=False))
             plain_from = pos = end
         pieces.append(self.text(value[plain_from:]))
         return "".join(pieces)

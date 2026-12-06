@@ -241,9 +241,59 @@ def test_json_in_json_in_a_string_is_redacted_at_every_level() -> None:
     assert json.loads(json.loads(out["text"])["payload"]) == {"address": "<IP_1>"}
 
 
-def test_unchanged_embedded_json_keeps_its_original_text() -> None:
+def test_embedded_json_is_always_reserialised_from_the_inspected_value() -> None:
+    """Round 2: never the original substring, even when nothing needed redacting."""
     raw = 'see {"a": [1, 2],   "b": "ok"} and [1] here'
-    assert _text(raw) == raw
+    assert _text(raw) == 'see {"a": [1, 2], "b": "ok"} and [1] here'
+
+
+# --- PR #661 gate round 2: duplicate keys and other decoder round-trip losses ------------------
+
+
+def test_duplicate_key_hiding_an_earlier_host_fails_closed() -> None:
+    with pytest.raises(RedactionError) as info:
+        redact_result({"text": '{"host":"prodnode","host":""}'})
+    assert "prodnode" not in str(info.value)
+
+
+def test_duplicate_key_with_a_sensitive_earlier_value_fails_closed() -> None:
+    body = 'config: {"api_token": "abcd1234efgh5678", "note": "x", "api_token": "none"} ok'
+    with pytest.raises(RedactionError):
+        redact_result({"body": body})
+
+
+def test_nested_duplicate_key_fails_closed() -> None:
+    inner = '{"service": {"address": "plainbox", "address": ""}}'
+    with pytest.raises(RedactionError):
+        redact_result({"text": json.dumps({"payload": inner})})
+    with pytest.raises(RedactionError):
+        redact_result({"text": '[{"ok": 1}, {"deep": {"host": "a", "host": "b"}}]'})
+
+
+def test_non_duplicate_embedded_json_still_passes() -> None:
+    out = redact_result({"text": '{"host":"prodnode","port":1}'})
+    assert json.loads(out["text"]) == {"host": "<HOST_1>", "port": 1}
+
+
+@pytest.mark.parametrize(
+    "embedded",
+    [
+        '{"n": NaN, "i": Infinity, "host": "plainbox"}',
+        '{"big": 123456789012345678901234567890, "f": 1e400, "host": "plainbox"}',
+        '{"host": "plain\\u0062ox"}',
+        '{"esc": "\\ud800", "host": "plainbox"}',
+        '{"host": "plainbox"} trailing 192.0.2.5 data',
+        '{"plainbox.example.app": 1, "host": "plainbox"}',
+    ],
+    ids=["nan-inf", "big-numbers", "unicode-escape", "lone-surrogate", "trailing", "key-name"],
+)
+def test_decoder_normalisation_cannot_hide_a_value(embedded: str) -> None:
+    """Every value the decoder normalises is still walked, and only the walked form is emitted."""
+    out = redact_result({"text": f"cfg {embedded} end"})["text"]
+    assert "plainbox" not in out
+    assert "192.0.2.5" not in out
+    # The original spelling is never echoed: an escaped value is emitted only after decoding.
+    assert chr(92) + "u0062" not in out
 
 
 def test_deeply_nested_structure_fails_closed() -> None:
