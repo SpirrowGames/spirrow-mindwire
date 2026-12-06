@@ -287,3 +287,22 @@ def test_tld_snapshot_is_bundled_and_complete_enough() -> None:
 
     assert {"com", "app", "dev", "py", "md", "zip", "jp", "invalid", "internal"} <= TLDS
     assert len(TLDS) > 1000
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"host":"prodnode","host":""}',
+        '{"token":"s3cr3t-value","token":""}',
+        'see [{"a":1},{"host":"prodnode","ho\u0073t":""}] here',
+        '{"outer":{"host":"prodnode","host":""}}',
+    ],
+)
+def test_duplicate_keys_in_embedded_json_fail_closed(value: str) -> None:
+    """Round-2 finding: the decoder drops an earlier duplicate, which then escaped inspection."""
+    with pytest.raises(RedactionError) as info:
+        redact_result({"text": value})
+    assert "prodnode" not in str(info.value)
+    assert "s3cr3t" not in str(info.value)
+    with pytest.raises(RedactionError):
+        redact_result({"content": [{"type": "text", "text": value}]})

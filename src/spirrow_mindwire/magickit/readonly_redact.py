@@ -182,7 +182,24 @@ MAX_EMBED_LEVELS = 8
 MAX_JSON_CANDIDATES = 10_000
 """``{`` / ``[`` positions tried as JSON starts in one string."""
 
-_DECODER = json.JSONDecoder()
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build an embedded JSON object, refusing duplicate keys.
+
+    ``json`` keeps only the last of duplicate members, so an earlier one would never be walked;
+    and if the walk then changed nothing, the original substring (earlier member included) would
+    be returned as-is. Refusing here makes that FAIL CLOSED instead. Pinned by
+    ``tests/test_readonly_redact.py::test_duplicate_keys_in_embedded_json_fail_closed``.
+    """
+    out: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in out:
+            raise RedactionError("embedded JSON has a duplicate key")
+        out[key] = item
+    return out
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique_pairs)
 
 # --- keys -----------------------------------------------------------------------------------------
 
