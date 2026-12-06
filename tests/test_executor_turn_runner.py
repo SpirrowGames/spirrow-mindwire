@@ -25,7 +25,7 @@ from spirrow_mindwire.executor_pool.executor_report import (
     SlotReport,
     build_report,
 )
-from spirrow_mindwire.executor_pool.stranded import _GitError, contains
+from spirrow_mindwire.executor_pool.stranded import GitProbeError, contains, has_commit
 from spirrow_mindwire.executor_pool.turn_runner import SlotLeases, SlotTurnRunner
 from spirrow_mindwire.git_sync import ThreadBranch
 from spirrow_mindwire.git_sync.hook import GitRunner, _subprocess_git
@@ -108,12 +108,20 @@ def _remote_has(env: Env, sha: str) -> bool:
 class FakeExecutor:
     calls: list[tuple[str, Path, str | None]] = field(default_factory=list)
     raises: bool = False
+    strands: str | None = None  # the turn's own post-turn push failed with this commit
 
     def execute(self, request: TurnRequest, slot: Path, branch: ThreadBranch | None) -> TurnResult:
         self.calls.append((request.request_id, slot, None if branch is None else branch.name))
         if self.raises:
             raise RuntimeError("turn boom")
-        return TurnResult(request_id=request.request_id, ok=True, body="done", git={"pushed": 0})
+        return TurnResult(
+            request_id=request.request_id,
+            ok=True,
+            body="done",
+            git={"pushed": 0},
+            stranded_sha=self.strands,
+            stranded_on=None if self.strands is None else NAME,
+        )
 
 
 def _clean_check(path: Path) -> str | None:
@@ -326,6 +334,88 @@ def test_manual_push_clears_the_record_on_the_next_turn(env: Env) -> None:
     assert res.ok and res.git["stranded_cleared"] is True and res.git["stranded_pushed"] is False
 
 
+def test_recovery_then_new_stranded_commit_does_not_clear(env: Env) -> None:
+    """Recovery pushes A, the turn strands B: B's record must survive, nothing is cleared."""
+    sha = _strand(env)
+    new = "b" * 40
+    res = _runner(env, FakeExecutor(strands=new)).run(_req(sha=sha, on=NAME), _report(env))
+    assert _remote_has(env, sha)  # A was recovered
+    assert res.git["stranded_cleared"] is False and res.git["stranded_cleared_sha"] == sha
+    assert (res.stranded_sha, res.stranded_on) == (new, NAME)
+
+
+def test_recovery_with_no_new_record_clears_and_names_the_sha(env: Env) -> None:
+    sha = _strand(env)
+    res = _runner(env, FakeExecutor()).run(_req(sha=sha, on=NAME), _report(env))
+    assert res.git["stranded_cleared"] is True and res.git["stranded_cleared_sha"] == sha
+    assert res.stranded_sha is None
+
+
+def _delete_remote_branch(env: Env) -> None:
+    subprocess.run(["git", "branch", "-D", BRANCH], cwd=env.origin, check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("on", [NAME, "sg-voxel-dev-01"])
+def test_deleted_remote_branch_does_not_clear(env: Env, on: str) -> None:
+    """The tracking ref once contained the sha; the remote branch is then deleted."""
+    sha = _strand(env)
+    _git(env.slot, "push", "-q", "origin", f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+    _git(env.slot, "fetch", "-q", "origin")
+    assert contains(_subprocess_git, env.slot, "origin", BRANCH, sha)  # stale-to-be ref holds it
+    _delete_remote_branch(env)
+    ex = FakeExecutor()
+    res = _runner(env, ex).run(_req(sha=sha, on=on), _report(env))
+    assert not res.ok and ex.calls == [] and "stranded_cleared" not in res.git
+    expected = "git.local_ahead" if on == NAME else "git.stranded_commits"
+    assert res.git["code"] == expected
+    assert (res.stranded_sha, res.stranded_on) == (sha, on)
+    assert not _remote_has(env, sha)  # nothing was pushed: a new branch is not recreated
+    assert _lease_free(env)
+
+
+def _probe_failing(kind: str) -> GitRunner:
+    """Fail only the object probe (``rev-parse ... <sha>^{commit}``)."""
+
+    def runner(repo: Path, args: Sequence[str], timeout: float) -> GitResult:
+        if args and args[0] == "rev-parse" and args[-1].endswith("^{commit}"):
+            if kind == "timeout":
+                raise subprocess.TimeoutExpired(["git", *args], timeout)
+            if kind == "oserror":
+                raise FileNotFoundError("git")
+            return GitResult(128, "", "fatal: probe broken (test)")
+        return _subprocess_git(repo, args, timeout)
+
+    return runner
+
+
+@pytest.mark.parametrize("kind", ["timeout", "oserror", "exit128"])
+@pytest.mark.parametrize("on", [NAME, "sg-voxel-dev-01"])
+def test_object_probe_failure_parks_branch_resolve_failed(env: Env, kind: str, on: str) -> None:
+    """A probe that never completed is not "the object is absent" (no git.stranded_commits)."""
+    sha = _strand(env)
+    spy, ex = SpyLeases(), FakeExecutor()
+    leases: SlotLeases | None = spy if on == NAME else None
+    res = _runner(env, ex, git=_probe_failing(kind), leases=leases).run(
+        _req(sha=sha, on=on), _report(env)
+    )
+    assert res.git["code"] == "git.branch_resolve_failed" and ex.calls == []
+    assert (res.stranded_sha, res.stranded_on) == (sha, on)
+    if on == NAME:
+        assert spy.acquired == []  # the owner's candidate filter stopped before any lease
+    else:
+        assert _lease_free(env)
+
+
+def test_has_commit_maps_exit_codes(env: Env) -> None:
+    sha = _strand(env)
+    assert has_commit(_subprocess_git, env.slot, sha) is True
+    assert has_commit(_subprocess_git, env.slot, "2" * 40) is False
+    with pytest.raises(GitProbeError):
+        has_commit(_probe_failing("exit128"), env.slot, sha)
+    with pytest.raises(GitProbeError):
+        has_commit(_subprocess_git, env.root, sha)  # not a repository: exit 128, not "absent"
+
+
 # -- §7 (e) safety net on another executor ---------------------------------------------------------
 
 
@@ -368,7 +458,7 @@ def test_contains_maps_exit_codes(env: Env, rc: int, expected: bool | None) -> N
         return _subprocess_git(repo, args, timeout)
 
     if expected is None:
-        with pytest.raises(_GitError):
+        with pytest.raises(GitProbeError):
             contains(git, env.slot, "origin", BRANCH, sha)
     else:
         assert contains(git, env.slot, "origin", BRANCH, sha) is expected

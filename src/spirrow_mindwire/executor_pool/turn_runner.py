@@ -7,18 +7,29 @@ The order is fixed by Bohr msg-10927 §2 (approved by Einstein, the go that foll
    ``leased`` slots are never candidates, not even for recovery.
 2. (The tick has already claimed the request and checked capacity.)
 3. When ``stranded_on`` is this executor, the candidates narrow to slots where
-   ``git cat-file -e <stranded_sha>^{commit}`` succeeds; none left → ``git.stranded_commits``
-   with ``stranded_on`` in the reason, and no slot is leased. The slot is then leased through the
-   ordinary :class:`~..clone_slot_lease.LeaseStore`, restricted to the candidates.
+   ``git rev-parse --verify -q <stranded_sha>^{commit}`` finds the commit; none left →
+   ``git.stranded_commits`` with ``stranded_on`` in the reason, and no slot is leased. A probe
+   that cannot complete (timeout, git not running, an unexpected exit) is
+   ``git.branch_resolve_failed``, never "absent" (``tests/test_executor_turn_runner.py::
+   test_object_probe_failure_parks_branch_resolve_failed``). The slot is then leased through
+   the ordinary :class:`~..clone_slot_lease.LeaseStore`, restricted to the candidates.
 4. With the lease held, the slot is classified again by
    :func:`~.executor_report.classify_slot` (containment, existence, clone guard). Only a slot
    that passes this re-check is written to (fetch, push, checkout); the report's verdict never
    is a permission. A slot that fails → the turn does not start and nothing is changed.
-5. When the request carries ``stranded_sha``: ``git fetch``, then :mod:`.stranded` (refs only;
-   one non-force push in the recovery case).
+5. When the request carries ``stranded_sha``: ``git fetch --prune`` (a remote branch deleted since
+   the last fetch must not survive as a stale tracking ref that "contains" the sha;
+   ``tests/test_executor_turn_runner.py::test_deleted_remote_branch_does_not_clear``), then
+   :mod:`.stranded` (refs only; one non-force push in the recovery case).
 6. The turn itself goes to the injected :class:`TurnExecutor`, which runs the ordinary pre-turn
    (clone guard, git-sync pre-turn and its local-ahead check), the implementer and the post-turn.
 7. The lease is returned in a ``finally``, whatever happened.
+
+Clearing: a §7 (e) step that saw the remote contain ``stranded_sha`` sets
+``git["stranded_cleared_sha"]`` to that sha. ``git["stranded_cleared"]`` is ``True`` only when the
+turn itself returned no new stranded record; when it did (the turn's own post-turn push failed),
+``stranded_cleared`` is ``False`` and the new ``stranded_*`` replace the old record
+(``tests/test_executor_turn_runner.py::test_recovery_then_new_stranded_commit_does_not_clear``).
 
 Nothing here stashes, resets, cleans or force-pushes; a dirty slot is left for a person or left
 unused (msg-10927 §1). Pinned by ``tests/test_executor_turn_runner.py``.
@@ -45,7 +56,7 @@ from ..git_sync.errors import GitParkCode
 from ..git_sync.hook import GIT_NETWORK_TIMEOUT_S, GIT_TIMEOUT_S, GitRunner, GitSyncHook
 from .executor_port import TurnRequest, TurnResult
 from .executor_report import ExecutorReport, SlotCheck, classify_slot
-from .stranded import has_commit, pre_turn_stranded
+from .stranded import GitProbeError, has_commit, pre_turn_stranded
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +118,12 @@ class SlotTurnRunner:
         ]
         sha, on = request.stranded_sha, request.stranded_on
         if sha is not None and on == self.config.name:
-            candidates = [
-                c for c in candidates if has_commit(self.git, self.slots_root / repo / c, sha)
-            ]
+            try:
+                candidates = [
+                    c for c in candidates if has_commit(self.git, self.slots_root / repo / c, sha)
+                ]
+            except GitProbeError as exc:
+                return self._park(request, None, GitParkCode.BRANCH_RESOLVE_FAILED, str(exc))
             if not candidates:
                 return self._park(
                     request,
@@ -164,7 +178,7 @@ class SlotTurnRunner:
                 return self._park(
                     request, slot, GitParkCode.BRANCH_RESOLVE_FAILED, "stranded_sha without branch"
                 )
-            fetch = self._try(path, ["fetch", self.remote], GIT_NETWORK_TIMEOUT_S)
+            fetch = self._try(path, ["fetch", "--prune", self.remote], GIT_NETWORK_TIMEOUT_S)
             if fetch is not None:
                 return self._park(request, slot, GitParkCode.FETCH_FAILED, fetch)
             hook = GitSyncHook(path, remote=self.remote, github_factory=_NoGitHub, git=self.git)
@@ -184,7 +198,10 @@ class SlotTurnRunner:
         result = self.executor.execute(request, path, branch)
         git = {**result.git, "slot": slot}
         if cleared:
-            git["stranded_cleared"] = True
+            # The record cleared here is ``sha``. A turn that stranded a new commit returns its
+            # own record, which must survive: then nothing is cleared, the new record replaces it.
+            git["stranded_cleared"] = result.stranded_sha is None
+            git["stranded_cleared_sha"] = sha
             git["stranded_pushed"] = pushed
         return TurnResult(
             request_id=result.request_id,

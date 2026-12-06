@@ -48,7 +48,10 @@ class TurnResult:
 
     ``stranded_*`` set means "keep (or make) this record"; ``None`` alone never clears one. The
     Conductor clears the record only on ``git["stranded_cleared"] is True``, which the executor
-    sets once it has seen the remote thread branch contain ``stranded_sha`` (§7 (e)).
+    sets once it has seen the remote thread branch contain the request's ``stranded_sha``
+    (named in ``git["stranded_cleared_sha"]``, §7 (e)) and the turn returned no new stranded
+    record; a new record in ``stranded_*`` replaces the old one instead
+    (``tests/test_executor_turn_runner.py::test_recovery_then_new_stranded_commit_does_not_clear``).
     """
 
     request_id: str
