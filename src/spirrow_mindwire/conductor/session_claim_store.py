@@ -359,8 +359,8 @@ class ClaimStore:
 
         The temporary file is created with ``O_CREAT | O_EXCL`` (never an existing name, never
         through a link) in the same directory, fsynced, renamed over the final name, and then
-        :meth:`_dirs_to_sync` are flushed, so the record and its whole path are on disk before
-        this returns.
+        :meth:`_dirs_to_sync` are flushed, so the record (POSIX: and its whole path) is on disk
+        before this returns; Windows flushes no new directory.
         """
         guard = self._guard()
         final = self._path(record.cc_session_uuid)
