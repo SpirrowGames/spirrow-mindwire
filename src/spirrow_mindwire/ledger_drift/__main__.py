@@ -174,6 +174,11 @@ def render_table(results: dict[str, dict[str, Any]]) -> str:
             lines.append(f"  {name}: {body['count']}")
             for row in body["rows"]:
                 lines.append(f"    {json.dumps(row, ensure_ascii=False, sort_keys=True)}")
+            # Side lists (planned_writes' foreign_project): shown, not counted.
+            for key in sorted(set(body) - {"complete", "count", "rows"}):
+                lines.append(f"    {key}: {len(body[key])}")
+                for row in body[key]:
+                    lines.append(f"      {json.dumps(row, ensure_ascii=False, sort_keys=True)}")
     return "\n".join(lines) + "\n"
 
 

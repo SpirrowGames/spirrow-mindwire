@@ -21,6 +21,7 @@ from spirrow_mindwire.ledger_drift.detect import (
     UnlinkedReason,
     detect,
     link_pr,
+    planned_writes,
     pr_mentioned,
     thread_task_ids,
 )
@@ -210,6 +211,129 @@ def test_incomplete_input_blanks_only_the_sections_that_need_it() -> None:
     assert out[Section.STALE_BLOCKED_BY].as_dict()["count"] == 1
 
 
+# --- planned writes (T-ledger-writeback-after-conditional-update v0.3 / v0.3.1) -------------
+
+
+def test_planned_writes_order_and_values_for_a_and_a_prime() -> None:
+    out = _run(
+        [_pr(518, "Thread: T-a")],
+        {(P, "T-a"): _thread("T-a", tags=("T243",))},
+        tasks=_tasks(_task("T243", "not_started")),
+    )
+    assert out[Section.PLANNED_WRITES].rows == [
+        {
+            "task": "T243",
+            "project": P,
+            "op": "update_status",
+            "args": {
+                "task_id": "T243",
+                "phase": "",
+                "project": P,
+                "status": "in_progress",
+                "expected_status": "not_started",
+            },
+            "basis": "not_started",
+        },
+        {
+            "task": "T243",
+            "project": P,
+            "op": "append_note",
+            "args": {
+                "task_id": "T243",
+                "project": P,
+                "text": "[ledger-writeback o/r#518 merged 2026-11-10T00:00:00Z base=develop]",
+                # R-2: the value it would hold after the preceding status update.
+                "expected_status": "in_progress",
+            },
+            "basis": "pr_record",
+        },
+    ]
+
+
+def test_planned_append_keeps_the_read_status_and_never_completes() -> None:
+    task = _task("T1", "completed")
+    rows = planned_writes(task, [_pr(9, ""), _pr(10, "")])
+    assert [r["op"] for r in rows] == ["append_note", "append_note"]
+    assert {r["args"]["expected_status"] for r in rows} == {"completed"}
+    for status in ("not_started", "in_progress", "blocked", "completed"):
+        for row in planned_writes(_task("T", status), [_pr(9, "")]):
+            # R-3: no plan ever moves a task to completed or touches blocked_by.
+            assert row["args"].get("status") in (None, "in_progress")
+            assert set(row["args"]) <= {
+                "task_id",
+                "phase",
+                "project",
+                "status",
+                "expected_status",
+                "text",
+            }
+
+
+def test_recorded_pr_gets_status_update_only() -> None:
+    task = _task("T243", "not_started", notes="done in #518")
+    out = _run(
+        [_pr(518, "Thread: T-a")], {(P, "T-a"): _thread("T-a", tags=("T243",))}, tasks=_tasks(task)
+    )
+    assert [r["op"] for r in out[Section.PLANNED_WRITES].rows] == ["update_status"]
+
+
+def test_marker_line_stops_the_a_prime_candidate() -> None:
+    pr = _pr(518, "Thread: T-a")
+    rows = planned_writes(_task("T1", "in_progress"), [pr])
+    notes = rows[0]["args"]["text"]
+    out = _run(
+        [pr],
+        {(P, "T-a"): _thread("T-a", tags=("T1",))},
+        tasks=_tasks(_task("T1", "in_progress", notes=notes)),
+    )
+    assert out[Section.PLANNED_WRITES].rows == []
+
+
+def test_foreign_project_task_is_listed_not_planned() -> None:
+    foreign = TaskInfo(project="other", task_id="T5", status="not_started")
+    th = ThreadInfo(project="other", thread_id="T-x", status="active", tags=("T5",))
+    out = detect(
+        prs=[link_pr(_pr(517, "Thread: other/T-x"))],
+        threads={("other", "T-x"): th},
+        open_threads=[],
+        tasks={("other", "T5"): foreign},
+        project=P,
+    )
+    body = out[Section.PLANNED_WRITES].as_dict()
+    assert body["count"] == 0 and body["rows"] == []
+    assert body["foreign_project"] == [
+        {"task": "T5", "project": "other", "op": "update_status", "basis": "not_started"},
+        {"task": "T5", "project": "other", "op": "append_note", "basis": "pr_record"},
+    ]
+
+
+def test_incomplete_planned_writes_carry_no_rows_and_no_side_list() -> None:
+    out = _run(
+        [_pr(517, "Thread: T-a")],
+        {(P, "T-a"): _thread("T-a", tags=("T1",))},
+        tasks=_tasks(_task("T1", "not_started")),
+        incomplete={"tasks": "down"},
+    )
+    assert out[Section.PLANNED_WRITES].as_dict() == {
+        "complete": False,
+        "incomplete_reasons": ["tasks: down"],
+    }
+
+
+def test_released_row_per_pr_and_unchecked_is_undetermined() -> None:
+    out = _run([_pr(2, "x"), _pr(1, "y")], {})
+    assert out[Section.RELEASED].rows == [
+        {"pr": "o/r#1", "verdict": "undetermined", "reason": "not checked"},
+        {"pr": "o/r#2", "verdict": "undetermined", "reason": "not checked"},
+    ]
+
+
+def test_digest_lists_the_new_sections(tmp_path: Path) -> None:
+    lines = digest_lines(judge(_write(tmp_path, NOW), now=NOW, stale_after=timedelta(hours=1)))
+    assert any(line.startswith("  書き込み予定") for line in lines)
+    assert any(line.startswith("  (b) ") for line in lines)
+
+
 # --- result file ---------------------------------------------------------------------------
 
 
@@ -246,7 +370,13 @@ def test_fresh_then_stale(tmp_path: Path) -> None:
     assert fresh.freshness is Freshness.FRESH
     stale = judge(path, now=NOW + timedelta(hours=3), stale_after=timedelta(minutes=30))
     assert stale.freshness is Freshness.STALE
-    assert stale.payload["window"]["applies_to"] == ["not_started", "pr_record", "unlinked_prs"]
+    assert stale.payload["window"]["applies_to"] == [
+        "not_started",
+        "planned_writes",
+        "pr_record",
+        "released",
+        "unlinked_prs",
+    ]
     heading = digest_lines(stale)[0]
     assert heading.startswith("台帳のずれ: 古い結果 (") and "参考値" in heading
 
@@ -254,7 +384,13 @@ def test_fresh_then_stale(tmp_path: Path) -> None:
 def test_incomplete_sections_are_reported(tmp_path: Path) -> None:
     path = _write(tmp_path, NOW, prs="page 2 failed")
     judged = judge(path, now=NOW, stale_after=timedelta(minutes=30))
-    assert set(judged.incomplete_sections()) == {"not_started", "pr_record", "unlinked_prs"}
+    assert set(judged.incomplete_sections()) == {
+        "not_started",
+        "pr_record",
+        "unlinked_prs",
+        "planned_writes",
+        "released",
+    }
     assert any("不完全: prs: page 2 failed" in line for line in digest_lines(judged))
 
 

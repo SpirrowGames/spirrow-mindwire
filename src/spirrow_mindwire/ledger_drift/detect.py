@@ -13,6 +13,11 @@ Design v0.3 (msg-9524 / msg-9526). The sections and what bounds each of them:
   does not prove the thread's job is done, so this is a candidate list, never a close.
 * ``stale_blocked_by`` — (d) a ``blocked_by`` entry that points at a ``completed`` task. Over the
   whole ledger, not bounded by the window (Obj-2-1). Detection only: removing it is magickit's.
+* ``planned_writes`` — what Slice 2 would have written for (a) / (a'), as data only
+  (T-ledger-writeback-after-conditional-update v0.3 / v0.3.1, human ruling B): ledger_drift stays
+  read-only, these are rows in the report. See :func:`planned_writes`.
+* ``released`` — (b) per PR in the window, whether the repo's latest formal release contains its
+  merge commit. Report only; the verdicts are computed by the read layer.
 
 Linking: PR -> thread uses :func:`resolve_thread_link` (the PR body's ``Thread:`` /
 ``Closes-thread:`` lines, de-duplicated per ``(project, id)``), so one PR yields at most one
@@ -42,10 +47,22 @@ class Section(StrEnum):
     UNLINKED_PRS = "unlinked_prs"
     CLOSE_CANDIDATES = "close_candidates"
     STALE_BLOCKED_BY = "stale_blocked_by"
+    PLANNED_WRITES = "planned_writes"
+    RELEASED = "released"
 
 
 #: The sections bounded by the PR window (msg-9526 Obj-2-1); the others read everything.
-WINDOWED_SECTIONS = frozenset({Section.NOT_STARTED, Section.PR_RECORD, Section.UNLINKED_PRS})
+WINDOWED_SECTIONS = frozenset(
+    {
+        Section.NOT_STARTED,
+        Section.PR_RECORD,
+        Section.UNLINKED_PRS,
+        Section.PLANNED_WRITES,
+        Section.RELEASED,
+    }
+)
+
+_PR_SECTION_NEEDS = frozenset({"prs", "linked_threads", "tasks", "linked_tasks"})
 
 #: Which inputs each section needs to have been read completely. ``tasks`` is the report
 #: project's own ledger; ``linked_tasks`` is another project's ledger, loaded only because a PR
@@ -53,12 +70,37 @@ WINDOWED_SECTIONS = frozenset({Section.NOT_STARTED, Section.PR_RECORD, Section.U
 #: task map, so a failed task listing must not pass that conclusion off as complete (PR #585 gate
 #: objection 2).
 NEEDS: Mapping[Section, frozenset[str]] = {
-    Section.NOT_STARTED: frozenset({"prs", "linked_threads", "tasks", "linked_tasks"}),
-    Section.PR_RECORD: frozenset({"prs", "linked_threads", "tasks", "linked_tasks"}),
-    Section.UNLINKED_PRS: frozenset({"prs", "linked_threads", "tasks", "linked_tasks"}),
+    Section.NOT_STARTED: _PR_SECTION_NEEDS,
+    Section.PR_RECORD: _PR_SECTION_NEEDS,
+    Section.UNLINKED_PRS: _PR_SECTION_NEEDS,
     Section.CLOSE_CANDIDATES: frozenset({"open_threads", "tasks"}),
     Section.STALE_BLOCKED_BY: frozenset({"tasks"}),
+    # Derived from (a) / (a'), so it needs exactly what they need.
+    Section.PLANNED_WRITES: _PR_SECTION_NEEDS,
+    # One row per PR in the window; a failed release / compare read is an ``undetermined`` row.
+    Section.RELEASED: frozenset({"prs"}),
 }
+
+
+class PlannedOp(StrEnum):
+    """The two operations Slice 2 would have sent (never sent: human ruling B)."""
+
+    UPDATE_STATUS = "update_status"
+    APPEND_NOTE = "append_note"
+
+
+class ReleaseVerdict(StrEnum):
+    """(b): is the PR's merge commit in the repo's latest formal release (v0.2 Obj-1-3)?"""
+
+    INCLUDED = "included"
+    NOT_INCLUDED = "not-included"
+    #: The release listing was read and is empty. Never a failed read (that is undetermined).
+    NO_RELEASE = "no-release"
+    #: Could not be told (auth, rate limit, transport, an unexpected status); carries a reason.
+    UNDETERMINED = "undetermined"
+
+
+IN_PROGRESS = "in_progress"
 
 
 class UnlinkedReason(StrEnum):
@@ -85,6 +127,8 @@ class MergedPr:
     body: str
     #: The project the PR's repo belongs to (``None`` when not provably unique).
     project: str | None
+    #: GitHub's ``merge_commit_sha`` ((b) compares it with the latest release tag).
+    merge_commit_sha: str = ""
 
     @property
     def ref(self) -> str:
@@ -186,12 +230,16 @@ class SectionResult:
     complete: bool = True
     reasons: list[str] = field(default_factory=list)
     rows: list[dict[str, Any]] = field(default_factory=list)
+    #: Named side lists that are not rows and not counted (``planned_writes``'s
+    #: ``foreign_project``). Dropped with the rows when the section is incomplete.
+    extra: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"complete": self.complete}
         if self.complete:
             out["count"] = len(self.rows)
             out["rows"] = self.rows
+            out.update(self.extra)
         else:
             # An incomplete section carries no count (msg-9526 Obj-2-2): a partial number read
             # as a whole one is the silent loss T42 forbids.
@@ -207,6 +255,7 @@ def detect(
     tasks: Mapping[tuple[str, str], TaskInfo],
     incomplete: Mapping[str, str] | None = None,
     project: str | None = None,
+    releases: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[Section, SectionResult]:
     """Every section. ``incomplete`` maps an input name (see :data:`NEEDS`) to why it is partial.
 
@@ -215,13 +264,16 @@ def detect(
     resolve a cross-project PR link. ``project`` is the report's own project: (c) and (d) read
     only its threads and tasks, so a foreign ledger loaded for PR resolution never changes them
     (PR #585 gate objection 3). ``None`` keeps every project (the pure-core tests' shape).
+    ``releases`` maps a PR ref (``owner/repo#n``) to its (b) row from the read layer; a PR with
+    no entry is reported ``undetermined`` (``not checked``), never dropped.
     """
     out = {s: SectionResult() for s in Section}
 
     # PR-window sections: (a), (a'), unlinked.
     by_task: dict[tuple[str, str], dict[str, MergedPr]] = {}
     multi: set[tuple[str, str]] = set()
-    for link in prs:
+    pr_links = list(prs)
+    for link in pr_links:
         if link.thread_key is None:
             out[Section.UNLINKED_PRS].rows.append(_unlinked(link.pr, link.reason, link.detail))
             continue
@@ -262,9 +314,36 @@ def detect(
         }
         if task.status == NOT_STARTED:
             out[Section.NOT_STARTED].rows.append(base | {"prs": [p.ref for p in prs_here]})
-        missing = [p.ref for p in prs_here if not pr_mentioned(task.notes, p.number)]
+        missing = [p for p in prs_here if not pr_mentioned(task.notes, p.number)]
         if missing:
-            out[Section.PR_RECORD].rows.append(base | {"prs_not_in_notes": missing})
+            out[Section.PR_RECORD].rows.append(
+                base | {"prs_not_in_notes": [p.ref for p in missing]}
+            )
+        planned = planned_writes(task, missing)
+        if not planned:
+            continue
+        if project is not None and key[0] != project:
+            # R-4: another project's task (reached through a linked thread) gets no plan.
+            out[Section.PLANNED_WRITES].extra.setdefault("foreign_project", []).extend(
+                {"task": r["task"], "project": r["project"], "op": r["op"], "basis": r["basis"]}
+                for r in planned
+            )
+            continue
+        out[Section.PLANNED_WRITES].rows.extend(planned)
+
+    # (b): one row per PR in the window, in PR order; a PR the read layer did not check is
+    # undetermined, so a missing verdict never reads as "not released".
+    for link in sorted(pr_links, key=lambda pl: pl.pr.ref):
+        row = (releases or {}).get(link.pr.ref)
+        out[Section.RELEASED].rows.append(
+            dict(row)
+            if row is not None
+            else {
+                "pr": link.pr.ref,
+                "verdict": ReleaseVerdict.UNDETERMINED.value,
+                "reason": "not checked",
+            }
+        )
 
     # (c) over every open thread, (d) over every task: neither is bounded by the window.
     def own(p: str) -> bool:
@@ -314,6 +393,69 @@ def detect(
         if reasons:
             out[section] = SectionResult(complete=False, reasons=reasons)
     return out
+
+
+def writeback_marker(pr: MergedPr) -> str:
+    """The record line Slice 2 would have appended (v0.3 R-1). Mentions ``#<n>``, so once such a
+    line is in the notes :func:`pr_mentioned` no longer lists the PR under (a')."""
+    return f"[ledger-writeback {pr.ref} merged {pr.merged_at} base={pr.base}]"
+
+
+def planned_writes(task: TaskInfo, missing: Iterable[MergedPr]) -> list[dict[str, Any]]:
+    """What Slice 2 would have sent for one task, in send order. Data only: the magickit
+    allowlist has no write tool
+    (``tests/test_ledger_drift_reader.py::test_read_tools_stay_read_only``).
+
+    v0.3 / v0.3.1 (human ruling B: ledger_drift stays read-only):
+
+    * a ``not_started`` task gets one ``update_status`` to ``in_progress`` first (R-1 / R-2);
+      never ``completed`` (R-3: a merge does not prove a task done);
+    * each PR missing from the notes then gets one ``append_note`` with
+      :func:`writeback_marker`. Its ``expected_status`` is ``in_progress`` when the status
+      update precedes it (R-2: the value it would hold *if* that update succeeded), else the
+      status read now.
+
+    ``args`` mirror magickit's ``update_task`` / ``append_task_notes`` parameter names (the
+    ``task.py`` of T-magickit-conditional-task-update-atomic-append-blocked-by-release).
+    ``phase: ""`` asks magickit to resolve the phase from a task_id unique across phases
+    (v0.3.1); a task_id present in several phases would be refused there. These args were
+    compared with the tool signatures only, never sent: they are not verified to execute.
+    """
+    rows: list[dict[str, Any]] = []
+    status = task.status
+    if status == NOT_STARTED:
+        rows.append(
+            {
+                "task": task.task_id,
+                "project": task.project,
+                "op": PlannedOp.UPDATE_STATUS.value,
+                "args": {
+                    "task_id": task.task_id,
+                    "phase": "",
+                    "project": task.project,
+                    "status": IN_PROGRESS,
+                    "expected_status": NOT_STARTED,
+                },
+                "basis": Section.NOT_STARTED.value,
+            }
+        )
+        status = IN_PROGRESS
+    for pr in missing:
+        rows.append(
+            {
+                "task": task.task_id,
+                "project": task.project,
+                "op": PlannedOp.APPEND_NOTE.value,
+                "args": {
+                    "task_id": task.task_id,
+                    "project": task.project,
+                    "text": writeback_marker(pr),
+                    "expected_status": status,
+                },
+                "basis": Section.PR_RECORD.value,
+            }
+        )
+    return rows
 
 
 def _unlinked(
