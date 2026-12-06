@@ -10,8 +10,9 @@ in-process (``type: "sdk"``), so ``connect()`` returning still means every tool 
 path to another agent: both tools act on the ledger of the thread's own project, never on a
 session or a thread.
 
-Errors are returned as ``isError`` tool results with the reason, after ``ledger.note_failed`` has
-been emitted by :class:`~spirrow_mindwire.magickit.ledger_notes.LedgerNotes`.
+Errors are returned as error tool results (``is_error``, which the SDK turns into
+``CallToolResult.isError``) with the reason, after ``ledger.note_failed`` has been emitted by
+:class:`~spirrow_mindwire.magickit.ledger_notes.LedgerNotes`.
 """
 
 from __future__ import annotations
@@ -40,8 +41,11 @@ def _ok(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _error(exc: LedgerError) -> dict[str, Any]:
+    # ``is_error``, not ``isError``: the SDK's in-process server reads ``result.get("is_error")``
+    # when it builds the ``CallToolResult`` (claude_agent_sdk ``create_sdk_mcp_server``), and
+    # silently drops any other spelling. Pinned by ``tests/test_ledger_notes.py``.
     text = f"ledger error ({exc.reason.value}): {exc}"
-    return {"content": [{"type": "text", "text": text}], "isError": True}
+    return {"content": [{"type": "text", "text": text}], "is_error": True}
 
 
 def build_ledger_tools(notes: LedgerNotes) -> list[SdkMcpTool[Any]]:

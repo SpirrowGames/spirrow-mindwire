@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from claude_agent_sdk import SdkMcpTool
+from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
 
 from spirrow_mindwire.claude_code import (
     build_mindwire_mcp_server,
@@ -133,7 +134,7 @@ async def test_read_file_returns_phanthand_content(tmp_path: Path) -> None:
 
     client.read_file.assert_awaited_once_with("/D/x.py")
     assert result["content"][0]["text"] == "print(1)"
-    assert "isError" not in result
+    assert "is_error" not in result
 
 
 @pytest.mark.anyio
@@ -147,8 +148,35 @@ async def test_read_file_error_becomes_iserror_tool_result(tmp_path: Path) -> No
 
     result = await read_file.handler({"path": "/etc/passwd"})
 
-    assert result["isError"] is True
+    assert result["is_error"] is True
     assert "Path not allowed" in result["content"][0]["text"]
+
+
+@pytest.mark.anyio
+async def test_read_file_error_reaches_the_session_as_an_error(tmp_path: Path) -> None:
+    """Through the SDK's in-process server, which only honours the ``is_error`` spelling."""
+    client = AsyncMock(spec=PhanthandClient)
+    client.read_file.side_effect = PhanthandAPIError(
+        "Path not allowed: /etc/passwd", endpoint="/files/read"
+    )
+    server = build_mindwire_mcp_server(
+        layout=_layout(tmp_path),
+        next_seq=2,
+        sender="claude-code",
+        recipient="claude.ai",
+        phanthand_client=client,
+        now=NOW,
+    )
+    handler = server["instance"].request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call",
+        params=CallToolRequestParams(name="read_file", arguments={"path": "/etc/passwd"}),
+    )
+
+    result = (await handler(request)).root
+
+    assert isinstance(result, CallToolResult)
+    assert result.isError is True
 
 
 # ---------- list_dir ----------------------------------------------------
