@@ -34,11 +34,22 @@ class TurnRequest:
     tag: str
     handoff_msg_id: str
     payload: Mapping[str, Any] = field(default_factory=dict)
+    # The thread branch the Conductor resolved, and the §7 (e) record it holds for the thread
+    # (ADR-2026-10-09-23 §2.2). ``stranded_*`` are ``None`` when nothing is stranded.
+    branch: str | None = None
+    branch_overridden: bool = False
+    stranded_sha: str | None = None
+    stranded_on: str | None = None
 
 
 @dataclass(frozen=True)
 class TurnResult:
-    """What the executor returns after running a claimed turn (body, git outcome, stranded_*)."""
+    """What the executor returns after running a claimed turn (body, git outcome, stranded_*).
+
+    ``stranded_*`` set means "keep (or make) this record"; ``None`` alone never clears one. The
+    Conductor clears the record only on ``git["stranded_cleared"] is True``, which the executor
+    sets once it has seen the remote thread branch contain ``stranded_sha`` (§7 (e)).
+    """
 
     request_id: str
     ok: bool

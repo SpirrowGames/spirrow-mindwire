@@ -51,6 +51,10 @@ class GitParkCode(StrEnum):
     DIRTY_AFTER_TURN = "dirty_after_turn"
     HEAD_MOVED = "head_moved"
     PUSH_FAILED = "push_failed"
+    # ADR-2026-10-09-23 §7 (e) safety net: a turn reached an executor other than ``stranded_on``
+    # and the remote thread branch does not contain ``stranded_sha``. Raised only by the executor
+    # turn runner (unit 4b-2), never by the single-host hook.
+    STRANDED_COMMITS = "stranded_commits"
 
 
 class GitSyncPhase(StrEnum):
