@@ -18,6 +18,13 @@ Placeholders are ``<HOST_n>`` / ``<IP_n>`` / ``<ENDPOINT_n>`` / ``<PATH_n>`` / `
 can still see that two fields name the same host; across calls the numbering restarts, so nothing
 is learnt by comparing calls.
 
+JSON inside a string (an MCP ``text`` envelope, a message body quoting a config) is parsed and
+walked with the same key rules, recursively, within :data:`MAX_DEPTH` / :data:`MAX_EMBED_LEVELS` /
+:data:`MAX_JSON_CANDIDATES`; past any bound the call fails closed. Hostnames in free text are
+dotted names whose last label is in the bundled TLD snapshot (``data/tlds.txt``), except a plain
+``name.ext`` whose extension is in :data:`FILE_EXTENSIONS`. A dotless single-label hostname in free
+text is NOT detectable and remains a residual risk (only the key rules catch it).
+
 Chatroom message bodies, tags, ids, authors and timestamps stay readable — reading specs is what
 these tools are for — but the same patterns are applied to them.
 
@@ -32,13 +39,20 @@ error says which category of fault occurred and nothing else.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from importlib import resources
 from typing import Any
 
 __all__ = [
+    "FILE_EXTENSIONS",
+    "MAX_DEPTH",
+    "MAX_EMBED_LEVELS",
+    "MAX_JSON_CANDIDATES",
     "REDACTED",
+    "TLDS",
     "RedactionError",
     "Redactor",
     "redact_result",
@@ -110,18 +124,65 @@ _IPV6 = re.compile(
     r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?:/\d{1,3})?(?![\w:])"
 )
 
-# Hostnames: dotted names ending in a TLD from this fixed list, plus bare ``localhost``. A generic
-# ``a.b`` rule would eat file and module names (``handoff.py``, ``conductor.core``); a single-label
-# host is caught by the key rules, not here.
-_TLDS = (
-    "com|net|org|io|dev|cloud|ai|jp|us|uk|de|eu|"
-    "local|localdomain|lan|internal|intranet|corp|arpa|invalid|example"
-)
-_HOSTNAME = re.compile(
-    r"(?i)(?<![\w.@-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:" + _TLDS + r")\b"
+
+# Hostnames: any dotted name whose last label is a top-level domain from the bundled snapshot
+# (``data/tlds.txt``; source and date in its header and in ADR-2026-12-06-26 §D-4), plus bare
+# ``localhost``. Read from the installed package at import; never fetched at runtime.
+def _load_tlds() -> frozenset[str]:
+    text = (resources.files(__package__) / "data" / "tlds.txt").read_text(encoding="utf-8")
+    tlds = frozenset(
+        line.strip().lower() for line in text.splitlines() if line.strip() and line[0] != "#"
+    )
+    if not tlds:
+        raise RuntimeError("readonly_redact: the bundled TLD snapshot is empty")
+    return tlds
+
+
+# Names that are not delegated in the root zone, so no TLD list carries them, but that name real
+# hosts on private networks: special-use names (RFC 2606 / RFC 6761 / RFC 6762 / RFC 9476), ICANN's
+# private-use ``.internal``, and suffixes in common private use. Added, never subtracted: toward
+# hiding.
+SPECIAL_USE_TLDS: frozenset[str] = frozenset(
+    {
+        "example", "invalid", "test", "localhost", "local", "onion", "alt", "internal",
+        "localdomain", "lan", "home", "corp", "intranet", "private",
+    }
+)  # fmt: skip
+
+TLDS: frozenset[str] = _load_tlds() | SPECIAL_USE_TLDS
+
+# File-name carve-out (ADR-2026-12-06-26 §D-4). Many file extensions are also TLDs (``.py``,
+# ``.md``, ``.sh``, ``.rs``, ``.zip``, ``.mov``, ``.pl``, ``.so``, ...). A name is kept as a FILE
+# only when it is exactly ``name.ext`` — ONE dot — and ``ext`` is in this set. More dotted
+# structure (``host.example.py``) is treated as a hostname: when it is ambiguous, hide it.
+# Extensions that are not TLDs never match the hostname rule at all and need no entry; they are
+# listed anyway so the set reads as "file extensions", not as a TLD subset that can silently drift.
+FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "py", "pyi", "md", "rst", "txt", "sh", "bash", "ps1", "psm1", "bat", "cmd", "rs", "go",
+        "ts", "tsx", "js", "jsx", "mjs", "json", "yaml", "yml", "toml", "ini", "cfg", "conf",
+        "lock", "log", "csv", "xml", "html", "css", "sql", "c", "h", "cc", "cpp", "hpp", "cs",
+        "java", "kt", "rb", "php", "pl", "pm", "lua", "swift", "zip", "gz", "tar", "mov", "mp4",
+        "png", "jpg", "svg", "pdf", "so", "dll", "exe", "bin", "dat", "uasset", "umap", "ipynb",
+    }
+)  # fmt: skip
+
+_DOTTED_NAME = re.compile(
+    r"(?i)(?<![\w.@-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62})"
     r"(?::\d{2,5})?(?![\w-])(?!\.\w)"
-    r"|(?<![\w.-])localhost(?::\d{2,5})?\b"
 )
+_LOCALHOST = re.compile(r"(?i)(?<![\w.-])localhost(?::\d{2,5})?\b")
+
+# Bounds on JSON found inside strings (an MCP text envelope, a message body holding a config).
+# Exceeding any of them FAILS CLOSED with RedactionError — never a raw pass-through.
+MAX_DEPTH = 64
+"""Nesting depth of one walk, counting containers inside embedded JSON too."""
+MAX_EMBED_LEVELS = 8
+"""JSON inside a string inside JSON inside a string ... at most this many times."""
+MAX_JSON_CANDIDATES = 10_000
+"""``{`` / ``[`` positions tried as JSON starts in one string."""
+
+_DECODER = json.JSONDecoder()
 
 # --- keys -----------------------------------------------------------------------------------------
 
@@ -191,7 +252,18 @@ class Redactor:
         out = self._sub(_POSIX_HOST_PATH, "PATH", out)
         out = _IPV6.sub(self._ipv6, out)
         out = _IPV4.sub(self._ipv4, out)
-        return self._sub(_HOSTNAME, "HOST", out)
+        out = _DOTTED_NAME.sub(self._dotted, out)
+        return self._sub(_LOCALHOST, "HOST", out)
+
+    def _dotted(self, match: re.Match[str]) -> str:
+        raw = match.group(0)
+        last = match.group(1).lower()
+        if last not in TLDS:
+            return raw  # ``conductor.handoff``, ``settings.local.json``: not a TLD at the end
+        name = raw.split(":", 1)[0]
+        if last in FILE_EXTENSIONS and name.count(".") == 1:
+            return raw  # plain ``name.ext``: a file, not a host
+        return self.placeholder("HOST", raw)
 
     def _url(self, raw: str) -> str:
         # Trailing sentence punctuation is not part of the URL.
@@ -217,17 +289,19 @@ class Redactor:
             return raw
         return self.placeholder("IP", raw)
 
-    def walk(self, value: Any, *, under: str | None = None) -> Any:
+    def walk(self, value: Any, *, under: str | None = None, depth: int = 0, embed: int = 0) -> Any:
         """Return a redacted copy of a JSON tree; raise :class:`RedactionError` on anything else."""
+        if depth > MAX_DEPTH:
+            raise RedactionError("result nests deeper than the redaction bound")
         if isinstance(value, str):
             category = None if under is None else _key_category(under)
             if category is not None and value:
                 return self.placeholder(category, value)
-            return self.text(value)
+            return self.string(value, embed=embed, depth=depth)
         if value is None or isinstance(value, bool | int | float):
             return value
         if isinstance(value, list):
-            return [self.walk(item, under=under) for item in value]
+            return [self.walk(item, under=under, depth=depth + 1, embed=embed) for item in value]
         if isinstance(value, dict):
             out: dict[str, Any] = {}
             for key, item in value.items():
@@ -236,9 +310,53 @@ class Redactor:
                 new_key = self.text(key)
                 if new_key in out:
                     raise RedactionError("two keys collapsed to one placeholder")
-                out[new_key] = self.walk(item, under=key)
+                out[new_key] = self.walk(item, under=key, depth=depth + 1, embed=embed)
             return out
         raise RedactionError(f"result holds a {type(value).__name__}, not JSON")
+
+    def string(self, value: str, *, embed: int = 0, depth: int = 0) -> str:
+        """Redact one free-text string, checking any JSON object / array inside it structurally.
+
+        A JSON value inside text (an MCP ``text`` envelope, a message body that quotes a config)
+        is parsed and walked with the same key rules as the outer result, so ``{"host": "x"}``
+        loses ``x`` even though the enclosing key is ``text`` or ``body``. The text around it gets
+        the plain-text rules. Re-serialised only where something changed.
+        """
+        if "{" not in value and "[" not in value:
+            return self.text(value)
+        if embed >= MAX_EMBED_LEVELS:
+            raise RedactionError("JSON is embedded in strings deeper than the redaction bound")
+        pieces: list[str] = []
+        plain_from = 0
+        pos = 0
+        tried = 0
+        while True:
+            starts = [i for i in (value.find("{", pos), value.find("[", pos)) if i >= 0]
+            if not starts:
+                break
+            start = min(starts)
+            tried += 1
+            if tried > MAX_JSON_CANDIDATES:
+                raise RedactionError("too many JSON candidates in one string")
+            try:
+                parsed, end = _DECODER.raw_decode(value, start)
+            except ValueError:
+                pos = start + 1
+                continue
+            except RecursionError as exc:
+                raise RedactionError("embedded JSON nests deeper than the parser allows") from exc
+            if not isinstance(parsed, dict | list):
+                pos = start + 1
+                continue
+            redacted = self.walk(parsed, depth=depth + 1, embed=embed + 1)
+            pieces.append(self.text(value[plain_from:start]))
+            if redacted == parsed:
+                pieces.append(value[start:end])
+            else:
+                pieces.append(json.dumps(redacted, ensure_ascii=False))
+            plain_from = pos = end
+        pieces.append(self.text(value[plain_from:]))
+        return "".join(pieces)
 
 
 def redact_result(value: Any, *, redactor_factory: Callable[[], Redactor] = Redactor) -> Any:

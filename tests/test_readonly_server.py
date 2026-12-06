@@ -256,3 +256,9 @@ def test_read_tools_guidance_reaches_proposer_and_implementer_but_not_the_naysay
     naysayer = build_handoff_protocol_block(Role.NAYSAYER)
     assert READ_TOOLS_GUIDANCE not in naysayer
     assert "mindwire-readonly" not in naysayer
+
+
+def test_a_json_text_envelope_from_magickit_is_redacted_structurally() -> None:
+    mcp = _FakeMagickit({"content": [{"type": "text", "text": json.dumps({"host": "prodnode"})}]})
+    text = _call(_server(mcp, []), "service_health", {}).content[0].text
+    assert "prodnode" not in text

@@ -202,3 +202,88 @@ def test_unexpected_failure_inside_the_walk_fails_closed() -> None:
 
 def test_result_is_json_serialisable() -> None:
     json.dumps(redact_result({"a": [1, 2.5, None, True, "192.0.2.1"]}))
+
+
+# --- PR #661 gate findings ----------------------------------------------------------------------
+
+
+def test_mcp_text_envelope_with_json_host_is_redacted_structurally() -> None:
+    """Finding 1: the enclosing key is ``text``, but the JSON inside it names a host field."""
+    envelope = {"content": [{"type": "text", "text": json.dumps({"host": "prodnode"})}]}
+    out = redact_result(envelope)
+    text = out["content"][0]["text"]
+    assert "prodnode" not in text
+    assert json.loads(text) == {"host": "<HOST_1>"}
+
+
+def test_message_body_quoting_a_json_config_is_redacted() -> None:
+    body = (
+        "Current config:\n```json\n"
+        + json.dumps({"service": {"hostname": "nodeone", "repo_path": "srvdir"}, "port": 8000})
+        + "\n```\nPlease review.\nNEXT: Einstein"
+    )
+    out = _text(body)
+    assert "nodeone" not in out and "srvdir" not in out
+    assert out.startswith("Current config:\n```json\n")
+    assert out.endswith("\n```\nPlease review.\nNEXT: Einstein")
+    inner = out.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert json.loads(inner) == {
+        "service": {"hostname": "<HOST_1>", "repo_path": "<PATH_1>"},
+        "port": 8000,
+    }
+
+
+def test_json_in_json_in_a_string_is_redacted_at_every_level() -> None:
+    innermost = json.dumps({"address": "plainbox"})
+    middle = json.dumps({"payload": innermost})
+    out = redact_result({"text": middle})
+    assert "plainbox" not in json.dumps(out)
+    assert json.loads(json.loads(out["text"])["payload"]) == {"address": "<IP_1>"}
+
+
+def test_unchanged_embedded_json_keeps_its_original_text() -> None:
+    raw = 'see {"a": [1, 2],   "b": "ok"} and [1] here'
+    assert _text(raw) == raw
+
+
+def test_deeply_nested_structure_fails_closed() -> None:
+    value: Any = "x"
+    for _ in range(200):
+        value = {"k": value}
+    with pytest.raises(RedactionError):
+        redact_result(value)
+
+
+def test_deeply_embedded_json_fails_closed() -> None:
+    value = json.dumps({"host": "plainbox"})
+    for _ in range(20):
+        value = json.dumps({"text": value})
+    with pytest.raises(RedactionError) as info:
+        redact_result({"text": value})
+    assert "plainbox" not in str(info.value)
+
+
+def test_json_too_deep_for_the_parser_fails_closed() -> None:
+    with pytest.raises(RedactionError):
+        redact_result("[" * 100_000 + "]" * 100_000)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["worker.example.app", "a.b.example.dev", "host.example.py", "box.example.zip:9000"],
+)
+def test_any_iana_tld_makes_a_hostname(raw: str) -> None:
+    """Finding 2: the TLD set is the bundled snapshot, not a hand-picked list."""
+    assert _text(f"on {raw} now") == "on <HOST_1> now"
+
+
+@pytest.mark.parametrize("raw", ["foo.py", "README.md", "run.sh", "main.rs", "src/pkg/x.py"])
+def test_plain_file_names_are_kept(raw: str) -> None:
+    assert _text(f"edit {raw} now") == f"edit {raw} now"
+
+
+def test_tld_snapshot_is_bundled_and_complete_enough() -> None:
+    from spirrow_mindwire.magickit.readonly_redact import TLDS
+
+    assert {"com", "app", "dev", "py", "md", "zip", "jp", "invalid", "internal"} <= TLDS
+    assert len(TLDS) > 1000
