@@ -69,6 +69,7 @@ import functools
 import json
 import logging
 import os
+import socket
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -144,6 +145,8 @@ from .dispatcher.event_log import (
     EVENT_KIND_DELIVERY_FAILED,
 )
 from .dispatcher.registry import InMemoryAdapterRegistry
+from .executor_pool import ExecutorStateStore, LedgerError
+from .executor_pool.local_gate import LocalExecutorGate
 from .git_sync import (
     GIT_SYNC_DEFERRED_EXIT_CODE,
     GitSyncDeferredError,
@@ -801,6 +804,7 @@ def _build_dispatcher(
     # Same condition as the pin writer: no repo_dir = adapters were injected by a test.
     clone_guard: CloneGuard | None = None
     ref_snapshot_store: TurnRefSnapshotStore | None = None
+    executor_gate: LocalExecutorGate | None = None
     if cfg.repo_dir is not None:
         # A5 D-5: when this run borrowed a slot the guard judges that slot only, and the slot is
         # on the thread's branch (see CloneGuard ``slot_mode``). Decided from the lease, not from
@@ -812,6 +816,7 @@ def _build_dispatcher(
         # ledger row decides continuation instead (:mod:`spirrow_mindwire.slot_continuation`).
         if settings.loop.slots_root is None:
             ref_snapshot_store = TurnRefSnapshotStore(resolve_turn_ref_snapshot_dir(settings))
+        executor_gate = build_executor_gate(settings)
     dispatcher = Dispatcher(
         registry=registry,
         gateway=gateway,
@@ -820,8 +825,27 @@ def _build_dispatcher(
         clone_guard=clone_guard,
         git_sync=build_git_sync_hook(settings),
         ref_snapshot_store=ref_snapshot_store,
+        executor_gate=executor_gate,
     )
     return mcp, registry, dispatcher
+
+
+def build_executor_gate(settings: MindwireSettings) -> LocalExecutorGate:
+    """The executor selector for the local dispatch path (ADR-2026-10-09-23 §7 (d), unit 4a-2).
+
+    No ``[executors]`` → the implicit ledger (this machine, ``*``, slots 1, local), no state file.
+    An explicit ledger that must not run (:class:`~.executor_pool.LedgerError`) stops startup.
+    """
+    try:
+        return LocalExecutorGate.from_settings(
+            settings.executors,
+            settings.executor_pool,
+            hostname=socket.gethostname(),
+            sweep_projects=(settings.loop.project,),
+            state_store=ExecutorStateStore(settings.paths.data_dir / "state"),
+        )
+    except LedgerError as exc:
+        raise SystemExit(f"[executors] refused: {exc}") from exc
 
 
 def _runs_in_borrowed_slot(

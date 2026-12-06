@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 
 from ..clone_guard import CloneGuard, DirtyCloneError, DirtyCloneReason
 from ..exceptions import SpawnRefusedBeforeStart
+from ..executor_pool.local_gate import LocalExecutorGate
 from ..git_sync import GitSyncHook, GitSyncParkError, ThreadBranch
 from ..pin_ignore import ensure_pin_ignored
 from ..ports import AdapterRegistry, RoleAdapter, SpawnContext
@@ -102,7 +103,14 @@ class Dispatcher:
         clone_guard: CloneGuard | None = None,
         git_sync: GitSyncHook | None = None,
         ref_snapshot_store: TurnRefSnapshotStore | None = None,
+        executor_gate: LocalExecutorGate | None = None,
     ) -> None:
+        if executor_gate is not None and clone_guard is None:
+            # The local observation IS the clone guard's same-tick result (§7 (d)); without the
+            # guard there is nothing that says the local executor is free.
+            raise ValueError(
+                "executor_gate needs a clone_guard: the local observation is its result"
+            )
         self._registry = registry
         self._gateway = gateway
         self._event_sink = event_sink
@@ -133,6 +141,13 @@ class Dispatcher:
         # repo_dir). ``None`` = not wired: nothing is recorded and the CONTINUE check judges
         # every branch, exactly as before.
         self._ref_snapshot_store = ref_snapshot_store
+        # ADR-2026-10-09-23 unit 4a-2 (§7 (d)): the executor selector on the local path, asked
+        # after the clone guard and before the ref snapshot / git sync / pin write. The
+        # composition root injects one whenever it injects a clone guard; without ``[executors]``
+        # its ledger is the implicit one, so it always answers Dispatch(local) (INV-0, pinned by
+        # tests/test_executor_pool_local_gate.py::
+        # test_inv0_dispatch_runs_same_tick_without_magickit).
+        self._executor_gate = executor_gate
 
     @property
     def ref_snapshot_store(self) -> TurnRefSnapshotStore | None:
@@ -245,6 +260,16 @@ class Dispatcher:
         if self._clone_guard is not None:
             await asyncio.to_thread(ensure_pin_ignored, self._clone_guard.repo_dir)
             await asyncio.to_thread(self._clone_guard.check)
+            if self._executor_gate is not None:
+                # Raises ExecutorNotSelectedError (clone untouched) when this turn does not run
+                # here; the guard already refused a dirty clone, so the observation is clean.
+                await asyncio.to_thread(
+                    self._executor_gate.select,
+                    thread_id=handle.thread_ref.thread_id,
+                    project=handle.thread_ref.project_id,
+                    role=handle.role.value,
+                    body=getattr(event.payload, "body", "") or "",
+                )
             if self._ref_snapshot_store is not None and handle.role is Role.IMPLEMENTER:
                 await asyncio.to_thread(
                     self._record_ref_snapshot, self._clone_guard, self._ref_snapshot_store, event
