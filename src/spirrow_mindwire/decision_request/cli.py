@@ -495,7 +495,15 @@ def _parked_lane_extras(head_body: str) -> dict[str, str]:
 #: The envelope extras keys carrying the v2 Tier-C rule file hash (T-material-put-sends-rules-hash,
 #: Bohr msg-9992 §1-§2 / msg-9994, Einstein msg-9993 / approved). Only :func:`main` writes them:
 #: a same-named key from the composer is dropped, then the CLI's own values are put in.
-_RULES_HASH_KEYS: tuple[str, ...] = ("rules_hash", "rules_hash_error", "rules_snapshot")
+#: ``rules_json`` / ``rules_list_error`` carry the rule list built from the same load
+#: (T-material-put-sends-rules-list, Bohr msg-11053 §2 / msg-11055 rev.2, Einstein go on rev.2).
+_RULES_HASH_KEYS: tuple[str, ...] = (
+    "rules_hash",
+    "rules_hash_error",
+    "rules_snapshot",
+    "rules_json",
+    "rules_list_error",
+)
 
 
 def _load_rules_settings() -> MindwireSettings:
@@ -520,6 +528,9 @@ def _rules_hash_extras() -> dict[str, str]:
       :func:`resolve_tierc_rules_snapshot_dir` is **best effort** (Obj-1-1, msg-9994): a failed
       save does not withhold the hash. Verification (Done-when 1) uses the wrapper's
       ``material push`` log line; ``<sha>.toml`` is a second source only when ``saved``.
+      Plus exactly one of ``rules_json`` (the rule list from the same load, compact JSON of
+      :func:`build_rules_catalog`, already checked by :func:`validate_rules_catalog`) or
+      ``rules_list_error`` (why the list is withheld; the hash is still sent).
     * ``{"rules_hash_error": "<ExcType>: <msg>"}`` — settings load, path resolution or rule loading
       failed. No ``rules_hash`` key: the PUT still goes out (D-34 fail-open), and an omitted key
       means "not sent" on the receiver (never ``null``).
@@ -549,6 +560,22 @@ def _rules_hash_extras() -> dict[str, str]:
     except Exception:  # snapshot_tierc_rules never raises; resolver/import failures still must not.
         saved = False
     out["rules_snapshot"] = "saved" if saved else "failed"
+    # The rule list, from the SAME `rules` the hash came from (no re-read). Its own try: a failure
+    # here withholds only the list, never the hash (Bohr msg-11053 §2, D-34 fail-open).
+    try:
+        from spirrow_mindwire.decider.questions import (
+            build_rules_catalog,
+            validate_rules_catalog,
+        )
+
+        catalog = build_rules_catalog(rules)
+        problem = validate_rules_catalog(catalog)
+        if problem is None:
+            out["rules_json"] = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+        else:
+            out["rules_list_error"] = problem
+    except Exception as exc:
+        out["rules_list_error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 

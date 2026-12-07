@@ -1,0 +1,2 @@
+# Byte-exact fixtures: their sha256 is pinned by tests, so no EOL conversion.
+tests/fixtures/tierc_rules_catalog_v1.toml -text
