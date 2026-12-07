@@ -2684,33 +2684,71 @@ class _PrBodyRead:
 class _AttemptRecorder:
     """The submit loop's handle on the review outbox (a no-op when ``session`` is ``None``).
 
-    Holds the one open attempt. :meth:`begin` while an attempt is open supersedes it (the
-    same-identity COMMENT fallback is a new attempt). The id recorded is only ever the ``id`` in
+    Holds the one open attempt. :meth:`begin` while an attempt is open supersedes it — or, after
+    an ambiguous POST, closes it as an ``ambiguous`` ``unrecorded`` (the same-identity COMMENT
+    fallback is a new attempt). The id recorded is only ever the ``id`` in
     the response to OUR POST; a response without a usable one is recorded ``unrecorded``.
 
-    It also tracks what is known about the open attempt's latest POST: :meth:`posting` before
-    each POST, :meth:`post_failed` when GitHub answers it with an error. Only a 4xx answer to the
-    latest POST makes a failed attempt ``rejected``; anything else is ``ambiguous``
-    (test_rejected_post_does_not_block_next_run, test_transport_failure_blocks_next_run).
+    It also tracks what is known about every POST this recorder has made, across retries and
+    the COMMENT fallback: :meth:`posting` before each POST, :meth:`post_failed` when GitHub
+    answers it with an error. A POST whose outcome is unknown — a non-4xx answer, a transport
+    error or cancellation (no answer at all), or a POST followed by another POST without a
+    definite answer — makes the run's uncertainty sticky: a later 4xx does not clear it
+    (test_ambiguous_post_then_terminal_rejection_stays_blocked). A failed attempt is
+    ``rejected`` only when every POST made was definitely rejected with a 4xx
+    (test_rejected_post_does_not_block_next_run); anything else is ``ambiguous``
+    (test_transport_failure_blocks_next_run). When the COMMENT fallback begins after an
+    ambiguous POST, the first attempt is closed as an ``ambiguous`` ``unrecorded`` instead of
+    ``superseded``, so the ambiguity is on record whatever the fallback does
+    (test_ambiguous_post_then_rejected_fallback_stays_blocked).
     """
 
     def __init__(self, session: OutboxSession | None) -> None:
         self._session = session
         self._attempt: str | None = None
-        self._last_post_rejected = False
+        self._posts = 0
+        self._in_flight = False
+        self._ambiguous = False
 
     def posting(self) -> None:
-        self._last_post_rejected = False
+        if self._in_flight:
+            # The previous POST got neither a response nor an error answer we saw.
+            self._ambiguous = True
+        self._in_flight = True
+        self._posts += 1
 
     def post_failed(self, exc: GitHubHTTPError) -> None:
+        self._in_flight = False
         status = exc.status_code
-        self._last_post_rejected = isinstance(status, int) and 400 <= status < 500
+        if not (isinstance(status, int) and 400 <= status < 500):
+            self._ambiguous = True
+
+    def _outcome(self) -> str:
+        if self._posts == 0 or self._in_flight or self._ambiguous:
+            return OUTCOME_AMBIGUOUS
+        return OUTCOME_REJECTED
 
     def begin(self, *, pr: str, head_sha: str, event: ReviewEvent) -> None:
         if self._session is None:
             return
         previous = self._attempt
         if previous is not None:
+            if self._in_flight or self._ambiguous:
+                # An earlier POST of this attempt may have landed: keep that on record
+                # instead of letting the fallback's outcome stand for both.
+                self._ambiguous = True
+                logger.error(
+                    "review outbox: attempt %s closed unrecorded (ambiguous) before the "
+                    "COMMENT fallback — an earlier POST's outcome is unknown",
+                    previous,
+                )
+                self._session.unrecorded(
+                    previous,
+                    reason="ambiguous-post-before-fallback",
+                    outcome=OUTCOME_AMBIGUOUS,
+                )
+                self._attempt = self._session.intent(pr=pr, head_sha=head_sha, event=event.value)
+                return
             # Superseded before the new intent: a stop in between leaves no open attempt.
             new_id = self._session.intent_id()
             self._session.superseded(previous, by=new_id)
@@ -2721,6 +2759,7 @@ class _AttemptRecorder:
             self._attempt = self._session.intent(pr=pr, head_sha=head_sha, event=event.value)
 
     def submitted(self, response: Mapping[str, Any]) -> None:
+        self._in_flight = False
         if self._session is None or self._attempt is None:
             return
         review_id = response.get("id")
@@ -2744,9 +2783,8 @@ class _AttemptRecorder:
 
     def abandon(self, reason: str) -> None:
         """Best effort after the POST raised; a failed append is left to the next run."""
-        outcome = OUTCOME_REJECTED if self._last_post_rejected else OUTCOME_AMBIGUOUS
         try:
-            self.unrecorded(reason, outcome=outcome)
+            self.unrecorded(reason, outcome=self._outcome())
         except ReviewOutboxError as exc:
             logger.error("review outbox: could not mark the failed attempt unrecorded: %s", exc)
 

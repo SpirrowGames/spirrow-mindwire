@@ -559,6 +559,86 @@ async def test_rejected_post_does_not_block_next_run(tmp_path: Path) -> None:
     assert _kinds(ob) == ["intent", "unrecorded", "intent", "submitted"]
 
 
+# --- PR #668 round 2: a later rejection must not clear an earlier ambiguous POST ----------------
+
+
+def _reset() -> GitHubHTTPError:
+    # Raised with nothing added to ``reviews``: the guard cannot see the review yet, exactly as
+    # when the lost-response POST landed but GitHub's review list does not show it.
+    return GitHubHTTPError("POST /reviews (review): connection reset")
+
+
+def _own() -> GitHubHTTPError:
+    return GitHubHTTPError("Can not approve your own pull request", status_code=422)
+
+
+@pytest.mark.anyio
+async def test_ambiguous_post_then_terminal_rejection_stays_blocked(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    gh = _GitHub([_reset(), GitHubHTTPError("Unprocessable Entity", status_code=422)])
+    with pytest.raises(GitHubHTTPError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert len(gh.posts) == 2  # the guard answered NOT_LANDED, so the retry POSTed
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
+    assert recs[-1]["outcome"] == "ambiguous"
+    for _ in range(2):
+        nxt = _GitHub(["ok"])
+        with pytest.raises(UnresolvedOutcomeError):
+            await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+        assert nxt.posts == []
+
+
+@pytest.mark.anyio
+async def test_ambiguous_post_then_rejected_fallback_stays_blocked(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    gh = _GitHub([_reset(), _own(), GitHubHTTPError("Unprocessable Entity", status_code=422)])
+    with pytest.raises(GitHubHTTPError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == [ReviewEvent.APPROVE, ReviewEvent.APPROVE, ReviewEvent.COMMENT]
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded", "intent", "unrecorded"]
+    first, closed, second, last = recs
+    assert closed["attempt_id"] == first["attempt_id"]
+    assert closed["outcome"] == "ambiguous"
+    assert closed["reason"] == "ambiguous-post-before-fallback"
+    assert second["event"] == "COMMENT" and last["outcome"] == "ambiguous"
+    nxt = _GitHub(["ok"])
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+    assert nxt.posts == []
+
+
+@pytest.mark.anyio
+async def test_ambiguous_post_then_recorded_fallback_keeps_head_blocked(tmp_path: Path) -> None:
+    # The fallback's own review id is recorded, but the first attempt's POST may also have
+    # landed: that stays on record as ambiguous, so the head is not POSTed again.
+    ob = _outbox(tmp_path)
+    gh = _GitHub([_reset(), _own(), "ok"])
+    await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert _kinds(ob) == ["intent", "unrecorded", "intent", "submitted"]
+    assert _records(ob)[1]["outcome"] == "ambiguous"
+    nxt = _GitHub(["ok"])
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+    assert nxt.posts == []
+
+
+@pytest.mark.anyio
+async def test_rejected_post_then_rejected_fallback_does_not_block(tmp_path: Path) -> None:
+    # Every POST definitely rejected: the fallback path still supersedes, and nothing blocks.
+    ob = _outbox(tmp_path)
+    gh = _GitHub([_own(), GitHubHTTPError("Unprocessable Entity", status_code=422)])
+    with pytest.raises(GitHubHTTPError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "superseded", "intent", "unrecorded"]
+    assert recs[-1]["outcome"] == "rejected"
+    nxt = _GitHub(["ok"])
+    await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+    assert nxt.posts == [ReviewEvent.APPROVE]
+
+
 def _unrecorded_line(outcome: str = "ambiguous", head: str = _HEAD) -> str:
     return json.dumps(
         {
