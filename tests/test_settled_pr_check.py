@@ -51,6 +51,7 @@ from spirrow_mindwire.github.client import (
     ReviewEvent,
     parse_pr_ref,
 )
+from spirrow_mindwire.naysayer.principles import objection_classes
 from spirrow_mindwire.pr_event_advance.decide import (
     PR_EVENT_RELAY_AUTHOR,
     PrFacts,
@@ -577,19 +578,44 @@ async def _writer_bodies(kind: str) -> str:
         msg = await cond._post_ci_route(
             _REF, _admission(GateAdmission.ROUTE_IMPLEMENTER, "R4"), _red_rollup()
         )
-    else:
+    elif kind == "R6":
         msg, _ = await cond._post_already_reviewed_note(
             _REF,
             _admission(GateAdmission.ALREADY_REVIEWED, "R6"),
             _rollup(*_GREEN),
             [],
+            {},
         )
+    else:
+        # The R6 advisory promotion note (T-gate-advisory-approve-pr-review-rejected-by-r6):
+        # no orchestrator, so the base is unread and the note is a merge wait.
+        advisory = next(n for n, e in objection_classes().items() if not e.blocks)
+        head = _rollup(*_GREEN).head_sha
+        relay = {
+            "msg_id": "r1",
+            "author": "pr-gate-relay",
+            "content": (
+                f"{render_relay_heading(_REF, head)}\n\nVERDICT: APPROVE (ci=success)\n\n"
+                f"critique\n\n<!-- mindwire:objections v1 -->\n"
+                f'[{{"class": "{advisory}", "where": "a.py:1", "evidence": "nit"}}]\n\n'
+                f"<!-- mindwire:verdict head_sha={head} event=APPROVE -->\n\nNEXT: Heisenberg"
+            ),
+        }
+        nomination = {"msg_id": "n1", "author": "Heisenberg", "content": f"NEXT: pr-review {_REF}"}
+        msg, route = await cond._post_already_reviewed_note(
+            _REF,
+            _admission(GateAdmission.ALREADY_REVIEWED, "R6"),
+            _rollup(*_GREEN),
+            [relay, nomination],
+            nomination,
+        )
+        assert route.value == "merge_wait"
     assert mcp.posts[-1]["author"] == "pr-gate-relay"
     return str(msg["content"])
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("kind", ["R3", "R4", "R5", "R6"])
+@pytest.mark.parametrize("kind", ["R3", "R4", "R5", "R6", "R6-promoted"])
 async def test_every_conductor_relay_post_is_a_1b_tail_and_never_ends_pr_review(kind: str) -> None:
     body = await _writer_bodies(kind)
     assert heading_ref(body.strip().splitlines()[0]) == _REF
