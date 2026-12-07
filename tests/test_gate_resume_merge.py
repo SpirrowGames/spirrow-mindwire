@@ -622,3 +622,63 @@ async def test_fetch_pr_merge_facts_strict_fails_loud(response: httpx.Response) 
     async with _client(lambda _request: response) as client:
         with pytest.raises(GitHubHTTPError):
             await client.fetch_pr_merge_facts_strict(_PR_REF)
+
+
+def _null_field_payloads() -> list[Any]:
+    good_head = {"sha": _SHA}
+    good_base = {"ref": "develop"}
+    return [
+        pytest.param({"sha": None}, good_base, id="null-head-sha"),
+        pytest.param(good_head, {"ref": None}, id="null-base-ref"),
+        pytest.param({"sha": None}, {"ref": None}, id="both-null"),
+        pytest.param({"sha": 123}, good_base, id="non-string-head-sha"),
+        pytest.param(good_head, {"ref": ""}, id="empty-base-ref"),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("head", "base"), _null_field_payloads())
+async def test_merge_facts_reader_rejects_null_head_or_base(
+    head: dict[str, Any], base: dict[str, Any]
+) -> None:
+    """PR #672 gate round 1: ``str(None)`` must not pass as a head or base fact."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "state": "open",
+                "merged": False,
+                "head": head,
+                "base": base,
+                "merge_commit_sha": None,
+            },
+        )
+
+    async with _client(handler) as client:
+        with pytest.raises(GitHubHTTPError):
+            await client.fetch_pr_merge_facts_strict(_PR_REF)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("head", "base"), _null_field_payloads())
+async def test_a_null_head_or_base_is_unavailable_not_contradicted(
+    head: dict[str, Any], base: dict[str, Any]
+) -> None:
+    """End to end through the real reader: an unreadable fact retries, never routes to human."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "state": "open",
+                "merged": False,
+                "head": head,
+                "base": base,
+                "merge_commit_sha": None,
+            },
+        )
+
+    async with _client(handler) as client:
+        result = await _verify(merge=client)
+    assert result.outcome is ResumeOutcome.UNAVAILABLE

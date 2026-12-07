@@ -1101,15 +1101,24 @@ class GitHubClient:
             payload = resp.json()
             state = str(payload["state"]).lower()
             merged = payload.get("merged")
-            head_sha = str(payload["head"]["sha"])
-            base_ref = str(payload["base"]["ref"])
+            # Raw values, not ``str(...)``: ``str(None)`` is the nonempty ``"None"``, which
+            # would let a null ``head.sha`` / ``base.ref`` through as a fact (PR #672 gate
+            # round 1). Pinned by
+            # tests/test_gate_resume_merge.py::test_merge_facts_reader_rejects_null_head_or_base.
+            head_sha = payload["head"]["sha"]
+            base_ref = payload["base"]["ref"]
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise GitHubHTTPError(f"GET {meta_path} (merge facts): malformed: {exc}") from exc
         if state not in ("open", "closed") or not isinstance(merged, bool):
             raise GitHubHTTPError(
                 f"GET {meta_path} (merge facts): state={state!r} merged={merged!r}"
             )
-        if not head_sha or not base_ref:
+        if (
+            not isinstance(head_sha, str)
+            or not head_sha
+            or not isinstance(base_ref, str)
+            or not base_ref
+        ):
             raise GitHubHTTPError(f"GET {meta_path} (merge facts): missing base.ref or head.sha")
         raw_merge = payload.get("merge_commit_sha")
         return PrMergeFacts(
