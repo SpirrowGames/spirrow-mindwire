@@ -189,8 +189,11 @@ from .gate_records import (
     verdict_heads,
 )
 from .gate_resume import (
+    MergeFactsSource,
     PrHeadSource,
+    ResumeCandidate,
     ResumeCheck,
+    ResumeKind,
     ResumeOutcome,
     ReviewSource,
     log_resume_check,
@@ -550,6 +553,9 @@ class StopReason(StrEnum):
     # :func:`~spirrow_mindwire.pr_event_advance.decide.lifecycle_post`) and its ``NEXT:`` — none,
     # the proposer, or the 3-line operator form — is the new head. The gate was not fired, and
     # this stop notifies nobody: the post's own ``NEXT:`` is the hand-off.
+    # Also the stop of a gate resume whose MERGE relay's PR is ALREADY_MERGED at the reviewed head
+    # (T-guard-i-blocks-post-merge-readonly-checks, msg-11392 Obj-1-3): same author, same shape —
+    # a fact posted under ``pr-event-relay`` whose ``NEXT:`` is the proposer (or the operator form).
     PR_SETTLED = "pr_settled"
     # T-done-disposition-auto-close (design v2.4 msg-8185, boundary 2): the head is written in a
     # terminal form (``STOP: done`` / ``BLOCKED-ON:``) that was refused — broken, contradicting its
@@ -708,6 +714,7 @@ class Conductor:
         rollup_source: CheckRollupSource | None = None,
         review_source: ReviewSource | None = None,
         head_source: PrHeadSource | None = None,
+        merge_source: MergeFactsSource | None = None,
         pr_state_source: PrStateSource | None = None,
         repo_projects: Callable[[], RepoProjectMap] | None = None,
         review_login: str = DEFAULT_REVIEW_LOGIN,
@@ -843,6 +850,12 @@ class Conductor:
         # (T-gate-resume-private-repo-pat-forbidden-stalls, Bohr msg-7563 修正 1). ``None`` makes
         # every RC resume CONTRADICTED, like a missing review source.
         self._head_source = head_source
+        # The MERGE resume's PR + CI read (T-guard-i-blocks-post-merge-readonly-checks, Bohr
+        # msg-11390 案 A / msg-11392). ``None`` makes every MERGE resume CONTRADICTED (guard (i) →
+        # human, the pre-change path) and keeps a MERGE relay out of the gate-only slice
+        # (pinned: tests/test_gate_resume_merge.py::test_contradicted_or_unwired_falls_through_to_
+        # guard_i, ::test_gate_only_slices_a_merge_relay_only_when_the_merge_source_is_wired).
+        self._merge_source = merge_source
         # Settled-PR check (T-merged-pr-fact-never-reaches-design-thread, Bohr msg-7560 v0.4 (b)):
         # read before admission on every ``NEXT: pr-review``, so a merged / closed PR is reported
         # instead of re-gated. ``None`` (a bare Conductor) skips the check, as does a failed read.
@@ -1382,6 +1395,7 @@ class Conductor:
                     review_source=self._review_source,
                     review_login=self._review_login,
                     head_source=self._head_source,
+                    merge_source=self._merge_source,
                 )
                 log_resume_check(candidate, check)
                 stalled = await self._stand_down_if_stalled(
@@ -1411,6 +1425,18 @@ class Conductor:
                 if check.outcome in (ResumeOutcome.UNAVAILABLE, ResumeOutcome.STALE):
                     return self._stop(
                         round_index, StopReason.RESUME_RETRY, latest_msg_id, forced, forced_saveable
+                    )
+                if check.outcome is ResumeOutcome.ALREADY_MERGED:
+                    # msg-11392 Obj-1-3: the implementer this relay woke merged the reviewed head
+                    # and its run ended before it reported. Nobody is started; the fact is posted
+                    # and its ``NEXT:`` (the proposer) is the new head.
+                    merged_msg = await self._post_already_merged(candidate, check)
+                    return self._stop(
+                        round_index,
+                        StopReason.PR_SETTLED,
+                        _msg_id(merged_msg) or latest_msg_id,
+                        forced,
+                        forced_saveable,
                     )
                 # CONTRADICTED: fall through to the ordinary route.
 
@@ -4223,6 +4249,54 @@ class Conductor:
         logger.info("settled-PR check for %s: state=%s, gate not fired", pr.slug, facts.state)
         return await self._post_as_relay(post.render(), author=PR_EVENT_RELAY_AUTHOR)
 
+    async def _post_already_merged(
+        self, candidate: ResumeCandidate, check: ResumeCheck
+    ) -> dict[str, Any]:
+        """Post the ``ALREADY_MERGED`` fact for a MERGE relay's PR and hand to the proposer.
+
+        T-guard-i-blocks-post-merge-readonly-checks (Bohr msg-11392 Obj-1-3). Facts only — the PR,
+        the head the gate reviewed and GitHub merged, and the merge commit — and no instruction:
+        what follows a merge is the proposer's call, so the post does not claim it is done.
+
+        Posted under :data:`~spirrow_mindwire.pr_event_advance.decide.PR_EVENT_RELAY_AUTHOR`, as
+        the settled-PR post is: it is not a gate record, so ``resume_candidate`` and the
+        ``verdict_heads`` / ``ci_route_heads`` readers (all narrowed to :data:`RELAY_AUTHOR`) never
+        read it, and 1b, which reads only :data:`RELAY_AUTHOR` tails, does not post the merge a
+        second time. The hand-off is the one 1b's merged row uses (``NEXT: <proposer>``, or the
+        3-line operator form when the roster names no proposer), never the implementer, so guard
+        (i) is not involved. Pinned: tests/test_gate_resume_merge.py::test_already_merged_posts_
+        the_fact_to_the_proposer_and_starts_nobody (author, hand-off, nobody started, not a
+        candidate) and ::test_already_merged_with_no_proposer_uses_the_operator_form.
+
+        Chatroom producer surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): the intended reader is
+        this thread's proposer. When the thread is resolved by the time we write,
+        :meth:`_post_as_relay` catches :class:`ThreadResolvedError` and logs a warning, and the
+        run stops on the relay's head — disposition **(3)**, fail loudly in the run log; a
+        resolved thread has no post-merge step left for this fact to start.
+        """
+        # Imported here for the circular-import reason :meth:`_post_if_pr_settled` gives.
+        from ..pr_event_advance.decide import PR_EVENT_RELAY_AUTHOR, operator_handoff
+
+        try:
+            proposer: str | None = derive_identity_by_role(self._roster, Role.PROPOSER)
+        except RoleResolutionError:
+            proposer = None
+        pr_ref = candidate.pr.slug
+        merge_commit = check.merge_commit or "merge commit 不明"
+        hand_off = f"NEXT: {proposer}" if proposer else operator_handoff(self._thread_ref.thread_id)
+        body = (
+            f"PR event (gate resume, {PR_EVENT_RELAY_AUTHOR}) — {pr_ref}\n\n"
+            f"PR {pr_ref} は、gate が APPROVE した head {candidate.head_sha} のまま merge 済み"
+            f"（merge commit {merge_commit}）。"  # noqa: RUF001
+            "この head の MERGE relay から implementer は起動していない。"
+            "merge の後に何をするかは proposer が判断する。\n\n"
+            f"{hand_off}"
+        )
+        logger.info(
+            "conductor.gate_resume.already_merged_posted pr=%s sha=%s", pr_ref, candidate.head_sha
+        )
+        return await self._post_as_relay(body, author=PR_EVENT_RELAY_AUTHOR)
+
     async def _post_already_reviewed_note(
         self,
         pr_ref: str,
@@ -4900,6 +4974,13 @@ class Conductor:
         )
         if candidate is None:
             logger.info("conductor.gate_only.ignored reason=not_resumable")
+            return False
+        if candidate.kind is ResumeKind.MERGE and self._merge_source is None:
+            # A MERGE relay is resumable only through the merge source; without it the next
+            # tick's check is CONTRADICTED, so slicing would strand the merge (msg-6316 PR-B).
+            # Pinned: tests/test_gate_resume_merge.py::test_gate_only_slices_a_merge_relay_only_
+            # when_the_merge_source_is_wired.
+            logger.info("conductor.gate_only.ignored reason=resume_unavailable")
             return False
         logger.info(
             "conductor.gate_only.slice_end pr=%s kind=%s sha=%s msg=%s",
