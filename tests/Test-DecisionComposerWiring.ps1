@@ -79,6 +79,8 @@ $needed = @(
     # T-material-put-sends-rules-list: the rules list carrier and the one-shot retry predicate.
     'ConvertFrom-RulesJson',
     'Get-RulesRejectionCode',
+    # T-decision-material-carries-spawn-blocked: the spawn_blocked carrier.
+    'Get-SpawnBlockedField',
     # 2e-2b-2: lifted so its output parsing is tested below; then replaced by a stub (the seam).
     'Get-JevMaterial',
     'Push-DecisionMaterial',
@@ -1436,7 +1438,7 @@ $r = Invoke-JevPush -Jev $null
 $b = $script:materialLastCall.BodyJson | ConvertFrom-Json
 Check 'jev absent: the PUT is still sent' 1 $script:materialCallCount
 CheckTrue 'jev absent: no jev key in the body' (-not ($b.PSObject.Properties.Name -contains 'jev')) $script:materialLastCall.BodyJson
-CheckTrue 'jev absent: log line says jev=absent' ((Get-Logged) -match 'material push: p/T-jev head=msg-777 replaced=False jev=absent rules_hash=absent rules=absent \(42 ms\)') (Get-Logged)
+CheckTrue 'jev absent: log line says jev=absent' ((Get-Logged) -match 'material push: p/T-jev head=msg-777 replaced=False jev=absent rules_hash=absent rules=absent spawn_blocked=absent \(42 ms\)') (Get-Logged)
 Check 'jev absent: outcome pushed' 'pushed' $r.outcome
 
 # A failed lookup is fail-open: PUT without jev, the reason on the push line, one PUT (no retry).
@@ -1451,7 +1453,7 @@ $script:materialReturn = @{ ok = $false; status = 400; body = '{"detail":"invali
 $r = Invoke-JevPush -Jev $jevObj
 Check 'PUT 400 with jev: one PUT, no retry without jev' 1 $script:materialCallCount
 Check 'PUT 400 with jev: outcome missing (existing fail-open path)' 'missing' $r.outcome
-CheckTrue 'PUT 400 with jev: failure line says jev=present' ((Get-Logged) -match 'material push FAILED \(non-fatal\): p/T-jev head=msg-777 jev=present rules_hash=absent rules=absent — HTTP 400') (Get-Logged)
+CheckTrue 'PUT 400 with jev: failure line says jev=present' ((Get-Logged) -match 'material push FAILED \(non-fatal\): p/T-jev head=msg-777 jev=present rules_hash=absent rules=absent spawn_blocked=absent — HTTP 400') (Get-Logged)
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
 
 # A throwing seam is a wiring bug, but must not sink the push.
@@ -1561,7 +1563,7 @@ $script:materialReturn = @{ ok = $false; status = 500; body = 'boom'; elapsed_ms
 $json = Invoke-RulesHashPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_snapshot = 'failed' })
 $logged = $script:logLines -join "`n"
 CheckTrue 'PUT failed: FAILED log line carries rules_hash=<sha>' `
-    ($logged -match "material push FAILED .*rules_hash=$rulesSha rules_snapshot=failed rules=absent — HTTP 500") $logged
+    ($logged -match "material push FAILED .*rules_hash=$rulesSha rules_snapshot=failed rules=absent spawn_blocked=absent — HTTP 500") $logged
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
 function Write-Log { param([string]$Message) }
 
@@ -1604,7 +1606,7 @@ foreach ($shape in @('hashtable', 'pscustomobject')) {
     CheckTrue "${shape}: one rule is sent as an array" ($json -match '"rules":\[\{"id":"rule_1","text":"金銭的コストの増加"\}\]') $json
     Check "${shape}: rules_hash still sent with rules" $rulesSha ($json | ConvertFrom-Json).rules_hash
     $logged = $script:logLines -join "`n"
-    CheckTrue "${shape}: log says rules=sent(n=1)" ($logged -match "material push: p/T-rl .*rules_hash=$rulesSha rules=sent\(n=1\) \(7 ms\)") $logged
+    CheckTrue "${shape}: log says rules=sent(n=1)" ($logged -match "material push: p/T-rl .*rules_hash=$rulesSha rules=sent\(n=1\) spawn_blocked=absent \(7 ms\)") $logged
     Check "${shape}: one PUT on success" 1 $script:putBodies.Count
 
     $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_json = $sixRules })
@@ -1680,7 +1682,7 @@ foreach ($first in @($conflict, $invalid)) {
     $logged = $script:logLines -join "`n"
     Check "retry ($code): two log lines" 2 $script:logLines.Count
     CheckTrue "retry ($code): first line names the rejection" ($script:logLines[0] -match "^material push FAILED \(rules rejected: HTTP $($first.status) $code; retrying without rules\): p/T-rl .*rules=sent\(n=1\)") $logged
-    CheckTrue "retry ($code): success line says rules=dropped (first_put=...)" ($script:logLines[1] -match "^material push: p/T-rl .*rules=dropped \(first_put=http_$($first.status)/$code\) \(7 ms\)") $logged
+    CheckTrue "retry ($code): success line says rules=dropped (first_put=...)" ($script:logLines[1] -match "^material push: p/T-rl .*rules=dropped \(first_put=http_$($first.status)/$code\) spawn_blocked=absent \(7 ms\)") $logged
 }
 # The retry fails too: exactly two PUTs, a FAILED line with first_put= and retry=, outcome missing.
 $r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $oneRule }) @($conflict, $fail500)
@@ -1688,7 +1690,7 @@ Check 'retry fails: exactly two PUTs, no third' 2 $script:putBodies.Count
 Check 'retry fails: outcome missing' 'missing' $r.outcome
 Check 'retry fails: reason is the retry status' 'put_http_500' $r.reason
 CheckTrue 'retry fails: FAILED line carries first_put= and retry=' `
-    ($script:logLines[1] -match '^material push FAILED \(non-fatal\): p/T-rl .*rules=dropped \(first_put=http_409/RuleCatalogConflict\) retry=http_500 — HTTP 500') ($script:logLines -join "`n")
+    ($script:logLines[1] -match '^material push FAILED \(non-fatal\): p/T-rl .*rules=dropped \(first_put=http_409/RuleCatalogConflict\) retry=http_500 spawn_blocked=absent — HTTP 500') ($script:logLines -join "`n")
 # The retry is itself refused with the same code: still no third PUT.
 $r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $oneRule }) @($conflict, $conflict)
 Check 'retry refused again: exactly two PUTs' 2 $script:putBodies.Count
@@ -1706,6 +1708,87 @@ foreach ($case in @(
     Check "no retry: $($case.name) -> one PUT" 1 $script:putBodies.Count
     Check "no retry: $($case.name) -> outcome missing" 'missing' $r.outcome
 }
+
+# ===============================================================================================
+# T-decision-material-carries-spawn-blocked (Bohr msg-11446 §3/§5, msg-11448 §3/§5): extras.
+# spawn_blocked_json -> the body's `spawn_blocked` object (`{}` included), the log token
+# spawn_blocked=sent|absent|dropped, no retry of its own, and kept on the rules retry.
+# ===============================================================================================
+Write-Host ''
+Write-Host '--- spawn_blocked on the material PUT ---'
+function Get-JevMaterial {
+    param([string]$Project, [string]$ThreadId, [string]$HeadMsgId)
+    return @{ jev = $null; error = $null }
+}
+foreach ($shape in @('hashtable', 'pscustomobject')) {
+    # Sent: the map goes out as an object, the log counts its entries.
+    $r = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ spawn_blocked_json = '{"fermi":"web_ai_chat","sagan":"unknown"}' })
+    $json = $script:putBodies[0]
+    CheckTrue "${shape}: spawn_blocked sent as an object" ($json -match '"spawn_blocked":\{"fermi":"web_ai_chat","sagan":"unknown"\}') $json
+    CheckTrue "${shape}: log says spawn_blocked=sent(n=2)" (($script:logLines -join "`n") -match 'material push: p/T-rl .*spawn_blocked=sent\(n=2\) \(7 ms\)') ($script:logLines -join "`n")
+    Check "${shape}: spawn_blocked sent -> outcome pushed" 'pushed' $r.outcome
+
+    # `{}` is a value ("nobody is blocked"), sent as `{}`, never left out.
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ spawn_blocked_json = '{}' })
+    $json = $script:putBodies[0]
+    CheckTrue "${shape}: {} is sent as {}" ($json -match '"spawn_blocked":\{\}') $json
+    CheckTrue "${shape}: {} -> log says spawn_blocked=sent(n=0)" (($script:logLines -join "`n") -match 'spawn_blocked=sent\(n=0\)') ($script:logLines -join "`n")
+
+    # No key -> the field is left out (not null): "not determined" on the receiver.
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ spawn_blocked_error = 'ValueError: bad mindwire.toml' })
+    $json = $script:putBodies[0]
+    CheckTrue "${shape}: no spawn_blocked_json -> no spawn_blocked key" (-not ($json -match '"spawn_blocked"')) $json
+    CheckTrue "${shape}: no spawn_blocked_json -> log says absent with the CLI's reason" (($script:logLines -join "`n") -match 'spawn_blocked=absent \(spawn_blocked_error: ValueError: bad mindwire\.toml\)') ($script:logLines -join "`n")
+}
+# Malformed -> dropped (left out), the stage on the log, the PUT still goes out once.
+foreach ($case in @(
+        @{ name = 'top level array'; json = '[{"fermi":"web_ai_chat"}]'; why = 'top level is not an object' },
+        @{ name = 'unparseable'; json = '{"fermi":'; why = 'unparseable' },
+        @{ name = 'value is a number'; json = '{"fermi":1}'; why = 'value of fermi is not a non-blank string' },
+        @{ name = 'value is blank'; json = '{"fermi":"  "}'; why = 'value of fermi is not a non-blank string' },
+        @{ name = 'value is an object'; json = '{"fermi":{"a":"b"}}'; why = 'value of fermi is not a non-blank string' }
+    )) {
+    $r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ spawn_blocked_json = $case.json })
+    CheckTrue "spawn_blocked $($case.name): no spawn_blocked key" (-not ($script:putBodies[0] -match '"spawn_blocked"')) $script:putBodies[0]
+    Check "spawn_blocked $($case.name): one PUT" 1 $script:putBodies.Count
+    CheckTrue "spawn_blocked $($case.name): log names the stage" (($script:logLines -join "`n") -match ('spawn_blocked=dropped \(wrapper: ' + [regex]::Escape($case.why))) ($script:logLines -join "`n")
+}
+$f = Get-SpawnBlockedField -Envelope (New-ParkedEnvelope 'hashtable' @{ spawn_blocked_json = 5 })
+CheckTrue 'spawn_blocked non-string: dropped' (($null -eq $f.map) -and $f.note.StartsWith('spawn_blocked=dropped (wrapper: not a string')) $f.note
+
+# The magickit fixture's map (tests/fixtures/decision_material_spawn_blocked_v1.json, copied from
+# spirrow-magickit) passes the carrier and survives the trip unchanged: shape compatibility only.
+$fixturePath = Join-Path $repoRoot 'tests/fixtures/decision_material_spawn_blocked_v1.json'
+$fixtureMap = (Get-Content -LiteralPath $fixturePath -Raw -Encoding UTF8 | ConvertFrom-Json).material.spawn_blocked
+$fixtureJson = $fixtureMap | ConvertTo-Json -Compress -Depth 4
+$f = Get-SpawnBlockedField -Envelope (New-ParkedEnvelope 'pscustomobject' @{ spawn_blocked_json = $fixtureJson })
+CheckTrue 'fixture: map is not null' ($null -ne $f.map) $f.note
+Check 'fixture: round trip is the same object' $fixtureJson ($f.map | ConvertTo-Json -Compress -Depth 4)
+
+# No retry of its own: a 400 InvalidMaterialPayload on a PUT without `rules` is one PUT (like jev).
+$r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ spawn_blocked_json = '{"fermi":"web_ai_chat"}' }) @($invalid, $okAnswer)
+Check 'spawn_blocked refused: one PUT, no retry without it' 1 $script:putBodies.Count
+Check 'spawn_blocked refused: outcome missing' 'missing' $r.outcome
+Check 'spawn_blocked refused: reason put_http_400' 'put_http_400' $r.reason
+CheckTrue 'spawn_blocked refused: FAILED line says it was sent' ($script:logLines[0] -match '^material push FAILED \(non-fatal\): p/T-rl .*spawn_blocked=sent\(n=1\) — HTTP 400') ($script:logLines -join "`n")
+
+# The rules retry removes only `rules`: spawn_blocked is kept on the second PUT.
+$r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $oneRule; spawn_blocked_json = '{"fermi":"web_ai_chat"}' }) @($conflict, $okAnswer)
+Check 'rules retry with spawn_blocked: two PUTs' 2 $script:putBodies.Count
+$expected = ($script:putBodies[0] -replace ',"rules":\[[^\]]*\]', '')
+Check 'rules retry with spawn_blocked: second body is the first without rules' $expected $script:putBodies[1]
+CheckTrue 'rules retry with spawn_blocked: spawn_blocked kept' ($script:putBodies[1] -match '"spawn_blocked":\{"fermi":"web_ai_chat"\}') $script:putBodies[1]
+Check 'rules retry with spawn_blocked: outcome pushed' 'pushed' $r.outcome
+
+# The rules retry is itself refused (spawn_blocked stays on it, so it can 400 too): two PUTs only,
+# retry=http_400 on the FAILED line, outcome missing.
+$r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $oneRule; spawn_blocked_json = '{"fermi":"web_ai_chat"}' }) @($invalid, $invalid)
+Check 'rules retry 400 again with spawn_blocked: exactly two PUTs' 2 $script:putBodies.Count
+CheckTrue 'rules retry 400 again with spawn_blocked: spawn_blocked on the retry' ($script:putBodies[1] -match '"spawn_blocked"') $script:putBodies[1]
+Check 'rules retry 400 again with spawn_blocked: outcome missing' 'missing' $r.outcome
+Check 'rules retry 400 again with spawn_blocked: reason put_http_400' 'put_http_400' $r.reason
+CheckTrue 'rules retry 400 again with spawn_blocked: FAILED line carries retry=http_400' `
+    ($script:logLines[1] -match '^material push FAILED \(non-fatal\): p/T-rl .*rules=dropped \(first_put=http_400/InvalidMaterialPayload\) retry=http_400 spawn_blocked=sent\(n=1\) — HTTP 400') ($script:logLines -join "`n")
 function Write-Log { param([string]$Message) }
 
 Write-Host ''

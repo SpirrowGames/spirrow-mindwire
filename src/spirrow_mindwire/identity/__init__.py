@@ -48,6 +48,7 @@ from .embodiment import (
     EMBODIMENT_VALUES,
     SPAWNABLE_EMBODIMENT,
     blocked_embodiment,
+    blocked_identities,
     normalize_embodiment_table,
 )
 from .normalize import (
@@ -79,6 +80,7 @@ __all__ = [
     "LegitimateRolesFile",
     "RegistrationRefusedError",
     "blocked_embodiment",
+    "blocked_identities",
     "build_upsert_identity_args",
     "check_identity_against_classification",
     "check_store_record",
