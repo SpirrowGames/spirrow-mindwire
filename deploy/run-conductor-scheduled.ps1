@@ -5587,10 +5587,12 @@ function Get-RulesHashField {
 # checked before parsing, so no reliance on -NoEnumerate), it parses, it has 1..50 items, each item
 # is an object whose `id` and `text` are non-blank strings. Only then is each item rebuilt as
 # [ordered]@{ id; text }, which drops every other key.
-# Returns @{ rules = <object[]>|$null; error = <stage: why>|$null }. Never throws.
+# Returns @{ rules = <object[]>|$null; error = <stage: why>|$null }; a $null or non-string input is
+# refused, not thrown (pinned: 'ConvertFrom-RulesJson null' / 'non-string' in the test file below).
 # Every stage's refusal is pinned in Test-DecisionComposerWiring.ps1 ('ConvertFrom-RulesJson ...').
 function ConvertFrom-RulesJson {
     param($Json)
+    if ($null -eq $Json) { return @{ rules = $null; error = 'not a string (null)' } }
     if (-not ($Json -is [string])) { return @{ rules = $null; error = "not a string ($($Json.GetType().Name))" } }
     if (-not $Json.TrimStart().StartsWith('[')) { return @{ rules = $null; error = 'top level is not an array' } }
     try { $items = @($Json | ConvertFrom-Json -ErrorAction Stop) }

@@ -1655,6 +1655,8 @@ foreach ($case in @(
 }
 $c = ConvertFrom-RulesJson -Json 5
 CheckTrue 'ConvertFrom-RulesJson non-string: refused' (($null -eq $c.rules) -and "$($c.error)".StartsWith('not a string')) "$($c.error)"
+$c = ConvertFrom-RulesJson -Json $null
+CheckTrue 'ConvertFrom-RulesJson null: refused, not thrown' (($null -eq $c.rules) -and "$($c.error)".StartsWith('not a string')) "$($c.error)"
 
 # The retry: only a rules-bearing first PUT refused with one of the two codes, exactly once.
 $conflict = @{ ok = $false; status = 409; body = '{"error":"RuleCatalogConflict","detail":"x"}'; elapsed_ms = 3; error = 'HTTP 409' }
