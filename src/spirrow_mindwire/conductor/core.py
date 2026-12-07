@@ -4377,6 +4377,13 @@ class Conductor:
         hand-off can reach only the MERGE / merge-wait rows :func:`decide_relay_route` already
         has, never a merge of a PR whose base is off :data:`AUTO_MERGE_BASES`.
         """
+        if self._receiving_thread:
+            # A review-request receiving thread is never promoted: its R6 keeps the existing
+            # note, ending in RECEIVING_TERMINAL and stopping as SETTLED, and no implementer is
+            # dispatched (PR #675 gate round 1; tests/test_advisory_promotion.py::
+            # test_8_a_receiving_thread_is_never_promoted). Explicit, not left to
+            # ``_implementer_identity`` being cleared in ``__init__``.
+            return False
         implementer = self._implementer_identity
         if not implementer or not awaits_advisory_triage(relay_body):
             return False

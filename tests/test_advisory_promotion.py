@@ -19,6 +19,7 @@ import pytest
 from test_conductor_core import (
     _GREEN,
     _HEAD,
+    _ROSTER,
     _conductor,
     _FakeChatroomMcp,
     _rollup,
@@ -27,7 +28,7 @@ from test_conductor_core import (
     _ScriptedRollupSource,
 )
 
-from spirrow_mindwire.conductor.core import StopReason
+from spirrow_mindwire.conductor.core import Conductor, StopReason
 from spirrow_mindwire.conductor.gate_records import (
     ADVISORY_PROMOTED_MERGE,
     ADVISORY_PROMOTED_MERGE_WAIT,
@@ -35,6 +36,7 @@ from spirrow_mindwire.conductor.gate_records import (
     MERGE_SELF_MARK,
     MERGE_WAIT_LINE,
     MERGE_WAIT_MARK,
+    RECEIVING_TERMINAL,
     RELAY_AUTHOR,
     RelayRoute,
     advisory_promoted_route,
@@ -50,7 +52,7 @@ from spirrow_mindwire.conductor.gate_records import (
 from spirrow_mindwire.gate_admission import AdmissionResult, GateAdmission
 from spirrow_mindwire.github.client import CiState, ReviewEvent
 from spirrow_mindwire.naysayer.principles import objection_classes
-from spirrow_mindwire.value_objects import Role
+from spirrow_mindwire.value_objects import Role, ThreadRef
 
 _PR = "acme/widgets#7"
 _SENTINEL = "<!-- mindwire:objections v1 -->"
@@ -337,6 +339,46 @@ async def test_7_a_nomination_older_than_the_relay_is_not_promoted() -> None:
     assert route.value == "human"
     assert gate.base_reads == []
     assert advisory_promoted_route(note["content"], _HEAD) is None
+
+
+# ---- 8: receiving threads keep their existing R6 (PR #675 gate round 1) ----------------------- #
+
+
+_RECEIVING = "T-gate-request-widgets-7"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base", ["develop", "main", None])
+async def test_8_a_receiving_thread_is_never_promoted(base: str | None) -> None:
+    """A review-request receiving thread settles on R6, whatever the base: no promotion note, no
+    MERGE-SELF / MERGE-WAIT tail, no implementer dispatch, ``STOP: done`` and SETTLED."""
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp)
+    gate = _BaseReadingGate(mcp, base)
+    disp = _ScriptedDispatcher(mcp, {})
+    conductor = Conductor(
+        mcp=mcp,
+        dispatcher=disp,
+        thread_ref=ThreadRef(
+            project_id="spirrow-mindwire",
+            thread_id=_RECEIVING,
+            chatroom_uri=f"magickit://chatroom/thread/{_RECEIVING}",
+        ),
+        roster=_ROSTER,  # names Heisenberg as implementer: the receiving thread ignores it
+        naysayer_identity="Einstein",
+        orchestrator=gate,
+        rollup_source=_ScriptedRollupSource(_rollup(*_GREEN)),
+    )
+    outcome = await conductor.run()
+    assert gate.fired == []
+    assert gate.base_reads == []
+    assert disp.dispatches == []
+    body = mcp.posts[-1]["content"]
+    assert advisory_promoted_route(body, _HEAD) is None
+    assert MERGE_SELF_MARK not in body and MERGE_WAIT_MARK not in body
+    assert not [line for line in body.splitlines() if line.startswith("NEXT:")]
+    assert body.rstrip().endswith(RECEIVING_TERMINAL)
+    assert outcome.stop_reason is StopReason.SETTLED
 
 
 # ---- pure helpers ------------------------------------------------------------------------------ #
