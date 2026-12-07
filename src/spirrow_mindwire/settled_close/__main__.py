@@ -264,8 +264,12 @@ def build_provenance(
         return record
     record["checkout"] = str(checkout)
     record["head"] = parse_head(_git(checkout, "rev-parse", "HEAD"))
+    # ``--untracked-files=all`` overrides a ``status.showUntrackedFiles=no`` config, so an
+    # untracked source file (which can change what is imported) is never read as clean. Pinned by
+    # tests/test_settled_close_provenance.py::
+    #     test_3b_an_untracked_src_file_is_dirty_whatever_the_config
     record["src_dirty"] = parse_src_dirty(
-        _git(checkout, "status", "--porcelain=v1", "-z", "--", "src")
+        _git(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "src")
     )
     return record
 

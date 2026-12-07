@@ -164,6 +164,16 @@ def test_3_a_change_under_src_is_dirty(other_checkout: Path) -> None:
     assert _only_provenance(_run_from(other_checkout).stdout)["src_dirty"] is True
 
 
+def test_3b_an_untracked_src_file_is_dirty_whatever_the_config(other_checkout: Path) -> None:
+    # PR-gate round 1: with status.showUntrackedFiles=no a plain porcelain query prints nothing
+    # for an untracked file, which would read as clean. The query must still see it.
+    _git(other_checkout, "config", "status.showUntrackedFiles", "no")
+    extra = other_checkout / "src" / "spirrow_mindwire" / "settled_close" / "shadow.py"
+    extra.write_text("# untracked" + chr(10), encoding="utf-8")
+    assert _git(other_checkout, "status", "--porcelain=v1", "--", "src") == ""
+    assert _only_provenance(_run_from(other_checkout).stdout)["src_dirty"] is True
+
+
 def test_6_the_probe_reports_memory_not_the_file_on_disk(other_checkout: Path) -> None:
     # After import, classify.py on disk is rewritten so that nothing is protected. The process
     # already holds the real judge, and the probe must report that one.
