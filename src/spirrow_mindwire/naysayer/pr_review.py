@@ -2700,7 +2700,11 @@ class _AttemptRecorder:
     (test_transport_failure_blocks_next_run). When the COMMENT fallback begins after an
     ambiguous POST, the first attempt is closed as an ``ambiguous`` ``unrecorded`` instead of
     ``superseded``, so the ambiguity is on record whatever the fallback does
-    (test_ambiguous_post_then_rejected_fallback_stays_blocked).
+    (test_ambiguous_post_then_rejected_fallback_stays_blocked). The same holds for an in-run
+    retry: :meth:`retrying`, called before the retry POST, closes an attempt whose earlier POST
+    is ambiguous as an ``ambiguous`` ``unrecorded`` and writes a new intent for the retry, so a
+    retry that then succeeds records its own id without erasing the earlier POST's ambiguity
+    (test_ambiguous_post_then_successful_retry_stays_blocked).
     """
 
     def __init__(self, session: OutboxSession | None) -> None:
@@ -2709,6 +2713,7 @@ class _AttemptRecorder:
         self._posts = 0
         self._in_flight = False
         self._ambiguous = False
+        self._key: tuple[str, str, ReviewEvent] | None = None
 
     def posting(self) -> None:
         if self._in_flight:
@@ -2728,26 +2733,38 @@ class _AttemptRecorder:
             return OUTCOME_AMBIGUOUS
         return OUTCOME_REJECTED
 
+    def _close_ambiguous_and_reopen(
+        self, *, previous: str, reason: str, pr: str, head_sha: str, event: ReviewEvent
+    ) -> None:
+        # An earlier POST of this attempt may have landed: keep that on record instead of
+        # letting the next POST's outcome stand for both. The new intent is written before the
+        # next POST; a stop in between leaves the ambiguous record and no open attempt.
+        assert self._session is not None
+        self._ambiguous = True
+        logger.error(
+            "review outbox: attempt %s closed unrecorded (ambiguous, %s) — an earlier POST's "
+            "outcome is unknown",
+            previous,
+            reason,
+        )
+        self._session.unrecorded(previous, reason=reason, outcome=OUTCOME_AMBIGUOUS)
+        self._attempt = None
+        self._attempt = self._session.intent(pr=pr, head_sha=head_sha, event=event.value)
+
     def begin(self, *, pr: str, head_sha: str, event: ReviewEvent) -> None:
+        self._key = (pr, head_sha, event)
         if self._session is None:
             return
         previous = self._attempt
         if previous is not None:
             if self._in_flight or self._ambiguous:
-                # An earlier POST of this attempt may have landed: keep that on record
-                # instead of letting the fallback's outcome stand for both.
-                self._ambiguous = True
-                logger.error(
-                    "review outbox: attempt %s closed unrecorded (ambiguous) before the "
-                    "COMMENT fallback — an earlier POST's outcome is unknown",
-                    previous,
-                )
-                self._session.unrecorded(
-                    previous,
+                self._close_ambiguous_and_reopen(
+                    previous=previous,
                     reason="ambiguous-post-before-fallback",
-                    outcome=OUTCOME_AMBIGUOUS,
+                    pr=pr,
+                    head_sha=head_sha,
+                    event=event,
                 )
-                self._attempt = self._session.intent(pr=pr, head_sha=head_sha, event=event.value)
                 return
             # Superseded before the new intent: a stop in between leaves no open attempt.
             new_id = self._session.intent_id()
@@ -2757,6 +2774,27 @@ class _AttemptRecorder:
             )
         else:
             self._attempt = self._session.intent(pr=pr, head_sha=head_sha, event=event.value)
+
+    def retrying(self) -> None:
+        """Before an in-run retry POST: split the attempt if an earlier POST is ambiguous.
+
+        A retry after a definite 4xx (429 / throttled 403) stays in the same attempt — that
+        POST created no review. After an ambiguous POST the attempt is closed ``ambiguous``
+        and the retry gets its own intent
+        (test_ambiguous_post_then_successful_retry_stays_blocked).
+        """
+        if self._session is None or self._attempt is None or self._key is None:
+            return
+        if not (self._in_flight or self._ambiguous):
+            return
+        pr, head_sha, event = self._key
+        self._close_ambiguous_and_reopen(
+            previous=self._attempt,
+            reason="ambiguous-post-before-retry",
+            pr=pr,
+            head_sha=head_sha,
+            event=event,
+        )
 
     def submitted(self, response: Mapping[str, Any]) -> None:
         self._in_flight = False
@@ -4246,6 +4284,7 @@ class NaysayerPrReviewDriver:
                             rec.unrecorded("landed-response-lost")
                             return
                         if state is LandedState.NOT_LANDED:
+                            rec.retrying()
                             continue
                         # UNKNOWN: fail closed — re-raise the original error below.
                 raise await self._classify_exception(pr, exc, origin="submit")  # noqa: B904 — chained by helper

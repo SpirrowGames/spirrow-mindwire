@@ -580,8 +580,10 @@ async def test_ambiguous_post_then_terminal_rejection_stays_blocked(tmp_path: Pa
         await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
     assert len(gh.posts) == 2  # the guard answered NOT_LANDED, so the retry POSTed
     recs = _records(ob)
-    assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
-    assert recs[-1]["outcome"] == "ambiguous"
+    # The ambiguous first POST closes its attempt before the retry gets its own intent.
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded", "intent", "unrecorded"]
+    assert recs[1]["reason"] == "ambiguous-post-before-retry"
+    assert recs[1]["outcome"] == "ambiguous" and recs[-1]["outcome"] == "ambiguous"
     for _ in range(2):
         nxt = _GitHub(["ok"])
         with pytest.raises(UnresolvedOutcomeError):
@@ -597,12 +599,15 @@ async def test_ambiguous_post_then_rejected_fallback_stays_blocked(tmp_path: Pat
         await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
     assert gh.posts == [ReviewEvent.APPROVE, ReviewEvent.APPROVE, ReviewEvent.COMMENT]
     recs = _records(ob)
-    assert [r["kind"] for r in recs] == ["intent", "unrecorded", "intent", "unrecorded"]
-    first, closed, second, last = recs
+    # first POST (ambiguous) → retry under its own intent (own-PR 422) → COMMENT fallback.
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded"] * 3
+    first, closed, retry, retry_closed, fallback, last = recs
     assert closed["attempt_id"] == first["attempt_id"]
     assert closed["outcome"] == "ambiguous"
-    assert closed["reason"] == "ambiguous-post-before-fallback"
-    assert second["event"] == "COMMENT" and last["outcome"] == "ambiguous"
+    assert closed["reason"] == "ambiguous-post-before-retry"
+    assert retry_closed["attempt_id"] == retry["attempt_id"]
+    assert retry_closed["reason"] == "ambiguous-post-before-fallback"
+    assert fallback["event"] == "COMMENT" and last["outcome"] == "ambiguous"
     nxt = _GitHub(["ok"])
     with pytest.raises(UnresolvedOutcomeError):
         await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
@@ -616,8 +621,9 @@ async def test_ambiguous_post_then_recorded_fallback_keeps_head_blocked(tmp_path
     ob = _outbox(tmp_path)
     gh = _GitHub([_reset(), _own(), "ok"])
     await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
-    assert _kinds(ob) == ["intent", "unrecorded", "intent", "submitted"]
+    assert _kinds(ob) == ["intent", "unrecorded", "intent", "unrecorded", "intent", "submitted"]
     assert _records(ob)[1]["outcome"] == "ambiguous"
+    assert _records(ob)[3]["outcome"] == "ambiguous"
     nxt = _GitHub(["ok"])
     with pytest.raises(UnresolvedOutcomeError):
         await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
@@ -743,3 +749,39 @@ def test_fsync_directory_on_this_platform(tmp_path: Path) -> None:
 def test_durable_root_must_be_an_ancestor(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         ReviewOutbox(tmp_path / "a" / "o.jsonl", durable_root=tmp_path / "b")
+
+
+# --- PR #668 round 3: a successful retry must not erase an earlier ambiguous POST ---------------
+
+
+@pytest.mark.anyio
+async def test_ambiguous_post_then_successful_retry_stays_blocked(tmp_path: Path) -> None:
+    # Lost response → the guard cannot see the review yet (NOT_LANDED) → the retry succeeds.
+    ob = _outbox(tmp_path)
+    gh = _GitHub([_reset(), "ok"])
+    await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == [ReviewEvent.APPROVE, ReviewEvent.APPROVE]
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded", "intent", "submitted"]
+    first, closed, retry, done = recs
+    assert closed["attempt_id"] == first["attempt_id"]
+    assert closed["outcome"] == "ambiguous"
+    assert closed["reason"] == "ambiguous-post-before-retry"
+    # The retry's id is recorded under its own intent, written before the retry POST.
+    assert retry["attempt_id"] != first["attempt_id"]
+    assert done["attempt_id"] == retry["attempt_id"] and isinstance(done["review_id"], int)
+    for _ in range(2):
+        nxt = _GitHub(["ok"])
+        with pytest.raises(UnresolvedOutcomeError):
+            await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+        assert nxt.posts == []
+
+
+@pytest.mark.anyio
+async def test_retry_after_definite_rejection_stays_one_attempt(tmp_path: Path) -> None:
+    # A 429 created no review: the retry stays in the same attempt and the head is not blocked.
+    ob = _outbox(tmp_path)
+    gh = _GitHub([GitHubHTTPError("rate limited", status_code=429), "ok"])
+    await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert len(gh.posts) == 2
+    assert _kinds(ob) == ["intent", "submitted"]
