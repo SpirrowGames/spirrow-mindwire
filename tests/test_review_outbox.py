@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.github.client import GitHubHTTPError, PrRef, ReviewEvent, ReviewInfo
-from spirrow_mindwire.github.reviews import ReviewReceipt
+from spirrow_mindwire.github.reviews import LandedState, ReviewReceipt
 from spirrow_mindwire.naysayer import review_outbox as outbox_mod
 from spirrow_mindwire.naysayer.pr_review import NaysayerPrReviewDriver
 from spirrow_mindwire.naysayer.review_outbox import (
@@ -785,3 +785,104 @@ async def test_retry_after_definite_rejection_stays_one_attempt(tmp_path: Path) 
     await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
     assert len(gh.posts) == 2
     assert _kinds(ob) == ["intent", "submitted"]
+
+
+# --- row 18: the retry check answers UNKNOWN, or reading the reviews fails ------------------
+#
+# ``landed()`` answers UNKNOWN for a ``None`` head
+# (tests/test_github_reviews.py::test_landed_returns_unknown_when_head_sha_is_none), which a
+# scripted review list cannot produce here, so these tests inject the guard's answer. What they
+# pin is the driver's handling of it: the original error is re-raised, and the attempt is closed
+# with the outcome of the POSTs made so far (``_AttemptRecorder._outcome``).
+
+
+def _scripted_guard(
+    driver: NaysayerPrReviewDriver, answers: list[LandedState], monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    calls: list[str] = []
+
+    async def guard(pr: PrRef, *, head_sha: str) -> LandedState:
+        calls.append(head_sha)
+        return answers.pop(0)
+
+    monkeypatch.setattr(driver, "_retry_guard", guard)
+    return calls
+
+
+@pytest.mark.anyio
+async def test_server_error_then_unknown_guard_is_ambiguous_and_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A 5xx may have created the review; UNKNOWN fails closed without a retry.
+    ob = _outbox(tmp_path)
+    gh = _GitHub([GitHubHTTPError("bad gateway", status_code=502)])
+    drv = _driver(gh, ob)
+    calls = _scripted_guard(drv, [LandedState.UNKNOWN], monkeypatch)
+    with pytest.raises(GitHubHTTPError) as err:
+        await drv._submit_review(_PR, receipt=_receipt())
+    assert err.value.status_code == 502
+    assert calls == [_HEAD] and len(gh.posts) == 1
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
+    assert recs[1]["attempt_id"] == recs[0]["attempt_id"]
+    assert recs[1]["outcome"] == "ambiguous"
+    assert not any("review_id" in r for r in recs)
+    for _ in range(2):
+        nxt = _GitHub(["ok"])
+        with pytest.raises(UnresolvedOutcomeError):
+            await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+        assert nxt.posts == []
+
+
+@pytest.mark.anyio
+async def test_rate_limit_then_guard_read_failure_is_rejected_and_does_not_block(
+    tmp_path: Path,
+) -> None:
+    # A 429 created no review; the guard's read then fails, so the run stops without a retry.
+    ob = _outbox(tmp_path)
+
+    class _ReadFails(_GitHub):
+        async def fetch_pr_reviews_strict(self, pr: PrRef) -> list[ReviewInfo]:
+            raise GitHubHTTPError("GET /reviews: bad gateway", status_code=502)
+
+    gh = _ReadFails([GitHubHTTPError("rate limited", status_code=429)])
+    with pytest.raises(GitHubHTTPError) as err:
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert err.value.status_code == 502
+    assert len(gh.posts) == 1
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
+    assert recs[1]["outcome"] == "rejected"
+    nxt = _GitHub(["ok"])
+    await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+    assert nxt.posts == [ReviewEvent.APPROVE]
+    assert _kinds(ob)[-2:] == ["intent", "submitted"]
+
+
+@pytest.mark.anyio
+async def test_ambiguous_post_then_rate_limited_retry_then_unknown_stays_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lost response → NOT_LANDED → the retry gets a 429 → UNKNOWN. The 429 answers only the
+    # retry; it must not clear the first POST's ambiguity.
+    ob = _outbox(tmp_path)
+    gh = _GitHub([_reset(), GitHubHTTPError("rate limited", status_code=429)])
+    drv = _driver(gh, ob)
+    calls = _scripted_guard(drv, [LandedState.NOT_LANDED, LandedState.UNKNOWN], monkeypatch)
+    with pytest.raises(GitHubHTTPError) as err:
+        await drv._submit_review(_PR, receipt=_receipt())
+    assert err.value.status_code == 429
+    assert len(calls) == 2 and len(gh.posts) == 2
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded", "intent", "unrecorded"]
+    first, closed, retry, last = recs
+    assert closed["attempt_id"] == first["attempt_id"]
+    assert closed["outcome"] == "ambiguous"
+    assert closed["reason"] == "ambiguous-post-before-retry"
+    assert last["attempt_id"] == retry["attempt_id"] != first["attempt_id"]
+    assert last["outcome"] == "ambiguous"
+    for _ in range(2):
+        nxt = _GitHub(["ok"])
+        with pytest.raises(UnresolvedOutcomeError):
+            await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+        assert nxt.posts == []
