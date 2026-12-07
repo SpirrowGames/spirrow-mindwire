@@ -91,7 +91,7 @@ class FakeRunner:
     raises: bool = False
     ran: list[str] = field(default_factory=list)
 
-    def run(self, request: TurnRequest) -> TurnResult:
+    def run(self, request: TurnRequest, report: ExecutorReport) -> TurnResult:
         self.ran.append(request.request_id)
         if self.raises:
             raise RuntimeError("boom")

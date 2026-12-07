@@ -40,7 +40,7 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace
@@ -338,10 +338,14 @@ class LeaseStore:
         wrapper_pid: int | None = None,
         session_name: str | None = None,
         job_name: str | None = None,
+        allowed: Collection[str] | None = None,
     ) -> AcquireResult:
         """Lend a free slot to ``turn_id`` in state ``launching``, or say why not.
 
-        Preference: a free slot ``thread_id`` used last, then the lowest free index.
+        Preference: a free slot ``thread_id`` used last, then the lowest free index. ``allowed``
+        (default: every slot) narrows the free slots to those names — the executor's turn runner
+        passes the slots its report found clean (ADR-2026-10-09-23 unit 4b-2). Pinned by
+        ``tests/test_executor_turn_runner.py::test_acquire_lends_only_an_allowed_slot``.
         """
         if slots_per_repo < 1:
             raise ValueError(f"slots_per_repo must be >= 1, got {slots_per_repo}")
@@ -356,6 +360,10 @@ class LeaseStore:
             if any(lease.thread_id == thread_id for lease in held.values()):
                 return AcquireResult(None, REASON_THREAD_HOLDS_LEASE)
             free = [slot_name(n) for n in range(1, slots_per_repo + 1) if slot_name(n) not in held]
+            if allowed is not None:
+                free = [s for s in free if s in allowed]
+                if not free:  # the caller chose the candidates; it records no wait here
+                    return AcquireResult(None, REASON_NO_FREE_SLOT)
             if not free:
                 return self._wait(r, thread_id, now)
             preferred = [s for s in free if (slots.get(s) or {}).get("last_thread_id") == thread_id]

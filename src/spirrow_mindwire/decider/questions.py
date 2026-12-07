@@ -324,6 +324,61 @@ def tierc_rules_template_path() -> Path:
     return Path(__file__).with_name(TIERC_RULES_TEMPLATE_NAME)
 
 
+RULES_CATALOG_MAX_ITEMS = 50
+"""受け取り側 (magickit ``f3b3f36`` ``_rules_payload_error``) の ``rules`` 件数の上限。"""
+RULES_CATALOG_MAX_TEXT_LEN = 4000
+"""受け取り側の ``text`` の上限 (Python の ``len``、受け取り側と同じ数え方)。"""
+_RULES_CATALOG_ID_RE = re.compile(r"rule_[1-9][0-9]*")
+"""``fullmatch`` で使う。``_RULE_ID_RE`` は ``^…$`` を ``match`` で使うので、末尾の改行を通す。"""
+
+
+def build_rules_catalog(rules: TierCRules) -> list[dict[str, str]]:
+    """判断材料 PUT の ``rules=[{id, text}]`` (T-material-put-sends-rules-list、Bohr msg-11053 §1)。
+
+    ``rules_hash`` (= ``rules.sha256``) と同じ :class:`TierCRules` から作る。
+    ファイルは読み直さない。
+    一覧はファイルのバイト列 → :func:`parse_tierc_rules` だけで決まる: 宣言順、``text`` は
+    ``parse_tierc_rules`` が ``strip()`` した値そのまま、``note`` は入れない。
+
+    **この変換規則は変えないこと。** magickit は hash ごとに最初に届いた一覧を保存し、同じ hash で
+    違う一覧が来ると 409 ``RuleCatalogConflict`` で判断材料ごと拒否する。変えるなら magickit 側と
+    合意してから (spirrow-magickit/T-decision-label-form-missing-article-6、
+    Fermi msg-10956 注意点 2)。
+    ``parse_tierc_rules`` の ``id`` / ``text`` の正規化を変えても同じことが起きる。固定テストは
+    ``tests/test_decision_request.py::TestRulesCatalogConversionPin``。
+    """
+    return [{"id": r.id, "text": r.text} for r in rules.rules]
+
+
+def validate_rules_catalog(catalog: Any) -> str | None:
+    """受け取り側 ``_rules_payload_error`` と同じ条件で ``catalog`` を検査する。通れば ``None``、
+    通らなければ理由 (Bohr msg-11053 §2)。送る前にここで落とし、400 を起こさせない。
+
+    条件: 1〜50 件の配列、各要素はオブジェクト、
+    ``id`` は ``rule_[1-9][0-9]*`` に完全一致で重複なし、
+    ``text`` は ``strip()`` 後に空でない文字列で 4000 字以内。
+    """
+    if not isinstance(catalog, list):
+        return f"rules is not a list ({type(catalog).__name__})"
+    if not 1 <= len(catalog) <= RULES_CATALOG_MAX_ITEMS:
+        return f"rules has {len(catalog)} items (want 1..{RULES_CATALOG_MAX_ITEMS})"
+    seen: set[str] = set()
+    for i, item in enumerate(catalog):
+        if not isinstance(item, dict):
+            return f"rules[{i}] is not an object"
+        rid, text = item.get("id"), item.get("text")
+        if not isinstance(rid, str) or not _RULES_CATALOG_ID_RE.fullmatch(rid):
+            return f"rules[{i}].id {rid!r} is not rule_<number>"
+        if rid in seen:
+            return f"rules[{i}].id {rid!r} is a duplicate"
+        seen.add(rid)
+        if not isinstance(text, str) or not text.strip():
+            return f"rules[{i}].text is not a non-empty string"
+        if len(text) > RULES_CATALOG_MAX_TEXT_LEN:
+            return f"rules[{i}].text is {len(text)} chars (max {RULES_CATALOG_MAX_TEXT_LEN})"
+    return None
+
+
 def render_rules_bullets(rules: TierCRules) -> str:
     """五ヶ条の箇条書き (``- rule_k: text`` + 任意の ``note`` 行)。"""
     lines: list[str] = []
