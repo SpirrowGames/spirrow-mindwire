@@ -13,7 +13,11 @@ case:
     embodiment != terminal_coding_agent  ⟹  do not spawn; stop at the human.
 
 Fermi is the first identity it applies to, which is why it is the one default
-entry. A second such identity is a table row, not a code change.
+entry. A second such identity is a table row, not a code change. A shipped default can be
+overridden only to another unspawnable value: Fermi may also work from a terminal session, but
+that session is driven by a person, never started by this conductor (ADR-2026-09-14-21 D-2), so
+``Fermi = "terminal_coding_agent"`` in the operator table is refused at load
+(:func:`normalize_embodiment_table`).
 
 **The vocabulary is Prismind's, not this module's.** ``EMBODIMENT_VALUES``
 mirrors ``spirrow_prismind.integrations.memory_client.EMBODIMENT_VALUES`` —
@@ -71,9 +75,19 @@ def normalize_embodiment_table(
     """Return the identity→embodiment table keyed by ADR-11 partition keys.
 
     Operator entries win over :data:`DEFAULT_IDENTITY_EMBODIMENT` on the same key, so a
-    deployment can correct a shipped default (for instance, if Fermi ever gained a terminal
-    embodiment) without a release. Keys are normalised on the way in, which is what makes
-    ``fermi`` / ``Fermi`` / ``FERMI`` one row rather than three.
+    deployment can correct a shipped default without a release — but only to another
+    *unspawnable* value (``web_ai_chat`` / ``unknown``). Keys are normalised on the way in, which
+    is what makes ``fermi`` / ``Fermi`` / ``FERMI`` one row rather than three.
+
+    An operator entry that maps a shipped default's key to :data:`SPAWNABLE_EMBODIMENT` raises
+    :class:`ValueError` (T-fermi-embodiment-redefinition, Bohr msg-11036 v2, approved by
+    Einstein on that thread). A shipped default is an ADR decision, not a deployment choice: Fermi's
+    "never spawned" is ADR-2026-09-14-21 D-2, and a terminal session Fermi works in is driven by
+    a person, not by this conductor. The check uses the same ADR-11 partition key as the table,
+    so ``fermi`` / `` FERMI `` are refused alike, and it applies whether or not
+    ``include_defaults`` is set. Pinned by
+    ``tests/test_unspawnable_target_stop.py::test_a_shipped_default_cannot_be_made_spawnable``
+    and ``::test_the_conductor_refuses_a_spawnable_fermi_override_before_running``.
 
     An operator key whose partition key contains ``=`` raises :class:`ValueError`
     (T-next-names-unspawnable-identity msg-8707 v0.4 item 2). The key is printed as
@@ -82,6 +96,7 @@ def normalize_embodiment_table(
     misconfiguration fails at startup instead of being patched over at stop time. The shipped
     defaults are not checked here because they cannot contain one (a test pins that).
     """
+    shipped = {normalize_identity_key(name) for name in DEFAULT_IDENTITY_EMBODIMENT}
     table: dict[str, str] = {}
     if include_defaults:
         for name, embodiment in DEFAULT_IDENTITY_EMBODIMENT.items():
@@ -93,6 +108,12 @@ def normalize_embodiment_table(
                 f"[conductor.identity_embodiment] key {name!r} normalises to {key!r}, which "
                 "contains '=': an identity name cannot hold '=' (it would break the stop line's "
                 "blocked_target= field)"
+            )
+        if key in shipped and embodiment == SPAWNABLE_EMBODIMENT:
+            raise ValueError(
+                f"[conductor.identity_embodiment] key {name!r} normalises to {key!r}, a shipped "
+                f"default the conductor must never spawn (ADR-2026-09-14-21 D-2); it cannot be "
+                f"overridden to {SPAWNABLE_EMBODIMENT!r}"
             )
         if key:
             table[key] = embodiment

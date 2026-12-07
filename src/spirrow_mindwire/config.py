@@ -490,7 +490,11 @@ class ConductorConfig(_StrictModel):
     :data:`~spirrow_mindwire.identity.embodiment.DEFAULT_IDENTITY_EMBODIMENT` and does NOT need
     to be repeated here — a loop host that never wrote this block still refuses to spawn Fermi.
     Entries here are merged OVER the defaults on the normalised key, so this is also how a
-    shipped default would be corrected without a release. An identity named in neither is
+    shipped default would be corrected without a release — but never to
+    ``terminal_coding_agent``: a shipped default mapped to the spawnable value is refused at
+    load with :class:`ValueError` (ADR-2026-09-14-21 D-2; pinned by
+    ``tests/test_unspawnable_target_stop.py::test_a_shipped_default_cannot_be_made_spawnable``).
+    An identity named in neither is
     spawnable: the roster is already the operator's statement that a persona is driven from
     here."""
 
