@@ -260,6 +260,40 @@ def parse_mapping(data: object, *, source: str = "<mapping>") -> TableMapping:
     return TableMapping(entries=entries)
 
 
+class _DuplicateKeyError(yaml.constructor.ConstructorError):
+    """A mapping node repeats a key (raised by :class:`_UniqueKeySafeLoader`)."""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that refuses a repeated key in any mapping node.
+
+    Plain ``safe_load`` keeps the last occurrence silently, so a second
+    ``entries: []`` would erase a populated table and a repeated row field
+    would replace the earlier value — both after the fact, where
+    :func:`parse_mapping` can no longer see them. Pinned by
+    ``tests/test_spec_pin_mapping.py::test_loader_refuses_duplicate_yaml_keys``.
+    """
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        if isinstance(node, yaml.MappingNode):
+            seen: set[object] = set()
+            for key_node, _value_node in node.value:
+                key = self.construct_object(key_node, deep=True)  # type: ignore[no-untyped-call]
+                try:
+                    duplicate = key in seen
+                except TypeError:  # unhashable key: left to SafeLoader's own handling
+                    continue
+                if duplicate:
+                    raise _DuplicateKeyError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"found duplicate key {key!r}",
+                        key_node.start_mark,
+                    )
+                seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_mapping(path: Path | None = None) -> TableMapping:
     """Load and validate the mapping file — fail-loud on any deviation (design D-1).
 
@@ -273,7 +307,9 @@ def load_mapping(path: Path | None = None) -> TableMapping:
     except OSError as exc:
         raise SpecPinMapError(f"{target}: cannot read mapping file: {exc}") from exc
     try:
-        data = yaml.safe_load(raw)
+        data = yaml.load(raw, Loader=_UniqueKeySafeLoader)
+    except _DuplicateKeyError as exc:
+        raise SpecPinMapError(f"{target}: duplicate YAML key: {exc}") from exc
     except yaml.YAMLError as exc:
         raise SpecPinMapError(f"{target}: YAML parse error: {exc}") from exc
     return parse_mapping(data, source=str(target))

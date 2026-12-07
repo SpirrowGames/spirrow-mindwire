@@ -327,6 +327,36 @@ def test_loader_refuses_unparseable_yaml(tmp_path: Path) -> None:
         load_mapping(path)
 
 
+_ROW = "  - project: p\n    thread: t\n    spec_id: S\n    repo: r\n    path: spec.md\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # a populated table followed by a second, empty `entries` key
+        "entries:\n" + _ROW + "entries: []\n",
+        # an empty table followed by a populated one (order must not matter)
+        "entries: []\nentries:\n" + _ROW,
+        # a row field repeated inside one row
+        "entries:\n" + _ROW + "    path: other.md\n",
+    ],
+    ids=["populated-then-empty", "empty-then-populated", "duplicate-row-field"],
+)
+def test_loader_refuses_duplicate_yaml_keys(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "map.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(SpecPinMapError, match="duplicate YAML key"):
+        load_mapping(path)
+
+
+def test_loader_accepts_same_field_names_in_different_rows(tmp_path: Path) -> None:
+    path = tmp_path / "map.yaml"
+    second = _ROW.replace("thread: t", "thread: u")
+    path.write_text("entries:\n" + _ROW + second, encoding="utf-8")
+    mapping = load_mapping(path)
+    assert set(mapping.entries) == {("p", "t"), ("p", "u")}
+
+
 def test_loader_refuses_missing_file(tmp_path: Path) -> None:
     with pytest.raises(SpecPinMapError, match="cannot read"):
         load_mapping(tmp_path / "absent.yaml")
