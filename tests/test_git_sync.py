@@ -692,7 +692,9 @@ async def test_post_turn_runs_when_the_pin_write_raises() -> None:
     routing and the role never sees the event."""
 
     class _FailingPinWriter:
-        async def write_before_dispatch_async(self, role: Role, thread_id: str) -> None:
+        async def write_before_dispatch_async(
+            self, role: Role, thread_id: str, *, project: str
+        ) -> None:
             log.append("pin")
             raise OSError("disk full")
 
