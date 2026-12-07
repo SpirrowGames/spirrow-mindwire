@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.park_wake.runner import RoleLookup
-from spirrow_mindwire.settled_close.classify import OwnerKind
+from spirrow_mindwire.settled_close.classify import OwnerKind, is_protected_owner
 from spirrow_mindwire.settled_close.runner import OwnerLookup
 
 
@@ -59,7 +59,7 @@ class TestSettledCloseProtection:
         ],
     )
     def test_owner_kind(self, owner: str, record: dict[str, Any], expected: OwnerKind) -> None:
-        lookup = OwnerLookup(_Store({owner: record}))
+        lookup = OwnerLookup(_Store({owner: record}), protected=is_protected_owner)
         assert asyncio.run(lookup.kind(owner)) is expected
 
     @pytest.mark.parametrize("record", [_HUMAN_NOW, _HUMAN_TH, {"allowed_roles": []}])
@@ -67,7 +67,8 @@ class TestSettledCloseProtection:
         self, record: dict[str, Any]
     ) -> None:
         store = _Store({"human": record})
-        assert asyncio.run(OwnerLookup(store).kind("human")) is OwnerKind.HUMAN
+        lookup = OwnerLookup(store, protected=is_protected_owner)
+        assert asyncio.run(lookup.kind("human")) is OwnerKind.HUMAN
         assert store.calls == []
 
 

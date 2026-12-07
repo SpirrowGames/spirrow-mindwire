@@ -6,6 +6,8 @@
 #     loudly instead of a typo silently reading as off (the probe refuses before any MCP call)
 #   * Invoke-SettledCloseTick: off spawns nothing (the probe runner is never called); on calls the
 #     module once per tick with --tick, the projects, and the sweep config
+#   * provenance: the module's `settled_close provenance {json}` line reaches Write-Log verbatim,
+#     with or without a report after it, and the report is still what the tick returns
 #   * wiring: the wrapper dot-sources the lib and calls the tick with the 1c project list
 #
 # Repo convention: plain pwsh with a Check helper, not Pester.
@@ -24,7 +26,12 @@ function Check {
 # Stand-ins for the wrapper's helpers the lib calls at call time.
 $script:logs = @()
 function Write-Log { param([string]$Message) $script:logs += $Message }
-function Get-ProbeJsonLine { param($Result) return $Result.stdout }
+# Same pick as the wrapper's Get-ProbeJsonLine: the last line that starts with `{`.
+function Get-ProbeJsonLine {
+    param($Result)
+    if (-not $Result.stdout) { return $null }
+    return ($Result.stdout -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+}
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("settled-close-test-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -58,6 +65,23 @@ try {
     Check 'on: projects joined' (($args0 -join ' ') -like "*--projects p1,p2*")
     Check 'on: sweep config passed' (($args0 -join ' ') -like "*--sweep-config $on*")
     Check 'on: result parsed' ($null -ne $r -and $r.enabled -eq $true)
+
+    # Provenance line (T-settled-close-provenance-probe-log msg-11110 D-4 / T-11).
+    $prov = 'settled_close provenance {"probe": {"1": true, "2": true, "3": true, "4": true, "5": false}, "head": "unknown"}'
+    $report = '{"phase":"settled_close","enabled":true,"close_calls":2}'
+    $withReport = { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 0; stdout = "$report`r`n$prov`r`n" } }.GetNewClosure()
+    $script:logs = @()
+    $r = Invoke-SettledCloseTick -Projects @('p1') -SweepConfigPath $on -Invoke $withReport
+    Check 'provenance: line logged verbatim' ($script:logs -contains "settled-close: $prov") ($script:logs -join ' | ')
+    Check 'provenance: report still logged' ($script:logs -contains "settled-close: $report")
+    Check 'provenance: logged before the report' ([array]::IndexOf($script:logs, "settled-close: $prov") -lt [array]::IndexOf($script:logs, "settled-close: $report"))
+    Check 'provenance: return value is the report' ($null -ne $r -and $r.close_calls -eq 2 -and $r.phase -eq 'settled_close')
+
+    $onlyProv = { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 1; stdout = "$prov`n" } }.GetNewClosure()
+    $script:logs = @()
+    $r = Invoke-SettledCloseTick -Projects @('p1') -SweepConfigPath $on -Invoke $onlyProv
+    Check 'provenance: logged without a report' ($script:logs -contains "settled-close: $prov") ($script:logs -join ' | ')
+    Check 'provenance: no report still fails open' ($null -eq $r -and ($script:logs -join "`n") -like '*no JSON on stdout*')
 
     $bad = { param($a, $t, $l) return [PSCustomObject]@{ ok = $false; error = 'timeout' } }
     $r = Invoke-SettledCloseTick -Projects @('p1') -SweepConfigPath $on -Invoke $bad
