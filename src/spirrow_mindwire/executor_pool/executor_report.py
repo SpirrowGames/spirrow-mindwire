@@ -149,30 +149,36 @@ def inspect_project(
     and ``tests/test_executor_tick.py::test_cyclic_slot_symlink_is_dirty_and_others_reported``.
     """
     reports: list[SlotReport] = []
-    pool = _resolve(slots_root)
     for path in slot_dirs(slots_root, repo, slots_per_repo):
         if path.name in leased_slots:
             reports.append(SlotReport(path.name, "leased"))
             continue
-        real = _resolve(path)
-        if pool is None or real is None:
-            reports.append(SlotReport(path.name, "dirty", UNRESOLVABLE))
-        elif real != pool / repo / path.name:
-            reports.append(SlotReport(path.name, "dirty", OUTSIDE_POOL))
-        elif not path.exists():
-            # A link that is there but leads nowhere (dangling, or a loop the platform resolves
-            # without raising) is not an empty slot a clone may be created in.
-            if os.path.lexists(path):
-                reports.append(SlotReport(path.name, "dirty", UNRESOLVABLE))
-            else:
-                reports.append(SlotReport(path.name, "absent"))
-        else:
-            reason = check(path)
-            if reason is None:
-                reports.append(SlotReport(path.name, "clean"))
-            else:
-                reports.append(SlotReport(path.name, "dirty", reason))
+        reports.append(classify_slot(slots_root=slots_root, repo=repo, path=path, check=check))
     return ProjectReport(project=project, repo=repo, slots=tuple(reports))
+
+
+def classify_slot(*, slots_root: Path, repo: str, path: Path, check: SlotCheck) -> SlotReport:
+    """One unleased slot: containment first, then existence, then the clone-guard check.
+
+    Shared by the report (:func:`inspect_project`) and by the turn runner's re-check after it
+    has taken the lease (unit 4b-2, Bohr msg-10927 §2 step 4), so both apply the same rule.
+    """
+    pool = _resolve(slots_root)
+    real = _resolve(path)
+    if pool is None or real is None:
+        return SlotReport(path.name, "dirty", UNRESOLVABLE)
+    if real != pool / repo / path.name:
+        return SlotReport(path.name, "dirty", OUTSIDE_POOL)
+    if not path.exists():
+        # A link that is there but leads nowhere (dangling, or a loop the platform resolves
+        # without raising) is not an empty slot a clone may be created in.
+        if os.path.lexists(path):
+            return SlotReport(path.name, "dirty", UNRESOLVABLE)
+        return SlotReport(path.name, "absent")
+    reason = check(path)
+    if reason is None:
+        return SlotReport(path.name, "clean")
+    return SlotReport(path.name, "dirty", reason)
 
 
 def build_report(
