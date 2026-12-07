@@ -70,8 +70,12 @@ class VersionSync(Protocol):
 
 
 class TurnRunner(Protocol):
-    def run(self, request: TurnRequest) -> TurnResult:
-        """Run one claimed turn in a slot of ``request.project``."""
+    def run(self, request: TurnRequest, report: ExecutorReport) -> TurnResult:
+        """Run one claimed turn in a slot of ``request.project``.
+
+        ``report`` is this tick's report: its clean slots are the runner's *candidates* only, never
+        a write permission (Bohr msg-10927 §2 steps 1 and 4).
+        """
 
 
 @dataclass(frozen=True)
@@ -187,7 +191,7 @@ class ExecutorTick:
         if not self.port.claim(req.request_id, cfg.name):
             return self._out("claim_lost", report, request_id=req.request_id)
         try:
-            result = self.runner.run(req)
+            result = self.runner.run(req, report)
         except Exception as exc:
             logger.exception("executor turn %s raised", req.request_id)
             result = TurnResult(
