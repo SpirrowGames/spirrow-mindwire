@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<MINDWIRE_PYTHON>\" -m spirrow_mindwire.hooks.session_declare",
+            "command": "<MINDWIRE_PYTHON> -m spirrow_mindwire.hooks.session_declare",
             "timeout": 5
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<MINDWIRE_PYTHON>\" -m spirrow_mindwire.hooks.session_declare",
+            "command": "<MINDWIRE_PYTHON> -m spirrow_mindwire.hooks.session_declare",
             "timeout": 5
           }
         ]
