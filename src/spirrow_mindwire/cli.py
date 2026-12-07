@@ -141,6 +141,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .session_board_recover import add_parser as add_board_recover_parser
 
     add_board_recover_parser(sub)
+    from .hooks.install import add_parser as add_hooks_parser
+
+    add_hooks_parser(sub)
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -283,6 +286,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .session_board_recover import run as run_board_recover
 
         raise SystemExit(run_board_recover(args))
+    if args.command == "hooks":
+        from .hooks.install import run as run_hooks
+
+        raise SystemExit(run_hooks(args))
     if args.command == "continue-report":
         from .conductor.continuation_ledger import report_text
         from .config import resolve_continuation_ledger_path
