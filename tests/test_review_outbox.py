@@ -15,14 +15,15 @@ import pytest
 
 from spirrow_mindwire.github.client import GitHubHTTPError, PrRef, ReviewEvent, ReviewInfo
 from spirrow_mindwire.github.reviews import ReviewReceipt
+from spirrow_mindwire.naysayer import review_outbox as outbox_mod
 from spirrow_mindwire.naysayer.pr_review import NaysayerPrReviewDriver
 from spirrow_mindwire.naysayer.review_outbox import (
     RECORD_KINDS,
-    DanglingIntentError,
     ReviewOutbox,
     ReviewOutboxCorruptError,
     ReviewOutboxError,
     ReviewOutboxLockedError,
+    UnresolvedOutcomeError,
     validate_lines,
 )
 from spirrow_mindwire.stall_ledger.lock import LedgerLock
@@ -90,6 +91,7 @@ def _receipt(event: ReviewEvent = ReviewEvent.APPROVE, head: str = _HEAD) -> Rev
 
 
 def _outbox(tmp_path: Path, **kw: Any) -> ReviewOutbox:
+    kw.setdefault("durable_root", tmp_path)
     return ReviewOutbox(tmp_path / "pr-gate" / "review-outbox.jsonl", sleep=_no_sleep, **kw)
 
 
@@ -192,7 +194,7 @@ async def test_dangling_intent_same_head_is_unrecorded_and_not_reposted(tmp_path
             login=_LOGIN, state="APPROVED", commit_id=_HEAD, submitted_at=None, review_id="4242"
         )
     )
-    with pytest.raises(DanglingIntentError):
+    with pytest.raises(UnresolvedOutcomeError):
         await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
     assert gh.posts == []  # no re-POST
     recs = _records(ob)
@@ -214,6 +216,7 @@ async def test_cancelled_post_is_unrecorded(tmp_path: Path) -> None:
     recs = _records(ob)
     assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
     assert recs[1]["reason"] == "submit-raised:CancelledError"
+    assert recs[1]["outcome"] == "ambiguous"
 
 
 @pytest.mark.anyio
@@ -254,7 +257,7 @@ async def test_submitted_write_failure_raises(
     assert gh.posts == [ReviewEvent.APPROVE]  # exactly one POST, no re-POST
     assert _kinds(ob) == ["intent"]  # left open: the next run marks it unrecorded
     monkeypatch.undo()
-    with pytest.raises(DanglingIntentError):
+    with pytest.raises(UnresolvedOutcomeError):
         await _driver(_GitHub(["ok"]), ob)._submit_review(_PR, receipt=_receipt())
     assert _kinds(ob) == ["intent", "unrecorded"]
 
@@ -268,6 +271,7 @@ async def test_retry_guard_landed_is_unrecorded_not_adopted(tmp_path: Path) -> N
     recs = _records(ob)
     assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
     assert recs[1]["reason"] == "landed-response-lost"
+    assert recs[1]["outcome"] == "ambiguous"
     assert all("review_id" not in r for r in recs)
 
 
@@ -280,6 +284,7 @@ async def test_submit_error_is_unrecorded(tmp_path: Path) -> None:
     recs = _records(ob)
     assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
     assert recs[1]["reason"].startswith("submit-raised:")
+    assert recs[1]["outcome"] == "rejected"
     assert all("review_id" not in r for r in recs)
 
 
@@ -291,6 +296,7 @@ async def test_response_without_id_is_unrecorded(tmp_path: Path) -> None:
     recs = _records(ob)
     assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
     assert recs[1]["reason"] == "response-without-id"
+    assert recs[1]["outcome"] == "ambiguous"
 
 
 # --- msg-11044 Obj-13-1: a corrupt outbox stops submitting and appending ---------------------
@@ -382,8 +388,9 @@ def test_validate_rejects_malformed_order_and_shape(data: str) -> None:
 
 
 def test_validate_accepts_well_formed() -> None:
-    attempts = validate_lines((_intent_line() + "\n" + _submitted_line() + "\n").encode())
-    assert attempts == {"x1": None}
+    state = validate_lines((_intent_line() + "\n" + _submitted_line() + "\n").encode())
+    assert state.attempts == {"x1": None}
+    assert state.unresolved == set()
 
 
 @pytest.mark.anyio
@@ -448,3 +455,211 @@ async def test_lock_is_held_across_the_post(tmp_path: Path) -> None:
     after = LedgerLock(ob.lock_path)
     assert after.acquire({"pid": 2})
     after.release()
+
+
+# --- PR-gate #668 round 1, objection 1: an unresolved head stays blocked -------------------
+
+
+async def _leave_dangling_intent(ob: ReviewOutbox, *, pr: str = "o/r#7", head: str = _HEAD) -> None:
+    # The state a hard stop between an accepted POST and ``submitted`` leaves behind.
+    async with ob.session() as s:
+        s.intent(pr=pr, head_sha=head, event="APPROVE")
+
+
+@pytest.mark.anyio
+async def test_unresolved_head_stays_blocked_across_repeated_runs(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    await _leave_dangling_intent(ob)
+    gh = _GitHub(["ok", "ok", "ok"])
+    for _ in range(3):
+        with pytest.raises(UnresolvedOutcomeError):
+            await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == []  # neither the recovering run nor any later one re-POSTs
+    recs = _records(ob)
+    assert [r["kind"] for r in recs] == ["intent", "unrecorded"]
+    assert recs[1]["outcome"] == "ambiguous"
+
+
+@pytest.mark.anyio
+async def test_unresolved_head_stays_blocked_after_recovery_through_other_pr(
+    tmp_path: Path,
+) -> None:
+    ob = _outbox(tmp_path)
+    await _leave_dangling_intent(ob)
+    other = PrRef(owner="o", repo="r", number=8)
+    gh = _GitHub(["ok", "ok"])
+    await _driver(gh, ob)._submit_review(other, receipt=_receipt())  # closes PR 7's intent
+    assert gh.posts == [ReviewEvent.APPROVE]
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == [ReviewEvent.APPROVE]  # PR 7's head was not POSTed again
+    assert _kinds(ob) == ["intent", "unrecorded", "intent", "submitted"]
+
+
+@pytest.mark.anyio
+async def test_unresolved_head_does_not_block_a_new_head(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    await _leave_dangling_intent(ob)
+    gh = _GitHub(["ok"])
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    await _driver(gh, ob)._submit_review(_PR, receipt=_receipt(head="c" * 40))
+    assert gh.posts == [ReviewEvent.APPROVE]
+
+
+@pytest.mark.anyio
+async def test_landed_response_lost_blocks_next_run(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    gh = _GitHub(["lost", "ok"])
+    await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == [ReviewEvent.APPROVE]
+
+
+@pytest.mark.anyio
+async def test_transport_failure_blocks_next_run(tmp_path: Path) -> None:
+    # A POST whose transport failed may still have reached GitHub: ambiguous, not rejected.
+    ob = _outbox(tmp_path)
+    errors = [GitHubHTTPError("POST /reviews: connection reset") for _ in range(5)]
+    gh = _GitHub(errors)
+    with pytest.raises(GitHubHTTPError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    recs = _records(ob)
+    assert recs[-1]["kind"] == "unrecorded" and recs[-1]["outcome"] == "ambiguous"
+    posts = len(gh.posts)
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(_GitHub(["ok"]), ob)._submit_review(_PR, receipt=_receipt())
+    assert len(gh.posts) == posts
+
+
+@pytest.mark.anyio
+async def test_server_error_blocks_next_run(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    gh = _GitHub([GitHubHTTPError("bad gateway", status_code=502) for _ in range(5)])
+    with pytest.raises(GitHubHTTPError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert _records(ob)[-1]["outcome"] == "ambiguous"
+    nxt = _GitHub(["ok"])
+    with pytest.raises(UnresolvedOutcomeError):
+        await _driver(nxt, ob)._submit_review(_PR, receipt=_receipt())
+    assert nxt.posts == []
+
+
+@pytest.mark.anyio
+async def test_rejected_post_does_not_block_next_run(tmp_path: Path) -> None:
+    ob = _outbox(tmp_path)
+    with pytest.raises(GitHubHTTPError):
+        await _driver(_GitHub([GitHubHTTPError("bad", status_code=422)]), ob)._submit_review(
+            _PR, receipt=_receipt()
+        )
+    gh = _GitHub(["ok"])
+    await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == [ReviewEvent.APPROVE]
+    assert _kinds(ob) == ["intent", "unrecorded", "intent", "submitted"]
+
+
+def _unrecorded_line(outcome: str = "ambiguous", head: str = _HEAD) -> str:
+    return json.dumps(
+        {
+            "v": 1,
+            "kind": "unrecorded",
+            "attempt_id": "x1",
+            "pr": "o/r#7",
+            "head_sha": head,
+            "reason": "r",
+            "outcome": outcome,
+            "at": "2026-12-07T00:00:01Z",
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        _unrecorded_line(outcome="maybe"),
+        _unrecorded_line(head="b" * 40),  # does not match its intent
+        _unrecorded_line()
+        .replace(',"outcome": "ambiguous"', "")
+        .replace(', "outcome": "ambiguous"', ""),
+    ],
+)
+def test_validate_rejects_bad_unrecorded(line: str) -> None:
+    with pytest.raises(ReviewOutboxCorruptError):
+        validate_lines((_intent_line() + "\n" + line + "\n").encode("ascii"))
+
+
+def test_validate_reports_ambiguous_heads_only() -> None:
+    amb = validate_lines((_intent_line() + "\n" + _unrecorded_line() + "\n").encode())
+    assert amb.unresolved == {("o/r#7", _HEAD)}
+    rej = validate_lines((_intent_line() + "\n" + _unrecorded_line("rejected") + "\n").encode())
+    assert rej.unresolved == set()
+
+
+# --- PR-gate #668 round 1, objection 2: the outbox's directory entries are durable -----------
+
+
+@pytest.mark.anyio
+async def test_session_syncs_file_and_directories_before_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ob = _outbox(tmp_path)
+    events: list[Any] = []
+    real = outbox_mod.fsync_directory
+
+    def spy(path: Path) -> None:
+        real(path)
+        events.append(("dirsync", Path(path), ob.path.exists()))
+
+    monkeypatch.setattr(outbox_mod, "fsync_directory", spy)
+
+    class _Peek(_GitHub):
+        async def submit_review(self, pr: PrRef, **kw: Any) -> dict[str, Any]:
+            events.append("post")
+            return await super().submit_review(pr, **kw)
+
+    await _driver(_Peek(["ok"]), ob)._submit_review(_PR, receipt=_receipt())
+    assert events == [
+        ("dirsync", tmp_path / "pr-gate", True),  # the file's entry, after the file exists
+        ("dirsync", tmp_path, True),  # the new pr-gate directory's entry
+        "post",
+    ]
+
+
+@pytest.mark.anyio
+async def test_missing_durable_root_blocks_submit(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    ob = ReviewOutbox(root / "pr-gate" / "review-outbox.jsonl", durable_root=root, sleep=_no_sleep)
+    gh = _GitHub(["ok"])
+    with pytest.raises(ReviewOutboxError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == []
+    assert not ob.path.exists()
+
+
+@pytest.mark.anyio
+async def test_directory_sync_failure_blocks_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ob = _outbox(tmp_path)
+
+    def boom(path: Path) -> None:
+        raise ReviewOutboxError(f"cannot sync directory {path}")
+
+    monkeypatch.setattr(outbox_mod, "fsync_directory", boom)
+    gh = _GitHub(["ok"])
+    with pytest.raises(ReviewOutboxError):
+        await _driver(gh, ob)._submit_review(_PR, receipt=_receipt())
+    assert gh.posts == []
+    assert _kinds(ob) == []  # no intent either
+
+
+def test_fsync_directory_on_this_platform(tmp_path: Path) -> None:
+    outbox_mod.fsync_directory(tmp_path)  # does not raise on a real directory
+    with pytest.raises(ReviewOutboxError):
+        outbox_mod.fsync_directory(tmp_path / "missing")
+
+
+def test_durable_root_must_be_an_ancestor(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        ReviewOutbox(tmp_path / "a" / "o.jsonl", durable_root=tmp_path / "b")

@@ -642,12 +642,19 @@ def build_pr_review_driver(
 
     ``gating`` (default-off when ``None``) supplies the PR-review debounce knobs
     (``[naysayer_gating]``): skip a re-review of an unchanged head, and cap the re-review rounds.
-    ``outbox_path`` wires the review outbox; ``None`` records nothing.
+    ``outbox_path`` wires the review outbox; ``None`` records nothing. The outbox's durable root
+    is the grandparent of ``outbox_path`` — the data dir in :func:`review_outbox_path`'s layout,
+    which must already exist; the ``pr-gate`` directory below it is created and synced.
     """
     g = gating or NaysayerGatingConfig()
+    outbox = (
+        ReviewOutbox(outbox_path, durable_root=outbox_path.parent.parent)
+        if outbox_path is not None
+        else None
+    )
     knobs = functools.partial(
         NaysayerPrReviewDriver,
-        review_outbox=ReviewOutbox(outbox_path) if outbox_path is not None else None,
+        review_outbox=outbox,
         skip_if_head_unchanged=g.skip_if_head_unchanged,
         max_review_rounds=g.max_review_rounds,
         review_login=g.review_login,

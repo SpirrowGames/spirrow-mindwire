@@ -16,13 +16,27 @@ Record kinds (one JSON object per line, ``"v": 1``):
 * ``intent``      — ``attempt_id``, ``pr`` (``owner/repo#n``), ``head_sha``, ``event``. Written,
   fsync'd, BEFORE the GitHub POST. No intent, no POST.
 * ``submitted``   — ``attempt_id``, ``review_id`` (the ``id`` GitHub returned, a positive int).
-* ``unrecorded``  — ``attempt_id``, ``pr``, ``head_sha``, ``reason``. The attempt may or may not
-  have produced a review, and its id is not known. No id read back from GitHub is ever adopted.
+* ``unrecorded``  — ``attempt_id``, ``pr``, ``head_sha``, ``reason``, ``outcome``. The review id
+  is not known, and no id read back from GitHub is ever adopted. ``outcome`` says what is known
+  about the POST: ``rejected`` — GitHub answered it with a 4xx, so no review was created;
+  ``ambiguous`` — anything else (a lost response, a review that landed without a recorded id, a
+  transport error, a 5xx, a cancelled or killed run). An ``ambiguous`` outcome makes its PR head
+  *unresolved* for good: no later run POSTs for that ``pr`` + ``head_sha`` again, because that
+  review may already be on GitHub (PR-gate #668 round 1, objection 1). Only a person clears it,
+  by hand; a new push gives a new head and is not blocked.
 * ``superseded``  — ``attempt_id``, ``by``: the attempt was replaced by a new one (the COMMENT
   fallback after a same-identity 422).
 
 Every intent gets at most one of the other three (its *terminal* record). The only attempt the
-record calls complete is an intent whose terminal record is ``submitted``.
+record calls complete is an intent whose terminal record is ``submitted``. An open intent (no
+terminal record) is also treated as unresolved for its head.
+
+Durability of the file itself (PR-gate #668 round 1, objection 2): an ``fsync`` of the file does
+not make its directory entry durable. Every session therefore, before it yields (so before any
+POST), creates any missing directory below ``durable_root``, creates the file if absent, and
+fsyncs the file and every directory from the file's parent up to ``durable_root`` inclusive.
+``durable_root`` must already exist (it is provisioned, e.g. the daemon's data dir); if it does
+not, or a sync fails, the session raises and nothing is POSTed.
 
 Concurrency and torn writes: every :meth:`ReviewOutbox.session` takes an OS-level exclusive lock
 on ``<outbox>.lock`` (an actual lock acquisition, not the file's existence) and holds it from the
@@ -34,9 +48,11 @@ between intent and terminal record.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -66,9 +82,14 @@ _EVENTS = ("APPROVE", "REQUEST_CHANGES", "COMMENT")
 _STR_FIELDS: dict[str, tuple[str, ...]] = {
     KIND_INTENT: ("attempt_id", "pr", "head_sha", "event"),
     KIND_SUBMITTED: ("attempt_id",),
-    KIND_UNRECORDED: ("attempt_id", "pr", "head_sha", "reason"),
+    KIND_UNRECORDED: ("attempt_id", "pr", "head_sha", "reason", "outcome"),
     KIND_SUPERSEDED: ("attempt_id", "by"),
 }
+
+OUTCOME_REJECTED = "rejected"
+OUTCOME_AMBIGUOUS = "ambiguous"
+#: What an ``unrecorded`` record knows about its POST (see the module docstring).
+UNRECORDED_OUTCOMES = (OUTCOME_REJECTED, OUTCOME_AMBIGUOUS)
 
 #: Default bound on waiting for the lock. Another conductor's gate holds it across its POST
 #: (including the in-run retry sleeps, at most 2 x 60 s), so a bound shorter than that would
@@ -93,11 +114,12 @@ class ReviewOutboxLockedError(ReviewOutboxError):
     """The lock could not be acquired within the bound; nothing was read, written or submitted."""
 
 
-class DanglingIntentError(ReviewOutboxError):
-    """An earlier attempt for this PR head has an intent and no terminal record.
+class UnresolvedOutcomeError(ReviewOutboxError):
+    """An earlier attempt for this PR head ended with an unknown outcome (an ``ambiguous``
+    ``unrecorded`` record, or an intent with no terminal record, now marked so).
 
-    It has now been marked ``unrecorded``. This run does not POST: that review may already be on
-    GitHub, and re-posting to recover a record is exactly what the design forbids.
+    This run does not POST, and neither does any later one for that head: that review may
+    already be on GitHub, and re-posting to recover a record is exactly what the design forbids.
     """
 
 
@@ -112,21 +134,32 @@ class _Intent:
     head_sha: str
 
 
-def validate_lines(data: bytes) -> dict[str, _Intent | None]:
-    """Validate the whole outbox; return ``attempt_id -> intent`` for the OPEN attempts' map.
+@dataclass
+class OutboxState:
+    """What validation read: ``attempts`` maps every attempt id to its :class:`_Intent` while the
+    attempt is open (no terminal record yet) and to ``None`` once it is closed; ``unresolved`` is
+    the ``(pr, head_sha)`` set of every ``ambiguous`` ``unrecorded`` record."""
 
-    The returned dict maps every attempt id to its :class:`_Intent` while the attempt is open
-    (no terminal record yet) and to ``None`` once it is closed. Raises
+    attempts: dict[str, _Intent | None]
+    unresolved: set[tuple[str, str]]
+
+
+def validate_lines(data: bytes) -> OutboxState:
+    """Validate the whole outbox and return its :class:`OutboxState`.
+
+    Raises
     :class:`ReviewOutboxCorruptError` on: a last byte that is not ``\\n`` (a torn final line), a
     line that is not a JSON object, an unknown ``kind`` or schema version, a missing or
     mistyped field, a duplicate intent, a terminal record with no earlier intent, or a second
-    terminal record for one attempt.
+    terminal record for one attempt, an ``unrecorded`` with an unknown ``outcome`` or with a
+    ``pr`` / ``head_sha`` other than its intent's.
     """
+    attempts: dict[str, _Intent | None] = {}
+    unresolved: set[tuple[str, str]] = set()
     if not data:
-        return {}
+        return OutboxState(attempts, unresolved)
     if not data.endswith(b"\n"):
         raise ReviewOutboxCorruptError("outbox does not end with a newline (torn final line)")
-    attempts: dict[str, _Intent | None] = {}
     for lineno, raw in enumerate(data.split(b"\n")[:-1], start=1):
         try:
             rec = json.loads(raw.decode("utf-8"))
@@ -160,22 +193,37 @@ def validate_lines(data: bytes) -> dict[str, _Intent | None]:
             raise ReviewOutboxCorruptError(f"line {lineno}: attempt supersedes itself")
         if attempt_id not in attempts:
             raise ReviewOutboxCorruptError(f"line {lineno}: {kind} before any intent")
-        if attempts[attempt_id] is None:
+        intent = attempts[attempt_id]
+        if intent is None:
             raise ReviewOutboxCorruptError(f"line {lineno}: second terminal record")
+        if kind == KIND_UNRECORDED:
+            if rec["outcome"] not in UNRECORDED_OUTCOMES:
+                raise ReviewOutboxCorruptError(f"line {lineno}: unknown outcome {rec['outcome']!r}")
+            if (rec["pr"], rec["head_sha"]) != (intent.pr, intent.head_sha):
+                raise ReviewOutboxCorruptError(f"line {lineno}: unrecorded does not match intent")
+            if rec["outcome"] == OUTCOME_AMBIGUOUS:
+                unresolved.add((intent.pr, intent.head_sha))
         attempts[attempt_id] = None
-    return attempts
+    return OutboxState(attempts, unresolved)
 
 
 class OutboxSession:
     """Appends to a validated outbox while the caller holds its lock. Build via
     :meth:`ReviewOutbox.session` only."""
 
-    def __init__(self, path: Path, attempts: dict[str, _Intent | None]) -> None:
+    def __init__(self, path: Path, state: OutboxState) -> None:
         self._path = path
-        self._attempts = attempts
+        self._attempts = state.attempts
+        self._unresolved = state.unresolved
 
     def open_intents(self) -> list[_Intent]:
         return [i for i in self._attempts.values() if i is not None]
+
+    def is_unresolved(self, *, pr: str, head_sha: str) -> bool:
+        """True when an earlier attempt for this head ended ambiguously, or is still open."""
+        if (pr, head_sha) in self._unresolved:
+            return True
+        return any(i.pr == pr and i.head_sha == head_sha for i in self.open_intents())
 
     def _append(self, record: dict[str, Any]) -> None:
         try:
@@ -235,7 +283,9 @@ class OutboxSession:
     def submitted(self, attempt_id: str, *, review_id: int) -> None:
         self._close(attempt_id, {"kind": KIND_SUBMITTED, "review_id": review_id})
 
-    def unrecorded(self, attempt_id: str, *, reason: str) -> None:
+    def unrecorded(self, attempt_id: str, *, reason: str, outcome: str) -> None:
+        if outcome not in UNRECORDED_OUTCOMES:
+            raise ValueError(f"unknown unrecorded outcome {outcome!r}")
         intent = self._attempts.get(attempt_id)
         if intent is None:
             raise ReviewOutboxError(f"attempt {attempt_id} is not open")
@@ -246,8 +296,11 @@ class OutboxSession:
                 "pr": intent.pr,
                 "head_sha": intent.head_sha,
                 "reason": reason,
+                "outcome": outcome,
             },
         )
+        if outcome == OUTCOME_AMBIGUOUS:
+            self._unresolved.add((intent.pr, intent.head_sha))
 
     def superseded(self, attempt_id: str, *, by: str) -> None:
         self._close(attempt_id, {"kind": KIND_SUPERSEDED, "by": by})
@@ -260,12 +313,16 @@ class ReviewOutbox:
         self,
         path: Path,
         *,
+        durable_root: Path | None = None,
         lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
+        self.durable_root = Path(durable_root) if durable_root is not None else self.path.parent
+        if self.durable_root != self.path.parent and self.durable_root not in self.path.parents:
+            raise ValueError(f"durable_root {self.durable_root} is not an ancestor of {self.path}")
         self._lock_timeout_s = lock_timeout_s
         self._sleep = sleep
         self._monotonic = monotonic
@@ -292,17 +349,19 @@ class ReviewOutbox:
         yielding — the caller's POST lives inside the ``async with``, so it never runs then
         (pinned by test_locked_outbox_blocks_submit and test_corrupt_outbox_blocks_submit).
         """
+        # Checked before the lock: acquiring it creates the lock file's missing parents.
+        self._require_root()
         lock = await self._acquire()
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
+                self._establish()
                 data = self.path.read_bytes()
-            except FileNotFoundError:
-                data = b""
+            except ReviewOutboxError:
+                raise
             except OSError as exc:
                 raise ReviewOutboxError(f"cannot read review outbox {self.path}: {exc}") from exc
             try:
-                attempts = validate_lines(data)
+                state = validate_lines(data)
             except ReviewOutboxCorruptError as exc:
                 if not self._corrupt_logged:
                     self._corrupt_logged = True
@@ -313,6 +372,90 @@ class ReviewOutbox:
                         exc,
                     )
                 raise
-            yield OutboxSession(self.path, attempts)
+            yield OutboxSession(self.path, state)
         finally:
             lock.release({"released_at": _now()})
+
+    def _require_root(self) -> None:
+        if not self.durable_root.is_dir():
+            raise ReviewOutboxError(
+                f"review outbox root {self.durable_root} does not exist; not submitting"
+            )
+
+    def _establish(self) -> None:
+        """Make the outbox file and its directory entries durable before anything is POSTed.
+
+        Pinned by test_session_syncs_file_and_directories_before_post,
+        test_missing_durable_root_blocks_submit and test_directory_sync_failure_blocks_submit.
+        """
+        self._require_root()
+        chain = [self.path.parent, *self.path.parent.parents]
+        chain = chain[: chain.index(self.durable_root) + 1]  # path.parent .. durable_root
+        for directory in reversed(chain):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(directory)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for directory in chain:
+            fsync_directory(directory)
+
+
+def fsync_directory(path: Path) -> None:
+    """Flush a directory so the entries in it (a new file, a new sub-directory) are durable.
+
+    POSIX: ``fsync`` on the directory opened read-only. Windows: ``os.open`` cannot open a
+    directory, so the handle comes from ``CreateFileW`` with ``FILE_FLAG_BACKUP_SEMANTICS`` and is
+    passed to ``FlushFileBuffers``. Any failure raises :class:`ReviewOutboxError`.
+    """
+    if sys.platform == "win32":
+        _fsync_directory_windows(path)
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ReviewOutboxError(f"cannot sync directory {path}: {exc}") from exc
+
+
+def _fsync_directory_windows(path: Path) -> None:  # pragma: no cover - exercised on Windows only
+    if sys.platform != "win32":  # keeps type checkers on other platforms off the Win32 API
+        raise ReviewOutboxError("the Windows directory sync runs on Windows only")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    generic_write = 0x40000000
+    share_all = 0x7
+    open_existing = 3
+    backup_semantics = 0x02000000
+    invalid = wintypes.HANDLE(-1).value
+    flags = backup_semantics
+    handle = create(str(path), generic_write, share_all, None, open_existing, flags, None)
+    if handle is None or handle == invalid:
+        err = ctypes.get_last_error()
+        raise ReviewOutboxError(f"cannot open directory {path} to sync it (winerror {err})")
+    try:
+        if not kernel32.FlushFileBuffers(handle):
+            err = ctypes.get_last_error()
+            raise ReviewOutboxError(f"cannot sync directory {path} (winerror {err})")
+    finally:
+        kernel32.CloseHandle(handle)

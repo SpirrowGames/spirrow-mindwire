@@ -162,10 +162,12 @@ from .principles import (
     principles_version,
 )
 from .review_outbox import (
-    DanglingIntentError,
+    OUTCOME_AMBIGUOUS,
+    OUTCOME_REJECTED,
     OutboxSession,
     ReviewOutbox,
     ReviewOutboxError,
+    UnresolvedOutcomeError,
 )
 from .review_rounds import (
     OBJECTION_ELEMENT_KEYS,
@@ -2685,11 +2687,24 @@ class _AttemptRecorder:
     Holds the one open attempt. :meth:`begin` while an attempt is open supersedes it (the
     same-identity COMMENT fallback is a new attempt). The id recorded is only ever the ``id`` in
     the response to OUR POST; a response without a usable one is recorded ``unrecorded``.
+
+    It also tracks what is known about the open attempt's latest POST: :meth:`posting` before
+    each POST, :meth:`post_failed` when GitHub answers it with an error. Only a 4xx answer to the
+    latest POST makes a failed attempt ``rejected``; anything else is ``ambiguous``
+    (test_rejected_post_does_not_block_next_run, test_transport_failure_blocks_next_run).
     """
 
     def __init__(self, session: OutboxSession | None) -> None:
         self._session = session
         self._attempt: str | None = None
+        self._last_post_rejected = False
+
+    def posting(self) -> None:
+        self._last_post_rejected = False
+
+    def post_failed(self, exc: GitHubHTTPError) -> None:
+        status = exc.status_code
+        self._last_post_rejected = isinstance(status, int) and 400 <= status < 500
 
     def begin(self, *, pr: str, head_sha: str, event: ReviewEvent) -> None:
         if self._session is None:
@@ -2713,20 +2728,25 @@ class _AttemptRecorder:
             self._session.submitted(self._attempt, review_id=review_id)
         else:
             logger.error("review outbox: GitHub's response carried no usable review id")
-            self._session.unrecorded(self._attempt, reason="response-without-id")
+            self._session.unrecorded(
+                self._attempt, reason="response-without-id", outcome=OUTCOME_AMBIGUOUS
+            )
         self._attempt = None
 
-    def unrecorded(self, reason: str) -> None:
+    def unrecorded(self, reason: str, *, outcome: str = OUTCOME_AMBIGUOUS) -> None:
         if self._session is None or self._attempt is None:
             return
-        logger.error("review outbox: attempt %s marked unrecorded (%s)", self._attempt, reason)
-        self._session.unrecorded(self._attempt, reason=reason)
+        logger.error(
+            "review outbox: attempt %s marked unrecorded (%s, %s)", self._attempt, reason, outcome
+        )
+        self._session.unrecorded(self._attempt, reason=reason, outcome=outcome)
         self._attempt = None
 
     def abandon(self, reason: str) -> None:
         """Best effort after the POST raised; a failed append is left to the next run."""
+        outcome = OUTCOME_REJECTED if self._last_post_rejected else OUTCOME_AMBIGUOUS
         try:
-            self.unrecorded(reason)
+            self.unrecorded(reason, outcome=outcome)
         except ReviewOutboxError as exc:
             logger.error("review outbox: could not mark the failed attempt unrecorded: %s", exc)
 
@@ -4022,9 +4042,13 @@ class NaysayerPrReviewDriver:
         T-gate-records-submitted-review-id C (msg-11042 Obj-12-1, msg-11044 Obj-13-1). Inside one
         :meth:`ReviewOutbox.session` (the lock is held from validation to the last append):
 
-        * every open intent left by an earlier run is closed as ``unrecorded``; when one of them
-          is for this PR head, this run raises :class:`DanglingIntentError` and does not POST
-          (pinned by test_dangling_intent_same_head_is_unrecorded_and_not_reposted);
+        * every open intent left by an earlier run is closed as an ``ambiguous`` ``unrecorded``;
+          then, if any ``ambiguous`` outcome is on record for this PR head — from this run's
+          clean-up, an earlier run's, or an earlier failed or lost POST — this run raises
+          :class:`UnresolvedOutcomeError` and does not POST, and no later run does either
+          (test_dangling_intent_same_head_is_unrecorded_and_not_reposted,
+          test_unresolved_head_stays_blocked_across_repeated_runs,
+          test_unresolved_head_stays_blocked_after_recovery_through_other_pr);
         * ``intent`` is appended before the POST; if it cannot be, nothing is POSTed
           (test_intent_write_failure_blocks_submit);
         * the ``id`` in GitHub's response becomes ``submitted`` (test_submit_records_review_id);
@@ -4040,9 +4064,12 @@ class NaysayerPrReviewDriver:
             await self._submit_attempts(pr, receipt=receipt, rec=_AttemptRecorder(None))
             return
         async with self._outbox.session() as session:
-            same_head = False
             for stale in session.open_intents():
-                session.unrecorded(stale.attempt_id, reason="no-terminal-record-at-restart")
+                session.unrecorded(
+                    stale.attempt_id,
+                    reason="no-terminal-record-at-restart",
+                    outcome=OUTCOME_AMBIGUOUS,
+                )
                 logger.error(
                     "review outbox: attempt %s (%s head=%s) has no terminal record; marked "
                     "unrecorded — its review id, if any, is not known",
@@ -4050,12 +4077,10 @@ class NaysayerPrReviewDriver:
                     stale.pr,
                     stale.head_sha[:12],
                 )
-                if stale.pr == pr.slug and stale.head_sha == receipt.head_sha:
-                    same_head = True
-            if same_head:
-                raise DanglingIntentError(
-                    f"an earlier attempt for {pr.slug} head={receipt.head_sha[:12]} stopped "
-                    "before its review id was recorded; not re-posting"
+            if session.is_unresolved(pr=pr.slug, head_sha=receipt.head_sha):
+                raise UnresolvedOutcomeError(
+                    f"an earlier attempt for {pr.slug} head={receipt.head_sha[:12]} ended with "
+                    "an unknown outcome (its review may be on GitHub); not re-posting"
                 )
             rec = _AttemptRecorder(session)
             rec.begin(pr=pr.slug, head_sha=receipt.head_sha, event=receipt.event)
@@ -4135,11 +4160,13 @@ class NaysayerPrReviewDriver:
         # The final attempt can never take the retry branch (``attempt <
         # _SUBMIT_MAX_ATTEMPTS`` is false), so it always reaches that raise.
         for attempt in range(1, _SUBMIT_MAX_ATTEMPTS + 1):
+            rec.posting()
             try:
                 response = await self._github.submit_review(
                     pr, event=receipt.event, body=receipt.body, commit_id=commit_id
                 )
             except GitHubHTTPError as exc:
+                rec.post_failed(exc)
                 if exc.status_code == 422 and "own pull request" in str(exc).lower():
                     rec.begin(pr=pr.slug, head_sha=receipt.head_sha, event=ReviewEvent.COMMENT)
                     await self._submit_same_identity_fallback(pr, receipt=receipt, rec=rec)
@@ -4223,6 +4250,7 @@ class NaysayerPrReviewDriver:
         so an environment outage during the fallback does NOT quarantine the thread
         (PR-gate #280 objection 2026-09-17: unclassified fallback fell through).
         """
+        rec.posting()
         try:
             response = await self._github.submit_review(
                 pr,
@@ -4231,6 +4259,7 @@ class NaysayerPrReviewDriver:
                 commit_id=receipt.head_sha or None,
             )
         except GitHubHTTPError as fallback_exc:
+            rec.post_failed(fallback_exc)
             raise await self._classify_exception(  # noqa: B904 — chained by helper
                 pr, fallback_exc, origin="submit-comment-fallback"
             )
