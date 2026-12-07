@@ -23,11 +23,12 @@
 | ADR | 内容 | thread |
 |---|---|---|
 | ADR-2026-05-27-09 (T28) | identity 4 レイヤーモデル (identity_name / independence_class / role / 稼働形態 (embodiment) の直交分離)。independence_class レイヤーは ADR-2026-05-31-15 で二値→グラデーション補強。D-6 は ADR-2026-10-22-24 で改訂（実装レーンの制限を撤廃、本番 deploy は Takahito の指示のみ）。 | T-T28-author-role-identity |
-| ADR-2026-05-29-10 (T29) | role registry (proposer / reviewer / implementer / integrator / dogfooder / naysayer / human の 7 role 定義、closeable_roles、close_reason enum)。`human` の行・closeable_roles・正規表記は ADR-2026-11-28-25 で partial-supersede（`product_owner` 新設、`human` は段階的に退役） | T-T29-role-registry |
+| ADR-2026-05-29-10 (T29) | role registry (proposer / reviewer / implementer / integrator / dogfooder / naysayer / human の 7 role 定義、closeable_roles、close_reason enum)。`human` の行・closeable_roles・正規表記は ADR-2026-11-28-25 で partial-supersede（`product_owner` 新設、`human` は段階的に退役）。identity 排他 claim の置き場所（Magickit）は ADR-2026-12-08-27 で追記 | T-T29-role-registry |
 | ADR-2026-05-29-11 | author/identity partition キー正規化 (lowercase + 区切り正規化 + 単射性 gate + strict-by-default) | T-author-partition-key-normalization |
 | ADR-2026-05-29-12 | embodiment 自己申告値化 (ADR-09 D-5 拡張・実装、5 API optional 受け口、enum、状態遷移 msg 必須化、human 例外、response-side omit) | T-embodiment-self-declared |
 | ADR-2026-05-29-13 | 実装着手前 spec read-back チェックリスト (実装 = `spec/process/obligations.yaml` の `OBL-READBACK-ENTRY` / `OBL-READBACK-EXIT`、背景 = `spec/process/README.md`) | T-implementer-spec-readback-checklist |
 | ADR-2026-05-31-15 | independence-class グラデーション化 + 「2 協調 1 独立」配置 (ADR-09/T28 の independence_class レイヤーを二値→グラデーションに補強、別訓練分布 naysayer の規範根拠、N-1/C-2 トレードオフ併記、§0 順序) | T-T15-poc-h-phase1-kickoff |
+| ADR-2026-12-08-27 | identity の排他 claim は Magickit に置く（ADR-2026-05-29-10 への追記・Takahito 裁定 2026-10-27 の記録）。claim の項目・生存判定・失効・回復方式は対象外 | T48-identity-exclusive-claim |
 
 注: ADR-2026-05-31-14 (T15 ガワ方式撤回。旧 §M 参照番号 2026-05-27-08 [この番号の ADR は実体化されず欠番、置換後の ADR-2026-05-31-14 に統合] を置換) は identity 規範定義ではないため §M 対象外 (UI 自動化手段選定 ADR)。develop repo に実体あり。
 注: 上表 ADR-09 (T28) / ADR-10〜13 は §M 参照名のみで develop repo に文書実体が未作成のものを含む (実体化は別タスク = §M 棚卸し PR、ADR-2026-05-31-15 と ADR-2026-05-31-14 の 2 本のみ本バッチで実体化済)。

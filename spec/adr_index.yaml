@@ -61,7 +61,7 @@ adrs:
     thread: T-T28-author-role-identity
     body: chatroom:spirrow-mindwire/T-T28-author-role-identity#msg-283
   - id: ADR-2026-05-29-10
-    title: "role registry (proposer / reviewer / implementer / integrator / dogfooder / naysayer / human の 7 role 定義、closeable_roles、close_reason enum)。`human` の行・closeable_roles・正規表記は ADR-2026-11-28-25 で partial-supersede（`product_owner` 新設、`human` は段階的に退役）"
+    title: "role registry (proposer / reviewer / implementer / integrator / dogfooder / naysayer / human の 7 role 定義、closeable_roles、close_reason enum)。`human` の行・closeable_roles・正規表記は ADR-2026-11-28-25 で partial-supersede（`product_owner` 新設、`human` は段階的に退役）。identity 排他 claim の置き場所（Magickit）は ADR-2026-12-08-27 で追記"
     thread: T-T29-role-registry
     body: chatroom:spirrow-mindwire/T-T29-role-registry#msg-309
   - id: ADR-2026-05-29-11
@@ -116,3 +116,7 @@ adrs:
   - id: ADR-2026-12-06-26
     title: "Bohr / Heisenberg に Magickit の読み取り専用 tool を渡す（in-process proxy・読み取り時の redaction）"
     body: repo:docs/adr/ADR-2026-12-06-26-role-readonly-magickit-tools.md
+  - id: ADR-2026-12-08-27
+    title: "identity の排他 claim は Magickit に置く（ADR-2026-05-29-10 への追記・Takahito 裁定 2026-10-27 の記録）。claim の項目・生存判定・失効・回復方式は対象外"
+    thread: T48-identity-exclusive-claim
+    body: repo:docs/adr/ADR-2026-12-08-27-identity-claim-lives-in-magickit.md
