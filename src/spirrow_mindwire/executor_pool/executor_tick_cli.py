@@ -75,7 +75,7 @@ class StdoutReportPort:
 
 
 class _NoRunner:
-    def run(self, request: TurnRequest) -> TurnResult:
+    def run(self, request: TurnRequest, report: ExecutorReport) -> TurnResult:
         raise RuntimeError("report-only tick runs no turn")
 
 

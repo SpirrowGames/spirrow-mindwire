@@ -76,6 +76,9 @@ $needed = @(
     'Get-ComposerReadHead',
     'Get-ParkedLaneFields',
     'Get-RulesHashField',
+    # T-material-put-sends-rules-list: the rules list carrier and the one-shot retry predicate.
+    'ConvertFrom-RulesJson',
+    'Get-RulesRejectionCode',
     # 2e-2b-2: lifted so its output parsing is tested below; then replaced by a stub (the seam).
     'Get-JevMaterial',
     'Push-DecisionMaterial',
@@ -1433,7 +1436,7 @@ $r = Invoke-JevPush -Jev $null
 $b = $script:materialLastCall.BodyJson | ConvertFrom-Json
 Check 'jev absent: the PUT is still sent' 1 $script:materialCallCount
 CheckTrue 'jev absent: no jev key in the body' (-not ($b.PSObject.Properties.Name -contains 'jev')) $script:materialLastCall.BodyJson
-CheckTrue 'jev absent: log line says jev=absent' ((Get-Logged) -match 'material push: p/T-jev head=msg-777 replaced=False jev=absent rules_hash=absent \(42 ms\)') (Get-Logged)
+CheckTrue 'jev absent: log line says jev=absent' ((Get-Logged) -match 'material push: p/T-jev head=msg-777 replaced=False jev=absent rules_hash=absent rules=absent \(42 ms\)') (Get-Logged)
 Check 'jev absent: outcome pushed' 'pushed' $r.outcome
 
 # A failed lookup is fail-open: PUT without jev, the reason on the push line, one PUT (no retry).
@@ -1448,7 +1451,7 @@ $script:materialReturn = @{ ok = $false; status = 400; body = '{"detail":"invali
 $r = Invoke-JevPush -Jev $jevObj
 Check 'PUT 400 with jev: one PUT, no retry without jev' 1 $script:materialCallCount
 Check 'PUT 400 with jev: outcome missing (existing fail-open path)' 'missing' $r.outcome
-CheckTrue 'PUT 400 with jev: failure line says jev=present' ((Get-Logged) -match 'material push FAILED \(non-fatal\): p/T-jev head=msg-777 jev=present rules_hash=absent — HTTP 400') (Get-Logged)
+CheckTrue 'PUT 400 with jev: failure line says jev=present' ((Get-Logged) -match 'material push FAILED \(non-fatal\): p/T-jev head=msg-777 jev=present rules_hash=absent rules=absent — HTTP 400') (Get-Logged)
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
 
 # A throwing seam is a wiring bug, but must not sink the push.
@@ -1558,8 +1561,151 @@ $script:materialReturn = @{ ok = $false; status = 500; body = 'boom'; elapsed_ms
 $json = Invoke-RulesHashPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_snapshot = 'failed' })
 $logged = $script:logLines -join "`n"
 CheckTrue 'PUT failed: FAILED log line carries rules_hash=<sha>' `
-    ($logged -match "material push FAILED .*rules_hash=$rulesSha rules_snapshot=failed — HTTP 500") $logged
+    ($logged -match "material push FAILED .*rules_hash=$rulesSha rules_snapshot=failed rules=absent — HTTP 500") $logged
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
+function Write-Log { param([string]$Message) }
+
+# ===============================================================================================
+# T-material-put-sends-rules-list (Bohr msg-11053 §3-§5 / msg-11055 §3'-§5'): extras.rules_json ->
+# the body's `rules` array (type-checked before rebuilding), the log token rules=sent|absent|
+# dropped, and the one-shot retry without `rules` on 409 RuleCatalogConflict / 400
+# InvalidMaterialPayload.
+# ===============================================================================================
+Write-Host ''
+Write-Host '--- rules list on the material PUT ---'
+$script:logLines = New-Object System.Collections.Generic.List[string]
+function Write-Log { param([string]$Message) $script:logLines.Add($Message) }
+# A spy that records every PUT and answers from a queue (the last answer repeats).
+$script:putBodies = New-Object System.Collections.Generic.List[string]
+$script:putAnswers = @()
+function Invoke-MaterialPut {
+    param([string]$Url, [string]$BodyJson, [int]$TimeoutSec = 10)
+    $script:putBodies.Add($BodyJson)
+    $script:materialLastCall = @{ Url = $Url; BodyJson = $BodyJson; TimeoutSec = $TimeoutSec }
+    $i = [Math]::Min($script:putBodies.Count - 1, $script:putAnswers.Count - 1)
+    return $script:putAnswers[$i]
+}
+$okAnswer = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 7; error = $null }
+function Invoke-RulesListPush {
+    param($Envelope, [object[]]$Answers = @($okAnswer))
+    $script:putBodies.Clear()
+    $script:logLines.Clear()
+    $script:putAnswers = $Answers
+    return Push-DecisionMaterial -NotifyState @{} -Key 'p/T-rl' -Signature 'human:msg-1' `
+        -Project 'p' -ThreadId 'T-rl' -StopReason 'human' -Envelope $Envelope
+}
+$oneRule = '[{"id":"rule_1","text":"金銭的コストの増加"}]'
+$sixRules = '[' + ((1..6 | ForEach-Object { '{"id":"rule_' + $_ + '","text":"条文 ' + $_ + '"}' }) -join ',') + ']'
+
+foreach ($shape in @('hashtable', 'pscustomobject')) {
+    # One rule: still a JSON array on the wire (ConvertFrom-Json / ConvertTo-Json unrolling).
+    $r = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_json = $oneRule })
+    $json = $script:putBodies[0]
+    CheckTrue "${shape}: one rule is sent as an array" ($json -match '"rules":\[\{"id":"rule_1","text":"金銭的コストの増加"\}\]') $json
+    Check "${shape}: rules_hash still sent with rules" $rulesSha ($json | ConvertFrom-Json).rules_hash
+    $logged = $script:logLines -join "`n"
+    CheckTrue "${shape}: log says rules=sent(n=1)" ($logged -match "material push: p/T-rl .*rules_hash=$rulesSha rules=sent\(n=1\) \(7 ms\)") $logged
+    Check "${shape}: one PUT on success" 1 $script:putBodies.Count
+
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_json = $sixRules })
+    $b = $script:putBodies[0] | ConvertFrom-Json
+    Check "${shape}: six rules sent" 6 @($b.rules).Count
+    Check "${shape}: declared order kept" 'rule_6' @($b.rules)[5].id
+    CheckTrue "${shape}: log says rules=sent(n=6)" (($script:logLines -join "`n") -match 'rules=sent\(n=6\)') ($script:logLines -join "`n")
+
+    # Extra keys are dropped on rebuild.
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_json = '[{"id":"rule_1","text":"t","note":"n","x":1}]' })
+    $item = @(($script:putBodies[0] | ConvertFrom-Json).rules)[0]
+    Check "${shape}: extra keys dropped" 'id,text' (($item.PSObject.Properties.Name) -join ',')
+
+    # No hash -> never a rules key (receiver 400s `rules` without `rules_hash`).
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_json = $oneRule })
+    CheckTrue "${shape}: rules_json without a hash -> no rules key" (-not ($script:putBodies[0] -match '"rules"')) $script:putBodies[0]
+    CheckTrue "${shape}: rules_json without a hash -> log says dropped" (($script:logLines -join "`n") -match 'rules=dropped \(wrapper: no rules_hash\)') ($script:logLines -join "`n")
+
+    # Python withheld the list -> its reason on the log, hash still sent.
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_list_error = 'rules has 51 items (want 1..50)' })
+    CheckTrue "${shape}: rules_list_error -> no rules key" (-not ($script:putBodies[0] -match '"rules"')) $script:putBodies[0]
+    Check "${shape}: rules_list_error -> hash kept" $rulesSha ($script:putBodies[0] | ConvertFrom-Json).rules_hash
+    CheckTrue "${shape}: rules_list_error -> log says dropped with the reason" (($script:logLines -join "`n") -match 'rules=dropped \(rules has 51 items \(want 1\.\.50\)\)') ($script:logLines -join "`n")
+
+    # Nothing about the list -> rules=absent.
+    $null = Invoke-RulesListPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha })
+    CheckTrue "${shape}: no rules_json -> log says rules=absent" (($script:logLines -join "`n") -match "rules_hash=$rulesSha rules=absent") ($script:logLines -join "`n")
+}
+
+# ConvertFrom-RulesJson: each stage refuses, the hash is kept, the log names the stage.
+foreach ($case in @(
+        @{ name = 'top level object'; json = '{"id":"rule_1","text":"t"}'; why = 'top level is not an array' },
+        @{ name = 'unparseable'; json = '[{"id":'; why = 'unparseable' },
+        @{ name = 'empty array'; json = '[]'; why = '0 items' },
+        @{ name = '51 items'; json = ('[' + ((1..51 | ForEach-Object { '{"id":"rule_' + $_ + '","text":"t"}' }) -join ',') + ']'); why = '51 items' },
+        @{ name = 'item is a string'; json = '["rule_1"]'; why = 'item 0 is not an object' },
+        @{ name = 'id is a number'; json = '[{"id":1,"text":"t"}]'; why = 'item 0 id is not a non-blank string' },
+        @{ name = 'text is null'; json = '[{"id":"rule_1","text":null}]'; why = 'item 0 text is not a non-blank string' },
+        @{ name = 'text is blank'; json = '[{"id":"rule_1","text":"  "}]'; why = 'item 0 text is not a non-blank string' }
+    )) {
+    $c = ConvertFrom-RulesJson -Json $case.json
+    CheckTrue "ConvertFrom-RulesJson $($case.name): refused" ($null -eq $c.rules) "$($c.error)"
+    CheckTrue "ConvertFrom-RulesJson $($case.name): stage named" ("$($c.error)".StartsWith($case.why)) "$($c.error)"
+    $null = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $case.json })
+    CheckTrue "push with $($case.name): no rules key" (-not ($script:putBodies[0] -match '"rules"')) $script:putBodies[0]
+    Check "push with $($case.name): hash kept" $rulesSha ($script:putBodies[0] | ConvertFrom-Json).rules_hash
+    CheckTrue "push with $($case.name): log says rules=dropped (wrapper: ...)" (($script:logLines -join "`n") -match 'rules=dropped \(wrapper: ') ($script:logLines -join "`n")
+}
+$c = ConvertFrom-RulesJson -Json 5
+CheckTrue 'ConvertFrom-RulesJson non-string: refused' (($null -eq $c.rules) -and "$($c.error)".StartsWith('not a string')) "$($c.error)"
+
+# The retry: only a rules-bearing first PUT refused with one of the two codes, exactly once.
+$conflict = @{ ok = $false; status = 409; body = '{"error":"RuleCatalogConflict","detail":"x"}'; elapsed_ms = 3; error = 'HTTP 409' }
+$invalid = @{ ok = $false; status = 400; body = '{"error":"InvalidMaterialPayload"}'; elapsed_ms = 3; error = 'HTTP 400' }
+$fail500 = @{ ok = $false; status = 500; body = 'boom'; elapsed_ms = 3; error = 'HTTP 500' }
+# An earlier section left a Get-JevMaterial that always answers "none"; this one carries a jev so
+# the retry can be shown to keep it.
+function Get-JevMaterial {
+    param([string]$Project, [string]$ThreadId, [string]$HeadMsgId)
+    return @{ jev = [PSCustomObject]@{ should_ask_human = 0.3; rule = 'R1' }; error = $null }
+}
+foreach ($first in @($conflict, $invalid)) {
+    $code = if ($first.status -eq 409) { 'RuleCatalogConflict' } else { 'InvalidMaterialPayload' }
+    $r = Invoke-RulesListPush (New-ParkedEnvelope 'pscustomobject' @{ rules_hash = $rulesSha; rules_json = $oneRule }) @($first, $okAnswer)
+    Check "retry ($code): two PUTs" 2 $script:putBodies.Count
+    $firstBody = $script:putBodies[0] | ConvertFrom-Json
+    CheckTrue "retry ($code): first PUT carried rules" ($firstBody.PSObject.Properties.Name -contains 'rules') $script:putBodies[0]
+    $expected = ($script:putBodies[0] -replace ',"rules":\[[^\]]*\]', '')
+    Check "retry ($code): second body is the first without rules, same key order" $expected $script:putBodies[1]
+    Check "retry ($code): rules_hash kept on retry" $rulesSha ($script:putBodies[1] | ConvertFrom-Json).rules_hash
+    CheckTrue "retry ($code): jev kept on retry" (($script:putBodies[1] | ConvertFrom-Json).PSObject.Properties.Name -contains 'jev') $script:putBodies[1]
+    Check "retry ($code): outcome pushed" 'pushed' $r.outcome
+    $logged = $script:logLines -join "`n"
+    Check "retry ($code): two log lines" 2 $script:logLines.Count
+    CheckTrue "retry ($code): first line names the rejection" ($script:logLines[0] -match "^material push FAILED \(rules rejected: HTTP $($first.status) $code; retrying without rules\): p/T-rl .*rules=sent\(n=1\)") $logged
+    CheckTrue "retry ($code): success line says rules=dropped (first_put=...)" ($script:logLines[1] -match "^material push: p/T-rl .*rules=dropped \(first_put=http_$($first.status)/$code\) \(7 ms\)") $logged
+}
+# The retry fails too: exactly two PUTs, a FAILED line with first_put= and retry=, outcome missing.
+$r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $oneRule }) @($conflict, $fail500)
+Check 'retry fails: exactly two PUTs, no third' 2 $script:putBodies.Count
+Check 'retry fails: outcome missing' 'missing' $r.outcome
+Check 'retry fails: reason is the retry status' 'put_http_500' $r.reason
+CheckTrue 'retry fails: FAILED line carries first_put= and retry=' `
+    ($script:logLines[1] -match '^material push FAILED \(non-fatal\): p/T-rl .*rules=dropped \(first_put=http_409/RuleCatalogConflict\) retry=http_500 — HTTP 500') ($script:logLines -join "`n")
+# The retry is itself refused with the same code: still no third PUT.
+$r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' @{ rules_hash = $rulesSha; rules_json = $oneRule }) @($conflict, $conflict)
+Check 'retry refused again: exactly two PUTs' 2 $script:putBodies.Count
+Check 'retry refused again: outcome missing' 'missing' $r.outcome
+# No retry: other failures, or no rules on the first PUT.
+foreach ($case in @(
+        @{ name = '409 other body'; env = @{ rules_hash = $rulesSha; rules_json = $oneRule }; ans = @{ ok = $false; status = 409; body = '{"error":"Other"}'; elapsed_ms = 1; error = 'HTTP 409' } },
+        @{ name = '400 other body'; env = @{ rules_hash = $rulesSha; rules_json = $oneRule }; ans = @{ ok = $false; status = 400; body = '{"error":"BadJev"}'; elapsed_ms = 1; error = 'HTTP 400' } },
+        @{ name = '500'; env = @{ rules_hash = $rulesSha; rules_json = $oneRule }; ans = $fail500 },
+        @{ name = 'transport error'; env = @{ rules_hash = $rulesSha; rules_json = $oneRule }; ans = @{ ok = $false; status = $null; body = $null; elapsed_ms = 1; error = 'timeout' } },
+        @{ name = '409 conflict without rules on the first PUT'; env = @{ rules_hash = $rulesSha }; ans = $conflict },
+        @{ name = '400 invalid without rules on the first PUT'; env = @{ rules_hash = $rulesSha }; ans = $invalid }
+    )) {
+    $r = Invoke-RulesListPush (New-ParkedEnvelope 'hashtable' $case.env) @($case.ans, $okAnswer)
+    Check "no retry: $($case.name) -> one PUT" 1 $script:putBodies.Count
+    Check "no retry: $($case.name) -> outcome missing" 'missing' $r.outcome
+}
 function Write-Log { param([string]$Message) }
 
 Write-Host ''
