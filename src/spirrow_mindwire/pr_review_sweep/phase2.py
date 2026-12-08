@@ -5,9 +5,26 @@ This is PR-B of ``T-pr-review-threads-outlive-their-prs``. The rules come from m
 naysayer's BLOCKING finding in msg-6015). The naysayer answered msg-6016 with PROCEED in
 msg-6017.
 
-Phase 2 only ever acts on Phase 1's two ``TERMINAL_*`` classes
-(:data:`~spirrow_mindwire.pr_review_sweep.phase1.CLOSE_CANDIDATE_CLASSES`). It never
-touches ``OPEN``, ``SKIP`` or ``UNPARSEABLE``.
+Phase 2 only ever acts on Phase 1's ``TERMINAL_MERGED`` class
+(:data:`PHASE2_CANDIDATE_CLASSES`). It never touches ``TERMINAL_CLOSED``, ``OPEN``,
+``SKIP`` or ``UNPARSEABLE``. ``TERMINAL_CLOSED`` was dropped in msg-11486 §2 (x): a ledger
+whose PR closed without merging can never pass magickit's ledger proof, and a PR ending
+is not the same as the work ending (msg-2016 §3.1).
+
+Two narrowings from msg-11491 / msg-11495 (DECIDED [security-tighten]: they only shrink
+what may be closed; magickit's own close sanction is unchanged):
+
+* ``--only``: :attr:`Phase2Settings.only` restricts the candidates to an explicit
+  allow-list of ``(project, thread_id)``. A ledger outside it is never attempted, and one
+  outside it can no longer block an allow-listed one queued behind it.
+* **Check (V)** (:func:`check_gate_verdict`), run right before each close. The ledger
+  thread is read in full, and the close is sent only if the **last** gate verdict record
+  in it is ``author=naysayer-pr-review``, ``role=naysayer``, ``event=APPROVE`` on the PR's
+  merged head. A thread read in full whose evidence does not fit is ``gate-unverified``:
+  it is skipped, not attempted, and stays open. A thread that cannot be read in full, or
+  whose verdict record cannot be parsed, is **unclassifiable**: the tick stops there and
+  nothing after it is attempted (:attr:`Phase2Report.aborted`). It is never turned into a
+  skip.
 
 The rules
 =========
@@ -85,6 +102,7 @@ is ever opened.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -93,7 +111,10 @@ from typing import Any, Protocol
 
 from spirrow_mindwire.magickit.client import MagickitMcpError
 
-from .phase1 import CLOSE_CANDIDATE_CLASSES, LedgerRow, Phase1Class
+from .phase1 import LedgerRow, Phase1Class
+
+#: The Phase 1 classes Phase 2 tries to close (msg-11486 §2 (x)): merged PRs only.
+PHASE2_CANDIDATE_CLASSES = frozenset({Phase1Class.TERMINAL_MERGED})
 
 #: The ledger's owner (msg-2016 §2). Whether magickit lets this role close the ledger is
 #: not decided here: msg-6014 §3 leaves it to the first live run to observe.
@@ -122,6 +143,15 @@ DEFAULT_NEEDS_HUMAN_AFTER = 5
 
 _RESOLVED = "resolved"
 
+#: Check (V) (msg-11495): who the gate's verdict record must come from.
+GATE_AUTHOR = "naysayer-pr-review"
+GATE_ROLE = "naysayer"
+#: Any message containing this is a verdict record, and must parse as :data:`_VERDICT_RE`.
+VERDICT_MARKER = "mindwire:verdict"
+_VERDICT_RE = re.compile(
+    r"<!-- mindwire:verdict head_sha=([0-9a-f]{40}) event=(APPROVE|REQUEST_CHANGES|COMMENT) -->"
+)
+
 #: Every chatroom tool Phase 2 itself calls, and only when enabled. One write, one read.
 CLOSE_TOOLS = frozenset({"chatroom_close_thread", "chatroom_get_thread"})
 
@@ -140,6 +170,8 @@ class NotReached(StrEnum):
 
     CAP = "attempt-cap"
     BREAKER = "breaker"
+    #: Check (V) could not classify a ledger, so the tick stopped (msg-11495 §3).
+    ABORTED = "aborted"
 
 
 @dataclass(frozen=True)
@@ -152,6 +184,8 @@ class Phase2Settings:
     backoff_unit_seconds: int = DEFAULT_BACKOFF_UNIT_SECONDS
     author: str = DEFAULT_AUTHOR
     role: str = DEFAULT_ROLE
+    #: ``--only``: when set, only these ``(project, thread_id)`` ledgers may be attempted.
+    only: frozenset[tuple[str, str]] | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -276,7 +310,7 @@ def dump_state(project: str, state: State) -> str:
 
 def prune_state(state: State, candidates: Iterable[LedgerRow]) -> State:
     """Drop every record whose ledger is no longer a close candidate (rule 2')."""
-    keep = {_key(r) for r in candidates if r.cls in CLOSE_CANDIDATE_CLASSES}
+    keep = {_key(r) for r in candidates if r.cls in PHASE2_CANDIDATE_CLASSES}
     return {k: v for k, v in state.items() if k in keep}
 
 
@@ -376,6 +410,81 @@ async def attempt_close(
     return AttemptOutcome(row, result, status, error_type, error)
 
 
+# --- check (V): the gate's own verdict ----------------------------------------------------
+
+
+class GateVerdictUnclassifiableError(Exception):
+    """Check (V) could not be judged: the thread was not read in full, or a record is broken.
+
+    Never turned into a skip: :func:`run_tick` stops the tick on it (msg-11495 §3).
+    """
+
+
+@dataclass(frozen=True)
+class GateCheck:
+    passed: bool
+    #: Why it did or did not pass, naming the record looked at. For the report only.
+    reason: str
+
+
+def judge_gate_verdict(messages: list[Any], merged_head: str | None) -> GateCheck:
+    """Check (V) over a thread's messages, already read in full. Pure.
+
+    Raises :class:`GateVerdictUnclassifiableError` for a verdict record that does not parse,
+    or when there is no merged head to compare with.
+    """
+    if not merged_head:
+        raise GateVerdictUnclassifiableError("GitHub reported no head SHA for the merged PR")
+    last: tuple[str, Any, Any, str, str] | None = None
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise GateVerdictUnclassifiableError("a message is not an object")
+        content = msg.get("content")
+        if not isinstance(content, str) or VERDICT_MARKER not in content:
+            continue
+        found = _VERDICT_RE.findall(content)
+        if len(found) != 1 or content.count(VERDICT_MARKER) != 1:
+            raise GateVerdictUnclassifiableError(
+                f"verdict record in {msg.get('msg_id')} does not parse as exactly one marker"
+            )
+        head, event = found[0]
+        last = (str(msg.get("msg_id")), msg.get("author"), msg.get("role"), event, head)
+    if last is None:
+        return GateCheck(False, "no gate verdict record in the thread")
+    msg_id, author, role, event, head = last
+    described = f"last verdict {msg_id}: {author}/{role} {event} on {head[:12]}"
+    passed = (
+        author == GATE_AUTHOR and role == GATE_ROLE and event == "APPROVE" and head == merged_head
+    )
+    return GateCheck(passed, described)
+
+
+async def check_gate_verdict(mcp: ToolCaller, row: LedgerRow) -> GateCheck:
+    """Read the ledger thread in full, then :func:`judge_gate_verdict` (msg-11495 §1-2).
+
+    A read counts as complete only when ``thread.msg_count`` equals the number of
+    messages returned. A failed or incomplete read raises
+    :class:`GateVerdictUnclassifiableError`.
+    """
+    try:
+        payload = await mcp.call_tool(
+            "chatroom_get_thread",
+            {"project": row.project, "thread_id": row.thread_id, "mode": "full"},
+        )
+    except MagickitMcpError as exc:
+        raise GateVerdictUnclassifiableError(f"thread read failed: {exc}") from exc
+    thread = payload.get("thread") if isinstance(payload, dict) else None
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    count = thread.get("msg_count") if isinstance(thread, dict) else None
+    if not isinstance(messages, list) or not isinstance(count, int) or isinstance(count, bool):
+        raise GateVerdictUnclassifiableError("thread read returned no message list or msg_count")
+    if count != len(messages):
+        raise GateVerdictUnclassifiableError(
+            f"thread read incomplete: msg_count={count}, messages returned={len(messages)}"
+        )
+    return judge_gate_verdict(messages, row.head_sha)
+
+
 # --- one tick ---------------------------------------------------------------------------
 
 
@@ -394,6 +503,12 @@ class Phase2Report:
     #: Still waiting out their backoff: ``(row, due_at)``.
     deferred: list[tuple[LedgerRow, datetime]] = field(default_factory=list)
     breaker_tripped: bool = False
+    #: Check (V) read the thread in full and the evidence did not fit: skipped, not tried.
+    gate_unverified: list[tuple[LedgerRow, str]] = field(default_factory=list)
+    #: Check (V) could not classify this ledger, so the tick stopped at it.
+    aborted: tuple[LedgerRow, str] | None = None
+    #: ``--only`` entries that are not a due-or-deferred close candidate this tick.
+    only_not_candidates: list[tuple[str, str]] = field(default_factory=list)
     #: The state after the tick. Written back only when enabled.
     state: State = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -425,14 +540,19 @@ async def run_tick(
     """One Phase 2 tick over Phase 1's rows.
 
     With ``settings.enabled`` false, ``mcp`` is never touched (it may be ``None``) and the
-    returned state is only pruned, not advanced. The caller writes the state back only
-    when enabled.
+    returned state is only pruned, not advanced. Check (V) needs a thread read, so it runs
+    only when enabled: a disabled tick's ``would_attempt`` is the list *before* (V). The
+    caller writes the state back only when enabled.
     """
     if now.tzinfo is None:
         raise ValueError("run_tick needs an aware 'now'")
-    candidates = [r for r in rows if r.cls in CLOSE_CANDIDATE_CLASSES]
+    candidates = [r for r in rows if r.cls in PHASE2_CANDIDATE_CLASSES]
     state = prune_state(state, candidates)
     report = Phase2Report(settings=settings, now=now, rows=list(rows))
+    if settings.only is not None:
+        candidates = [r for r in candidates if _key(r) in settings.only]
+        present = {_key(r) for r in candidates}
+        report.only_not_candidates = sorted(settings.only - present)
 
     due: list[LedgerRow] = []
     for row in order_candidates(candidates, state):
@@ -453,12 +573,22 @@ async def run_tick(
 
     streak = 0
     for index, row in enumerate(due):
-        if index >= settings.max_attempts:
+        if len(report.attempts) >= settings.max_attempts:
             report.not_reached.extend((r, NotReached.CAP) for r in due[index:])
             break
         if streak >= settings.breaker:
             report.not_reached.extend((r, NotReached.BREAKER) for r in due[index:])
             break
+        try:
+            gate = await check_gate_verdict(mcp, row)
+        except GateVerdictUnclassifiableError as exc:
+            report.aborted = (row, str(exc))
+            report.not_reached.extend((r, NotReached.ABORTED) for r in due[index:])
+            break
+        if not gate.passed:
+            # Not an attempt: no close is sent, no state is stamped, the streak is unchanged.
+            report.gate_unverified.append((row, gate.reason))
+            continue
         outcome = await attempt_close(mcp, row, settings)
         report.attempts.append(outcome)
         key = _key(row)
@@ -541,6 +671,18 @@ def report_to_json(report: Phase2Report) -> dict[str, Any]:
         "not_reached": [ref(r) | {"why": why.value} for r, why in report.not_reached],
         "deferred": [ref(r) | {"due_at": iso(when)} for r, when in report.deferred],
         "breaker_tripped": report.breaker_tripped,
+        "gate_unverified": [ref(r) | {"reason": why} for r, why in report.gate_unverified],
+        "aborted": (
+            ref(report.aborted[0]) | {"reason": report.aborted[1]} if report.aborted else None
+        ),
+        "only": None
+        if s.only is None
+        else {
+            "entries": len(s.only),
+            "not_candidates": [
+                {"project": p, "thread_id": t} for p, t in report.only_not_candidates
+            ],
+        },
         "warnings": list(report.warnings),
     }
 
@@ -555,19 +697,27 @@ __all__ = [
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_NEEDS_HUMAN_AFTER",
     "DEFAULT_ROLE",
+    "GATE_AUTHOR",
+    "GATE_ROLE",
+    "PHASE2_CANDIDATE_CLASSES",
     "STATE_SCHEMA_VERSION",
+    "VERDICT_MARKER",
     "AttemptOutcome",
     "AttemptRecord",
     "AttemptResult",
+    "GateCheck",
+    "GateVerdictUnclassifiableError",
     "NotReached",
     "Phase2Report",
     "Phase2Settings",
     "State",
     "attempt_close",
     "backoff_delay",
+    "check_gate_verdict",
     "close_summary",
     "due_at",
     "dump_state",
+    "judge_gate_verdict",
     "load_state",
     "order_candidates",
     "prune_state",

@@ -23,7 +23,16 @@ them up:
   atomically after an enabled tick. Deleting it is harmless (every ledger reads as
   never tried).
 
-Output is one JSON object on stdout, ASCII-only. Errors go to stderr.
+``--only <file>`` restricts the tick to an allow-list: a JSON array of
+``{"project": ..., "thread_id": ...}`` objects. Nothing outside it is attempted.
+
+Before each close the ledger thread is read in full and the gate's own verdict record is
+checked (check (V), :func:`~spirrow_mindwire.pr_review_sweep.phase2.check_gate_verdict`).
+
+Output is one JSON object on stdout, ASCII-only. Errors go to stderr. Exit codes: 0 the
+tick ran; 1 the sweep failed before producing a report; 2 bad arguments, config or
+``--only`` file; 3 check (V) could not classify a ledger, so the tick stopped at it (the
+report is still printed, with ``aborted`` set).
 """
 
 from __future__ import annotations
@@ -176,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROLE,
         help="role every close declares (msg-7279); never sent without one",
     )
+    parser.add_argument(
+        "--only",
+        default=None,
+        help='allow-list file: JSON array of {"project", "thread_id"}; nothing else is tried',
+    )
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS, help="N")
     parser.add_argument("--breaker", type=int, default=DEFAULT_BREAKER, help="K")
     parser.add_argument(
@@ -191,7 +205,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def load_only(path: Path) -> frozenset[tuple[str, str]]:
+    """Parse an ``--only`` file. Raises ``ValueError`` on anything but the exact shape."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"--only file {path} is unreadable: {exc}") from exc
+    if not isinstance(payload, list):
+        raise ValueError(f"--only file {path} must be a JSON array")
+    out: set[tuple[str, str]] = set()
+    for item in payload:
+        project = item.get("project") if isinstance(item, dict) else None
+        thread_id = item.get("thread_id") if isinstance(item, dict) else None
+        if (
+            not isinstance(project, str)
+            or not project
+            or not isinstance(thread_id, str)
+            or not thread_id
+        ):
+            raise ValueError(f"--only entry {item!r} needs a non-empty project and thread_id")
+        out.add((project, thread_id))
+    return frozenset(out)
+
+
 def settings_from_args(args: argparse.Namespace) -> Phase2Settings:
+    only = load_only(Path(args.only)) if args.only is not None else None
     return Phase2Settings(
         enabled=bool(args.enable),
         max_attempts=args.max_attempts,
@@ -201,6 +239,7 @@ def settings_from_args(args: argparse.Namespace) -> Phase2Settings:
         backoff_unit_seconds=args.backoff_unit_seconds,
         author=args.author,
         role=args.role,
+        only=only,
     )
 
 
@@ -226,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
-    return 0
+    return 3 if payload.get("aborted") else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -21,6 +21,7 @@ from spirrow_mindwire.pr_review_sweep.phase2 import CLOSE_TOOLS, AttemptRecord, 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pr_review_sweep_phase2.py"
 _P = "spirrow-mindwire"
 _CLOSED_AT = datetime(2026, 9, 1, tzinfo=UTC)
+_HEAD = "a" * 40
 
 
 def _load() -> ModuleType:
@@ -66,6 +67,17 @@ class _Inner:
             self.close_payloads.append(dict(arguments))
             self.status[arguments["thread_id"]] = "resolved"
             return {"ok": True}
+        if name == "chatroom_get_thread" and arguments.get("mode") == "full":
+            verdict = f"<!-- mindwire:verdict head_sha={_HEAD} event=APPROVE -->"
+            messages = [
+                {
+                    "msg_id": "m1",
+                    "author": "naysayer-pr-review",
+                    "role": "naysayer",
+                    "content": verdict,
+                }
+            ]
+            return {"thread": {"status": "active", "msg_count": 1}, "messages": messages}
         if name == "chatroom_get_thread":
             return {"thread": {"status": self.status.get(arguments["thread_id"], "active")}}
         raise AssertionError(name)
@@ -81,7 +93,11 @@ class _GitHub:
     async def fetch_pr_state(self, pr: PrRef) -> PrState:
         if pr.number == 1:
             return PrState(
-                ref=pr, resolution=PrResolution.CLOSED, closed_at=_CLOSED_AT, merged=True
+                ref=pr,
+                resolution=PrResolution.CLOSED,
+                closed_at=_CLOSED_AT,
+                merged=True,
+                head_sha=_HEAD,
             )
         return PrState(ref=pr, resolution=PrResolution.OPEN)
 
@@ -171,3 +187,27 @@ def test_empty_role_exits_2(tmp_path: Path) -> None:
 
 def test_bad_setting_exits_2(tmp_path: Path) -> None:
     assert _MODULE.main(["--breaker", "0", "--config", str(tmp_path / "x.json")]) == 2
+
+
+def test_only_file_is_parsed(tmp_path: Path) -> None:
+    path = tmp_path / "only.json"
+    path.write_text(json.dumps([{"project": _P, "thread_id": f"T-pr-review-{_P}-1"}]))
+    args = _MODULE.build_parser().parse_args(["--only", str(path)])
+    assert _MODULE.settings_from_args(args).only == frozenset({(_P, f"T-pr-review-{_P}-1")})
+
+
+@pytest.mark.parametrize("text", ["{}", "[1]", '[{"project": ""}]', "not json"])
+def test_bad_only_file_exits_2(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "only.json"
+    path.write_text(text)
+    assert _MODULE.main(["--config", str(tmp_path / "missing.json"), "--only", str(path)]) == 2
+
+
+def test_only_excluding_everything_closes_nothing(inner: _Inner, tmp_path: Path) -> None:
+    path = tmp_path / "only.json"
+    path.write_text(json.dumps([{"project": _P, "thread_id": "T-other"}]))
+    args = _MODULE.build_parser().parse_args(["--enable", "--only", str(path)])
+    settings = _MODULE.settings_from_args(args)
+    out = asyncio.run(_MODULE._run(_config(), None, settings, tmp_path / "state"))
+    assert out["closed"] == []
+    assert "chatroom_close_thread" not in inner.calls
