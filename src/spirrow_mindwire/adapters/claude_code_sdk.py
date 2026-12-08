@@ -49,6 +49,12 @@ from claude_agent_sdk import (
     ToolPermissionContext,
 )
 
+from ..claude_code.tools.deploy_facts_server import (
+    DEPLOY_FACTS_ALLOWED_TOOLS,
+    DEPLOY_FACTS_SERVER_NAME,
+    DeployFactsSources,
+    build_deploy_facts_mcp_server,
+)
 from ..claude_code.tools.readonly_server import (
     READONLY_ALLOWED_TOOLS,
     READONLY_SERVER_NAME,
@@ -493,8 +499,14 @@ class ClaudeCodeSdkAdapter:
         client_factory: Callable[[Any], _SdkClient] | None = None,
         spawn_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         readonly_mcp: McpToolCaller | None = None,
+        deploy_facts: DeployFactsSources | None = None,
     ) -> None:
         self._cwd = cwd
+        # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
+        # given, each session gets the in-process ``mindwire-deploy-facts`` server (three read-only
+        # tools, fixed fields only) and its tool names in ``allowed_tools``. Only
+        # ``build_proposer`` passes it; ``build_deploy_facts_mcp_server`` refuses any other role.
+        self._deploy_facts = deploy_facts
         # ADR-2026-12-06-26: when a Magickit client is given, each session gets the in-process
         # ``mindwire-readonly`` server (read-only allowlist, results redacted) and its tool names
         # in ``allowed_tools``. ``None`` attaches nothing. The ``can_use_tool`` guard must admit
@@ -537,6 +549,11 @@ class ClaudeCodeSdkAdapter:
                 self._readonly_mcp, role=role, on_event=ctx.on_event_log
             )
             allowed_tools.extend(READONLY_ALLOWED_TOOLS)
+        if self._deploy_facts is not None:
+            mcp_servers[DEPLOY_FACTS_SERVER_NAME] = build_deploy_facts_mcp_server(
+                self._deploy_facts, role=role, on_event=ctx.on_event_log
+            )
+            allowed_tools.extend(DEPLOY_FACTS_ALLOWED_TOOLS)
         options = ClaudeAgentOptions(
             cwd=self._cwd,
             # Through a file, as the other two roles do (see ``_command_line``).
