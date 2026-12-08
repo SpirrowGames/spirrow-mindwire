@@ -631,6 +631,30 @@ def render_merge_self_line(pr_ref: str, head_sha: str) -> str:
     )
 
 
+#: The two fields :func:`render_merge_self_line` writes, read back. Column zero, ``pr=`` then
+#: ``head=``; the rest of the line (the prose after them) is not read.
+_MERGE_SELF_FIELDS_RE = re.compile(
+    rf"^{re.escape(MERGE_SELF_MARK)} pr=(?P<pr>\S+) head=(?P<head>[0-9A-Fa-f]+)(?:\s|$)"
+)
+
+
+def merge_self_fields(body: str) -> list[tuple[str, str]]:
+    """Every column-zero ``MERGE-SELF: pr=<ref> head=<sha>`` line in ``body``, as ``(ref, sha)``.
+
+    The gate resume (:func:`~.gate_resume.resume_candidate`, T-guard-i-blocks-post-merge-
+    readonly-checks) reads these to find the PR and head a MERGE relay was about. A list, not the
+    first match, so the caller can refuse a body with more than one (the same rule as
+    :func:`~spirrow_mindwire.github.reviews.parse_verdict_footer`). ``ref`` is raw and ``sha`` is
+    normalised (:func:`normalize_sha`). A line with the mark but without both fields is skipped.
+    """
+    out: list[tuple[str, str]] = []
+    for line in body.splitlines():
+        match = _MERGE_SELF_FIELDS_RE.match(line)
+        if match:
+            out.append((match.group("pr"), normalize_sha(match.group("head"))))
+    return out
+
+
 def is_merge_self_relay(body: str) -> bool:
     """Does ``body`` carry the column-zero :data:`MERGE_SELF_MARK` line a MERGE relay writes?
 
@@ -819,6 +843,7 @@ __all__ = [
     "is_merge_self_relay",
     "is_merge_wait_relay",
     "is_receiving_thread",
+    "merge_self_fields",
     "mergeable_unknown_since",
     "normalize_sha",
     "prior_advisory_approvals",

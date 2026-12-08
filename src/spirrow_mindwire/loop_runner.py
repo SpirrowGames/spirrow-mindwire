@@ -156,8 +156,10 @@ from .git_sync import (
 )
 from .github.client import (
     CheckRollup,
+    CiStatus,
     EnvironmentTerminalError,
     GitHubClient,
+    PrMergeFacts,
     PrRef,
     PrState,
     ReviewInfo,
@@ -1122,7 +1124,9 @@ class _PerCallCheckRollupSource:
 
 
 class _PerCallGateResumeSource:
-    """``ReviewSource`` + ``PrHeadSource`` for the gate resume (:mod:`.conductor.gate_resume`).
+    """``ReviewSource`` + ``PrHeadSource`` + ``MergeFactsSource`` for the gate resume.
+
+    (:mod:`.conductor.gate_resume`; the MERGE reads: T-guard-i-blocks-post-merge-readonly-checks.)
 
     One client per read.
 
@@ -1152,6 +1156,18 @@ class _PerCallGateResumeSource:
         token = self._token if self._token is not None else naysayer_github_token()
         async with GitHubClient(token) as client:
             return await client.fetch_pr_head_sha_strict(pr)
+
+    async def fetch_pr_merge_facts_strict(self, pr: PrRef) -> PrMergeFacts:
+        """The MERGE resume's PR read (``MergeFactsSource``); fail-loud, same token."""
+        token = self._token if self._token is not None else naysayer_github_token()
+        async with GitHubClient(token) as client:
+            return await client.fetch_pr_merge_facts_strict(pr)
+
+    async def fetch_ci_status(self, pr: PrRef) -> CiStatus:
+        """The MERGE resume's CI read: the gate's own ``fetch_ci_status``, same token."""
+        token = self._token if self._token is not None else naysayer_github_token()
+        async with GitHubClient(token) as client:
+            return await client.fetch_ci_status(pr)
 
 
 class _PerCallPrStateSource:
@@ -1377,6 +1393,9 @@ def build_conductor(
             # msg-7563 修正 1): a fine-grained PAT cannot read the rollup's GraphQL contexts on
             # a private repo, so the RC resume no longer reads the rollup at all.
             head_source=resume_reads,
+            # The MERGE resume's PR + CI read (T-guard-i-blocks-post-merge-readonly-checks, Bohr
+            # msg-11390 案 A): the same per-call source and token as the reviews and the head.
+            merge_source=resume_reads,
             # Settled-PR check (Bohr msg-7560 v0.4 (b)): a ``NEXT: pr-review`` on a PR GitHub
             # already reports merged / closed posts that fact instead of re-gating. Wired
             # unconditionally; an unreadable state keeps the pre-change path. No token argument on
