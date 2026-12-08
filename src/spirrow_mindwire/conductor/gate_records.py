@@ -818,7 +818,94 @@ def decide_relay_route(
     return RelayRoute.HUMAN
 
 
+# ---- advisory promotion on R6 (T-gate-advisory-approve-pr-review-rejected-by-r6 v0.2) ---------- #
+#
+# :data:`ADVISORY_SELF_TRIAGE_INSTRUCTION` tells the implementer to hand an advisory-only APPROVE
+# back with ``NEXT: pr-review`` and promises "the APPROVE is re-shown and goes on to auto-merge or
+# the merge wait". That hand-off is a self-nomination on an already-reviewed head, so admission
+# answers R6. Nothing carried out the promise, and R6 went to the human (msg-11074, verimend
+# msg-591). The conductor now carries it out on R6 without re-firing the gate (Bohr msg-11438 D1,
+# msg-11440 v0.2, which Einstein approved). These helpers are the pure half: the marker the
+# promotion note carries and the test for "this relay is an advisory APPROVE still waiting for
+# its triage".
+
+#: The two routes a promotion can take, recorded on its marker (v0.2 D3). ``merge`` is the MERGE
+#: route (the implementer merges a develop-bound PR); ``merge_wait`` is every other base.
+ADVISORY_PROMOTED_MERGE: Final = "merge"
+ADVISORY_PROMOTED_MERGE_WAIT: Final = "merge_wait"
+
+_ADVISORY_PROMOTED_RE = re.compile(
+    r"<!-- mindwire:advisory-promoted v1 head=([0-9A-Fa-f]{7,40}) route=(merge_wait|merge) -->"
+)
+
+
+def render_advisory_promoted_marker(*, head: str, route: str) -> str:
+    """The marker on an R6 promotion note: the head it promoted and the route it took (D3).
+
+    An HTML comment, so it is not a column-zero ``MERGE-WAIT:`` / ``MERGE-SELF:`` line, a verdict
+    heading, a verdict footer or a ci-route marker: ``verdict_heads``, ``ci_route_heads`` and
+    :func:`prior_advisory_approvals` read nothing from it (pinned in test_advisory_promotion.py).
+    """
+    if route not in (ADVISORY_PROMOTED_MERGE, ADVISORY_PROMOTED_MERGE_WAIT):
+        raise ValueError(f"unknown advisory-promoted route: {route!r}")
+    return f"<!-- mindwire:advisory-promoted v1 head={normalize_sha(head)} route={route} -->"
+
+
+def advisory_promoted_route(body: str, head: str) -> str | None:
+    """The route of the promotion marker in ``body`` for ``head``, or ``None`` when it has none.
+
+    A marker naming another head is not this head's promotion: a push moves the head, and the
+    new head is gated again (R7), never promoted off the old head's note.
+    """
+    want = normalize_sha(head)
+    for sha, route in _ADVISORY_PROMOTED_RE.findall(body):
+        if normalize_sha(sha) == want:
+            return str(route)
+    return None
+
+
+def awaits_advisory_triage(body: str) -> bool:
+    """Is ``body`` a verdict relay that sent an advisory APPROVE to the implementer for triage?
+
+    All of: exactly one verdict footer with ``event=APPROVE``; an objection block that parses to
+    neither ``EMPTY`` nor ``MISSING`` (:func:`carries_advisory`); and neither a column-zero
+    ``MERGE-WAIT:`` nor ``MERGE-SELF:`` line, i.e. not the HUMAN or MERGE route — what is left is
+    the IMPLEMENTER route of :func:`decide_relay_route`. The caller checks the heading and the head.
+    """
+    footer = parse_verdict_footer(body)
+    if footer is None or footer[1] is not ReviewEvent.APPROVE:
+        return False
+    if not carries_advisory(ReviewEvent.APPROVE, parse_objections(body).status):
+        return False
+    return not is_merge_wait_relay(body) and not is_merge_self_relay(body)
+
+
+def advisory_promotion_route(
+    relay_body: str,
+    implementer: str | None,
+    base_ref: str | None,
+    ci_state: CiState | None,
+) -> RelayRoute:
+    """The route an R6 advisory promotion of ``relay_body`` takes (v0.2 D1).
+
+    :func:`decide_relay_route` for an APPROVE with this relay's objections and ONE prior advisory
+    APPROVE: the row the second advisory APPROVE on the PR takes when the gate is fired again,
+    here without firing it. So MERGE needs a base on :data:`AUTO_MERGE_BASES` and CI SUCCESS, and
+    everything else, an unread base or CI included, is HUMAN (the merge wait).
+    """
+    return decide_relay_route(
+        ReviewEvent.APPROVE,
+        parse_objections(relay_body).status,
+        1,
+        implementer,
+        base_ref,
+        ci_state,
+    )
+
+
 __all__ = [
+    "ADVISORY_PROMOTED_MERGE",
+    "ADVISORY_PROMOTED_MERGE_WAIT",
     "ADVISORY_SELF_TRIAGE_INSTRUCTION",
     "AUTO_MERGE_BASES",
     "CI_ROUTE_CI_RED",
@@ -833,6 +920,9 @@ __all__ = [
     "CiRouteCause",
     "RelayRoute",
     "admission_heading_pr_ref",
+    "advisory_promoted_route",
+    "advisory_promotion_route",
+    "awaits_advisory_triage",
     "carries_advisory",
     "ci_hold_head",
     "ci_route_entries",
@@ -849,6 +939,7 @@ __all__ = [
     "prior_advisory_approvals",
     "relay_heading_pr_ref",
     "render_admission_heading",
+    "render_advisory_promoted_marker",
     "render_ci_hold_marker",
     "render_ci_route_marker",
     "render_merge_self_line",
