@@ -34,6 +34,7 @@ from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
     daemon_checkout_dir,
     deployed_contains,
     git_argv,
+    parse_material_push_records,
 )
 from spirrow_mindwire.value_objects import Event, Role
 
@@ -295,6 +296,63 @@ def test_material_push_key_and_since_filter(tmp_path: Path) -> None:
     assert [r["time"] for r in deploys["records"]] == ["2026-12-08T09:00:00+09:00"]
 
 
+@pytest.mark.parametrize(
+    "rest, expected",
+    [
+        # The PR-gate's example: the jev lookup error carries `rules=absent` before the real
+        # `rules=sent(n=6)`. The rules field is withheld, never reported as absent.
+        (
+            "head=msg-777 replaced=False jev=absent (lookup failed: rules=absent ) "
+            f"rules_hash={RULES_SHA} rules=sent(n=6) spawn_blocked=absent (1 ms) url=u link=l",
+            ("msg-777", RULES_SHA, None, None),
+        ),
+        # The lookup error carries every field token, with its own `)` and an em dash.
+        (
+            "head=msg-777 replaced=False jev=absent (lookup failed: x) head=msg-1 "
+            "rules_hash=absent rules=dropped (y) — z) "
+            f"rules_hash={RULES_SHA} rules=sent(n=6) spawn_blocked=absent (1 ms) url=u link=l",
+            ("msg-777", None, None, None),
+        ),
+        # The rules_hash error carries `rules=sent(n=99)` before the real `rules=absent`.
+        (
+            f"head=msg-777 replaced=False jev=present rules_hash={RULES_SHA} "
+            "(rules_hash_error: boom rules=sent(n=99)) rules=absent spawn_blocked=absent "
+            "(1 ms) url=u link=l",
+            ("msg-777", RULES_SHA, None, None),
+        ),
+        # The HTTP body snippet after ` — ` carries conflicting tokens.
+        (
+            f"head=msg-777 jev=present rules_hash={RULES_SHA} rules=absent spawn_blocked=absent "
+            "— HTTP 500 head=msg-9 rules_hash=absent rules=sent(n=3) — 通知は継続",
+            ("msg-777", None, None, None),
+        ),
+        # A conflicting token without the leading space is not an anchor: the fields stay read.
+        (
+            "head=msg-777 replaced=False jev=absent (lookup failed: (rules=absent) "
+            f"rules_hash={RULES_SHA} rules=sent(n=6) spawn_blocked=absent (1 ms) url=u link=l",
+            ("msg-777", RULES_SHA, "sent", 6),
+        ),
+        # head is read at its one position only: not first, not read.
+        (
+            f"replaced=False head=msg-777 jev=present rules_hash={RULES_SHA} rules=absent",
+            (None, RULES_SHA, "absent", None),
+        ),
+    ],
+)
+def test_a_field_token_inside_a_diagnostic_is_never_taken_for_the_field(
+    rest: str, expected: tuple[Any, ...]
+) -> None:
+    """Gate round 1, objection 2: a token inside diagnostic text never becomes the field.
+
+    A field whose position cannot be told apart from such text is null, not guessed.
+    """
+    line = _p("2026-12-08 09:02:00+09:00", "material push: spirrow-mindwire/T-x " + rest)
+    payload = parse_material_push_records([line], None, None)
+    (record,) = payload["records"]
+    got = (record["head"], record["rules_hash"], record["rules_state"], record["rules_n"])
+    assert got == expected
+
+
 def test_only_yesterday_and_today_are_read(tmp_path: Path) -> None:
     payload = _payload(_call(_server(_sources(_logs(tmp_path)), []), "deploy_records", {}))
     assert "3333333" not in json.dumps(payload)
@@ -405,10 +463,40 @@ def test_deployed_contains_runs_fixed_argv_only(code: int, expected: Any, tmp_pa
     assert result == {"deployed_sha": head, "contains": expected}
     assert calls == [
         git_argv("git", root, "rev-parse", "--verify", "HEAD"),
-        git_argv("git", root, "merge-base", "--is-ancestor", "124e204", "HEAD"),
+        git_argv("git", root, "merge-base", "--is-ancestor", "124e204", head),
     ]
     assert all("fetch" not in argv for argv in calls)
     assert calls[0][:5] == ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]
+
+
+def test_ancestry_is_checked_against_the_sha_it_returns(tmp_path: Path) -> None:
+    """Gate round 1, objection 1: HEAD moving between the two git calls cannot mix two answers.
+
+    HEAD is A when it is read; a deploy then fast-forwards it to B before the ancestry check; the
+    target is B. The answer is about A, which does not contain B — never ``{A, true}``.
+    """
+    repo = tmp_path / "daemon"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "a")
+    a = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "next")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "b")
+    b = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        done = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if len(calls) == 1:  # the deploy lands right after HEAD was read
+            _git(repo, "merge", "-q", "--ff-only", "next")
+        return done
+
+    result = deployed_contains(_sources(tmp_path, repo), b, runner)
+    assert _git(repo, "rev-parse", "HEAD") == b  # HEAD really moved between the two calls
+    assert result == {"deployed_sha": a, "contains": False}
+    assert calls[1][-2:] == [b, a]
 
 
 def test_deployed_contains_without_a_checkout_is_unknown(tmp_path: Path) -> None:

@@ -21,7 +21,10 @@ What this server is, and is not:
   The result then also passes :func:`~spirrow_mindwire.magickit.readonly_redact.redact_result`
   (a second layer, not the guarantee: the guarantee is the field allowlist).
 * ``deployed_contains`` runs exactly two git commands with a fixed argv and no shell
-  (``rev-parse --verify HEAD`` and ``merge-base --is-ancestor <target> HEAD``), with
+  (``rev-parse --verify HEAD`` and ``merge-base --is-ancestor <target> <that sha>`` — the
+  ancestry is checked against the full sha just read, not ``HEAD`` again, so a deploy that moves
+  HEAD between the two commands cannot pair one sha with the other's answer; pinned by
+  ``tests/test_deploy_facts_server.py::test_ancestry_is_checked_against_the_sha_it_returns``), with
   ``--no-optional-locks`` and a reduced environment that carries no token. It never fetches.
 * Proposer only: :func:`build_deploy_facts_mcp_server` refuses every other role (pinned by
   ``tests/test_deploy_facts_server.py::test_only_the_proposer_may_build_the_server``). Nothing here
@@ -100,8 +103,6 @@ _SHA = r"[0-9a-f]{7,40}"
 _SHA_RE = re.compile(rf"\A{_SHA}\Z")
 _FULL_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _KEY_RE = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
-_HEAD_RE = re.compile(r"\Amsg-\d{1,12}\Z")
-_RULES_HASH_RE = re.compile(r"\A[0-9a-f]{8,128}\Z")
 
 # The wrapper's line prefix: ``Format-LogLine`` in deploy/run-conductor-scheduled.ps1
 # (``[yyyy-MM-dd HH:mm:ssK] [wrapper] ``; ``K`` is ``Z`` or ``+hh:mm`` / ``-hh:mm``).
@@ -119,10 +120,9 @@ _UP_TO_DATE_RE = re.compile(
 )
 _DEPLOY_MARKERS = ("] [wrapper] deployed ", "] [wrapper] repo up to date (")
 
-# ``Push-DecisionMaterial``'s lines. Only the prefix is matched whole; after it, single tokens are
-# picked out of the part BEFORE the first `` — `` or `` url=`` (where the HTTP body snippet, the
-# error text and the URL start), each re-checked against its own shape. Nothing else of the line
-# is kept.
+# ``Push-DecisionMaterial``'s lines. Only the prefix is matched whole; after it, the three fields
+# are read at their structural positions (see the anchors below), each re-checked against its own
+# shape. Nothing else of the line is kept.
 _PUSH_RE = re.compile(
     rf"\A{_PREFIX}material push"
     r"(?P<kind>: | FAILED \(non-fatal\): | FAILED \(rules rejected: [^)]*\): | skipped: )"
@@ -134,9 +134,22 @@ _PUSH_OUTCOME = {
     " FAILED (non-fatal): ": "failed",
     " skipped: ": "skipped",
 }
-_HEAD_TOKEN_RE = re.compile(r"(?:^| )head=(msg-\d{1,12})(?= |$)")
-_RULES_HASH_TOKEN_RE = re.compile(r"(?:^| )rules_hash=([0-9a-f]{8,128}|absent)(?= |$)")
-_RULES_TOKEN_RE = re.compile(r"(?:^| )rules=(?:(sent)\(n=(\d{1,4})\)|(absent)(?= |$)|(dropped) \()")
+# Where each field sits in ``rest`` (everything after the key). The wrapper writes
+# `` head=$head`` first, so ``head`` is read at that one position only. ``rules_hash=`` and
+# ``rules=`` come after ``jev=absent (lookup failed: <text>)`` and
+# ``rules_hash=<x> (rules_hash_error: <text>)``, whose text can be anything — including a
+# ``rules=absent``. The real `` rules_hash=`` / `` rules=`` token is on every non-skipped line
+# (Get-RulesHashField always sets both notes), so when its anchor occurs exactly once in ``rest``
+# that occurrence is the wrapper's own; when it occurs more than once the field is withheld
+# (``None``), never guessed. Pinned by ``tests/test_deploy_facts_server.py::
+# test_a_field_token_inside_a_diagnostic_is_never_taken_for_the_field``.
+_HEAD_AT_START_RE = re.compile(r"\A head=(msg-\d{1,12})(?= )")
+_RULES_HASH_ANCHOR = " rules_hash="
+_RULES_HASH_VALUE_RE = re.compile(
+    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules=)"
+)
+_RULES_ANCHOR = " rules="
+_RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
 
 
 # --- sources and parsing -------------------------------------------------------------------------
@@ -243,7 +256,8 @@ def parse_material_push_records(
 
     ``{time, outcome, key, head, rules_hash, rules_state, rules_n}``. ``outcome`` is ``pushed`` /
     ``failed`` / ``rules_rejected`` / ``skipped``; ``rules_state`` is ``sent`` / ``absent`` /
-    ``dropped`` or ``None`` when the line carries no ``rules=`` token. The reason text of
+    ``dropped`` or ``None`` when the line carries no ``rules=`` token or it cannot be told apart
+    from diagnostic text on the line (:func:`_push_fields`). The reason text of
     ``dropped (…)`` and every other free text are never returned.
     """
     records: list[dict[str, Any]] = []
@@ -270,28 +284,10 @@ def parse_material_push_records(
             continue
         kind = m.group("kind")
         outcome = _PUSH_OUTCOME.get(kind, "rules_rejected")
-        rest = m.group("rest")
         head = rules_hash = rules_state = None
         rules_n: int | None = None
         if outcome != "skipped":
-            # Tokens are taken only from before the first free-text separator.
-            scan = rest
-            for sep in (" — ", " url="):
-                idx = scan.find(sep)
-                if idx != -1:
-                    scan = scan[:idx]
-            hm = _HEAD_TOKEN_RE.search(scan)
-            head = hm.group(1) if hm and _HEAD_RE.match(hm.group(1)) else None
-            rh = _RULES_HASH_TOKEN_RE.search(scan)
-            if rh:
-                value = rh.group(1)
-                rules_hash = value if value == "absent" or _RULES_HASH_RE.match(value) else None
-            rm = _RULES_TOKEN_RE.search(scan)
-            if rm:
-                if rm.group(1):
-                    rules_state, rules_n = "sent", int(rm.group(2))
-                else:
-                    rules_state = rm.group(3) or rm.group(4)
+            head, rules_hash, rules_state, rules_n = _push_fields(m.group("rest"))
         records.append(
             {
                 "time": when.isoformat(),
@@ -304,6 +300,29 @@ def parse_material_push_records(
             }
         )
     return _bounded(records, dropped)
+
+
+def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | None]:
+    """``(head, rules_hash, rules_state, rules_n)`` read at their structural positions in ``rest``.
+
+    A field whose position cannot be told apart from diagnostic text on the line is ``None``.
+    """
+    hm = _HEAD_AT_START_RE.match(rest)
+    head = hm.group(1) if hm else None
+    rules_hash: str | None = None
+    if rest.count(_RULES_HASH_ANCHOR) == 1:
+        at = rest.index(_RULES_HASH_ANCHOR) + len(_RULES_HASH_ANCHOR)
+        rh = _RULES_HASH_VALUE_RE.match(rest, at)
+        rules_hash = rh.group(1) if rh else None
+    rules_state: str | None = None
+    rules_n: int | None = None
+    if rest.count(_RULES_ANCHOR) == 1:
+        rm = _RULES_VALUE_RE.match(rest, rest.index(_RULES_ANCHOR) + len(_RULES_ANCHOR))
+        if rm and rm.group(1):
+            rules_state, rules_n = "sent", int(rm.group(2))
+        elif rm:
+            rules_state = rm.group(3) or rm.group(4)
+    return head, rules_hash, rules_state, rules_n
 
 
 def _bounded(records: list[dict[str, Any]], dropped: int) -> dict[str, Any]:
@@ -364,7 +383,7 @@ def deployed_contains(
         return unknown
     try:
         anc = runner(
-            git_argv(sources.git, checkout, "merge-base", "--is-ancestor", target_sha, "HEAD")
+            git_argv(sources.git, checkout, "merge-base", "--is-ancestor", target_sha, deployed)
         )
     except (OSError, subprocess.SubprocessError):
         return {"deployed_sha": deployed, "contains": "unknown"}
@@ -510,8 +529,10 @@ class DeployFactsTools:
             tool(
                 "material_push_records",
                 "Decision-material push records from the conductor log (yesterday and today): "
-                "time, outcome, key, head, rules_hash, rules_state, rules_n. Optional `since` "
-                "and `key` (<project>/<thread_id>). Read-only; raw log lines are never returned.",
+                "time, outcome, key, head, rules_hash, rules_state, rules_n. A field is null when "
+                "the line does not carry it or it cannot be told apart from error text on it. "
+                "Optional `since` and `key` (<project>/<thread_id>). Read-only; raw log lines are "
+                "never returned.",
                 {
                     "type": "object",
                     "properties": {"since": _STR, "key": _STR},
