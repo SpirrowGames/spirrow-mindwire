@@ -46,7 +46,6 @@ from .phase2 import (
     due_at,
     judge_gate_verdict,
     order_candidates,
-    prune_state,
 )
 
 #: The tag every driver-opened ledger carries (magickit ``PR_GATE_THREAD_TAG``).
@@ -256,7 +255,14 @@ async def run_only_tick(
     ]
     report.preclassified = [entry_to_json(e) for e in entries]
     passed = [e.row for e in entries if e.cls is EntryClass.PASS and e.row is not None]
-    state = prune_state(state, passed)
+    # No pruning here, unlike run_tick: an --only tick sees only its own entries, so it has
+    # no evidence about any other ledger's eligibility. Every loaded record is kept, and
+    # only a record this tick attempts is changed below (popped on close, bumped on
+    # refusal). Pinned by tests/test_pr_review_sweep_phase2_only.py::
+    # test_only_tick_keeps_retry_state_it_has_no_evidence_about and, through the CLI's
+    # state file, tests/test_pr_review_sweep_phase2_cli.py::
+    # test_aborted_only_run_keeps_other_ledgers_state_file.
+    state = dict(state)
     bad = next((e for e in entries if e.cls is EntryClass.UNCLASSIFIABLE), None)
     if bad is not None:
         report.aborted = (bad.project, bad.thread_id, bad.reason)

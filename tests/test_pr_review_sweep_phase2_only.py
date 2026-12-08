@@ -28,9 +28,11 @@ from spirrow_mindwire.pr_review_sweep.allowlist import (
 )
 from spirrow_mindwire.pr_review_sweep.phase1 import LedgerRow, Phase1Class
 from spirrow_mindwire.pr_review_sweep.phase2 import (
+    AttemptRecord,
     AttemptResult,
     NotReached,
     Phase2Settings,
+    State,
     report_to_json,
 )
 
@@ -174,10 +176,11 @@ def _tick(
     *,
     enabled: bool = True,
     rows: list[LedgerRow] | None = None,
+    state: State | None = None,
 ) -> Any:
     settings = Phase2Settings(enabled=enabled, only=frozenset(only))
     return asyncio.run(
-        run_only_tick(chat, chat if enabled else None, gh, rows or [], {}, _NOW, settings)
+        run_only_tick(chat, chat if enabled else None, gh, rows or [], state or {}, _NOW, settings)
     )
 
 
@@ -385,3 +388,40 @@ def test_only_entry_outside_the_list_is_never_touched() -> None:
     assert chat.closes == ["T-pr-review-spirrow-mindwire-2"]
     touched = {a["thread_id"] for _, a in chat.calls}
     assert touched == {"T-pr-review-spirrow-mindwire-2"}
+
+
+# --- retry state (gate round 1, objection 1) -----------------------------------------------
+
+
+def test_only_tick_keeps_retry_state_it_has_no_evidence_about() -> None:
+    chat, gh = _Chat(), _GitHub()
+    _three(chat, gh)
+    backoff = AttemptRecord(_NOW, 4, _CLOSED_AT)
+    other = (_MK, "T-pr-review-spirrow-magickit-9")  # outside the allow-list
+    unrelated = (_MW, "T-pr-review-spirrow-mindwire-3")  # configured, not allow-listed
+    closed = (_MW, "T-pr-review-spirrow-mindwire-2")  # allow-listed, closes this tick
+    state: State = {other: backoff, unrelated: backoff, closed: AttemptRecord(_CLOSED_AT, 1)}
+    report = _tick(chat, gh, [closed], state=state)
+    assert chat.closes == ["T-pr-review-spirrow-mindwire-2"]
+    assert report.state == {other: backoff, unrelated: backoff}
+    assert closed in state  # the caller's map is not mutated
+
+
+@pytest.mark.parametrize("only", [[], [(_MW, "T-other")]])
+def test_aborted_or_empty_only_tick_keeps_every_record(only: list[tuple[str, str]]) -> None:
+    chat, gh = _Chat(), _GitHub()
+    _three(chat, gh)
+    state: State = {(_MW, "T-pr-review-spirrow-mindwire-1"): AttemptRecord(_NOW, 2, _CLOSED_AT)}
+    report = _tick(chat, gh, only, state=state)
+    assert chat.closes == []
+    assert report.state == state
+
+
+def test_only_tick_non_pass_entry_keeps_its_record() -> None:
+    chat, gh = _Chat(), _GitHub()
+    only = _three(chat, gh)
+    chat.threads[(_MW, "T-pr-review-spirrow-mindwire-2")]["messages"].pop()  # no verdict
+    key = (_MW, "T-pr-review-spirrow-mindwire-2")
+    record = AttemptRecord(_CLOSED_AT, 3, _CLOSED_AT)
+    report = _tick(chat, gh, only, state={key: record})
+    assert report.state == {key: record}

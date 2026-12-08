@@ -212,3 +212,23 @@ def test_only_excluding_everything_closes_nothing(inner: _Inner, tmp_path: Path)
     assert out["closed"] == []
     assert out["aborted"]["thread_id"] == "T-other"
     assert "chatroom_close_thread" not in inner.calls
+
+
+def test_aborted_only_run_keeps_other_ledgers_state_file(inner: _Inner, tmp_path: Path) -> None:
+    """Gate round 1 objection 1: an --only run must not erase retry state it never judged."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    backoff: State = {
+        (_P, f"T-pr-review-{_P}-2"): AttemptRecord(
+            datetime.now(UTC) - timedelta(hours=1), 3, datetime.now(UTC) - timedelta(days=2)
+        )
+    }
+    before = _MODULE.dump_state(_P, backoff)
+    (state_dir / f"{_P}.json").write_text(before, encoding="utf-8")
+    path = tmp_path / "only.json"
+    path.write_text(json.dumps([{"project": _P, "thread_id": "T-other"}]))
+    args = _MODULE.build_parser().parse_args(["--enable", "--only", str(path)])
+    out = asyncio.run(_MODULE._run(_config(), None, _MODULE.settings_from_args(args), state_dir))
+    assert out["aborted"]["thread_id"] == "T-other"
+    saved = json.loads((state_dir / f"{_P}.json").read_text(encoding="utf-8"))
+    assert saved == json.loads(before)
