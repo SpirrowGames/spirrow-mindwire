@@ -141,9 +141,19 @@ is derived from this entry:
 | Stop watchdog | Its projects are the `clones` keys plus the projects of `candidates` and `projects`; its repositories are the clones' `origin` remotes (`stall_ledger/scope.py`). |
 | Settled close, ledger drift | Run for the same projects, when switched on. |
 
-A project with live threads but no `clones` entry is still scanned, but its threads appear in the
-digest as `clones 未登録` (not registrable) and its open PRs are not counted
-(`project liveness: no clones entry`).
+A project the sweep does not know about is never scanned, so it never shows up in any of these
+diagnostics. The sweep's projects are only the ones `sweep.json` names: the `candidates`'
+projects, the `clones` keys and `projects` (the union `scripts/unregistered_threads.py`
+enumerates, see its docstring, and `settled_close/config.py` `sweep_projects`). Nothing reads the
+chatroom's own project set (`sweep_projects` says why), so a project with live threads that is in
+none of those three keys raises no `clones 未登録`, no `project liveness` line and no alert. Its
+threads simply never get a turn. This is how `spirrow-cognilens` went unnoticed from 2026-12-05
+to 2026-12-08 (T-cognilens-not-in-conductor-clones). Adding the `clones` entry is the step that
+makes the project visible at all.
+
+A project that is in `candidates` or `projects` but has no `clones` entry is scanned. Its
+discovered threads appear in the digest as `clones 未登録` (not registrable), and its open PRs
+are not counted (`project liveness: no clones entry`).
 
 **Everything else is optional:**
 
