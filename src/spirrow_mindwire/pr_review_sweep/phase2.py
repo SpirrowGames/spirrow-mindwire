@@ -14,9 +14,12 @@ is not the same as the work ending (msg-2016 §3.1).
 Two narrowings from msg-11491 / msg-11495 (DECIDED [security-tighten]: they only shrink
 what may be closed; magickit's own close sanction is unchanged):
 
-* ``--only``: :attr:`Phase2Settings.only` restricts the candidates to an explicit
-  allow-list of ``(project, thread_id)``. A ledger outside it is never attempted, and one
-  outside it can no longer block an allow-listed one queued behind it.
+* ``--only``: :attr:`Phase2Settings.only` restricts the tick to an explicit allow-list of
+  ``(project, thread_id)``. Such a tick runs through
+  :func:`~spirrow_mindwire.pr_review_sweep.allowlist.run_only_tick`, not :func:`run_tick`:
+  every entry's PR is resolved from the thread title and every entry is classified, (G)
+  and (V), **before the first close**; one unclassifiable entry means no close at all
+  (msg-11508). A ledger outside the list is never attempted and cannot block one in it.
 * **Check (V)** (:func:`check_gate_verdict`), run right before each close. The ledger
   thread is read in full, and the close is sent only if the **last** gate verdict record
   in it is ``author=naysayer-pr-review``, ``role=naysayer``, ``event=APPROVE`` on the PR's
@@ -505,10 +508,11 @@ class Phase2Report:
     breaker_tripped: bool = False
     #: Check (V) read the thread in full and the evidence did not fit: skipped, not tried.
     gate_unverified: list[tuple[LedgerRow, str]] = field(default_factory=list)
-    #: Check (V) could not classify this ledger, so the tick stopped at it.
-    aborted: tuple[LedgerRow, str] | None = None
-    #: ``--only`` entries that are not a due-or-deferred close candidate this tick.
-    only_not_candidates: list[tuple[str, str]] = field(default_factory=list)
+    #: ``(project, thread_id, reason)`` of the ledger that could not be classified; the tick
+    #: stopped there.
+    aborted: tuple[str, str, str] | None = None
+    #: ``--only`` ticks only: every entry's pre-classification, before any close (msg-11508).
+    preclassified: list[dict[str, Any]] | None = None
     #: The state after the tick. Written back only when enabled.
     state: State = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -546,13 +550,11 @@ async def run_tick(
     """
     if now.tzinfo is None:
         raise ValueError("run_tick needs an aware 'now'")
+    if settings.only is not None:
+        raise ValueError("run_tick: an --only tick goes through allowlist.run_only_tick")
     candidates = [r for r in rows if r.cls in PHASE2_CANDIDATE_CLASSES]
     state = prune_state(state, candidates)
     report = Phase2Report(settings=settings, now=now, rows=list(rows))
-    if settings.only is not None:
-        candidates = [r for r in candidates if _key(r) in settings.only]
-        present = {_key(r) for r in candidates}
-        report.only_not_candidates = sorted(settings.only - present)
 
     due: list[LedgerRow] = []
     for row in order_candidates(candidates, state):
@@ -582,7 +584,7 @@ async def run_tick(
         try:
             gate = await check_gate_verdict(mcp, row)
         except GateVerdictUnclassifiableError as exc:
-            report.aborted = (row, str(exc))
+            report.aborted = (row.project, row.thread_id, str(exc))
             report.not_reached.extend((r, NotReached.ABORTED) for r in due[index:])
             break
         if not gate.passed:
@@ -673,16 +675,16 @@ def report_to_json(report: Phase2Report) -> dict[str, Any]:
         "breaker_tripped": report.breaker_tripped,
         "gate_unverified": [ref(r) | {"reason": why} for r, why in report.gate_unverified],
         "aborted": (
-            ref(report.aborted[0]) | {"reason": report.aborted[1]} if report.aborted else None
+            {
+                "project": report.aborted[0],
+                "thread_id": report.aborted[1],
+                "reason": report.aborted[2],
+            }
+            if report.aborted
+            else None
         ),
-        "only": None
-        if s.only is None
-        else {
-            "entries": len(s.only),
-            "not_candidates": [
-                {"project": p, "thread_id": t} for p, t in report.only_not_candidates
-            ],
-        },
+        "only_entries": None if s.only is None else len(s.only),
+        "preclassified": report.preclassified,
         "warnings": list(report.warnings),
     }
 

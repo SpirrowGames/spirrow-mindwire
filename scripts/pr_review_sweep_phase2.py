@@ -24,10 +24,16 @@ them up:
   never tried).
 
 ``--only <file>`` restricts the tick to an allow-list: a JSON array of
-``{"project": ..., "thread_id": ...}`` objects. Nothing outside it is attempted.
+``{"project": ..., "thread_id": ...}`` objects. Nothing outside it is attempted. Such a tick
+runs :func:`~spirrow_mindwire.pr_review_sweep.allowlist.run_only_tick`: every entry's PR is
+resolved from the thread title and every entry is classified, (G) and (V), before the
+first close, **with or without** ``--enable``. That pre-classification reads magickit
+(``chatroom_get_thread`` only, through its own read-only client) and GitHub; it never
+writes. One unclassifiable entry means no close at all.
 
-Before each close the ledger thread is read in full and the gate's own verdict record is
-checked (check (V), :func:`~spirrow_mindwire.pr_review_sweep.phase2.check_gate_verdict`).
+Without ``--only``, the ledger thread is read in full just before each close and the gate's
+own verdict record is checked (check (V),
+:func:`~spirrow_mindwire.pr_review_sweep.phase2.check_gate_verdict`).
 
 Output is one JSON object on stdout, ASCII-only. Errors go to stderr. Exit codes: 0 the
 tick ran; 1 the sweep failed before producing a report; 2 bad arguments, config or
@@ -52,6 +58,7 @@ from spirrow_mindwire.filesystem.atomic import atomic_write_text
 from spirrow_mindwire.github.client import GitHubClient
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 from spirrow_mindwire.magickit.read_only import ReadOnlyMcp, ReadOnlyViolationError
+from spirrow_mindwire.pr_review_sweep.allowlist import run_only_tick
 from spirrow_mindwire.pr_review_sweep.config import (
     SweepConfig,
     SweepConfigError,
@@ -97,6 +104,10 @@ def _load_phase1_cli() -> ModuleType:
 
 
 _PHASE1 = _load_phase1_cli()
+
+
+#: The one tool an --only pre-classification calls, enabled or not. Read-only.
+ONLY_READ_TOOLS = frozenset({"chatroom_get_thread"})
 
 
 def default_state_dir() -> Path:
@@ -155,8 +166,18 @@ async def _run(
     projects = [e.project for e in config.entries]
     async with GitHubClient() as github:
         rows, excluded = await collect_rows(read_mcp, github, config)
-    state, warnings = read_state(state_dir, projects)
-    report = await run_tick(close_mcp, rows, state, datetime.now(UTC), settings)
+        if settings.only is not None:
+            # The --only entries may live in projects outside the config: their state is
+            # read and written under their own project files.
+            projects = sorted({*projects, *(p for p, _ in settings.only)})
+        state, warnings = read_state(state_dir, projects)
+        if settings.only is not None:
+            thread_reader = ReadOnlyMcp(inner, ONLY_READ_TOOLS, label="Phase 2 --only")
+            report = await run_only_tick(
+                thread_reader, close_mcp, github, rows, state, datetime.now(UTC), settings
+            )
+        else:
+            report = await run_tick(close_mcp, rows, state, datetime.now(UTC), settings)
     report.warnings.extend(warnings)
     if settings.enabled:
         write_state(state_dir, projects, report.state)

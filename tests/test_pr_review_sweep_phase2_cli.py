@@ -210,4 +210,5 @@ def test_only_excluding_everything_closes_nothing(inner: _Inner, tmp_path: Path)
     settings = _MODULE.settings_from_args(args)
     out = asyncio.run(_MODULE._run(_config(), None, settings, tmp_path / "state"))
     assert out["closed"] == []
+    assert out["aborted"]["thread_id"] == "T-other"
     assert "chatroom_close_thread" not in inner.calls

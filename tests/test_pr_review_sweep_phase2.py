@@ -465,23 +465,10 @@ def test_closed_unmerged_is_not_a_candidate_and_its_state_is_pruned() -> None:
     assert report.state == {}
 
 
-def test_only_restricts_attempts_and_unblocks_a_later_ledger() -> None:
-    rows = [_row(1), _row(2), _row(3)]
-    mcp = _Mcp(closable={_tid(1), _tid(2), _tid(3)})
-    settings = Phase2Settings(enabled=True, max_attempts=1, only=frozenset({(_P, _tid(2))}))
-    report = _tick(mcp, rows, {}, settings=settings)
-    assert mcp.closes == [_tid(2)]
-    assert report.not_reached == []
-
-
-def test_only_reports_entries_that_are_not_candidates() -> None:
-    settings = Phase2Settings(only=frozenset({(_P, _tid(1)), (_P, _tid(9))}))
-    report = _tick(None, [_row(1)], {}, settings=settings)
-    assert [r.thread_id for r in report.would_attempt] == [_tid(1)]
-    assert report_to_json(report)["only"] == {
-        "entries": 2,
-        "not_candidates": [{"project": _P, "thread_id": _tid(9)}],
-    }
+def test_run_tick_refuses_an_only_tick() -> None:
+    settings = Phase2Settings(enabled=True, only=frozenset({(_P, _tid(1))}))
+    with pytest.raises(ValueError, match="run_only_tick"):
+        _tick(_Mcp(), [_row(1)], {}, settings=settings)
 
 
 def test_gate_approve_on_merged_head_lets_the_close_go_out() -> None:
@@ -519,7 +506,7 @@ def test_gate_unclassifiable_stops_the_tick_before_any_further_close(shape: str)
     mcp = _Mcp(closable={_tid(1), _tid(2), _tid(3)}, gate={_tid(2): shape})
     report = _tick(mcp, [_row(1), _row(2), _row(3)], {})
     assert mcp.closes == [_tid(1)]
-    assert report.aborted is not None and report.aborted[0].thread_id == _tid(2)
+    assert report.aborted is not None and report.aborted[1] == _tid(2)
     assert [(r.thread_id, why) for r, why in report.not_reached] == [
         (_tid(2), NotReached.ABORTED),
         (_tid(3), NotReached.ABORTED),
