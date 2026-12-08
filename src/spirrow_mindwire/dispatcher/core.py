@@ -234,8 +234,8 @@ class Dispatcher:
         # :class:`~spirrow_mindwire.spec_pin.PinDispatchAbortError` propagates: this
         # is a fail-loud operational fault (mapping refers to a spec file the
         # writer cannot construct a resolved pin from — Bohr msg-3991
-        # objection 3). Under Phase 1's empty mapping this branch is
-        # unreachable and every dispatch writes a bootstrap pin.
+        # objection 3). The mapping is keyed by (project, thread); an
+        # unmapped thread gets a bootstrap pin.
         #
         # ``write_before_dispatch_async`` defers the blocking file I/O
         # (mkstemp + write + os.replace) to the default thread-pool
@@ -293,7 +293,9 @@ class Dispatcher:
         try:
             if self._spec_pin_writer is not None:
                 await self._spec_pin_writer.write_before_dispatch_async(
-                    handle.role, handle.thread_ref.thread_id
+                    handle.role,
+                    handle.thread_ref.thread_id,
+                    project=handle.thread_ref.project_id,
                 )
             # I9: serialize deliver_event per SessionHandle (FIFO by call order; the
             # caller delivers in occurred_at order — ChatRoom msg-id monotonic).

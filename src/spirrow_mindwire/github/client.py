@@ -216,6 +216,24 @@ class PrState:
 
 
 @dataclass(frozen=True)
+class PrMergeFacts:
+    """What the gate resume of a MERGE relay reads off REST ``GET /pulls/{n}``, in one call.
+
+    T-guard-i-blocks-post-merge-readonly-checks (Bohr msg-11390 案 A / msg-11392 Obj-1-3).
+    Built only by :meth:`GitHubClient.fetch_pr_merge_facts_strict`, which raises instead of
+    building one from a payload it could not read, so every field here is a fact GitHub answered.
+    ``merge_commit_sha`` is ``None`` when the payload carried none (GitHub also sets it on an
+    open PR, as its test merge; the reader uses it only when ``merged`` is true).
+    """
+
+    state: str  # ``open`` / ``closed``, lower-cased
+    merged: bool
+    head_sha: str
+    base_ref: str
+    merge_commit_sha: str | None
+
+
+@dataclass(frozen=True)
 class OpenPr:
     """One row of the open-PR listing (``GET /repos/{o}/{r}/pulls?state=open``).
 
@@ -1058,6 +1076,58 @@ class GitHubClient:
         """
         _, head_sha = await self.fetch_pr_base_and_head(pr)
         return head_sha
+
+    async def fetch_pr_merge_facts_strict(self, pr: PrRef) -> PrMergeFacts:
+        """REST ``GET /pulls/{n}`` → :class:`PrMergeFacts`; raises :class:`GitHubHTTPError`.
+
+        The gate resume's read for a MERGE relay (T-guard-i-blocks-post-merge-readonly-checks):
+        state, merged, head, base and merge commit from one answer, so the five cannot come from
+        two different moments of the PR. REST, not the GraphQL rollup, for the reason
+        :meth:`fetch_pr_head_sha_strict` gives. Fail-loud on transport, non-2xx, a malformed body,
+        an empty ``head.sha`` / ``base.ref`` and a ``state`` other than ``open`` / ``closed``.
+        """
+        meta_path = f"/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}"
+        try:
+            resp = await self._client.get(meta_path)
+        except httpx.RequestError as exc:
+            raise GitHubHTTPError(f"GET {meta_path} (merge facts): {exc}") from exc
+        if resp.status_code >= 400:
+            raise GitHubHTTPError(
+                f"GET {meta_path} (merge facts) returned {resp.status_code}: {_error_detail(resp)}",
+                status_code=resp.status_code,
+                retry_after=_retry_after_seconds(resp),
+            )
+        try:
+            payload = resp.json()
+            state = str(payload["state"]).lower()
+            merged = payload.get("merged")
+            # Raw values, not ``str(...)``: ``str(None)`` is the nonempty ``"None"``, which
+            # would let a null ``head.sha`` / ``base.ref`` through as a fact (PR #672 gate
+            # round 1). Pinned by
+            # tests/test_gate_resume_merge.py::test_merge_facts_reader_rejects_null_head_or_base.
+            head_sha = payload["head"]["sha"]
+            base_ref = payload["base"]["ref"]
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise GitHubHTTPError(f"GET {meta_path} (merge facts): malformed: {exc}") from exc
+        if state not in ("open", "closed") or not isinstance(merged, bool):
+            raise GitHubHTTPError(
+                f"GET {meta_path} (merge facts): state={state!r} merged={merged!r}"
+            )
+        if (
+            not isinstance(head_sha, str)
+            or not head_sha
+            or not isinstance(base_ref, str)
+            or not base_ref
+        ):
+            raise GitHubHTTPError(f"GET {meta_path} (merge facts): missing base.ref or head.sha")
+        raw_merge = payload.get("merge_commit_sha")
+        return PrMergeFacts(
+            state=state,
+            merged=merged,
+            head_sha=head_sha,
+            base_ref=base_ref,
+            merge_commit_sha=raw_merge if isinstance(raw_merge, str) and raw_merge else None,
+        )
 
     async def fetch_compare_diff(self, owner: str, repo: str, base_ref: str, head_sha: str) -> str:
         """Step 2 of :meth:`fetch_pr_diff`: the three-dot ``compare`` diff, fail-loud.
@@ -3128,6 +3198,7 @@ __all__ = [
     "PrFileList",
     "PrHeadListingShapeError",
     "PrHeadRow",
+    "PrMergeFacts",
     "PrRef",
     "PrResolution",
     "PrRoutingFacts",

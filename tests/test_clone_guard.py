@@ -350,7 +350,7 @@ def _dispatcher(repo: Path, adapter: _Adapter) -> Dispatcher:
     return Dispatcher(
         registry=reg,
         gateway=_Gateway(),
-        spec_pin_writer=SpecPinWriter(pin_target_dir=repo, spec_source_root=repo),
+        spec_pin_writer=SpecPinWriter(pin_target_dir=repo),
         clone_guard=CloneGuard(repo),
     )
 

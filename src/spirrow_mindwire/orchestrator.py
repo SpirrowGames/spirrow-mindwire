@@ -738,6 +738,14 @@ class PrReviewOrchestrator:
         ]
         return prior_advisory_approvals(pairs, pr_ref)
 
+    async def read_base_ref(self, pr_ref: str) -> str | None:
+        """Public form of :meth:`_read_base_ref` for the conductor's R6 advisory promotion.
+
+        T-gate-advisory-approve-pr-review-rejected-by-r6 v0.2: the promotion decides the route the
+        same way the relay writer does, so it reads the base through the same fail-closed reader.
+        """
+        return await self._read_base_ref(pr_ref)
+
     async def _read_base_ref(self, pr_ref: str) -> str | None:
         """The PR's base branch for the relay router, or ``None`` when it cannot be read (D2).
 

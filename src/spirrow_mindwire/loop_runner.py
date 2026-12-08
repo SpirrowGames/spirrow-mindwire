@@ -156,8 +156,10 @@ from .git_sync import (
 )
 from .github.client import (
     CheckRollup,
+    CiStatus,
     EnvironmentTerminalError,
     GitHubClient,
+    PrMergeFacts,
     PrRef,
     PrState,
     ReviewInfo,
@@ -190,7 +192,7 @@ from .slot_continuation import (
     build_slot_continuation_check,
     emit_slot_continue_refused_payload,
 )
-from .spec_pin import SpecPinWriter
+from .spec_pin import SpecPinMapError, SpecPinWriter, TableMapping, load_mapping
 from .turn_isolation.errors import TurnIsolationStop
 from .turn_isolation.gate import TurnLaunchFactory, resolve_turn_launch
 from .turn_ref_snapshot import (
@@ -628,6 +630,23 @@ def _load_obligations_or_exit() -> ObligationsManifest:
         ) from exc
 
 
+def _load_spec_pin_map_or_exit() -> TableMapping:
+    """Load ``spec/process/spec_pin_map.yaml`` — fail-closed with ``SystemExit``.
+
+    Same rule as :func:`_load_obligations_or_exit`: a malformed or inconsistent
+    mapping (duplicate (project, thread), wrong keys) stops the daemon rather
+    than silently pinning threads as bootstrap (T-dispatcher-thread-spec-pin-mapping
+    D-1; the loader's refusals are pinned in ``tests/test_spec_pin_mapping.py``).
+    """
+    try:
+        return load_mapping()
+    except SpecPinMapError as exc:
+        raise SystemExit(
+            f"spec-pin mapping failed to load — daemon cannot start (fail-closed; fix "
+            f"spec/process/spec_pin_map.yaml and retry): {exc}"
+        ) from exc
+
+
 def review_outbox_path(settings: MindwireSettings) -> Path:
     """Where the PR gate records the reviews it submitted (T-gate-records-submitted-review-id C)."""
     return settings.paths.data_dir / "pr-gate" / "review-outbox.jsonl"
@@ -822,9 +841,10 @@ def _build_dispatcher(
     # dispatcher writes `.mindwire/pin` before every implementer / naysayer
     # dispatch. The pin lives at ``<repo_root>/.mindwire/pin``, so the writer
     # is built from ``loop.repo_dir`` — the same working tree the implementer
-    # / naysayer SDK adapters operate in. Phase 1 has no production
-    # ``SpecPinMapping``, so the default empty mapping applies and every
-    # dispatch writes a bootstrap pin (§3-B).
+    # / naysayer SDK adapters operate in. The (project, thread) → spec table
+    # is ``spec/process/spec_pin_map.yaml``, loaded once here and fail-closed
+    # (T-dispatcher-thread-spec-pin-mapping D-1); an unmapped thread gets a
+    # bootstrap pin (§3-B).
     #
     # When ``cfg.repo_dir`` is None the adapters above were all pre-built by
     # the caller (tests), in which case the composition root does not know a
@@ -833,13 +853,10 @@ def _build_dispatcher(
     # would already have raised ``SystemExit``.
     pin_writer: SpecPinWriter | None = None
     if cfg.repo_dir is not None:
-        # In the Stage 3 loop the SDK invoke's cwd IS the git checkout, so
-        # pin_target_dir and spec_source_root are the same path. The Phase
-        # 0/1 ThreadDispatcher, by contrast, uses layout.thread_dir for
-        # pin_target_dir (per-thread scratch) and leaves spec_source_root
-        # unset (PR-review #335 round-2: the two must not be conflated).
+        # In the Stage 3 loop the SDK invoke's cwd IS the git checkout; a
+        # resolved pin is computed in that same clone (design D-3).
         repo = Path(cfg.repo_dir)
-        pin_writer = SpecPinWriter(pin_target_dir=repo, spec_source_root=repo)
+        pin_writer = SpecPinWriter(pin_target_dir=repo, mapping=_load_spec_pin_map_or_exit())
     # T-timed-out-implementer-turn-leaves-dirty-shared-clone (design v4 D-1): refuse to dispatch
     # any role onto ``loop.repo_dir`` while it is dirty, mid-operation, or off its default branch.
     # Same condition as the pin writer: no repo_dir = adapters were injected by a test.
@@ -1122,7 +1139,9 @@ class _PerCallCheckRollupSource:
 
 
 class _PerCallGateResumeSource:
-    """``ReviewSource`` + ``PrHeadSource`` for the gate resume (:mod:`.conductor.gate_resume`).
+    """``ReviewSource`` + ``PrHeadSource`` + ``MergeFactsSource`` for the gate resume.
+
+    (:mod:`.conductor.gate_resume`; the MERGE reads: T-guard-i-blocks-post-merge-readonly-checks.)
 
     One client per read.
 
@@ -1152,6 +1171,18 @@ class _PerCallGateResumeSource:
         token = self._token if self._token is not None else naysayer_github_token()
         async with GitHubClient(token) as client:
             return await client.fetch_pr_head_sha_strict(pr)
+
+    async def fetch_pr_merge_facts_strict(self, pr: PrRef) -> PrMergeFacts:
+        """The MERGE resume's PR read (``MergeFactsSource``); fail-loud, same token."""
+        token = self._token if self._token is not None else naysayer_github_token()
+        async with GitHubClient(token) as client:
+            return await client.fetch_pr_merge_facts_strict(pr)
+
+    async def fetch_ci_status(self, pr: PrRef) -> CiStatus:
+        """The MERGE resume's CI read: the gate's own ``fetch_ci_status``, same token."""
+        token = self._token if self._token is not None else naysayer_github_token()
+        async with GitHubClient(token) as client:
+            return await client.fetch_ci_status(pr)
 
 
 class _PerCallPrStateSource:
@@ -1377,6 +1408,9 @@ def build_conductor(
             # msg-7563 修正 1): a fine-grained PAT cannot read the rollup's GraphQL contexts on
             # a private repo, so the RC resume no longer reads the rollup at all.
             head_source=resume_reads,
+            # The MERGE resume's PR + CI read (T-guard-i-blocks-post-merge-readonly-checks, Bohr
+            # msg-11390 案 A): the same per-call source and token as the reviews and the head.
+            merge_source=resume_reads,
             # Settled-PR check (Bohr msg-7560 v0.4 (b)): a ``NEXT: pr-review`` on a PR GitHub
             # already reports merged / closed posts that fact instead of re-gating. Wired
             # unconditionally; an unreadable state keeps the pre-change path. No token argument on

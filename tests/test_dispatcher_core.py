@@ -822,16 +822,18 @@ async def test_dispatch_awaits_async_pin_writer_not_sync(tmp_path: Path) -> None
         sync_calls: int = 0
         async_calls: int = 0
 
-        def write_before_dispatch(self, role: Role, thread_id: str) -> None:
+        def write_before_dispatch(self, role: Role, thread_id: str, *, project: str) -> None:
             # This still runs — asyncio.to_thread invokes it on a worker
             # thread. What we care about is whether the ASYNC entry point
             # was the one the dispatcher touched (it wraps this method).
             type(self).sync_calls += 1
-            super().write_before_dispatch(role, thread_id)
+            super().write_before_dispatch(role, thread_id, project=project)
 
-        async def write_before_dispatch_async(self, role: Role, thread_id: str) -> None:
+        async def write_before_dispatch_async(
+            self, role: Role, thread_id: str, *, project: str
+        ) -> None:
             type(self).async_calls += 1
-            await super().write_before_dispatch_async(role, thread_id)
+            await super().write_before_dispatch_async(role, thread_id, project=project)
 
     class _ImplementerAdapter(_ReplyingAdapter):
         capabilities = frozenset(

@@ -29,6 +29,7 @@ from spirrow_mindwire.conductor.handoff import (
     HandoffKind,
     MalformedHandoff,
     StopStatus,
+    build_handoff_protocol_block,
     malformed_notice,
     resolve_handoff,
     settles_by_terminal_form,
@@ -48,6 +49,7 @@ from spirrow_mindwire.pr_event_advance.auto_gate.decide import (
     tail_decision,
 )
 from spirrow_mindwire.pr_event_advance.decide import Post
+from spirrow_mindwire.value_objects import Role
 
 F3 = "`" * 3
 F4 = "`" * 4
@@ -129,7 +131,14 @@ def test_blocked_on_is_a_park_on_the_next_line_when_accepted(accepting: None) ->
         ("x\nBLOCKED-ON: pr a/b#1\nNEXT: none", MalformedHandoff.BLOCKED_ON_BAD_WAKE),
         ("x\nBLOCKED-ON: pr a/b#1\nNEXT: human", MalformedHandoff.BLOCKED_ON_BAD_WAKE),
         ("x\nBLOCKED-ON: pr a/b#1\nNEXT: operator", MalformedHandoff.BLOCKED_ON_BAD_WAKE),
-        ("x\nBLOCKED-ON: pr a/b#1\nNEXT: pr-review a/b#1", MalformedHandoff.BLOCKED_ON_BAD_WAKE),
+        (
+            "x\nBLOCKED-ON: pr a/b#1\nNEXT: pr-review a/b#1",
+            MalformedHandoff.BLOCKED_ON_PR_REVIEW_WAKE,
+        ),
+        (
+            "x\nBLOCKED-ON: thread T-x\nNEXT: pr-review a/b#1",
+            MalformedHandoff.BLOCKED_ON_PR_REVIEW_WAKE,
+        ),
         ("x\nBLOCKED-ON: pr a/b#1\nNEXT: Heisenberg", MalformedHandoff.BLOCKED_ON_BAD_WAKE),
         ("x\nBLOCKED-ON: pr a/b#1\nNEXT: Nobody", MalformedHandoff.BLOCKED_ON_BAD_WAKE),
     ],
@@ -141,6 +150,56 @@ def test_broken_forms_are_malformed_whether_or_not_accepted(
         monkeypatch.setattr(handoff_mod, "ACCEPT_NEW_FORMS", on)
         handoff = resolve_handoff(body, _ROSTER)
         assert (handoff.kind, handoff.malformed) == (HandoffKind.ABSENT, reason), on
+
+
+# T-relay-accepts-pr-review-as-blocked-on-wait (msg-11407 D1/D2/D4/D5): ``pr-review`` under
+# ``BLOCKED-ON`` has its own reason on every arm, with or without a roster, and the notice points
+# at the lone ``NEXT: pr-review`` that does start the gate.
+_PR_REVIEW_UNDER_BLOCKED_ON = [
+    "x\nBLOCKED-ON: pr a/b#1\nNEXT: pr-review a/b#1",
+    "x\nBLOCKED-ON: thread T-x\nNEXT: pr-review a/b#1",
+]
+
+
+@pytest.mark.parametrize("body", _PR_REVIEW_UNDER_BLOCKED_ON)
+@pytest.mark.parametrize("roster", [_ROSTER, {}], ids=["roster", "no-roster"])
+def test_pr_review_under_blocked_on_has_its_own_reason(body: str, roster: object) -> None:
+    handoff = resolve_handoff(body, roster)  # type: ignore[arg-type]
+    assert (handoff.kind, handoff.malformed) == (
+        HandoffKind.ABSENT,
+        MalformedHandoff.BLOCKED_ON_PR_REVIEW_WAKE,
+    )
+
+
+@pytest.mark.parametrize("body", _PR_REVIEW_UNDER_BLOCKED_ON)
+def test_pr_review_under_blocked_on_is_refused_by_the_roster_free_reader(body: str) -> None:
+    # The sweep's reader: REFUSED, so head_skip LAUNCHes and the conductor posts the notice.
+    assert handoff_mod.refused_by_terminal_form(body)
+    assert not stage1_skips(body)
+
+
+def test_the_pr_review_wake_notice_leads_to_the_lone_form() -> None:
+    notice = malformed_notice(MalformedHandoff.BLOCKED_ON_PR_REVIEW_WAKE)
+    assert "NEXT: pr-review <owner/repo#n>" in notice
+    assert "PR が閉じた" not in notice  # the reason holds on every arm, not only ``pr``
+    assert "pr-review" not in malformed_notice(MalformedHandoff.BLOCKED_ON_BAD_WAKE)
+    # The fix the notice asks for — drop the BLOCKED-ON line — is the ordinary gate launch
+    # (also pinned in tests/test_conductor_handoff.py::test_resolve_pr_review_sentinel).
+    for body in _PR_REVIEW_UNDER_BLOCKED_ON:
+        fixed = "\n".join(line for line in body.splitlines() if not line.startswith("BLOCKED-ON:"))
+        handoff = resolve_handoff(fixed, _ROSTER)
+        assert handoff.kind is HandoffKind.PR_REVIEW
+        assert handoff.token == "a/b#1"
+        assert handoff.malformed is None
+
+
+def test_the_prompt_says_pr_review_is_never_a_wake() -> None:
+    sentence = (
+        "`pr-review` is never a `<wake>`: to start the PR gate, end with "
+        "`NEXT: pr-review <owner/repo#n>` alone."
+    )
+    for role in (Role.PROPOSER, Role.IMPLEMENTER, Role.NAYSAYER):
+        assert sentence in build_handoff_protocol_block(role)
 
 
 @pytest.mark.parametrize(
