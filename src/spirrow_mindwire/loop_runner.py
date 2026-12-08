@@ -192,7 +192,7 @@ from .slot_continuation import (
     build_slot_continuation_check,
     emit_slot_continue_refused_payload,
 )
-from .spec_pin import SpecPinWriter
+from .spec_pin import SpecPinMapError, SpecPinWriter, TableMapping, load_mapping
 from .turn_isolation.errors import TurnIsolationStop
 from .turn_isolation.gate import TurnLaunchFactory, resolve_turn_launch
 from .turn_ref_snapshot import (
@@ -630,6 +630,23 @@ def _load_obligations_or_exit() -> ObligationsManifest:
         ) from exc
 
 
+def _load_spec_pin_map_or_exit() -> TableMapping:
+    """Load ``spec/process/spec_pin_map.yaml`` — fail-closed with ``SystemExit``.
+
+    Same rule as :func:`_load_obligations_or_exit`: a malformed or inconsistent
+    mapping (duplicate (project, thread), wrong keys) stops the daemon rather
+    than silently pinning threads as bootstrap (T-dispatcher-thread-spec-pin-mapping
+    D-1; the loader's refusals are pinned in ``tests/test_spec_pin_mapping.py``).
+    """
+    try:
+        return load_mapping()
+    except SpecPinMapError as exc:
+        raise SystemExit(
+            f"spec-pin mapping failed to load — daemon cannot start (fail-closed; fix "
+            f"spec/process/spec_pin_map.yaml and retry): {exc}"
+        ) from exc
+
+
 def review_outbox_path(settings: MindwireSettings) -> Path:
     """Where the PR gate records the reviews it submitted (T-gate-records-submitted-review-id C)."""
     return settings.paths.data_dir / "pr-gate" / "review-outbox.jsonl"
@@ -824,9 +841,10 @@ def _build_dispatcher(
     # dispatcher writes `.mindwire/pin` before every implementer / naysayer
     # dispatch. The pin lives at ``<repo_root>/.mindwire/pin``, so the writer
     # is built from ``loop.repo_dir`` — the same working tree the implementer
-    # / naysayer SDK adapters operate in. Phase 1 has no production
-    # ``SpecPinMapping``, so the default empty mapping applies and every
-    # dispatch writes a bootstrap pin (§3-B).
+    # / naysayer SDK adapters operate in. The (project, thread) → spec table
+    # is ``spec/process/spec_pin_map.yaml``, loaded once here and fail-closed
+    # (T-dispatcher-thread-spec-pin-mapping D-1); an unmapped thread gets a
+    # bootstrap pin (§3-B).
     #
     # When ``cfg.repo_dir`` is None the adapters above were all pre-built by
     # the caller (tests), in which case the composition root does not know a
@@ -835,13 +853,10 @@ def _build_dispatcher(
     # would already have raised ``SystemExit``.
     pin_writer: SpecPinWriter | None = None
     if cfg.repo_dir is not None:
-        # In the Stage 3 loop the SDK invoke's cwd IS the git checkout, so
-        # pin_target_dir and spec_source_root are the same path. The Phase
-        # 0/1 ThreadDispatcher, by contrast, uses layout.thread_dir for
-        # pin_target_dir (per-thread scratch) and leaves spec_source_root
-        # unset (PR-review #335 round-2: the two must not be conflated).
+        # In the Stage 3 loop the SDK invoke's cwd IS the git checkout; a
+        # resolved pin is computed in that same clone (design D-3).
         repo = Path(cfg.repo_dir)
-        pin_writer = SpecPinWriter(pin_target_dir=repo, spec_source_root=repo)
+        pin_writer = SpecPinWriter(pin_target_dir=repo, mapping=_load_spec_pin_map_or_exit())
     # T-timed-out-implementer-turn-leaves-dirty-shared-clone (design v4 D-1): refuse to dispatch
     # any role onto ``loop.repo_dir`` while it is dirty, mid-operation, or off its default branch.
     # Same condition as the pin writer: no repo_dir = adapters were injected by a test.

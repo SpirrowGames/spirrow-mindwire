@@ -1,0 +1,25 @@
+# Thread → spec mapping for the dispatcher's `.mindwire/pin` writer.
+# (T-dispatcher-thread-spec-pin-mapping, design D-1..D-4; loader:
+# spirrow_mindwire.spec_pin.load_mapping.)
+#
+# Loaded once at loop start; a malformed file or a duplicate
+# (project, thread) stops the loop (fail-closed). A thread with no entry
+# gets a bootstrap pin. A thread with an entry gets a resolved pin built
+# from the clone the role runs in, or the dispatch aborts — it never falls
+# back to bootstrap.
+#
+# Each entry has exactly these keys, all non-empty strings:
+#   project  Magickit project id of the thread (e.g. spirrow-lexora)
+#   thread   thread id (e.g. T-syntax-units-api)
+#   spec_id  the spec file's front-matter `spec_id`; must match at dispatch
+#   repo     expected basename of the clone's `origin` (without .git)
+#   path     the spec file's repo-relative POSIX path, read at origin/main
+#
+# The pin's commit is origin/main's tip at dispatch time; a later change to
+# the same path on main is picked up by the next dispatch.
+#
+# Before adding an entry, run the dry-run check with the same five values
+# on a clone of `repo`, and add the entry only if it passes:
+#   python -m spirrow_mindwire.spec_pin check --clone <dir> --project <p> \
+#     --thread <t> --spec-id <id> --repo <repo> --path <path>
+entries: []
