@@ -472,13 +472,21 @@ class PrecedentsInjector:
         self, *, project: str, thread_id: str, trigger_msg_id: str, role: Role
     ) -> PreparedPrecedents:
         prepared, injected = self._resolve(project, role)
-        try:
-            if prepared.state is FetchState.OK and prepared.injected_hash is not None:
+        # The snapshot and the log row have separate failure boundaries: a snapshot that cannot
+        # be written still leaves the log row, which then says so in ``snapshot_error``
+        # (``tests/test_precedents.py::test_snapshot_failure_still_writes_the_log_row``).
+        snapshot_error: str | None = None
+        if prepared.state is FetchState.OK and prepared.injected_hash is not None:
+            try:
                 # The snapshot is written from the same rows the block was rendered from.
                 _write_snapshot(self._state_dir, prepared.injected_hash, injected)
-            self._append_log(prepared, project, thread_id, trigger_msg_id, role)
+            except OSError as exc:
+                snapshot_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("precedents: could not write the snapshot", exc_info=True)
+        try:
+            self._append_log(prepared, project, thread_id, trigger_msg_id, role, snapshot_error)
         except OSError:
-            logger.warning("precedents: could not write the fetch log or snapshot", exc_info=True)
+            logger.warning("precedents: could not write the fetch log", exc_info=True)
         return prepared
 
     def _resolve(
@@ -523,6 +531,7 @@ class PrecedentsInjector:
         thread_id: str,
         trigger_msg_id: str,
         role: Role,
+        snapshot_error: str | None = None,
     ) -> None:
         row = {
             "at": _now(),
@@ -538,6 +547,8 @@ class PrecedentsInjector:
             "preamble_version": PREAMBLE_VERSION,
             "reason": prepared.reason,
         }
+        if snapshot_error is not None:
+            row["snapshot_error"] = snapshot_error
         self._state_dir.mkdir(parents=True, exist_ok=True)
         with self.fetch_log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")

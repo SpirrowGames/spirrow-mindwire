@@ -324,6 +324,23 @@ def test_injector_write_failure_still_returns_prepared(tmp_path: Path) -> None:
     assert prepared.notice is not None
 
 
+def test_snapshot_failure_still_writes_the_log_row(tmp_path: Path) -> None:
+    # The snapshot directory is blocked by a regular file; the log directory stays writable.
+    (tmp_path / prec.SNAPSHOT_DIRNAME).write_text("not a dir", encoding="utf-8")
+    prepared = _prepare(prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path))
+    assert prepared.state is prec.FetchState.OK
+    rows = _log(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "ok"
+    assert rows[0]["injected_hash"] == prepared.injected_hash
+    assert rows[0]["snapshot_error"]
+
+
+def test_snapshot_success_row_has_no_snapshot_error(tmp_path: Path) -> None:
+    _prepare(prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path))
+    assert "snapshot_error" not in _log(tmp_path)[0]
+
+
 def test_block_sits_after_references_and_before_history() -> None:
     prompt = build_turn_prompt(
         _event(references_notice="REFS", precedents_notice="PRECS"), Role.PROPOSER, "close"
