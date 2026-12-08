@@ -44,11 +44,27 @@ def _row(
         closed_at=_CLOSED_AT
         if cls in (Phase1Class.TERMINAL_MERGED, Phase1Class.TERMINAL_CLOSED)
         else None,
+        head_sha=_head(n),
     )
 
 
 def _tid(n: int) -> str:
     return f"T-pr-review-{_P}-{n}"
+
+
+def _head(n: int) -> str:
+    return f"{n:040x}"
+
+
+def _verdict(
+    n: int, event: str = "APPROVE", *, role: str | None = "naysayer", head: str = ""
+) -> dict[str, Any]:
+    return {
+        "msg_id": f"msg-v{n}",
+        "author": "naysayer-pr-review",
+        "role": role,
+        "content": f"review\n<!-- mindwire:verdict head_sha={head or _head(n)} event={event} -->",
+    }
 
 
 class _Mcp:
@@ -59,10 +75,15 @@ class _Mcp:
     """
 
     def __init__(
-        self, closable: set[str] | None = None, mode: dict[str, str] | None = None
+        self,
+        closable: set[str] | None = None,
+        mode: dict[str, str] | None = None,
+        gate: dict[str, str] | None = None,
     ) -> None:
         self.closable = closable or set()
         self.mode = mode or {}
+        #: Per-thread shape of the check (V) read; default is a gate APPROVE on the head.
+        self.gate = gate or {}
         self.status: dict[str, str] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -89,11 +110,48 @@ class _Mcp:
             raise MagickitMcpError(
                 "PrGateLedgerNotClosableError: nope", error_type="PrGateLedgerNotClosableError"
             )
+        if name == "chatroom_get_thread" and arguments.get("mode") == "full":
+            return self._full(tid)
         if name == "chatroom_get_thread":
             if mode == "readback-fails":
                 raise MagickitMcpError("read failed")
             return {"thread": {"status": self.status.get(tid, "active")}}
         raise AssertionError(name)
+
+    def _full(self, tid: str) -> Any:
+        n = int(tid.rsplit("-", 1)[1])
+        shape = self.gate.get(tid, "approve")
+        if shape == "read-fails":
+            raise MagickitMcpError("read failed")
+        messages: list[dict[str, Any]] = [
+            {"msg_id": "msg-0", "author": "orchestrator", "content": "open"}
+        ]
+        if shape == "approve":
+            messages.append(_verdict(n))
+        elif shape == "role-empty":
+            messages.append(_verdict(n, role=None))
+        elif shape == "other-head":
+            messages.append(_verdict(n, head="f" * 40))
+        elif shape == "approve-then-request-changes":
+            messages += [_verdict(n), _verdict(n, "REQUEST_CHANGES")]
+        elif shape == "comment":
+            messages.append(_verdict(n, "COMMENT"))
+        elif shape == "malformed":
+            messages.append(
+                {
+                    "msg_id": "msg-x",
+                    "author": "naysayer-pr-review",
+                    "role": "naysayer",
+                    "content": "<!-- mindwire:verdict head_sha= event=COMMENT -->",
+                }
+            )
+        elif shape == "other-author":
+            messages.append(_verdict(n) | {"author": "someone-else"})
+        count = len(messages) + (1 if shape == "incomplete" else 0)
+        return {
+            "thread": {"status": self.status.get(tid, "active"), "msg_count": count},
+            "messages": messages,
+        }
 
 
 def _tick(
@@ -198,7 +256,9 @@ def test_non_candidates_are_never_tried() -> None:
     ]
     mcp = _Mcp(closable={_tid(n) for n in range(1, 5)})
     report = _tick(mcp, rows, {})
-    assert mcp.closes == [_tid(4)]
+    # TERMINAL_CLOSED is no longer a Phase 2 candidate (msg-11486 §2 (x)).
+    assert mcp.closes == []
+    assert mcp.calls == []
     out = report_to_json(report)
     assert out["unparseable"] == {"pr-not-found": [f"{_P}/{_tid(3)}"]}
     assert [s["thread_id"] for s in out["skip"]] == [_tid(2)]
@@ -391,3 +451,89 @@ def test_every_close_payload_carries_the_configured_role() -> None:
     closes = [a for n, a in mcp.calls if n == "chatroom_close_thread"]
     assert len(closes) == 2
     assert all(c["role"] == "implementer" and c["author"] == "Heisenberg" for c in closes)
+
+
+# --- msg-11486 §2 (x), msg-11491 §5 --only, msg-11495 check (V) -------------------------
+
+
+def test_closed_unmerged_is_not_a_candidate_and_its_state_is_pruned() -> None:
+    row = _row(4, Phase1Class.TERMINAL_CLOSED, "pr-closed-unmerged")
+    state: State = {(_P, _tid(4)): AttemptRecord(_NOW - timedelta(days=3), 2, _NOW)}
+    report = _tick(_Mcp(closable={_tid(4)}), [row], state)
+    assert report.attempts == []
+    assert report.would_attempt == []
+    assert report.state == {}
+
+
+def test_run_tick_refuses_an_only_tick() -> None:
+    settings = Phase2Settings(enabled=True, only=frozenset({(_P, _tid(1))}))
+    with pytest.raises(ValueError, match="run_only_tick"):
+        _tick(_Mcp(), [_row(1)], {}, settings=settings)
+
+
+def test_gate_approve_on_merged_head_lets_the_close_go_out() -> None:
+    mcp = _Mcp(closable={_tid(1)})
+    report = _tick(mcp, [_row(1)], {})
+    reads = [a for n, a in mcp.calls if n == "chatroom_get_thread" and a.get("mode") == "full"]
+    assert len(reads) == 1
+    assert mcp.closes == [_tid(1)]
+    assert report.gate_unverified == []
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "missing",
+        "role-empty",
+        "other-head",
+        "approve-then-request-changes",
+        "comment",
+        "other-author",
+    ],
+)
+def test_gate_unverified_is_skipped_without_a_close_or_state(shape: str) -> None:
+    mcp = _Mcp(closable={_tid(1), _tid(2)}, gate={_tid(1): shape})
+    report = _tick(mcp, [_row(1), _row(2)], {})
+    assert mcp.closes == [_tid(2)]
+    assert [r.thread_id for r, _ in report.gate_unverified] == [_tid(1)]
+    assert report.aborted is None
+    assert report.state == {}
+    assert report_to_json(report)["gate_unverified"][0]["thread_id"] == _tid(1)
+
+
+@pytest.mark.parametrize("shape", ["read-fails", "incomplete", "malformed"])
+def test_gate_unclassifiable_stops_the_tick_before_any_further_close(shape: str) -> None:
+    mcp = _Mcp(closable={_tid(1), _tid(2), _tid(3)}, gate={_tid(2): shape})
+    report = _tick(mcp, [_row(1), _row(2), _row(3)], {})
+    assert mcp.closes == [_tid(1)]
+    assert report.aborted is not None and report.aborted[1] == _tid(2)
+    assert [(r.thread_id, why) for r, why in report.not_reached] == [
+        (_tid(2), NotReached.ABORTED),
+        (_tid(3), NotReached.ABORTED),
+    ]
+    assert report_to_json(report)["aborted"]["thread_id"] == _tid(2)
+
+
+def test_gate_unclassifiable_without_a_merged_head() -> None:
+    row = LedgerRow(
+        _tid(1),
+        _P,
+        Phase1Class.TERMINAL_MERGED,
+        "pr-merged",
+        "active",
+        f"SpirrowGames/{_P}#1",
+        _CLOSED_AT,
+    )
+    mcp = _Mcp(closable={_tid(1)})
+    report = _tick(mcp, [row], {})
+    assert mcp.closes == []
+    assert report.aborted is not None
+
+
+def test_gate_unverified_does_not_use_up_the_attempt_cap() -> None:
+    mcp = _Mcp(closable={_tid(1), _tid(2)}, gate={_tid(1): "missing"})
+    report = _tick(
+        mcp, [_row(1), _row(2)], {}, settings=Phase2Settings(enabled=True, max_attempts=1)
+    )
+    assert mcp.closes == [_tid(2)]
+    assert [r.thread_id for r, _ in report.gate_unverified] == [_tid(1)]
