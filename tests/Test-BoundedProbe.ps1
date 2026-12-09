@@ -448,7 +448,10 @@ exit 3
     # slot-mode tick; no -UvOptions.
     # +1 for wip_gc (T-unified-stop-watchdog, msg-10652): the -Invoke scriptblock handed to
     # Invoke-WipGcDaily, once per day after the candidate loop; no -UvOptions.
-    Check 'thirty-three helper call sites in the sweep script' 33 $helperCalls.Count
+    # +2 for the scheduled PR-review sweep (T-pr-review-threads-outlive-their-prs msg-11654): the -Invoke
+    # scriptblocks handed to Invoke-PrReviewSweepScheduledRun and Get-PrReviewSweepDigestLines, once per
+    # digest, like ledger_drift; no -UvOptions.
+    Check 'thirty-five helper call sites in the sweep script' 35 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count

@@ -1,0 +1,451 @@
+"""CLI for the scheduled PR-review sweep: one run, its record, the latch, the digest lines.
+
+T-pr-review-threads-outlive-their-prs msg-11654 §3-§5 (run record, cap, latch), revised by
+msg-11660 / msg-11703 and ruling A (msg-11684). The tick itself is
+:func:`~spirrow_mindwire.pr_review_sweep.scheduled.run_scheduled_tick`.
+
+    python -m spirrow_mindwire.pr_review_sweep.scheduled_cli run --config <file> [--enable]
+    python -m spirrow_mindwire.pr_review_sweep.scheduled_cli show
+    python -m spirrow_mindwire.pr_review_sweep.scheduled_cli clear-latch --by <name> --reason <text>
+
+Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_scheduled``):
+
+* ``<project>.json`` -- per-ledger retry state, the same format Phase 2 uses. Written only
+  by a run that was allowed to close.
+* ``runs/<YYYY-MM-DD>.jsonl`` -- **the run record** (msg-11654 §3): one JSON line per run,
+  dated by the run's UTC start. It names every ledger closed as
+  ``{project, thread_id, pr, merged_head}``, every thread not closed with its class, and
+  every stop. Written for every run, dry or not, stopped or not.
+* ``latch.json`` -- **the latch** (msg-11654 §5). A run that stops sets it. While it is set,
+  every run is a dry run. A latch file that cannot be read counts as set (fail-closed).
+* ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
+  to clear it, and it records who cleared it and why.
+
+Reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts
+nothing into a chatroom thread itself; the only chatroom write is the close Phase 2 sends
+into each passing ledger (see ``phase2.py``). The run record's reader is the operator, who
+reads it through the daily digest section built by ``show`` (surface (1), a durable
+operator log).
+
+Exit codes of ``run``: 0 ran clean; 1 the run failed with an exception (recorded, latch
+set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import uuid
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from spirrow_mindwire.config import DEFAULT_DATA_DIR
+from spirrow_mindwire.filesystem.atomic import atomic_write_text
+
+from .config import SweepConfig, SweepConfigError, load_sweep_config
+from .phase2 import (
+    DEFAULT_ROLE,
+    Phase2Report,
+    Phase2Settings,
+    State,
+    dump_state,
+    load_state,
+)
+from .scheduled import ScheduledInputs, stop_reasons
+
+#: msg-11654 §4: at most 10 closes per run.
+DEFAULT_SCHEDULED_MAX_ATTEMPTS = 10
+#: The author every scheduled close declares. The ledgers' owner (``phase2.DEFAULT_AUTHOR``)
+#: holds no role and is refused; the manual closes of msg-11608 used this pair.
+DEFAULT_SCHEDULED_AUTHOR = "Heisenberg"
+
+LATCH_FILE = "latch.json"
+LATCH_LOG_FILE = "latch-log.jsonl"
+RUNS_DIR = "runs"
+
+
+def default_state_dir() -> Path:
+    return DEFAULT_DATA_DIR / "state" / "pr_review_sweep_scheduled"
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat()
+
+
+# --- latch --------------------------------------------------------------------------------
+
+
+def read_latch(state_dir: Path) -> dict[str, Any] | None:
+    """The latch if set, else ``None``. Unreadable or malformed counts as set (fail-closed).
+
+    Pinned by ``tests/test_pr_review_sweep_scheduled_cli.py::test_corrupt_latch_counts_as_set``.
+    """
+    path = state_dir / LATCH_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return {"set": True, "reasons": [f"latch file unreadable: {exc}"]}
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {"set": True, "reasons": [f"latch file is not JSON: {exc}"]}
+    if not isinstance(payload, dict) or not isinstance(payload.get("set"), bool):
+        return {"set": True, "reasons": ["latch file has an unknown shape"]}
+    return payload if payload["set"] else None
+
+
+def _append_line(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
+
+
+def set_latch(state_dir: Path, run_id: str, now: datetime, reasons: list[str]) -> None:
+    latch = {"set": True, "run_id": run_id, "set_at": _iso(now), "reasons": reasons}
+    atomic_write_text(state_dir / LATCH_FILE, json.dumps(latch, ensure_ascii=True, indent=2))
+    _append_line(state_dir / LATCH_LOG_FILE, {"action": "set", **latch})
+
+
+def clear_latch(state_dir: Path, by: str, reason: str, now: datetime) -> dict[str, Any]:
+    """Clear a set latch and log it. Raises ``ValueError`` when nothing is set or input is blank."""
+    if not by.strip() or not reason.strip():
+        raise ValueError("clear-latch needs a non-empty --by and --reason")
+    latch = read_latch(state_dir)
+    if latch is None:
+        raise ValueError("the latch is not set")
+    entry = {
+        "action": "clear",
+        "cleared_at": _iso(now),
+        "by": by.strip(),
+        "reason": reason.strip(),
+        "latch": latch,
+    }
+    _append_line(state_dir / LATCH_LOG_FILE, entry)
+    cleared = {"set": False, "cleared_at": entry["cleared_at"], "by": entry["by"]}
+    atomic_write_text(state_dir / LATCH_FILE, json.dumps(cleared, ensure_ascii=True, indent=2))
+    return entry
+
+
+# --- state --------------------------------------------------------------------------------
+
+
+def read_state(state_dir: Path, projects: tuple[str, ...]) -> tuple[State, list[str]]:
+    state: State = {}
+    warnings: list[str] = []
+    for project in projects:
+        path = state_dir / f"{project}.json"
+        try:
+            text: str | None = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = None
+        except OSError as exc:
+            warnings.append(f"{project}: cannot read state file, treated as empty: {exc}")
+            text = None
+        part, warning = load_state(project, text)
+        state.update(part)
+        if warning:
+            warnings.append(warning)
+    return state, warnings
+
+
+def write_state(state_dir: Path, projects: tuple[str, ...], state: State) -> None:
+    for project in projects:
+        atomic_write_text(state_dir / f"{project}.json", dump_state(project, state) + "\n")
+
+
+# --- the run record ------------------------------------------------------------------------
+
+
+def build_record(
+    report: Phase2Report | None,
+    *,
+    run_id: str,
+    started_at: datetime,
+    ended_at: datetime,
+    requested_enable: bool,
+    latched_before: dict[str, Any] | None,
+    stops: list[str],
+    warnings: list[str],
+) -> dict[str, Any]:
+    """One run's record (msg-11654 §3). ``report`` is ``None`` when the run raised."""
+    closed: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    not_closed: list[dict[str, Any]] = []
+    if report is not None:
+        closed = [
+            {
+                "project": a.row.project,
+                "thread_id": a.row.thread_id,
+                "pr": a.row.pr,
+                "merged_head": a.row.head_sha,
+            }
+            for a in report.closed
+        ]
+        refused = [
+            {
+                "project": a.row.project,
+                "thread_id": a.row.thread_id,
+                "pr": a.row.pr,
+                "error_type": a.error_type,
+                "observed_status": a.observed_status,
+            }
+            for a in report.refused
+        ]
+        closed_keys = {(c["project"], c["thread_id"]) for c in closed}
+        not_closed = [
+            {k: e[k] for k in ("project", "thread_id", "class", "reason", "pr")}
+            for e in (report.preclassified or [])
+            if (e["project"], e["thread_id"]) not in closed_keys
+        ]
+    return {
+        "run_id": run_id,
+        "started_at": _iso(started_at),
+        "ended_at": _iso(ended_at),
+        "requested_enable": requested_enable,
+        "closing": bool(report is not None and report.settings.enabled),
+        "latched_before": latched_before,
+        "closed": closed,
+        "refused": refused,
+        "not_closed": not_closed,
+        "not_closed_counts": dict(sorted(Counter(e["class"] for e in not_closed).items())),
+        "not_reached": (
+            []
+            if report is None
+            else [
+                {"project": r.project, "thread_id": r.thread_id, "why": why.value}
+                for r, why in report.not_reached
+            ]
+        ),
+        "stopped": bool(stops),
+        "stops": stops,
+        "warnings": warnings,
+    }
+
+
+def append_record(state_dir: Path, record: dict[str, Any], started_at: datetime) -> Path:
+    path = state_dir / RUNS_DIR / f"{started_at.astimezone(UTC):%Y-%m-%d}.jsonl"
+    _append_line(path, record)
+    return path
+
+
+# --- one run -------------------------------------------------------------------------------
+
+Tick = Callable[[ScheduledInputs, State, datetime, Phase2Settings], Awaitable[Phase2Report]]
+
+
+async def run_once(
+    tick: Tick,
+    config: SweepConfig,
+    state_dir: Path,
+    *,
+    requested_enable: bool,
+    max_attempts: int,
+    author: str,
+    role: str,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> tuple[dict[str, Any], Path]:
+    """Run one scheduled tick and record it. Never raises for a failed tick.
+
+    The latch is read first: a set latch turns the run into a dry run
+    (``tests/test_pr_review_sweep_scheduled_cli.py::test_set_latch_makes_the_run_dry``).
+    Any stop, or an exception from the tick, sets it
+    (``tests/test_pr_review_sweep_scheduled_cli.py::test_stop_sets_the_latch``).
+    """
+    started_at = now()
+    run_id = f"{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+    latched = read_latch(state_dir)
+    enabled = requested_enable and latched is None
+    projects = tuple(e.project for e in config.entries)
+    settings = Phase2Settings(
+        enabled=enabled, max_attempts=max_attempts, author=author, role=role, run_id=run_id
+    )
+    inputs = ScheduledInputs(
+        projects, frozenset((d.project, d.thread_id) for d in config.design_threads)
+    )
+    state, warnings = read_state(state_dir, projects)
+    report: Phase2Report | None
+    try:
+        report = await tick(inputs, state, started_at, settings)
+    except Exception as exc:
+        report = None
+        stops = [f"exception: {type(exc).__name__}: {exc}"]
+    else:
+        stops = stop_reasons(report)
+        warnings.extend(report.warnings)
+        if enabled:
+            write_state(state_dir, projects, report.state)
+    ended_at = now()
+    record = build_record(
+        report,
+        run_id=run_id,
+        started_at=started_at,
+        ended_at=ended_at,
+        requested_enable=requested_enable,
+        latched_before=latched,
+        stops=stops,
+        warnings=warnings,
+    )
+    if stops:
+        set_latch(state_dir, run_id, ended_at, stops)
+    path = append_record(state_dir, record, started_at)
+    return record, path
+
+
+# --- digest lines ---------------------------------------------------------------------------
+
+
+def _read_records(state_dir: Path, since: datetime, now: datetime) -> tuple[list[Any], list[str]]:
+    records: list[Any] = []
+    problems: list[str] = []
+    day = since.astimezone(UTC).date()
+    while day <= now.astimezone(UTC).date():
+        path = state_dir / RUNS_DIR / f"{day:%Y-%m-%d}.jsonl"
+        day += timedelta(days=1)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            problems.append(f"{path.name}: unreadable: {exc}")
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                started = datetime.fromisoformat(record["started_at"])
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                problems.append(f"{path.name}:{number}: unreadable record")
+                continue
+            if since <= started <= now:
+                records.append(record)
+    return records, problems
+
+
+def digest_lines(
+    state_dir: Path, now: datetime, window: timedelta = timedelta(hours=24)
+) -> list[str]:
+    """The daily digest's PR-review sweep rows for the last ``window``. Never empty.
+
+    A window with no run says so, so a run that did not happen is visible
+    (``tests/test_pr_review_sweep_scheduled_cli.py::test_show_says_no_runs``).
+    """
+    records, problems = _read_records(state_dir, now - window, now)
+    lines: list[str] = []
+    if not records:
+        lines.append("no runs in the last 24h")
+    for r in records:
+        mode = "close" if r.get("closing") else "dry run"
+        counts = ", ".join(f"{k} {v}" for k, v in (r.get("not_closed_counts") or {}).items())
+        lines.append(
+            f"{r.get('run_id')} ({mode}): closed {len(r.get('closed') or [])}, "
+            f"not closed {len(r.get('not_closed') or [])}" + (f" [{counts}]" if counts else "")
+        )
+        for c in r.get("closed") or []:
+            head = str(c.get("merged_head") or "")[:12]
+            lines.append(f"  closed {c.get('project')}/{c.get('thread_id')} {c.get('pr')} {head}")
+        for stop in r.get("stops") or []:
+            lines.append(f"  STOP: {stop}")
+    latch = read_latch(state_dir)
+    if latch is not None:
+        lines.append(
+            f"LATCH SET since {latch.get('set_at', '?')} (run {latch.get('run_id', '?')}): "
+            "runs are dry until cleared"
+        )
+    lines.extend(f"record problem: {p}" for p in problems)
+    lines.append(f"records: {state_dir / RUNS_DIR}")
+    return lines
+
+
+# --- argv ----------------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="pr_review_sweep.scheduled_cli")
+    parser.add_argument("--state-dir", default=None)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="one scheduled run")
+    run.add_argument("--config", required=True, help="pr_review_sweep.json")
+    run.add_argument("--url", default=None, help="magickit MCP URL (default: env/in-code)")
+    run.add_argument("--enable", action="store_true", help="close passing ledgers")
+    run.add_argument("--max-attempts", type=int, default=DEFAULT_SCHEDULED_MAX_ATTEMPTS)
+    run.add_argument("--author", default=DEFAULT_SCHEDULED_AUTHOR)
+    run.add_argument("--role", default=DEFAULT_ROLE)
+    sub.add_parser("show", help="print the digest rows for the last 24h")
+    clear = sub.add_parser("clear-latch", help="clear the latch, logged")
+    clear.add_argument("--by", required=True)
+    clear.add_argument("--reason", required=True)
+    return parser
+
+
+def _live_tick(url: str | None) -> Tick:  # pragma: no cover - needs magickit and GitHub
+    from spirrow_mindwire.github.client import GitHubClient
+    from spirrow_mindwire.magickit.client import StreamableHttpChatroomMcp
+    from spirrow_mindwire.magickit.read_only import ReadOnlyMcp
+
+    from .phase2 import CLOSE_TOOLS
+    from .scheduled import SCHEDULED_READ_TOOLS, run_scheduled_tick
+
+    async def tick(
+        inputs: ScheduledInputs, state: State, now: datetime, settings: Phase2Settings
+    ) -> Phase2Report:
+        inner = StreamableHttpChatroomMcp(url)
+        reader = ReadOnlyMcp(inner, SCHEDULED_READ_TOOLS, label="scheduled sweep")
+        closer = (
+            ReadOnlyMcp(inner, CLOSE_TOOLS, label="scheduled sweep close")
+            if settings.enabled
+            else None
+        )
+        async with GitHubClient() as github:
+            return await run_scheduled_tick(reader, closer, github, inputs, state, now, settings)
+
+    return tick
+
+
+def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    state_dir = Path(args.state_dir) if args.state_dir else default_state_dir()
+    now = datetime.now(UTC)
+    if args.command == "show":
+        print("\n".join(digest_lines(state_dir, now)))
+        return 0
+    if args.command == "clear-latch":
+        try:
+            entry = clear_latch(state_dir, args.by, args.reason, now)
+        except ValueError as exc:
+            print(f"scheduled_cli: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(entry, ensure_ascii=True, sort_keys=True))
+        return 0
+    try:
+        config = load_sweep_config(Path(args.config))
+        Phase2Settings(max_attempts=args.max_attempts, author=args.author, role=args.role)
+    except (SweepConfigError, ValueError) as exc:
+        print(f"scheduled_cli: {exc}", file=sys.stderr)
+        return 2
+    record, path = asyncio.run(
+        run_once(
+            tick or _live_tick(args.url),
+            config,
+            state_dir,
+            requested_enable=bool(args.enable),
+            max_attempts=args.max_attempts,
+            author=args.author,
+            role=args.role,
+        )
+    )
+    print(json.dumps(record | {"record_path": str(path)}, ensure_ascii=True, sort_keys=True))
+    if any(s.startswith("exception:") for s in record["stops"]):
+        return 1
+    return 3 if record["stopped"] else 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

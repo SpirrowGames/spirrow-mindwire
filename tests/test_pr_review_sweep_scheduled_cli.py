@@ -1,0 +1,328 @@
+"""Scheduled sweep CLI: run record, latch, clear-latch, digest rows, design_threads config.
+
+T-pr-review-threads-outlive-their-prs msg-11654 §3-§5, msg-11703 §1 item 3.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spirrow_mindwire.pr_review_sweep import scheduled_cli as cli
+from spirrow_mindwire.pr_review_sweep.config import (
+    SweepConfigError,
+    load_sweep_config,
+    parse_sweep_config,
+)
+from spirrow_mindwire.pr_review_sweep.phase1 import LedgerRow, Phase1Class
+from spirrow_mindwire.pr_review_sweep.phase2 import (
+    AttemptOutcome,
+    AttemptResult,
+    NotReached,
+    Phase2Report,
+    Phase2Settings,
+    State,
+)
+from spirrow_mindwire.pr_review_sweep.scheduled import ScheduledInputs
+
+_NOW = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+_P = "spirrow-mindwire"
+_EXAMPLE = Path(__file__).resolve().parents[1] / "deploy" / "pr_review_sweep.json.example"
+_CONFIG = parse_sweep_config(
+    {
+        "schema_version": 1,
+        "projects": [{"project": _P, "owner": "SpirrowGames", "repo": _P}],
+        "design_threads": [
+            {"project": _P, "thread_id": "T-pr-review-threads-outlive-their-prs", "reason": "x y"}
+        ],
+    }
+)
+
+
+def _row(n: int) -> LedgerRow:
+    return LedgerRow(
+        f"T-pr-review-{_P}-{n}",
+        _P,
+        Phase1Class.TERMINAL_MERGED,
+        "pr-merged",
+        "active",
+        f"SpirrowGames/{_P}#{n}",
+        _NOW,
+        None,
+        f"{n:040x}",
+    )
+
+
+class _Tick:
+    """A fake tick: records its settings and returns a canned report."""
+
+    def __init__(self, *, aborted: bool = False, raises: bool = False) -> None:
+        self.aborted = aborted
+        self.raises = raises
+        self.seen: list[tuple[ScheduledInputs, Phase2Settings]] = []
+
+    async def __call__(
+        self, inputs: ScheduledInputs, state: State, now: datetime, settings: Phase2Settings
+    ) -> Phase2Report:
+        self.seen.append((inputs, settings))
+        if self.raises:
+            raise RuntimeError("boom")
+        report = Phase2Report(settings=settings, now=now, rows=[_row(1)])
+        report.preclassified = [
+            {
+                "project": _P,
+                "thread_id": _row(1).thread_id,
+                "class": "pass",
+                "reason": "ok",
+                "pr": _row(1).pr,
+            },
+            {
+                "project": _P,
+                "thread_id": _row(2).thread_id,
+                "class": "proof-gap",
+                "reason": "r",
+                "pr": _row(2).pr,
+            },
+        ]
+        if self.aborted:
+            report.aborted = (_P, _row(3).thread_id, "thread read failed")
+            report.not_reached = [(_row(1), NotReached.ABORTED)]
+        elif settings.enabled:
+            report.attempts = [AttemptOutcome(_row(1), AttemptResult.CLOSED, "resolved")]
+        else:
+            report.would_attempt = [_row(1)]
+        return report
+
+
+def _run(tick: _Tick, state_dir: Path, *, enable: bool = True) -> tuple[dict[str, Any], Path]:
+    return asyncio.run(
+        cli.run_once(
+            tick,
+            _CONFIG,
+            state_dir,
+            requested_enable=enable,
+            max_attempts=10,
+            author="Heisenberg",
+            role="integrator",
+            now=lambda: _NOW,
+        )
+    )
+
+
+# --- the run record -----------------------------------------------------------------------
+
+
+def test_record_lists_closed_with_merged_head_and_not_closed_with_class(tmp_path: Path) -> None:
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert record["closed"] == [
+        {
+            "project": _P,
+            "thread_id": _row(1).thread_id,
+            "pr": _row(1).pr,
+            "merged_head": _row(1).head_sha,
+        }
+    ]
+    assert record["not_closed"] == [
+        {
+            "project": _P,
+            "thread_id": _row(2).thread_id,
+            "class": "proof-gap",
+            "reason": "r",
+            "pr": _row(2).pr,
+        }
+    ]
+    assert record["closing"] is True and record["stopped"] is False
+    assert path == tmp_path / "runs" / "2026-12-09.jsonl"
+    assert (
+        json.loads(path.read_text(encoding="utf-8").splitlines()[0])["run_id"] == record["run_id"]
+    )
+    _, settings = tick.seen[0]
+    assert settings.run_id == record["run_id"] and settings.max_attempts == 10
+    assert (tmp_path / f"{_P}.json").exists()
+
+
+def test_tick_gets_projects_and_design_threads_from_config(tmp_path: Path) -> None:
+    tick = _Tick()
+    _run(tick, tmp_path)
+    inputs, _ = tick.seen[0]
+    assert inputs.projects == (_P,)
+    assert inputs.design_threads == frozenset({(_P, "T-pr-review-threads-outlive-their-prs")})
+
+
+def test_dry_run_writes_a_record_but_no_state(tmp_path: Path) -> None:
+    record, _ = _run(_Tick(), tmp_path, enable=False)
+    assert record["closing"] is False and record["closed"] == []
+    assert not (tmp_path / f"{_P}.json").exists()
+
+
+# --- the latch -----------------------------------------------------------------------------
+
+
+def test_stop_sets_the_latch(tmp_path: Path) -> None:
+    record, _ = _run(_Tick(aborted=True), tmp_path)
+    assert record["stopped"] is True
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and latch["run_id"] == record["run_id"]
+    assert "thread read failed" in latch["reasons"][0]
+
+
+def test_exception_is_recorded_and_sets_the_latch(tmp_path: Path) -> None:
+    record, path = _run(_Tick(raises=True), tmp_path)
+    assert record["stops"][0].startswith("exception: RuntimeError")
+    assert cli.read_latch(tmp_path) is not None
+    assert path.exists()
+
+
+def test_set_latch_makes_the_run_dry(tmp_path: Path) -> None:
+    _run(_Tick(aborted=True), tmp_path)
+    tick = _Tick()
+    record, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False
+    assert record["closing"] is False and record["closed"] == []
+    assert record["latched_before"] is not None
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", '{"set": "yes"}'])
+def test_corrupt_latch_counts_as_set(tmp_path: Path, text: str) -> None:
+    (tmp_path / cli.LATCH_FILE).write_text(text, encoding="utf-8")
+    assert cli.read_latch(tmp_path) is not None
+    tick = _Tick()
+    _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False
+
+
+def test_clear_latch_is_logged_and_lets_runs_close_again(tmp_path: Path) -> None:
+    _run(_Tick(aborted=True), tmp_path)
+    entry = cli.clear_latch(tmp_path, "Heisenberg", "cause read in thread", _NOW)
+    assert entry["by"] == "Heisenberg" and entry["latch"]["set"] is True
+    log = [json.loads(x) for x in (tmp_path / cli.LATCH_LOG_FILE).read_text().splitlines()]
+    assert [x["action"] for x in log] == ["set", "clear"]
+    assert cli.read_latch(tmp_path) is None
+    tick = _Tick()
+    _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is True
+
+
+def test_clear_latch_refuses_when_unset_or_blank(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="not set"):
+        cli.clear_latch(tmp_path, "a", "b", _NOW)
+    _run(_Tick(aborted=True), tmp_path)
+    with pytest.raises(ValueError, match="non-empty"):
+        cli.clear_latch(tmp_path, "a", " ", _NOW)
+
+
+def test_clear_latch_cli_exit_codes(tmp_path: Path) -> None:
+    args = ["--state-dir", str(tmp_path), "clear-latch", "--by", "a", "--reason", "b"]
+    assert cli.main(args) == 2
+    _run(_Tick(aborted=True), tmp_path)
+    assert cli.main(args) == 0
+
+
+# --- main ------------------------------------------------------------------------------------
+
+
+def _write_config(tmp_path: Path) -> Path:
+    path = tmp_path / "c.json"
+    path.write_text(
+        json.dumps({"schema_version": 1, "projects": [{"project": _P, "owner": "o", "repo": "r"}]}),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_main_exit_codes(tmp_path: Path) -> None:
+    config = str(_write_config(tmp_path))
+    base = ["--state-dir", str(tmp_path / "s"), "run", "--config", config, "--enable"]
+    assert cli.main(base, tick=_Tick()) == 0
+    assert cli.main(base, tick=_Tick(aborted=True)) == 3
+    assert cli.main(base, tick=_Tick(raises=True)) == 1
+
+
+@pytest.mark.parametrize("bad", ["missing", "invalid"])
+def test_missing_or_invalid_config_means_no_run(tmp_path: Path, bad: str) -> None:
+    path = tmp_path / "c.json"
+    if bad == "invalid":
+        path.write_text("{}", encoding="utf-8")
+    tick = _Tick()
+    args = ["--state-dir", str(tmp_path / "s"), "run", "--config", str(path), "--enable"]
+    assert cli.main(args, tick=tick) == 2
+    assert tick.seen == []
+    assert not (tmp_path / "s").exists()
+
+
+# --- digest rows -------------------------------------------------------------------------------
+
+
+def test_show_says_no_runs(tmp_path: Path) -> None:
+    lines = cli.digest_lines(tmp_path, _NOW)
+    assert lines[0] == "no runs in the last 24h"
+
+
+def test_show_lists_runs_closes_stops_and_latch(tmp_path: Path) -> None:
+    record, _ = _run(_Tick(), tmp_path)
+    _run(_Tick(aborted=True), tmp_path)
+    lines = cli.digest_lines(tmp_path, _NOW + timedelta(minutes=5))
+    text = "\n".join(lines)
+    assert f"{record['run_id']} (close): closed 1, not closed 1 [proof-gap 1]" in text
+    assert f"closed {_P}/{_row(1).thread_id} {_row(1).pr} {'0' * 12}" in text
+    assert "STOP: aborted at" in text
+    assert "LATCH SET" in text
+
+
+def test_show_ignores_runs_older_than_the_window(tmp_path: Path) -> None:
+    _run(_Tick(), tmp_path)
+    assert cli.digest_lines(tmp_path, _NOW + timedelta(hours=30))[0] == "no runs in the last 24h"
+
+
+def test_show_reports_an_unreadable_record_line(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2026-12-09.jsonl").write_text("garbage\n", encoding="utf-8")
+    assert any("unreadable record" in x for x in cli.digest_lines(tmp_path, _NOW))
+
+
+# --- design_threads in the config --------------------------------------------------------------
+
+
+def test_example_config_lists_exactly_this_thread() -> None:
+    config = load_sweep_config(_EXAMPLE)
+    assert [(d.project, d.thread_id) for d in config.design_threads] == [
+        ("spirrow-mindwire", "T-pr-review-threads-outlive-their-prs")
+    ]
+
+
+def _with_design(item: Any) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "projects": [{"project": _P, "owner": "o", "repo": "r"}],
+        "design_threads": item,
+    }
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"x": 1},
+        [1],
+        [{"project": _P, "thread_id": "T"}],
+        [{"project": _P, "thread_id": "T", "reason": "unknown"}],
+        [
+            {"project": _P, "thread_id": "T", "reason": "a"},
+            {"project": _P, "thread_id": "T", "reason": "b"},
+        ],
+    ],
+)
+def test_bad_design_threads_are_refused(item: Any) -> None:
+    with pytest.raises(SweepConfigError):
+        parse_sweep_config(_with_design(item))
+
+
+def test_design_threads_absent_is_empty() -> None:
+    payload = _with_design(None)
+    del payload["design_threads"]
+    assert parse_sweep_config(payload).design_threads == ()

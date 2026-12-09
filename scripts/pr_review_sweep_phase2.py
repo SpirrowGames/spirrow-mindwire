@@ -7,7 +7,8 @@ No close-capable MCP client is even built, and the state file is not written:
     uv run python scripts/pr_review_sweep_phase2.py \
         --config ~/spirrow-mindwire-data/config/pr_review_sweep.json
 
-With ``--enable`` it closes ledgers for real, which cannot be undone. Turning it on is a
+With ``--enable`` it closes ledgers for real, which cannot be undone. ``--enable`` is
+refused without ``--only`` (msg-11654 §1). Turning it on is a
 Tier-C decision taken after this script is merged (msg-6014 §5), not a default.
 
 The rules are in :mod:`spirrow_mindwire.pr_review_sweep.phase2`. This file only wires
@@ -266,6 +267,19 @@ def settings_from_args(args: argparse.Namespace) -> Phase2Settings:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.enable and args.only is None:
+        # DECIDED [security-tighten] (T-pr-review-threads-outlive-their-prs msg-11654 §1):
+        # run_tick checks (V) one ledger at a time inside the close loop and never checks (G),
+        # so it can close before finding an unclassifiable ledger. The standing approval
+        # (msg-11643) covers only paths that classify every ledger first: --only here, or
+        # spirrow_mindwire.pr_review_sweep.scheduled_cli. Pinned by
+        # tests/test_pr_review_sweep_phase2_cli.py::test_enable_without_only_is_refused.
+        print(
+            "pr_review_sweep_phase2: --enable needs --only; the scheduled sweep is "
+            "spirrow_mindwire.pr_review_sweep.scheduled_cli",
+            file=sys.stderr,
+        )
+        return 2
     try:
         settings = settings_from_args(args)
     except ValueError as exc:

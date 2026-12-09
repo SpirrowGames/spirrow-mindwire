@@ -185,6 +185,16 @@ def test_empty_role_exits_2(tmp_path: Path) -> None:
     assert _MODULE.main(["--role", " ", "--config", str(tmp_path / "x.json")]) == 2
 
 
+def test_enable_without_only_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = tmp_path / "c.json"
+    config.write_text(
+        '{"schema_version": 1, "projects": [{"project": "p", "owner": "o", "repo": "r"}]}',
+        encoding="utf-8",
+    )
+    assert _MODULE.main(["--enable", "--config", str(config)]) == 2
+    assert "--enable needs --only" in capsys.readouterr().err
+
+
 def test_bad_setting_exits_2(tmp_path: Path) -> None:
     assert _MODULE.main(["--breaker", "0", "--config", str(tmp_path / "x.json")]) == 2
 
