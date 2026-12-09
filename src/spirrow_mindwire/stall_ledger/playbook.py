@@ -357,6 +357,9 @@ DETAIL_WORDS: dict[str, str] = {
     "blocked_on_malformed": "BLOCKED-ON: 行が BLOCKED-ON: <arm> <ref> の形になっていない",
     "blocked_on_self_unsupported": "BLOCKED-ON: self は監視する仕組みが無い",
     "blocked_on_bad_wake": "BLOCKED-ON: の下の NEXT: が起こせる role ではない",
+    "blocked_on_pr_review_wake": (
+        "BLOCKED-ON: の下に NEXT: pr-review (gate は単独の NEXT: pr-review で起動する)"
+    ),
     "field_conflict": "next_participant 欄が制御行と食い違う",
     "indented_terminal_form": "制御行が字下げされている",
     "legacy_none_after_cutoff": "受け付け終了後に書かれた旧形式の NEXT: none",

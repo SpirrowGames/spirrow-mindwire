@@ -579,6 +579,56 @@ def _rules_hash_extras() -> dict[str, str]:
     return out
 
 
+#: The envelope extras keys carrying the spawnability map
+#: (T-decision-material-carries-spawn-blocked, Bohr msg-11446 §2 / msg-11448, Einstein go).
+#: Only :func:`main` writes them, like :data:`_RULES_HASH_KEYS`: a same-named key from the
+#: composer is dropped.
+_SPAWN_BLOCKED_KEYS: tuple[str, ...] = ("spawn_blocked_json", "spawn_blocked_error")
+
+
+def _load_spawn_settings() -> MindwireSettings:
+    """The settings the embodiment table is read from. A seam so tests can inject a failure."""
+    from spirrow_mindwire.config import load_settings
+
+    return load_settings()
+
+
+def _spawn_blocked_extras() -> dict[str, str]:
+    """The identities the Conductor will not spawn, for the material PUT's ``spawn_blocked``.
+
+    Built the way the Conductor builds its table: ``[conductor.identity_embodiment]`` through
+    :func:`normalize_embodiment_table` (``loop_runner`` -> ``Conductor.__init__``), then
+    :func:`blocked_identities`, which applies the Conductor's own :func:`blocked_embodiment`.
+    Keys are ADR-11 partition keys; nothing here is hard-coded.
+
+    Returns exactly one of:
+
+    * ``{"spawn_blocked_json": <compact JSON object>}`` — ``"{}"`` included, which means "nobody is
+      blocked" on the receiver;
+    * ``{"spawn_blocked_error": "<ExcType>: <msg>"}`` — settings load or table normalisation failed.
+      No ``spawn_blocked_json`` key, so the wrapper leaves the field out and the receiver reads
+      "not determined". ``{}`` is never sent in its place.
+
+    Never raises: the envelope must come back on stdout whatever happens here (I-2).
+    """
+    try:
+        from spirrow_mindwire.identity.embodiment import (
+            blocked_identities,
+            normalize_embodiment_table,
+        )
+
+        settings = _load_spawn_settings()
+        table = normalize_embodiment_table(dict(settings.conductor.identity_embodiment))
+        blocked = blocked_identities(table)
+        return {
+            "spawn_blocked_json": json.dumps(
+                blocked, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )
+        }
+    except Exception as exc:
+        return {"spawn_blocked_error": f"{type(exc).__name__}: {exc}"}
+
+
 # Module-level default: swappable in tests by monkey-patching this attribute
 # on the :mod:`.cli` module (kept separate from a --flag so tests do not
 # need to route a fetcher through argparse).
@@ -784,6 +834,11 @@ def main(argv: list[str] | None = None) -> int:
     rules_extras = _rules_hash_extras()
     merged = {k: v for k, v in envelope.extras.items() if k not in _RULES_HASH_KEYS}
     merged.update(rules_extras)
+    envelope = dataclasses.replace(envelope, extras=merged)
+    # The spawnability keys (_SPAWN_BLOCKED_KEYS) are this CLI's alone too (Bohr msg-11446 §2).
+    spawn_extras = _spawn_blocked_extras()
+    merged = {k: v for k, v in envelope.extras.items() if k not in _SPAWN_BLOCKED_KEYS}
+    merged.update(spawn_extras)
     envelope = dataclasses.replace(envelope, extras=merged)
     # D-33 (msg-1394 §14.3): stdout JSON is ASCII-only. The wrapper reads this pipe as UTF-8,
     # but on Windows the child's ``sys.stdout`` encoding is inherited from the console code page

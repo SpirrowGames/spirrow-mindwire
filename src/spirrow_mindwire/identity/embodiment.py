@@ -45,6 +45,7 @@ __all__ = [
     "EMBODIMENT_VALUES",
     "SPAWNABLE_EMBODIMENT",
     "blocked_embodiment",
+    "blocked_identities",
     "normalize_embodiment_table",
 ]
 
@@ -134,3 +135,24 @@ def blocked_embodiment(identity: str, table: Mapping[str, str]) -> str | None:
     if embodiment is None or embodiment == SPAWNABLE_EMBODIMENT:
         return None
     return embodiment
+
+
+def blocked_identities(table: Mapping[str, str]) -> dict[str, str]:
+    """Every identity ``table`` blocks from being spawned, as ``{partition key: embodiment}``.
+
+    The decision material PUT's ``spawn_blocked`` map (T-decision-material-carries-spawn-blocked,
+    Bohr msg-11446 §1 / msg-11448). It applies :func:`blocked_embodiment` to each key and keeps the
+    non-``None`` answers, so the rule (``embodiment != terminal_coding_agent``) has one definition,
+    shared with ``Conductor._spawn_blocked``. Agreement with the Conductor is pinned by
+    ``tests/test_spawn_blocked_material.py::test_conductor_spawn_blocked_agrees_per_key``.
+
+    ``table`` must come from :func:`normalize_embodiment_table` (the same table the Conductor
+    holds), so its keys, and therefore the result's keys, are ADR-11 partition keys. An empty
+    result means "nobody in the table is blocked".
+    """
+    out: dict[str, str] = {}
+    for name in table:
+        embodiment = blocked_embodiment(name, table)
+        if embodiment is not None:
+            out[name] = embodiment
+    return out

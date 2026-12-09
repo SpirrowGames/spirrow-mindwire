@@ -84,7 +84,8 @@ class Phase1Class(StrEnum):
     UNPARSEABLE = "unparseable"
 
 
-#: The classes Phase 2 will try to close. Anything outside this set is never touched.
+#: Phase 1's terminal classes, reported as close candidates. Phase 2 narrows this further
+#: to ``phase2.PHASE2_CANDIDATE_CLASSES`` (merged only, msg-11486 §2 (x)).
 CLOSE_CANDIDATE_CLASSES = frozenset({Phase1Class.TERMINAL_MERGED, Phase1Class.TERMINAL_CLOSED})
 
 
@@ -103,6 +104,10 @@ class LedgerRow:
     #: ``post_message`` events at or after ``closed_at``. Reported only; never a gate.
     #: ``None`` when the PR is not terminal, so there is no ``closed_at`` to count from.
     post_terminal_messages: int | None = None
+    #: The PR's head SHA as GitHub reports it (for a merged PR, the merged head). Phase 2
+    #: compares the gate's verdict record against it (check (V), msg-11495). ``None`` when
+    #: the id did not lead to a PR or GitHub did not report a head.
+    head_sha: str | None = None
 
     @property
     def is_close_candidate(self) -> bool:
@@ -150,7 +155,15 @@ def classify_ledger(
     else:
         cls, reason = Phase1Class.TERMINAL_CLOSED, REASON_PR_CLOSED_UNMERGED
     return LedgerRow(
-        thread_id, project, cls, reason, status, slug, pr.closed_at, post_terminal_messages
+        thread_id,
+        project,
+        cls,
+        reason,
+        status,
+        slug,
+        pr.closed_at,
+        post_terminal_messages,
+        pr.head_sha,
     )
 
 

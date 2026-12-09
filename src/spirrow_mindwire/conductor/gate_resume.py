@@ -54,6 +54,36 @@ T-ci-wait-misreads-conflicting-pr-as-no-ci v0.2) is the same record with a diffe
 it, so it is verified against that fact — ``mergeable == CONFLICTING`` on the same head — and
 never against the rollup's colour: a conflicting head's CI may well be green.
 
+The MERGE relay (T-guard-i-blocks-post-merge-readonly-checks)
+------------------------------------------------------------
+
+Design: Bohr msg-11390 案 A as revised by msg-11392 (Obj-1-3: ``ALREADY_MERGED``); Einstein's go
+on the next post. A MERGE-route relay (carve-out ② / D4: an APPROVE on an auto-merge base with
+CI SUCCESS, ``MERGE-SELF:`` line, ``NEXT: <implementer>``) left at the head when its run ended
+used to fall to guard (i) like any other ``pr-gate-relay`` head (lexora msg-1315 → msg-1326).
+:attr:`ResumeKind.MERGE` picks it up again on the same terms as the RC relay: the relay text only
+selects the candidate, and every fact that opens guard (i) is read from GitHub now —
+
+- REST ``GET /pulls/{n}`` (:class:`MergeFactsSource`): open, ``head.sha`` is the relay's head,
+  ``base.ref`` is in :data:`~.gate_records.AUTO_MERGE_BASES`;
+- the gate login's latest review on that head is ``APPROVED``, and its own body (not the relay's)
+  carries exactly one verdict footer ``event=APPROVE`` for that head and an objections block that
+  parses to no advisory — stricter than D4, which routes an advisory APPROVE to MERGE after one
+  triage turn; a resume of one goes to the human instead;
+- the gate's own CI read (``fetch_ci_status``, the input D4 was decided on) is ``SUCCESS`` for
+  that head.
+
+Two more outcomes are specific to this kind. A PR GitHub reports merged with ``head.sha`` equal to
+the relay's head is :attr:`ResumeOutcome.ALREADY_MERGED`: the implementer woken by the relay
+merged it and its run ended before it reported, so the conductor writes the fact and hands to the
+proposer instead of starting the implementer again. A merged PR with a different head is
+CONTRADICTED. CI ``PENDING`` / ``UNKNOWN`` is UNAVAILABLE (retry, bounded by the watchdog).
+
+Pinned in ``tests/test_gate_resume_merge.py``: ``test_verified_iff_d4_routes_merge_on_the_same_
+facts`` (VERIFIED exactly when D4 answers MERGE on the same facts with the history unread),
+``test_contradicted`` (each refusal, advisory included), ``test_unavailable``,
+``test_stale_when_the_pr_or_ci_head_moved`` and ``test_already_merged_at_the_reviewed_head``.
+
 The resume never calls :func:`~spirrow_mindwire.gate_admission.gate_admission`. It only reads the
 rollup (R4) or the head and reviews (RC), so resuming after R4 is not counted as a second red on
 the head (R5); R5 is still judged on the next ``NEXT: pr-review`` after the implementer's turn.
@@ -67,24 +97,30 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
 from ..gate_admission import rollup_is_red
-from ..github.client import ReviewEvent, parse_pr_ref
+from ..github.client import CiState, ReviewEvent, parse_pr_ref
 from ..github.reviews import parse_verdict_footer
+from ..naysayer.pr_review import parse_objections
 from .gate_records import (
+    AUTO_MERGE_BASES,
     CI_ROUTE_CONFLICT,
     RELAY_AUTHOR,
     admission_heading_pr_ref,
+    carries_advisory,
     ci_route_entries,
+    merge_self_fields,
     normalize_sha,
     relay_heading_pr_ref,
 )
 
 if TYPE_CHECKING:
-    from ..github.client import CheckRollup, PrRef, ReviewInfo
+    from ..github.client import CheckRollup, CiStatus, PrMergeFacts, PrRef, ReviewInfo
 
 logger = logging.getLogger(__name__)
 
 #: GitHub's review state for a formal REQUEST_CHANGES.
 _CHANGES_REQUESTED = "CHANGES_REQUESTED"
+#: GitHub's review state for a formal APPROVE. A same-identity COMMENT fallback is not one.
+_APPROVED = "APPROVED"
 
 
 class ResumeKind(StrEnum):
@@ -93,15 +129,20 @@ class ResumeKind(StrEnum):
     REQUEST_CHANGES = "request_changes"  # (i) a verdict relay whose footer says REQUEST_CHANGES
     CI_ROUTE = "ci_route"  # (ii) the R4 ci-route post (carries the ci-route marker)
     CONFLICT_ROUTE = "conflict_route"  # (iii) the R1c post (ci-route marker, cause=conflict)
+    MERGE = "merge"  # (iv) a MERGE-route verdict relay (APPROVE footer + one MERGE-SELF line)
 
 
 class ResumeOutcome(StrEnum):
-    """The four outcomes of :func:`verify_resume` (msg-6318)."""
+    """The four outcomes of :func:`verify_resume` (msg-6318), plus ``ALREADY_MERGED``.
+
+    ``ALREADY_MERGED`` is reached only by :attr:`ResumeKind.MERGE` (msg-11392 Obj-1-3).
+    """
 
     VERIFIED = "verified"
     UNAVAILABLE = "unavailable"
     STALE = "stale"
     CONTRADICTED = "contradicted"
+    ALREADY_MERGED = "already_merged"
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -120,6 +161,8 @@ class ResumeCheck:
     outcome: ResumeOutcome
     detail: str
     pr_head: str | None = None
+    #: The merge commit GitHub reports; set only on ``ALREADY_MERGED`` (``None`` if it gave none).
+    merge_commit: str | None = None
 
 
 class ReviewSource(Protocol):
@@ -150,6 +193,20 @@ class PrHeadSource(Protocol):
     async def fetch_pr_head_sha_strict(self, pr: PrRef) -> str: ...
 
 
+class MergeFactsSource(Protocol):
+    """The two reads a MERGE resume needs besides the reviews (T-guard-i-blocks-post-merge-...).
+
+    ``fetch_pr_merge_facts_strict`` must RAISE when the PR could not be read (UNAVAILABLE); the
+    real client reads REST ``GET /pulls/{n}``. ``fetch_ci_status`` is the gate's own CI read — the
+    one whose ``state`` D4 routed on — and answers ``UNKNOWN`` rather than raising when it cannot
+    read; a raise is still treated as UNAVAILABLE.
+    """
+
+    async def fetch_pr_merge_facts_strict(self, pr: PrRef) -> PrMergeFacts: ...
+
+    async def fetch_ci_status(self, pr: PrRef) -> CiStatus: ...
+
+
 class RollupSource(Protocol):
     """Structural twin of ``core.CheckRollupSource`` (``None`` = could not read)."""
 
@@ -167,6 +224,12 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
     rejection only — what opens guard (i) is :func:`verify_resume`, never this function. A
     STALLED or other notice under the same author ends ``NEXT: human`` and is rejected by
     ``names_implementer``.
+
+    (iii) :attr:`ResumeKind.MERGE` (T-guard-i-blocks-post-merge-readonly-checks): a relay heading,
+    exactly one verdict footer with ``event=APPROVE``, and exactly one column-zero
+    ``MERGE-SELF: pr= head=`` line whose PR is the heading's and whose head is the footer's. An
+    APPROVE relay without that line (a merge wait, or the U3' advisory triage route) is not a
+    candidate.
     """
     if author != RELAY_AUTHOR or not names_implementer:
         return None
@@ -174,12 +237,16 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
     if raw_ref is not None:
         footer = parse_verdict_footer(body)
         pr = parse_pr_ref(raw_ref)
-        if footer is None or pr is None or footer[1] is not ReviewEvent.REQUEST_CHANGES:
+        if footer is None or pr is None:
             return None
         sha = normalize_sha(footer[0])
         if not sha:
             return None
-        return ResumeCandidate(kind=ResumeKind.REQUEST_CHANGES, pr=pr, head_sha=sha)
+        if footer[1] is ReviewEvent.REQUEST_CHANGES:
+            return ResumeCandidate(kind=ResumeKind.REQUEST_CHANGES, pr=pr, head_sha=sha)
+        if footer[1] is ReviewEvent.APPROVE:
+            return _merge_candidate(body, pr, sha)
+        return None
     raw_ref = admission_heading_pr_ref(body)
     if raw_ref is not None:
         entries = ci_route_entries([body])
@@ -190,6 +257,18 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
         kind = ResumeKind.CONFLICT_ROUTE if cause == CI_ROUTE_CONFLICT else ResumeKind.CI_ROUTE
         return ResumeCandidate(kind=kind, pr=pr, head_sha=head)
     return None
+
+
+def _merge_candidate(body: str, pr: PrRef, footer_sha: str) -> ResumeCandidate | None:
+    """The MERGE candidate of an APPROVE relay, or ``None`` (see :func:`resume_candidate`)."""
+    fields = merge_self_fields(body)
+    if len(fields) != 1:
+        return None
+    raw_ref, head = fields[0]
+    line_pr = parse_pr_ref(raw_ref)
+    if line_pr is None or line_pr.slug != pr.slug or head != footer_sha:
+        return None
+    return ResumeCandidate(kind=ResumeKind.MERGE, pr=pr, head_sha=head)
 
 
 def _latest_gate_review(reviews: list[ReviewInfo], *, login: str, sha: str) -> ReviewInfo | None:
@@ -210,8 +289,12 @@ async def verify_resume(
     review_source: ReviewSource | None,
     review_login: str,
     head_source: PrHeadSource | None = None,
+    merge_source: MergeFactsSource | None = None,
 ) -> ResumeCheck:
     """Read GitHub and sort ``candidate`` into one of the four outcomes. Never raises.
+
+    A :attr:`ResumeKind.MERGE` candidate reads ``merge_source`` and ``review_source`` only (see
+    :func:`_verify_merge`) and is the only kind that can come back ``ALREADY_MERGED``.
 
     The two kinds read the PR head from different places (T-gate-resume-private-repo-pat-
     forbidden-stalls, Bohr msg-7563 修正 1 / 修正 2):
@@ -230,6 +313,13 @@ async def verify_resume(
     """
     if candidate.kind in (ResumeKind.CI_ROUTE, ResumeKind.CONFLICT_ROUTE):
         return await _verify_ci_route(candidate, rollup_source)
+    if candidate.kind is ResumeKind.MERGE:
+        return await _verify_merge(
+            candidate,
+            merge_source=merge_source,
+            review_source=review_source,
+            review_login=review_login,
+        )
     return await _verify_request_changes(
         candidate,
         head_source=head_source,
@@ -311,6 +401,115 @@ async def _verify_request_changes(
     return ResumeCheck(outcome=ResumeOutcome.VERIFIED, detail="changes requested", pr_head=pr_head)
 
 
+async def _verify_merge(
+    candidate: ResumeCandidate,
+    *,
+    merge_source: MergeFactsSource | None,
+    review_source: ReviewSource | None,
+    review_login: str,
+) -> ResumeCheck:
+    """The MERGE resume (Bohr msg-11390 案 A, msg-11392). Order matters, and is:
+
+    1. the PR (one REST read): merged → ``ALREADY_MERGED`` if its head is the relay's, else
+       CONTRADICTED; closed unmerged → CONTRADICTED; open with another head → STALE; a base off
+       :data:`~.gate_records.AUTO_MERGE_BASES` → CONTRADICTED;
+    2. the gate login's latest review on the head: ``APPROVED``, with its own body's footer
+       ``event=APPROVE`` on this head and no advisory — anything else CONTRADICTED;
+    3. the gate's CI read on the head: SUCCESS → VERIFIED; FAILURE → CONTRADICTED; PENDING /
+       UNKNOWN → UNAVAILABLE; a CI head other than the relay's → STALE.
+
+    The merged check comes first so a PR the implementer already merged is never judged by the
+    open-PR rules (its base, reviews and CI no longer decide anything).
+    """
+    if merge_source is None:
+        return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="merge_source_not_wired")
+    if review_source is None:
+        return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="review_source_not_wired")
+    try:
+        facts = await merge_source.fetch_pr_merge_facts_strict(candidate.pr)
+    except Exception as exc:  # a source that raises is a failed read, never a verdict
+        return ResumeCheck(outcome=ResumeOutcome.UNAVAILABLE, detail=f"pr: {exc!r}")
+    pr_head = normalize_sha(facts.head_sha)
+    if not pr_head:
+        return ResumeCheck(outcome=ResumeOutcome.UNAVAILABLE, detail="pr: empty head.sha")
+    if facts.merged:
+        if pr_head == candidate.head_sha:
+            return ResumeCheck(
+                outcome=ResumeOutcome.ALREADY_MERGED,
+                detail="merged at reviewed head",
+                pr_head=pr_head,
+                merge_commit=facts.merge_commit_sha,
+            )
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED, detail="merged_at_other_head", pr_head=pr_head
+        )
+    if facts.state != "open":
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED, detail="closed_unmerged", pr_head=pr_head
+        )
+    if pr_head != candidate.head_sha:
+        return ResumeCheck(outcome=ResumeOutcome.STALE, detail="head moved", pr_head=pr_head)
+    if facts.base_ref not in AUTO_MERGE_BASES:
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED, detail="base_not_auto_merge", pr_head=pr_head
+        )
+    try:
+        reviews = await review_source.fetch_pr_reviews_strict(candidate.pr)
+    except Exception as exc:
+        return ResumeCheck(
+            outcome=ResumeOutcome.UNAVAILABLE, detail=f"reviews: {exc!r}", pr_head=pr_head
+        )
+    latest = _latest_gate_review(reviews, login=review_login, sha=candidate.head_sha)
+    if latest is None:
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED, detail="no_gate_review_on_head", pr_head=pr_head
+        )
+    if latest.state != _APPROVED:
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED,
+            detail=f"latest_gate_review_is_{latest.state.lower() or 'unknown'}",
+            pr_head=pr_head,
+        )
+    review_body = latest.body or ""
+    footer = parse_verdict_footer(review_body)
+    if (
+        footer is None
+        or footer[1] is not ReviewEvent.APPROVE
+        or normalize_sha(footer[0]) != candidate.head_sha
+    ):
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED,
+            detail="gate_review_footer_mismatch",
+            pr_head=pr_head,
+        )
+    if carries_advisory(ReviewEvent.APPROVE, parse_objections(review_body).status):
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED,
+            detail="gate_review_carries_advisory",
+            pr_head=pr_head,
+        )
+    try:
+        ci = await merge_source.fetch_ci_status(candidate.pr)
+    except Exception as exc:
+        return ResumeCheck(
+            outcome=ResumeOutcome.UNAVAILABLE, detail=f"ci: {exc!r}", pr_head=pr_head
+        )
+    ci_head = normalize_sha(ci.head_sha or "")
+    if ci_head and ci_head != candidate.head_sha:
+        return ResumeCheck(outcome=ResumeOutcome.STALE, detail="ci head moved", pr_head=ci_head)
+    if ci.state is CiState.SUCCESS and ci_head:
+        return ResumeCheck(
+            outcome=ResumeOutcome.VERIFIED, detail="approved, ci green", pr_head=pr_head
+        )
+    if ci.state is CiState.FAILURE:
+        return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="ci_failure", pr_head=pr_head)
+    return ResumeCheck(
+        outcome=ResumeOutcome.UNAVAILABLE,
+        detail=f"ci {ci.state.value.lower()}",
+        pr_head=pr_head,
+    )
+
+
 def log_resume_check(candidate: ResumeCandidate, check: ResumeCheck) -> None:
     """The three WARN lines msg-6316 / msg-6318 name, and an INFO line on VERIFIED."""
     pr = candidate.pr.slug
@@ -328,6 +527,13 @@ def log_resume_check(candidate: ResumeCandidate, check: ResumeCheck) -> None:
             candidate.head_sha,
             check.pr_head,
         )
+    elif check.outcome is ResumeOutcome.ALREADY_MERGED:
+        logger.info(
+            "conductor.gate_resume.already_merged pr=%s sha=%s merge_commit=%s",
+            pr,
+            candidate.head_sha,
+            check.merge_commit,
+        )
     elif check.outcome is ResumeOutcome.UNAVAILABLE:
         logger.warning("conductor.gate_resume.unavailable pr=%s err=%s", pr, check.detail)
     else:
@@ -340,6 +546,7 @@ def log_resume_check(candidate: ResumeCandidate, check: ResumeCheck) -> None:
 
 
 __all__ = [
+    "MergeFactsSource",
     "PrHeadSource",
     "ResumeCandidate",
     "ResumeCheck",

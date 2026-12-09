@@ -44,6 +44,15 @@ function Invoke-SettledCloseTick {
             Write-Log "settled-close: probe did not complete ($($r.error)) — sweep continues (fail-open)"
             return $null
         }
+        # The module's `settled_close provenance {json}` line (T-settled-close-provenance-probe-log,
+        # Bohr msg-11110 D-4): copied to the sweep log verbatim, before the report and whether or
+        # not a report follows, so a log reader can see which checkout ran and what its protection
+        # judge answered. It starts with `s`, so the `{`-line report pick below is unchanged.
+        if ($r.stdout) {
+            foreach ($line in ($r.stdout -split "`r?`n")) {
+                if ($line.StartsWith('settled_close provenance ')) { Write-Log "settled-close: $line" }
+            }
+        }
         $json = Get-ProbeJsonLine -Result $r
         if (-not $json) {
             Write-Log "settled-close: no JSON on stdout (exit=$($r.code)) — failing open"

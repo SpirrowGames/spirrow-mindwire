@@ -18,8 +18,9 @@ per role, from the production builders:
 (b) ``mcp_servers`` holds only in-process SDK servers (``type: "sdk"``) — today the implementer's
     ``mindwire-ledger`` server (exactly ``ledger_get_task`` and ``ledger_append_note``) and, for the
     proposer and the implementer, the ``mindwire-readonly`` server of ADR-2026-12-06-26 (exactly
-    the read allowlist); the naysayer has none. Pinned below by equality, not by a list of excluded
-    names;
+    the read allowlist), and for the proposer alone the ``mindwire-deploy-facts`` server
+    (T-guard-i-blocks-post-merge-readonly-checks B'-1: three fixed-field deploy-fact tools); the
+    naysayer has none. Pinned below by equality, not by a list of excluded names;
 (c) the session carries :func:`session_isolation_kwargs` (``setting_sources=[]`` and
     ``strict_mcp_config=True``), so no host connector, plugin or ``.mcp.json`` can widen (a)/(b).
 
@@ -246,6 +247,15 @@ _READONLY_TOOLS: frozenset[str] = frozenset(
 )
 _READONLY_ALLOWED: list[str] = sorted(f"mcp__mindwire-readonly__{t}" for t in _READONLY_TOOLS)
 
+#: The proposer-only deploy-facts server (T-guard-i-blocks-post-merge-readonly-checks B'-1, human
+#: approval condition 2: Bohr only). Written out so a change is a visible diff here.
+_DEPLOY_FACTS_TOOLS: frozenset[str] = frozenset(
+    {"deploy_records", "material_push_records", "deployed_contains"}
+)
+_DEPLOY_FACTS_ALLOWED: list[str] = sorted(
+    f"mcp__mindwire-deploy-facts__{t}" for t in _DEPLOY_FACTS_TOOLS
+)
+
 
 def test_b_production_mcp_servers_are_exactly_these_today(tmp_path: Path) -> None:
     """Today's measured fact behind (b): which in-process servers each role attaches.
@@ -257,8 +267,9 @@ def test_b_production_mcp_servers_are_exactly_these_today(tmp_path: Path) -> Non
     """
     assert dict(_role_options("naysayer", tmp_path).mcp_servers or {}) == {}
     proposer = dict(_role_options("proposer", tmp_path).mcp_servers or {})
-    assert set(proposer) == {"mindwire-readonly"}
+    assert set(proposer) == {"mindwire-readonly", "mindwire-deploy-facts"}
     assert _listed_tool_names(proposer["mindwire-readonly"]) == _READONLY_TOOLS
+    assert _listed_tool_names(proposer["mindwire-deploy-facts"]) == _DEPLOY_FACTS_TOOLS
     servers = dict(_role_options("implementer", tmp_path).mcp_servers or {})
     assert set(servers) == {"mindwire-ledger", "mindwire-readonly"}
     assert _listed_tool_names(servers["mindwire-ledger"]) == {
@@ -279,7 +290,10 @@ def test_b_implementer_allowed_tools_name_only_the_ledger_and_read_tools(tmp_pat
 
 def test_b_proposer_allowed_tools_name_only_the_read_tools(tmp_path: Path) -> None:
     allowed = _role_options("proposer", tmp_path).allowed_tools
-    assert [t for t in allowed if t.startswith("mcp__")] == _READONLY_ALLOWED
+    assert [t for t in allowed if t.startswith("mcp__")] == [
+        *_READONLY_ALLOWED,
+        *_DEPLOY_FACTS_ALLOWED,
+    ]
     assert [t for t in allowed if not t.startswith("mcp__")] == ["Read", "Glob", "Grep"]
 
 
@@ -288,7 +302,7 @@ def _guard_verdict(guard: Any, tool_name: str, tool_input: dict[str, Any]) -> st
     return type(result).__name__
 
 
-@pytest.mark.parametrize("tool_name", _READONLY_ALLOWED)
+@pytest.mark.parametrize("tool_name", [*_READONLY_ALLOWED, *_DEPLOY_FACTS_ALLOWED])
 def test_b_proposer_guard_admits_each_read_tool(tool_name: str, tmp_path: Path) -> None:
     guard = _role_options("proposer", tmp_path).can_use_tool
     assert isinstance(guard, _PathScopeGuard)
@@ -303,6 +317,8 @@ def test_b_proposer_guard_admits_each_read_tool(tool_name: str, tmp_path: Path) 
         "mcp__mindwire-ledger__ledger_append_note",
         "mcp__magickit__chatroom_get_thread",
         "mcp__mindwire-readonly__chatroom_get_thread_x",
+        "mcp__mindwire-deploy-facts__deploy_request",
+        "mcp__mindwire-deploy-facts__deployed_contains_x",
         "Bash",
         "Write",
     ],
@@ -325,6 +341,27 @@ def test_b_a_proposer_built_without_a_client_has_no_read_tools(tmp_path: Path) -
     assert isinstance(guard, _PathScopeGuard)
     assert guard.mcp_tools == frozenset()
     assert build_proposer(tmp_path)._readonly_mcp is None
+    assert build_proposer(tmp_path)._deploy_facts is None
+
+
+def test_deploy_facts_reach_the_proposer_only(tmp_path: Path) -> None:
+    """Human approval condition 2: the implementer's and the naysayer's surfaces carry none of it.
+
+    Their exact surfaces are pinned above (servers, allowed tools, source marker) and did not change
+    with this server; this checks the name directly as well, and that neither builder can be handed
+    the server's sources at all.
+    """
+    import inspect
+
+    from spirrow_mindwire.loop_runner import build_implementer
+
+    for role in ("implementer", "naysayer"):
+        options = _role_options(role, tmp_path)
+        assert "mindwire-deploy-facts" not in dict(options.mcp_servers or {}), role
+        assert not any("deploy-facts" in t for t in options.allowed_tools or []), role
+    for builder in (build_implementer, build_naysayer):
+        assert "deploy_facts" not in inspect.signature(builder).parameters
+    assert "deploy_facts" in inspect.signature(build_proposer).parameters
 
 
 def test_b_implementer_cannot_reach_a_write_tool(tmp_path: Path) -> None:
@@ -353,7 +390,7 @@ def test_naysayer_options_are_unchanged_by_the_read_tools(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     "role, marker",
     [
-        ("proposer", "tools=3 · mcp=1"),
+        ("proposer", "tools=3 · mcp=2"),
         ("implementer", "tools=11 · mcp=2"),
         ("naysayer", "tools=0 · mcp=0"),
     ],

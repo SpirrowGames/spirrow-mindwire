@@ -103,18 +103,21 @@ from ..decider.verdict import TierCV2Verdict, TierCVerdictKind
 from ..exceptions import AdapterSpawnTimeoutError, SpawnRefusedBeforeStart
 from ..gate_admission import (
     CAP_MERGE_UNKNOWN,
+    COMPLETED,
     RED_CONCLUSIONS,
     AdmissionResult,
     GateAdmission,
     gate_admission,
+    rollup_is_red,
 )
 from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
-from ..github.client import CheckRollup, PrRef, PrState, parse_pr_ref
+from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..magickit.client import McpToolCaller, ThreadResolvedError
 from ..naysayer.review_rounds import render_review_round_line
+from ..precedents import PrecedentsInjector, PreparedPrecedents
 from ..repo_projects import PrProject, RepoProjectMap
 from ..routing import (
     GuardIClosure,
@@ -172,25 +175,36 @@ from .continuation_ledger import AttemptOutcome, record_admitted, record_attempt
 from .control import BASELINE_CONTROL_STATE, FAILSAFE_CONTROL_STATE, ControlState, LoopControl
 from .disposition import StopClass, classify_stop
 from .gate_records import (
+    ADVISORY_PROMOTED_MERGE,
+    ADVISORY_PROMOTED_MERGE_WAIT,
     CI_ROUTE_CI_RED,
     CI_ROUTE_CONFLICT,
+    MERGE_SELF_INSTRUCTION,
     MERGE_WAIT_LINE,
     RECEIVING_TERMINAL,
     RELAY_AUTHOR,
     RelayRoute,
+    advisory_promoted_route,
+    advisory_promotion_route,
+    awaits_advisory_triage,
     ci_route_heads,
     is_merge_wait_relay,
     is_receiving_thread,
     mergeable_unknown_since,
     normalize_sha,
     render_admission_heading,
+    render_advisory_promoted_marker,
     render_ci_route_marker,
+    render_merge_self_line,
     render_mergeable_unknown_marker,
     verdict_heads,
 )
 from .gate_resume import (
+    MergeFactsSource,
     PrHeadSource,
+    ResumeCandidate,
     ResumeCheck,
+    ResumeKind,
     ResumeOutcome,
     ReviewSource,
     log_resume_check,
@@ -272,6 +286,19 @@ logger = logging.getLogger(__name__)
 _IMPLEMENTER_DISPATCH_ROUTES: frozenset[RelayRoute] = frozenset(
     {RelayRoute.IMPLEMENTER, RelayRoute.MERGE}
 )
+
+
+class _R6Route(StrEnum):
+    """Where an R6 note sends the run (T-gate-advisory-approve-pr-review-rejected-by-r6 v0.2).
+
+    ``HUMAN`` and ``MERGE_WAIT`` stop (the latter silently, in the merge-wait lane); ``MERGE``
+    dispatches the implementer to merge, exactly as a MERGE-route verdict relay does.
+    """
+
+    HUMAN = "human"
+    MERGE_WAIT = "merge_wait"
+    MERGE = "merge"
+
 
 # Single SOT in config.py so ConductorConfig.max_rounds and this ctor default cannot drift (D-2).
 _DEFAULT_MAX_ROUNDS = DEFAULT_CONDUCTOR_MAX_ROUNDS
@@ -550,6 +577,9 @@ class StopReason(StrEnum):
     # :func:`~spirrow_mindwire.pr_event_advance.decide.lifecycle_post`) and its ``NEXT:`` — none,
     # the proposer, or the 3-line operator form — is the new head. The gate was not fired, and
     # this stop notifies nobody: the post's own ``NEXT:`` is the hand-off.
+    # Also the stop of a gate resume whose MERGE relay's PR is ALREADY_MERGED at the reviewed head
+    # (T-guard-i-blocks-post-merge-readonly-checks, msg-11392 Obj-1-3): same author, same shape —
+    # a fact posted under ``pr-event-relay`` whose ``NEXT:`` is the proposer (or the operator form).
     PR_SETTLED = "pr_settled"
     # T-done-disposition-auto-close (design v2.4 msg-8185, boundary 2): the head is written in a
     # terminal form (``STOP: done`` / ``BLOCKED-ON:``) that was refused — broken, contradicting its
@@ -708,6 +738,7 @@ class Conductor:
         rollup_source: CheckRollupSource | None = None,
         review_source: ReviewSource | None = None,
         head_source: PrHeadSource | None = None,
+        merge_source: MergeFactsSource | None = None,
         pr_state_source: PrStateSource | None = None,
         repo_projects: Callable[[], RepoProjectMap] | None = None,
         review_login: str = DEFAULT_REVIEW_LOGIN,
@@ -733,6 +764,7 @@ class Conductor:
         clone_retreat_log_path: Path | None = None,
         references_index_path: Path | None = None,
         session_board: SessionBoard | None = None,
+        precedents_injector: PrecedentsInjector | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -780,6 +812,11 @@ class Conductor:
         # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: the per-tick index of
         # cross-thread references. Prompt content only; nothing routes on it. ``None`` = not wired.
         self._references_index_path = references_index_path
+        # T-discretion-precedents-inject-into-role-turns D-1: read and checked once per dispatched
+        # turn (never cached across turns, so a withdrawal reaches the next turn that starts).
+        # Prompt content and a post marker only; nothing routes on it. ``None`` = not wired: no
+        # block, no marker, no log row.
+        self._precedents_injector = precedents_injector
         self._clone_retreat_checked = False
         # T-dirty-clone-check-disagreement (PR #590 gate Obj-3): the unpushed notice for a
         # re-admitted relay, attached to the next implementer dispatch and cleared once sent.
@@ -843,6 +880,12 @@ class Conductor:
         # (T-gate-resume-private-repo-pat-forbidden-stalls, Bohr msg-7563 修正 1). ``None`` makes
         # every RC resume CONTRADICTED, like a missing review source.
         self._head_source = head_source
+        # The MERGE resume's PR + CI read (T-guard-i-blocks-post-merge-readonly-checks, Bohr
+        # msg-11390 案 A / msg-11392). ``None`` makes every MERGE resume CONTRADICTED (guard (i) →
+        # human, the pre-change path) and keeps a MERGE relay out of the gate-only slice
+        # (pinned: tests/test_gate_resume_merge.py::test_contradicted_or_unwired_falls_through_to_
+        # guard_i, ::test_gate_only_slices_a_merge_relay_only_when_the_merge_source_is_wired).
+        self._merge_source = merge_source
         # Settled-PR check (T-merged-pr-fact-never-reaches-design-thread, Bohr msg-7560 v0.4 (b)):
         # read before admission on every ``NEXT: pr-review``, so a merged / closed PR is reported
         # instead of re-gated. ``None`` (a bare Conductor) skips the check, as does a failed read.
@@ -1214,18 +1257,55 @@ class Conductor:
                         # ``pr-review`` nomination: without it every tick re-ran this same R6 and
                         # stopped in silence (magickit#111, 91 spins). Its admission heading is
                         # what 1b reads, so a later merge of this PR still reaches the thread.
-                        note, merge_wait = await self._post_already_reviewed_note(
-                            parsed_ref.slug, decision, rollup, messages
+                        # Advisory promotion (T-gate-advisory-approve-pr-review-rejected-by-r6
+                        # v0.2): when this head's verdict was an advisory APPROVE sent to the
+                        # implementer for triage and that implementer handed it back, the note
+                        # carries the APPROVE on to MERGE (dispatch the implementer, below) or
+                        # to the merge wait, without re-firing the gate.
+                        note, note_route = await self._post_already_reviewed_note(
+                            parsed_ref.slug, decision, rollup, messages, latest
                         )
-                        return self._stop(
-                            round_index,
-                            self._gate_stop_reason(
-                                StopReason.MERGE_WAIT if merge_wait else StopReason.HUMAN
-                            ),
-                            _msg_id(note) or latest_msg_id,
-                            forced,
-                            forced_saveable,
+                        note_id = _msg_id(note)
+                        implementer_identity = self._implementer_identity
+                        if note_route is not _R6Route.MERGE:
+                            return self._stop(
+                                round_index,
+                                self._gate_stop_reason(
+                                    StopReason.MERGE_WAIT
+                                    if note_route is _R6Route.MERGE_WAIT
+                                    else StopReason.HUMAN
+                                ),
+                                note_id or latest_msg_id,
+                                forced,
+                                forced_saveable,
+                            )
+                        # MERGE: the same two fail-safes and the same dispatch as the verdict
+                        # relay's MERGE route below.
+                        if not note_id or not implementer_identity:
+                            return self._stop(
+                                round_index,
+                                self._gate_stop_reason(StopReason.HUMAN),
+                                note_id or latest_msg_id,
+                                forced,
+                                forced_saveable,
+                            )
+                        if self._slices_before_implementer(note):
+                            return self._stop(
+                                round_index, StopReason.SLICE_END, note_id, forced, forced_saveable
+                            )
+                        gave_up = await self._dispatch_implementer(
+                            sessions,
+                            implementer_identity,
+                            note,
+                            with_appended_trigger(messages, note),
+                            round_index=round_index,
+                            forced=forced,
+                            forced_saveable=forced_saveable,
                         )
+                        if gave_up is not None:
+                            return gave_up
+                        processed_msg_id = note_id
+                        continue
                     if decision.admission is GateAdmission.ROUTE_HUMAN:
                         # R3 (CI stuck past the cap) / R5 (red twice on one head, no new push) /
                         # R1d (sent back once already, still conflicting on the same head) /
@@ -1382,6 +1462,7 @@ class Conductor:
                     review_source=self._review_source,
                     review_login=self._review_login,
                     head_source=self._head_source,
+                    merge_source=self._merge_source,
                 )
                 log_resume_check(candidate, check)
                 stalled = await self._stand_down_if_stalled(
@@ -1411,6 +1492,18 @@ class Conductor:
                 if check.outcome in (ResumeOutcome.UNAVAILABLE, ResumeOutcome.STALE):
                     return self._stop(
                         round_index, StopReason.RESUME_RETRY, latest_msg_id, forced, forced_saveable
+                    )
+                if check.outcome is ResumeOutcome.ALREADY_MERGED:
+                    # msg-11392 Obj-1-3: the implementer this relay woke merged the reviewed head
+                    # and its run ended before it reported. Nobody is started; the fact is posted
+                    # and its ``NEXT:`` (the proposer) is the new head.
+                    merged_msg = await self._post_already_merged(candidate, check)
+                    return self._stop(
+                        round_index,
+                        StopReason.PR_SETTLED,
+                        _msg_id(merged_msg) or latest_msg_id,
+                        forced,
+                        forced_saveable,
                     )
                 # CONTRADICTED: fall through to the ordinary route.
 
@@ -4223,33 +4316,110 @@ class Conductor:
         logger.info("settled-PR check for %s: state=%s, gate not fired", pr.slug, facts.state)
         return await self._post_as_relay(post.render(), author=PR_EVENT_RELAY_AUTHOR)
 
+    async def _post_already_merged(
+        self, candidate: ResumeCandidate, check: ResumeCheck
+    ) -> dict[str, Any]:
+        """Post the ``ALREADY_MERGED`` fact for a MERGE relay's PR and hand to the proposer.
+
+        T-guard-i-blocks-post-merge-readonly-checks (Bohr msg-11392 Obj-1-3). Facts only — the PR,
+        the head the gate reviewed and GitHub merged, and the merge commit — and no instruction:
+        what follows a merge is the proposer's call, so the post does not claim it is done.
+
+        Posted under :data:`~spirrow_mindwire.pr_event_advance.decide.PR_EVENT_RELAY_AUTHOR`, as
+        the settled-PR post is: it is not a gate record, so ``resume_candidate`` and the
+        ``verdict_heads`` / ``ci_route_heads`` readers (all narrowed to :data:`RELAY_AUTHOR`) never
+        read it, and 1b, which reads only :data:`RELAY_AUTHOR` tails, does not post the merge a
+        second time. The hand-off is the one 1b's merged row uses (``NEXT: <proposer>``, or the
+        3-line operator form when the roster names no proposer), never the implementer, so guard
+        (i) is not involved. Pinned: tests/test_gate_resume_merge.py::test_already_merged_posts_
+        the_fact_to_the_proposer_and_starts_nobody (author, hand-off, nobody started, not a
+        candidate) and ::test_already_merged_with_no_proposer_uses_the_operator_form.
+
+        Chatroom producer surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): the intended reader is
+        this thread's proposer. When the thread is resolved by the time we write,
+        :meth:`_post_as_relay` catches :class:`ThreadResolvedError` and logs a warning, and the
+        run stops on the relay's head — disposition **(3)**, fail loudly in the run log; a
+        resolved thread has no post-merge step left for this fact to start.
+        """
+        # Imported here for the circular-import reason :meth:`_post_if_pr_settled` gives.
+        from ..pr_event_advance.decide import PR_EVENT_RELAY_AUTHOR, operator_handoff
+
+        try:
+            proposer: str | None = derive_identity_by_role(self._roster, Role.PROPOSER)
+        except RoleResolutionError:
+            proposer = None
+        pr_ref = candidate.pr.slug
+        merge_commit = check.merge_commit or "merge commit 不明"
+        hand_off = f"NEXT: {proposer}" if proposer else operator_handoff(self._thread_ref.thread_id)
+        body = (
+            f"PR event (gate resume, {PR_EVENT_RELAY_AUTHOR}) — {pr_ref}\n\n"
+            f"PR {pr_ref} は、gate が APPROVE した head {candidate.head_sha} のまま merge 済み"
+            f"（merge commit {merge_commit}）。"  # noqa: RUF001
+            "この head の MERGE relay から implementer は起動していない。"
+            "merge の後に何をするかは proposer が判断する。\n\n"
+            f"{hand_off}"
+        )
+        logger.info(
+            "conductor.gate_resume.already_merged_posted pr=%s sha=%s", pr_ref, candidate.head_sha
+        )
+        return await self._post_as_relay(body, author=PR_EVENT_RELAY_AUTHOR)
+
     async def _post_already_reviewed_note(
         self,
         pr_ref: str,
         decision: AdmissionResult,
         rollup: CheckRollup,
         messages: list[dict[str, Any]],
-    ) -> tuple[dict[str, Any], bool]:
-        """Post the R6 note; return it and whether the head's verdict was a merge wait.
+        latest: dict[str, Any],
+    ) -> tuple[dict[str, Any], _R6Route]:
+        """Post the R6 note; return it and where it sends the run (:class:`_R6Route`).
 
         msg-7556 (b) / msg-7560 v0.4 (c). It moves the head off the ``pr-review`` nomination and
         says why the run stopped. The heading is :func:`render_admission_heading`, so 1b reads
         this post and reports the PR once it is merged or closed. It carries no verdict heading
         and no ci-route marker, so ``verdict_heads`` / ``ci_route_heads`` read nothing from it.
 
-        The stop goes where the head's verdict sent it. When the latest verdict relay for this
-        head is a merge wait, the note repeats :data:`MERGE_WAIT_LINE`. That keeps the thread in
-        the board's merge-wait lane (``parked_lane``) instead of listing it as a decision.
+        The run goes where the head's verdict sent it. The messages are read newest first, and
+        the first of these two for this head decides:
+
+        * an advisory promotion note (its marker, :func:`advisory_promoted_route`): ``merge_wait``
+          is a merge wait again; ``merge`` goes to the human, as a re-nominated MERGE relay does.
+          A head is promoted at most once (v0.2 D3).
+        * a verdict relay: a merge-wait relay is a merge wait (:data:`MERGE_WAIT_LINE`, which
+          keeps the thread in the board's merge-wait lane, ``parked_lane``). An advisory APPROVE
+          that the relay sent to the implementer for triage is PROMOTED when the implementer it
+          named handed it back after it (:meth:`_advisory_triaged_by`): the route is decided
+          again by :func:`decide_relay_route` as the second advisory APPROVE on this PR, so a
+          develop-bound PR with green CI goes to MERGE and every other base, or an unread base, to
+          the merge wait. The gate is not fired again (T-gate-advisory-approve-pr-review-rejected-
+          by-r6 v0.2; tests/test_advisory_promotion.py).
+
+        Anything else goes to the human, as before.
         """
         head = normalize_sha(rollup.head_sha)
-        # Newest first, stopping at the first verdict relay for this head: that one is "the
-        # latest verdict relay for this head", and older, superseded relays are never parsed.
         merge_wait = False
+        promote_from: dict[str, Any] | None = None
+        seen_latest = False
+        latest_id = _msg_id(latest)
         for msg in reversed(messages):
+            if latest_id and _msg_id(msg) == latest_id:
+                seen_latest = True
+            if _author(msg) != RELAY_AUTHOR:
+                continue
             body = _content(msg)
-            if _author(msg) == RELAY_AUTHOR and head in verdict_heads([body]):
-                merge_wait = is_merge_wait_relay(body)
+            promoted = advisory_promoted_route(body, head)
+            if promoted is not None:
+                merge_wait = promoted == ADVISORY_PROMOTED_MERGE_WAIT
                 break
+            if head in verdict_heads([body]):
+                merge_wait = is_merge_wait_relay(body)
+                if seen_latest and self._advisory_triaged_by(body, latest):
+                    promote_from = msg
+                break
+        if promote_from is not None:
+            return await self._post_advisory_promotion(
+                pr_ref, decision, rollup, promote_from, latest
+            )
         tail = f"{MERGE_WAIT_LINE}\nNEXT: {HUMAN_TOKEN}" if merge_wait else f"NEXT: {HUMAN_TOKEN}"
         tail = self._gate_tail(tail)
         merge_wait = merge_wait and not self._receiving_thread
@@ -4274,7 +4444,126 @@ class Conductor:
             f"author, including `operator`, is self-nomination and stops here again).\n\n"
             f"{merge_retry}{tail}"
         )
-        return await self._post_as_relay(body), merge_wait
+        route = _R6Route.MERGE_WAIT if merge_wait else _R6Route.HUMAN
+        return await self._post_as_relay(body), route
+
+    def _advisory_triaged_by(self, relay_body: str, latest: dict[str, Any]) -> bool:
+        """Did ``latest`` hand back the advisory triage ``relay_body`` asked for? (v0.2 D1 (a)-(e))
+
+        The relay must be an advisory APPROVE on the IMPLEMENTER route
+        (:func:`awaits_advisory_triage`), and the nomination's author must be both the persona the
+        relay's ``NEXT:`` named and this thread's implementer (Einstein msg-11439 Obj-1-1).
+        Identities compare by their ADR-11 key. The caller checks (f), that ``latest`` came after
+        the relay. Author strings are not authenticated (the chatroom's trust model); a forged
+        hand-off can reach only the MERGE / merge-wait rows :func:`decide_relay_route` already
+        has, never a merge of a PR whose base is off :data:`AUTO_MERGE_BASES`.
+        """
+        if self._receiving_thread:
+            # A review-request receiving thread is never promoted: its R6 keeps the existing
+            # note, ending in RECEIVING_TERMINAL and stopping as SETTLED, and no implementer is
+            # dispatched (PR #675 gate round 1; tests/test_advisory_promotion.py::
+            # test_8_a_receiving_thread_is_never_promoted). Explicit, not left to
+            # ``_implementer_identity`` being cleared in ``__init__``.
+            return False
+        implementer = self._implementer_identity
+        if not implementer or not awaits_advisory_triage(relay_body):
+            return False
+        named = parse_next_token(relay_body)
+        author = normalize_identity_key(_author(latest))
+        return (
+            named is not None
+            and bool(author)
+            and normalize_identity_key(named) == author
+            and normalize_identity_key(implementer) == author
+        )
+
+    async def _post_advisory_promotion(
+        self,
+        pr_ref: str,
+        decision: AdmissionResult,
+        rollup: CheckRollup,
+        relay: dict[str, Any],
+        latest: dict[str, Any],
+    ) -> tuple[dict[str, Any], _R6Route]:
+        """Post the R6 advisory promotion note and return the route it took (v0.2 D1-D3).
+
+        The route is :func:`decide_relay_route` for an APPROVE with these objections and one
+        prior advisory APPROVE, which is the row a second advisory APPROVE would take with the
+        gate fired again, here reached without firing it. ``ci_state`` is SUCCESS only when the
+        rollup read for this admission is non-empty, every check is completed and none is red
+        (the same sets admission uses); ``base_ref`` is the PR's base branch read through the
+        orchestrator, ``None`` when it cannot be read. Both misreads fall to the merge wait.
+
+        Reader / fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): the reader is the
+        implementer (MERGE) or the merge-wait list and 1b (merge wait). On a resolved thread
+        :meth:`_post_as_relay` logs the refusal and returns an empty ``msg_id``: disposition (3),
+        fail loudly in the run log, and the call site stops at the human.
+        """
+        head = normalize_sha(rollup.head_sha)
+        relay_body = _content(relay)
+        implementer = self._implementer_identity
+        ci_state = (
+            CiState.SUCCESS
+            if rollup.rows
+            and all(row.status == COMPLETED for row in rollup.rows)
+            and not rollup_is_red(rollup.rows)
+            else None
+        )
+        base_ref = await self._read_pr_base_ref(pr_ref)
+        relay_route = advisory_promotion_route(relay_body, implementer, base_ref, ci_state)
+        relay_id = _msg_id(relay) or "<unknown>"
+        latest_id = _msg_id(latest) or "<unknown>"
+        if relay_route is RelayRoute.MERGE and implementer:
+            route = _R6Route.MERGE
+            tail = (
+                f"{render_merge_self_line(pr_ref, head)}\n\n"
+                f"{MERGE_SELF_INSTRUCTION}\n\n"
+                f"NEXT: {implementer}"
+            )
+            marker = render_advisory_promoted_marker(head=head, route=ADVISORY_PROMOTED_MERGE)
+        else:
+            route = _R6Route.MERGE_WAIT
+            tail = f"{MERGE_WAIT_LINE}\nNEXT: {HUMAN_TOKEN}"
+            marker = render_advisory_promoted_marker(head=head, route=ADVISORY_PROMOTED_MERGE_WAIT)
+        logger.info(
+            "conductor.r6.advisory_promoted pr=%s head=%s relay=%s nomination=%s base=%s ci=%s "
+            "route=%s",
+            pr_ref,
+            head[:12],
+            relay_id,
+            latest_id,
+            base_ref,
+            ci_state,
+            route.value,
+        )
+        body = (
+            f"{render_admission_heading(pr_ref)}\n\n"
+            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{decision.reason}\n\n"
+            f"The gate was NOT fired again: the advisory-only APPROVE on head {head[:12]} "
+            f"({relay_id}) was triaged by the implementer, who handed it back in {latest_id}. "
+            f"That APPROVE goes on as the second advisory APPROVE on this PR would "
+            f"(base={base_ref or '<unread>'}, ci={ci_state.value if ci_state else '<not green>'})."
+            f"\n\n{tail}\n\n{marker}"
+        )
+        return await self._post_as_relay(body), route
+
+    async def _read_pr_base_ref(self, pr_ref: str) -> str | None:
+        """The PR's base branch through the orchestrator, or ``None`` when it cannot be read.
+
+        Optional on :class:`PrGate`: an orchestrator without ``read_base_ref`` reads as an unread
+        base. Any exception counts as unread too. ``None`` routes the promotion to the merge wait,
+        never to a merge (``decide_relay_route``'s ``base_ref is None`` row).
+        """
+        reader = getattr(self._orchestrator, "read_base_ref", None)
+        if reader is None:
+            return None
+        try:
+            base = await reader(pr_ref)
+        except Exception as exc:  # fail toward the merge wait, whatever went wrong
+            logger.warning("R6 advisory promotion: could not read the base of %s: %r", pr_ref, exc)
+            return None
+        return base if isinstance(base, str) and base else None
 
     async def _post_ci_route(
         self, pr_ref: str, decision: AdmissionResult, rollup: CheckRollup
@@ -4371,6 +4660,7 @@ class Conductor:
         review_round: int | None = None,
         review_round_notice: str | None = None,
         conditional_proceed_notice: str | None = None,
+        precedents: PreparedPrecedents | None = None,
     ) -> ChatroomEvent:
         """Build the event for ``msg``, carrying the thread as ground truth (D-3).
 
@@ -4412,7 +4702,27 @@ class Conductor:
             # built in handoff.py from the same roster resolve_handoff reads.
             roster_notice=build_roster_notice(self._roster),
             references_notice=self._references_notice(),
+            precedents_notice=precedents.notice if precedents is not None else None,
+            precedents_marker=precedents.marker if precedents is not None else None,
         )
+
+    def _prepare_precedents(self, role: Role, msg: dict[str, Any]) -> PreparedPrecedents | None:
+        """D-1: this turn's precedents, fetched and checked now. Never raises, never gates."""
+        injector = self._precedents_injector
+        if injector is None:
+            return None
+        try:
+            return injector.prepare(
+                project=self._thread_ref.project_id,
+                thread_id=self._thread_ref.thread_id,
+                trigger_msg_id=_msg_id(msg),
+                role=role,
+            )
+        except Exception:
+            # prepare() already maps source/check/write failures to a state; this is the guard
+            # for a bug in it. No block and no marker: the turn goes ahead as before.
+            logger.warning("precedents: prepare failed; dispatching without", exc_info=True)
+            return None
 
     def _references_notice(self) -> str | None:
         """D-2 (msg-9729): this thread's observed cross-thread references from the per-tick index.
@@ -4709,6 +5019,7 @@ class Conductor:
                         conditional_proceed_notice=(
                             self._conditional_proceed_notice if role is Role.NAYSAYER else None
                         ),
+                        precedents=self._prepare_precedents(role, msg),
                     ),
                 )
         except asyncio.CancelledError:
@@ -4900,6 +5211,13 @@ class Conductor:
         )
         if candidate is None:
             logger.info("conductor.gate_only.ignored reason=not_resumable")
+            return False
+        if candidate.kind is ResumeKind.MERGE and self._merge_source is None:
+            # A MERGE relay is resumable only through the merge source; without it the next
+            # tick's check is CONTRADICTED, so slicing would strand the merge (msg-6316 PR-B).
+            # Pinned: tests/test_gate_resume_merge.py::test_gate_only_slices_a_merge_relay_only_
+            # when_the_merge_source_is_wired.
+            logger.info("conductor.gate_only.ignored reason=resume_unavailable")
             return False
         logger.info(
             "conductor.gate_only.slice_end pr=%s kind=%s sha=%s msg=%s",

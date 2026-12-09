@@ -82,6 +82,11 @@ from .adapters.decider_lexora import build_decider
 from .adapters.decider_lexora import resolve_backend as resolve_decider_backend
 from .adapters.implementer import ImplementerSdkAdapter, implementer_turn_timeout_s
 from .adapters.naysayer_sdk import NaysayerSdkAdapter
+from .claude_code.tools.deploy_facts_server import (
+    DEPLOY_FACTS_ALLOWED_TOOLS,
+    DeployFactsSources,
+    daemon_checkout_dir,
+)
 from .claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
 from .clone_guard import (
     DIRTY_CLONE_EXIT_CODE,
@@ -156,8 +161,10 @@ from .git_sync import (
 )
 from .github.client import (
     CheckRollup,
+    CiStatus,
     EnvironmentTerminalError,
     GitHubClient,
+    PrMergeFacts,
     PrRef,
     PrState,
     ReviewInfo,
@@ -168,9 +175,11 @@ from .magickit.gateway import MagickitChatroomGateway
 from .magickit.ledger_notes import JOURNAL_DIR_NAME, LedgerJournal
 from .magickit.watcher import ChatroomWatcher, WatchSpec
 from .naysayer.pr_review import NaysayerPrReviewDriver
+from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
+from .precedents import NoPrecedentSource, PrecedentsInjector
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -189,7 +198,7 @@ from .slot_continuation import (
     build_slot_continuation_check,
     emit_slot_continue_refused_payload,
 )
-from .spec_pin import SpecPinWriter
+from .spec_pin import SpecPinMapError, SpecPinWriter, TableMapping, load_mapping
 from .turn_isolation.errors import TurnIsolationStop
 from .turn_isolation.gate import TurnLaunchFactory, resolve_turn_launch
 from .turn_ref_snapshot import (
@@ -402,7 +411,8 @@ def _assert_role_resolution(
 # (b) the ``can_use_tool`` guard injected at :func:`build_proposer` (currently
 # :class:`_PathScopeGuard`, whose ``scopeable_tools`` frozenset admits only
 # ``Read`` / ``Glob`` / ``Grep``, plus — by exact name, via ``mcp_tools`` — the
-# read-only ``mindwire-readonly`` Magickit tools of ADR-2026-12-06-26) refuses
+# read-only ``mindwire-readonly`` Magickit tools of ADR-2026-12-06-26 and the proposer-only
+# ``mindwire-deploy-facts`` tools of T-guard-i-blocks-post-merge-readonly-checks) refuses
 # anything it cannot bound; (c) the
 # tests at :file:`tests/test_loop_runner.py` that assert Bohr's built-in tool
 # 面 today does not include write/execute tools. Widening this list to add a
@@ -424,6 +434,7 @@ def build_proposer(
     model: str | None = None,
     cli_path: Path | None = None,
     readonly_mcp: McpToolCaller | None = None,
+    deploy_facts: DeployFactsSources | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -448,7 +459,18 @@ def build_proposer(
     forward through. When given, the adapter attaches that in-process server and lists its tools
     in ``allowed_tools``, and the guard admits exactly those names — both from this one argument,
     so the two cannot disagree. ``None`` leaves the proposer as it was.
+
+    ``deploy_facts`` (T-guard-i-blocks-post-merge-readonly-checks B'-1, human-approved Tier-C
+    security) attaches the in-process ``mindwire-deploy-facts`` server the same way: its three
+    read-only tools go into ``allowed_tools`` and the guard's exact-name set from this one
+    argument. Only the proposer gets it; the implementer and the naysayer builders take no such
+    argument. ``None`` attaches nothing.
     """
+    mcp_tools: frozenset[str] = frozenset()
+    if readonly_mcp is not None:
+        mcp_tools |= frozenset(READONLY_ALLOWED_TOOLS)
+    if deploy_facts is not None:
+        mcp_tools |= frozenset(DEPLOY_FACTS_ALLOWED_TOOLS)
     return Stage3ProposerAdapter(
         cwd=repo_dir,
         builtin_tools=_BOHR_BUILTIN_TOOLS,
@@ -459,13 +481,9 @@ def build_proposer(
         # way to tell a filesystem path from an MCP tool's URI-shaped ``path``,
         # so it is not asked to guess. `allowed_tools` auto-approves, which is
         # what makes a guard the only place a bound can live.
-        can_use_tool=_PathScopeGuard(
-            root=repo_dir,
-            mcp_tools=frozenset(READONLY_ALLOWED_TOOLS)
-            if readonly_mcp is not None
-            else frozenset(),
-        ),
+        can_use_tool=_PathScopeGuard(root=repo_dir, mcp_tools=mcp_tools),
         readonly_mcp=readonly_mcp,
+        deploy_facts=deploy_facts,
     )
 
 
@@ -627,17 +645,50 @@ def _load_obligations_or_exit() -> ObligationsManifest:
         ) from exc
 
 
+def _load_spec_pin_map_or_exit() -> TableMapping:
+    """Load ``spec/process/spec_pin_map.yaml`` — fail-closed with ``SystemExit``.
+
+    Same rule as :func:`_load_obligations_or_exit`: a malformed or inconsistent
+    mapping (duplicate (project, thread), wrong keys) stops the daemon rather
+    than silently pinning threads as bootstrap (T-dispatcher-thread-spec-pin-mapping
+    D-1; the loader's refusals are pinned in ``tests/test_spec_pin_mapping.py``).
+    """
+    try:
+        return load_mapping()
+    except SpecPinMapError as exc:
+        raise SystemExit(
+            f"spec-pin mapping failed to load — daemon cannot start (fail-closed; fix "
+            f"spec/process/spec_pin_map.yaml and retry): {exc}"
+        ) from exc
+
+
+def review_outbox_path(settings: MindwireSettings) -> Path:
+    """Where the PR gate records the reviews it submitted (T-gate-records-submitted-review-id C)."""
+    return settings.paths.data_dir / "pr-gate" / "review-outbox.jsonl"
+
+
 def build_pr_review_driver(
     gating: NaysayerGatingConfig | None = None,
+    *,
+    outbox_path: Path | None = None,
 ) -> NaysayerPrReviewDriver:
     """The Tier B develop→main PR-review driver (Lexora one-shot + GitHub T22, env-resolved).
 
     ``gating`` (default-off when ``None``) supplies the PR-review debounce knobs
     (``[naysayer_gating]``): skip a re-review of an unchanged head, and cap the re-review rounds.
+    ``outbox_path`` wires the review outbox; ``None`` records nothing. The outbox's durable root
+    is the grandparent of ``outbox_path`` — the data dir in :func:`review_outbox_path`'s layout,
+    which must already exist; the ``pr-gate`` directory below it is created and synced.
     """
     g = gating or NaysayerGatingConfig()
+    outbox = (
+        ReviewOutbox(outbox_path, durable_root=outbox_path.parent.parent)
+        if outbox_path is not None
+        else None
+    )
     knobs = functools.partial(
         NaysayerPrReviewDriver,
+        review_outbox=outbox,
         skip_if_head_unchanged=g.skip_if_head_unchanged,
         max_review_rounds=g.max_review_rounds,
         review_login=g.review_login,
@@ -780,7 +831,13 @@ def _build_dispatcher(
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(
-                repo_dir, model=cfg.role_model, cli_path=role_cli_path, readonly_mcp=mcp
+                repo_dir,
+                model=cfg.role_model,
+                cli_path=role_cli_path,
+                readonly_mcp=mcp,
+                deploy_facts=DeployFactsSources(
+                    logs_dir=settings.paths.logs_dir, checkout_dir=daemon_checkout_dir()
+                ),
             )
         if implementer is None:
             implementer = build_implementer(
@@ -805,9 +862,10 @@ def _build_dispatcher(
     # dispatcher writes `.mindwire/pin` before every implementer / naysayer
     # dispatch. The pin lives at ``<repo_root>/.mindwire/pin``, so the writer
     # is built from ``loop.repo_dir`` — the same working tree the implementer
-    # / naysayer SDK adapters operate in. Phase 1 has no production
-    # ``SpecPinMapping``, so the default empty mapping applies and every
-    # dispatch writes a bootstrap pin (§3-B).
+    # / naysayer SDK adapters operate in. The (project, thread) → spec table
+    # is ``spec/process/spec_pin_map.yaml``, loaded once here and fail-closed
+    # (T-dispatcher-thread-spec-pin-mapping D-1); an unmapped thread gets a
+    # bootstrap pin (§3-B).
     #
     # When ``cfg.repo_dir`` is None the adapters above were all pre-built by
     # the caller (tests), in which case the composition root does not know a
@@ -816,13 +874,10 @@ def _build_dispatcher(
     # would already have raised ``SystemExit``.
     pin_writer: SpecPinWriter | None = None
     if cfg.repo_dir is not None:
-        # In the Stage 3 loop the SDK invoke's cwd IS the git checkout, so
-        # pin_target_dir and spec_source_root are the same path. The Phase
-        # 0/1 ThreadDispatcher, by contrast, uses layout.thread_dir for
-        # pin_target_dir (per-thread scratch) and leaves spec_source_root
-        # unset (PR-review #335 round-2: the two must not be conflated).
+        # In the Stage 3 loop the SDK invoke's cwd IS the git checkout; a
+        # resolved pin is computed in that same clone (design D-3).
         repo = Path(cfg.repo_dir)
-        pin_writer = SpecPinWriter(pin_target_dir=repo, spec_source_root=repo)
+        pin_writer = SpecPinWriter(pin_target_dir=repo, mapping=_load_spec_pin_map_or_exit())
     # T-timed-out-implementer-turn-leaves-dirty-shared-clone (design v4 D-1): refuse to dispatch
     # any role onto ``loop.repo_dir`` while it is dirty, mid-operation, or off its default branch.
     # Same condition as the pin writer: no repo_dir = adapters were injected by a test.
@@ -1011,7 +1066,9 @@ def build_loop(
         settings, mcp=mcp, proposer=proposer, implementer=implementer, naysayer=naysayer
     )
     if pr_review_driver is None:
-        pr_review_driver = build_pr_review_driver(settings.naysayer_gating)
+        pr_review_driver = build_pr_review_driver(
+            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+        )
 
     watches = build_watches(cfg)
     # Constructor watches=() — each watch is added via add_watch() in run_loop so
@@ -1103,7 +1160,9 @@ class _PerCallCheckRollupSource:
 
 
 class _PerCallGateResumeSource:
-    """``ReviewSource`` + ``PrHeadSource`` for the gate resume (:mod:`.conductor.gate_resume`).
+    """``ReviewSource`` + ``PrHeadSource`` + ``MergeFactsSource`` for the gate resume.
+
+    (:mod:`.conductor.gate_resume`; the MERGE reads: T-guard-i-blocks-post-merge-readonly-checks.)
 
     One client per read.
 
@@ -1133,6 +1192,18 @@ class _PerCallGateResumeSource:
         token = self._token if self._token is not None else naysayer_github_token()
         async with GitHubClient(token) as client:
             return await client.fetch_pr_head_sha_strict(pr)
+
+    async def fetch_pr_merge_facts_strict(self, pr: PrRef) -> PrMergeFacts:
+        """The MERGE resume's PR read (``MergeFactsSource``); fail-loud, same token."""
+        token = self._token if self._token is not None else naysayer_github_token()
+        async with GitHubClient(token) as client:
+            return await client.fetch_pr_merge_facts_strict(pr)
+
+    async def fetch_ci_status(self, pr: PrRef) -> CiStatus:
+        """The MERGE resume's CI read: the gate's own ``fetch_ci_status``, same token."""
+        token = self._token if self._token is not None else naysayer_github_token()
+        async with GitHubClient(token) as client:
+            return await client.fetch_ci_status(pr)
 
 
 class _PerCallPrStateSource:
@@ -1221,7 +1292,9 @@ def build_conductor(
         roster=dict(cond_cfg.roster),
     )
     if pr_review_driver is None:
-        pr_review_driver = build_pr_review_driver(settings.naysayer_gating)
+        pr_review_driver = build_pr_review_driver(
+            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+        )
     # PR-gate (PR-2b-2): the conductor fires the Tier B independent naysayer review synchronously on
     # a ``NEXT: pr-review <ref>`` via this orchestrator (the same one build_loop wires for the
     # watcher path) — driver-化 unify, ADR-19 N-1; no parallel watcher is added.
@@ -1319,6 +1392,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
+            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
+            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            precedents_injector=PrecedentsInjector(
+                NoPrecedentSource(), settings.paths.data_dir / "state"
+            ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
             # (absent, ``verify_only``, unknown) offers nothing (msg-7960 Obj-5-1).
@@ -1356,6 +1435,9 @@ def build_conductor(
             # msg-7563 修正 1): a fine-grained PAT cannot read the rollup's GraphQL contexts on
             # a private repo, so the RC resume no longer reads the rollup at all.
             head_source=resume_reads,
+            # The MERGE resume's PR + CI read (T-guard-i-blocks-post-merge-readonly-checks, Bohr
+            # msg-11390 案 A): the same per-call source and token as the reviews and the head.
+            merge_source=resume_reads,
             # Settled-PR check (Bohr msg-7560 v0.4 (b)): a ``NEXT: pr-review`` on a PR GitHub
             # already reports merged / closed posts that fact instead of re-gating. Wired
             # unconditionally; an unreadable state keeps the pre-change path. No token argument on

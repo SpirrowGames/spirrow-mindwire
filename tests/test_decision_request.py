@@ -1578,3 +1578,107 @@ def load_tierc_rules_sha(path: Path) -> str:
     from spirrow_mindwire.decider.questions import load_tierc_rules
 
     return load_tierc_rules(path).sha256
+
+
+class TestCliSpawnBlockedExtras:
+    """The CLI's ``spawn_blocked_json`` / ``spawn_blocked_error`` (Bohr msg-11446 §2 / msg-11448).
+
+    The shipped list itself is asserted only in
+    ``tests/test_spawn_blocked_material.py::test_shipped_default_is_fermi_only``; here only the
+    CLI's three outcomes and the composer-key drop are pinned.
+    """
+
+    def _base(self) -> TestCliRulesHashExtras:
+        return TestCliRulesHashExtras()
+
+    def _write_toml(self, tmp_path: Path, text: str) -> None:
+        cfg = self._base()._data_dir(tmp_path) / "config" / "mindwire.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(text, encoding="utf-8")
+
+    def test_map_from_the_operator_table_and_shipped_default(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        from spirrow_mindwire.identity.embodiment import (
+            blocked_identities,
+            normalize_embodiment_table,
+        )
+
+        self._write_toml(
+            tmp_path,
+            '[conductor.identity_embodiment]\nSagan = "unknown"\nCurie = "terminal_coding_agent"\n',
+        )
+        extras = self._base()._run(monkeypatch, capsys)
+        assert "spawn_blocked_error" not in extras
+        sent = json.loads(extras["spawn_blocked_json"])
+        expected = blocked_identities(
+            normalize_embodiment_table({"Sagan": "unknown", "Curie": "terminal_coding_agent"})
+        )
+        assert sent == expected
+        assert "sagan" in sent and "curie" not in sent
+
+    def test_empty_map_is_sent_as_braces(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.identity import embodiment as embodiment_mod
+
+        monkeypatch.setattr(embodiment_mod, "blocked_identities", lambda _table: {})
+        extras = self._base()._run(monkeypatch, capsys)
+        assert extras["spawn_blocked_json"] == "{}"
+        assert "spawn_blocked_error" not in extras
+
+    def test_settings_load_failure_sends_an_error_and_no_map(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.decision_request import cli as cli_mod
+
+        def boom() -> Any:
+            raise ValueError("bad mindwire.toml")
+
+        monkeypatch.setattr(cli_mod, "_load_spawn_settings", boom)
+        extras = self._base()._run(monkeypatch, capsys)
+        assert "spawn_blocked_json" not in extras
+        assert extras["spawn_blocked_error"] == "ValueError: bad mindwire.toml"
+
+    def test_refused_table_sends_an_error_and_no_map(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        # A shipped default made spawnable is refused by normalize_embodiment_table: never `{}`.
+        self._write_toml(
+            tmp_path, '[conductor.identity_embodiment]\nFermi = "terminal_coding_agent"\n'
+        )
+        extras = self._base()._run(monkeypatch, capsys)
+        assert "spawn_blocked_json" not in extras
+        assert extras["spawn_blocked_error"].startswith("ValueError:")
+
+    def test_composer_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._base()._run(
+            monkeypatch,
+            capsys,
+            composer_extras={"spawn_blocked_json": '{"x":"y"}', "spawn_blocked_error": "bogus"},
+        )
+        from spirrow_mindwire.identity.embodiment import (
+            blocked_identities,
+            normalize_embodiment_table,
+        )
+
+        expected = blocked_identities(normalize_embodiment_table({}))
+        assert json.loads(extras["spawn_blocked_json"]) == expected
+        assert "spawn_blocked_error" not in extras
+
+    def test_composer_keys_are_dropped_when_the_load_fails(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.decision_request import cli as cli_mod
+
+        def boom() -> Any:
+            raise ValueError("bad")
+
+        monkeypatch.setattr(cli_mod, "_load_spawn_settings", boom)
+        extras = self._base()._run(
+            monkeypatch, capsys, composer_extras={"spawn_blocked_json": "{}"}
+        )
+        assert "spawn_blocked_json" not in extras
+        assert extras["spawn_blocked_error"] == "ValueError: bad"

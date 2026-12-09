@@ -23,7 +23,22 @@ them up:
   atomically after an enabled tick. Deleting it is harmless (every ledger reads as
   never tried).
 
-Output is one JSON object on stdout, ASCII-only. Errors go to stderr.
+``--only <file>`` restricts the tick to an allow-list: a JSON array of
+``{"project": ..., "thread_id": ...}`` objects. Nothing outside it is attempted. Such a tick
+runs :func:`~spirrow_mindwire.pr_review_sweep.allowlist.run_only_tick`: every entry's PR is
+resolved from the thread title and every entry is classified, (G) and (V), before the
+first close, **with or without** ``--enable``. That pre-classification reads magickit
+(``chatroom_get_thread`` only, through its own read-only client) and GitHub; it never
+writes. One unclassifiable entry means no close at all.
+
+Without ``--only``, the ledger thread is read in full just before each close and the gate's
+own verdict record is checked (check (V),
+:func:`~spirrow_mindwire.pr_review_sweep.phase2.check_gate_verdict`).
+
+Output is one JSON object on stdout, ASCII-only. Errors go to stderr. Exit codes: 0 the
+tick ran; 1 the sweep failed before producing a report; 2 bad arguments, config or
+``--only`` file; 3 check (V) could not classify a ledger, so the tick stopped at it (the
+report is still printed, with ``aborted`` set).
 """
 
 from __future__ import annotations
@@ -43,6 +58,7 @@ from spirrow_mindwire.filesystem.atomic import atomic_write_text
 from spirrow_mindwire.github.client import GitHubClient
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 from spirrow_mindwire.magickit.read_only import ReadOnlyMcp, ReadOnlyViolationError
+from spirrow_mindwire.pr_review_sweep.allowlist import run_only_tick
 from spirrow_mindwire.pr_review_sweep.config import (
     SweepConfig,
     SweepConfigError,
@@ -88,6 +104,10 @@ def _load_phase1_cli() -> ModuleType:
 
 
 _PHASE1 = _load_phase1_cli()
+
+
+#: The one tool an --only pre-classification calls, enabled or not. Read-only.
+ONLY_READ_TOOLS = frozenset({"chatroom_get_thread"})
 
 
 def default_state_dir() -> Path:
@@ -146,8 +166,18 @@ async def _run(
     projects = [e.project for e in config.entries]
     async with GitHubClient() as github:
         rows, excluded = await collect_rows(read_mcp, github, config)
-    state, warnings = read_state(state_dir, projects)
-    report = await run_tick(close_mcp, rows, state, datetime.now(UTC), settings)
+        if settings.only is not None:
+            # The --only entries may live in projects outside the config: their state is
+            # read and written under their own project files.
+            projects = sorted({*projects, *(p for p, _ in settings.only)})
+        state, warnings = read_state(state_dir, projects)
+        if settings.only is not None:
+            thread_reader = ReadOnlyMcp(inner, ONLY_READ_TOOLS, label="Phase 2 --only")
+            report = await run_only_tick(
+                thread_reader, close_mcp, github, rows, state, datetime.now(UTC), settings
+            )
+        else:
+            report = await run_tick(close_mcp, rows, state, datetime.now(UTC), settings)
     report.warnings.extend(warnings)
     if settings.enabled:
         write_state(state_dir, projects, report.state)
@@ -176,6 +206,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROLE,
         help="role every close declares (msg-7279); never sent without one",
     )
+    parser.add_argument(
+        "--only",
+        default=None,
+        help='allow-list file: JSON array of {"project", "thread_id"}; nothing else is tried',
+    )
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS, help="N")
     parser.add_argument("--breaker", type=int, default=DEFAULT_BREAKER, help="K")
     parser.add_argument(
@@ -191,7 +226,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def load_only(path: Path) -> frozenset[tuple[str, str]]:
+    """Parse an ``--only`` file. Raises ``ValueError`` on anything but the exact shape."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"--only file {path} is unreadable: {exc}") from exc
+    if not isinstance(payload, list):
+        raise ValueError(f"--only file {path} must be a JSON array")
+    out: set[tuple[str, str]] = set()
+    for item in payload:
+        project = item.get("project") if isinstance(item, dict) else None
+        thread_id = item.get("thread_id") if isinstance(item, dict) else None
+        if (
+            not isinstance(project, str)
+            or not project
+            or not isinstance(thread_id, str)
+            or not thread_id
+        ):
+            raise ValueError(f"--only entry {item!r} needs a non-empty project and thread_id")
+        out.add((project, thread_id))
+    return frozenset(out)
+
+
 def settings_from_args(args: argparse.Namespace) -> Phase2Settings:
+    only = load_only(Path(args.only)) if args.only is not None else None
     return Phase2Settings(
         enabled=bool(args.enable),
         max_attempts=args.max_attempts,
@@ -201,6 +260,7 @@ def settings_from_args(args: argparse.Namespace) -> Phase2Settings:
         backoff_unit_seconds=args.backoff_unit_seconds,
         author=args.author,
         role=args.role,
+        only=only,
     )
 
 
@@ -226,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
-    return 0
+    return 3 if payload.get("aborted") else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

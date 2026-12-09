@@ -132,6 +132,11 @@ carries the ID for auditability and metrics.
   self-nomination (R0-OVERRIDE has already returned INVOKE on manual
   handoffs), so the ``nomination_is_self`` check that used to guard it is
   redundant and has been removed in v0.3.2 — the semantics are unchanged.
+  What the caller does with R6 is not decided here: when this head's verdict was an advisory
+  APPROVE sent to the implementer for triage and that implementer handed it back, the conductor
+  carries the APPROVE on to MERGE or the merge wait without re-invoking the model
+  (T-gate-advisory-approve-pr-review-rejected-by-r6 v0.2; ``tests/test_advisory_promotion.py``).
+  This function still reads no verdict.
 * **R7** — CI green (default). ``INVOKE``.
 * **R1e / R1f** — applied LAST, as a replacement: when the rows above answered ``INVOKE``
   (R1b or R7 — the only rows from which the gate can APPROVE) and ``head_conflicting is None``

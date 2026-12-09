@@ -248,6 +248,13 @@ $SlotFinishTimeoutSeconds = 300
 # A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
 # also covers the uv start-up and the one file or 1 MiB a step can overrun by.
 $QuarantineGcTimeoutSeconds = 90
+# T-discretion-precedents-inject-into-role-turns (PR #679 ruling, condition 1): the health reader
+# scans the precedents fetch log backward to the newest `ok` row or the start of the file
+# (tests/test_precedents.py::test_health_streak_behind_many_non_resetting_rows_is_seen). With no
+# `ok` row — e.g. while production runs NoPrecedentSource — that is the whole accumulated log, so
+# this bound covers the reader's scan as well as a stuck uv start-up, and keeps either from
+# holding the sweep.
+$PrecedentsHealthTimeoutSeconds = 60
 # wip_gc (T-unified-stop-watchdog, msg-10652): scripts/wip_gc.py ends by itself 45 s after it starts
 # (wip_gc.RUN_DEADLINE_S; every git / gh call is bounded by the time left); this outer bound also
 # covers the uv start-up. Once per day, post-loop.
@@ -4346,6 +4353,30 @@ function Invoke-QuarantineGc {
     catch { Write-Log "WARN quarantine-gc: $($_.Exception.Message) — the sweep goes on" }
 }
 
+# T-discretion-precedents-inject-into-role-turns (PR #679 ruling, condition 1): once per sweep tick,
+# report a run of precedent snapshot failures (each such turn ran WITHOUT precedents) to the
+# operator. The notice is sent once per run (key + signature dedup). A failure is logged and the
+# sweep goes on: this is observation, it never stops a launch.
+function Invoke-PrecedentsHealth {
+    param([string]$StateDir)
+    try {
+        $r = Invoke-BoundedUvProbe -Label 'precedents-health' -TimeoutSeconds $PrecedentsHealthTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'precedents-health', '--state-dir', $StateDir)
+        if (-not $r.ok) { Write-Log "WARN precedents-health: did not run ($($r.error)) — the sweep goes on"; return }
+        $row = Get-SlotRow -Stdout "$($r.stdout)" -Prefix 'MINDWIRE_PRECEDENTS_HEALTH '
+        if ($null -eq $row) { Write-Log "WARN precedents-health: exit=$($r.code), no row — $($r.stderr)"; return }
+        foreach ($n in @($row.notices)) {
+            if ($null -eq $n) { continue }
+            Send-NotificationIfChanged -State $notifyState -Key $n.key -Signature $n.signature -Message $n.message
+        }
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+        if ([int]$row.snapshot_failed_streak -gt 0) {
+            Write-Log "precedents-health: snapshot_failed_streak=$($row.snapshot_failed_streak) threshold=$($row.threshold)"
+        }
+    }
+    catch { Write-Log "WARN precedents-health: $($_.Exception.Message) — the sweep goes on" }
+}
+
 function Invoke-SlotLease {
     param([string]$Action, [string]$StateDir, [string]$Repo, [string]$SlotName, [string]$TurnId)
     $r = Invoke-BoundedUvProbe -Label 'slot-lease' -TimeoutSeconds $SlotLeaseTimeoutSeconds `
@@ -5619,6 +5650,57 @@ function ConvertFrom-RulesJson {
     return @{ rules = $list.ToArray(); error = $null }
 }
 
+# The spawnability map for the material PUT's `spawn_blocked` (T-decision-material-carries-spawn-
+# blocked, Bohr msg-11446 §3 / msg-11448 §3, Einstein go). The map is built in Python
+# (cli.py `_spawn_blocked_extras`: the Conductor's own embodiment table and `blocked_embodiment`
+# rule); the wrapper only carries it. Returns @{ map; note }:
+#   map  — an [ordered] dictionary for the body, or $null. `{}` is a real value ("nobody is
+#          blocked") and IS sent; $null means the key is LEFT OUT of the body, never sent as null,
+#          and the receiver reads that as "not determined".
+#   note — the push log token: `spawn_blocked=sent(n=<count>)`, `spawn_blocked=absent` (plus
+#          ` (spawn_blocked_error: ...)` when the CLI could not build the map), or
+#          `spawn_blocked=dropped (wrapper: <why>)`.
+# The checks below are a pre-filter for the log, not a copy of the receiver's validation: they
+# are not claimed to match it, so a 400 caused by `spawn_blocked` is still possible. Such a
+# refusal is NOT retried without the field (same as `jev`): it ends as an ordinary failed PUT
+# (`put_http_400`, outcome 'missing'). Stages, in order: a string whose first non-blank character
+# is `{`, it parses, every key is a non-blank string and every value a non-blank string. Only then
+# is it rebuilt as [ordered]@{}, keys in the CLI's order. Never throws. Each case is pinned in
+# Test-DecisionComposerWiring.ps1 ('spawn_blocked ...').
+function Get-SpawnBlockedField {
+    param($Envelope)
+    $extras = Get-EnvelopeField -Object $Envelope -Name 'extras'
+    $json = Get-EnvelopeField -Object $extras -Name 'spawn_blocked_json'
+    $err = Get-EnvelopeField -Object $extras -Name 'spawn_blocked_error'
+    if ($null -eq $json) {
+        $note = 'spawn_blocked=absent'
+        if (-not [string]::IsNullOrEmpty($err)) { $note += " (spawn_blocked_error: $err)" }
+        return @{ map = $null; note = $note }
+    }
+    if (-not ($json -is [string])) {
+        return @{ map = $null; note = "spawn_blocked=dropped (wrapper: not a string ($($json.GetType().Name)))" }
+    }
+    if (-not $json.TrimStart().StartsWith('{')) {
+        return @{ map = $null; note = 'spawn_blocked=dropped (wrapper: top level is not an object)' }
+    }
+    try { $obj = $json | ConvertFrom-Json -ErrorAction Stop }
+    catch { return @{ map = $null; note = "spawn_blocked=dropped (wrapper: unparseable ($($_.Exception.Message)))" } }
+    if (-not ($obj -is [System.Management.Automation.PSCustomObject])) {
+        return @{ map = $null; note = 'spawn_blocked=dropped (wrapper: top level is not an object)' }
+    }
+    $map = [ordered]@{}
+    foreach ($prop in $obj.PSObject.Properties) {
+        if ([string]::IsNullOrWhiteSpace($prop.Name)) {
+            return @{ map = $null; note = 'spawn_blocked=dropped (wrapper: a key is blank)' }
+        }
+        if (-not ($prop.Value -is [string]) -or [string]::IsNullOrWhiteSpace($prop.Value)) {
+            return @{ map = $null; note = "spawn_blocked=dropped (wrapper: value of $($prop.Name) is not a non-blank string)" }
+        }
+        $map[$prop.Name] = $prop.Value
+    }
+    return @{ map = $map; note = "spawn_blocked=sent(n=$($map.Count))" }
+}
+
 # Whether a failed material PUT was the receiver refusing the `rules` list (Bohr msg-11055 §4'):
 # HTTP 409 whose body names RuleCatalogConflict, or HTTP 400 whose body names
 # InvalidMaterialPayload. Returns that code, or $null for any other failure (other 4xx bodies, 5xx,
@@ -5771,6 +5853,12 @@ function Push-DecisionMaterial {
     # one-rule list an array through ConvertTo-Json. Never set without rules_hash (see above).
     if ($null -ne $rulesHash.hash -and $null -ne $rulesHash.rules) { $body['rules'] = [object[]]@($rulesHash.rules) }
     $rulesNote = $rulesHash.rules_note
+    # Who the Conductor will not spawn (T-decision-material-carries-spawn-blocked). Sent whenever
+    # the CLI built a map, `{}` included; otherwise the key is left out ("not determined").
+    # Get-SpawnBlockedField's comment says why a refusal of it is not retried.
+    $spawnBlocked = Get-SpawnBlockedField -Envelope $Envelope
+    if ($null -ne $spawnBlocked.map) { $body['spawn_blocked'] = $spawnBlocked.map }
+    $spawnNote = $spawnBlocked.note
     # PR #171 pre-merge review round 2: the guard here must NOT use `if ($x)`. PowerShell
     # evaluates the string literal `"0"` as $false under implicit boolean cast, so a composer
     # output where `question` or `recommendation` or `recommendation_reason` equals "0"
@@ -5842,7 +5930,7 @@ function Push-DecisionMaterial {
     # T-material-put-sends-rules-list (Bohr msg-11055 §4'): a 409 RuleCatalogConflict or a 400
     # InvalidMaterialPayload drops the WHOLE material, not just the list, so a PUT that carried
     # `rules` and got one of those two is sent again exactly once with only `rules` removed (every
-    # other key, rules_hash and jev included, unchanged and in the same order). Unlike `jev`
+    # other key, rules_hash, jev and spawn_blocked included, unchanged and in the same order). Unlike `jev`
     # (msg-6649, no retry), a refused list would otherwise lose the decision card. A 409 on the
     # FIRST put is the sign the catalog conversion drifted (TestRulesCatalogConversionPin); a
     # failure of the retry is an ordinary material PUT failure. Pinned in
@@ -5855,7 +5943,7 @@ function Push-DecisionMaterial {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; retrying without rules): $Key head=$head $jevNote $($rulesHash.note) $rulesNote — $firstSnippet"
+        Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; retrying without rules): $Key head=$head $jevNote $($rulesHash.note) $rulesNote $spawnNote — $firstSnippet"
         $body.Remove('rules')
         $bodyJson = $body | ConvertTo-Json -Depth 6 -Compress
         $rulesNote = "rules=dropped (first_put=http_$firstStatus/$rejectCode)"
@@ -5882,17 +5970,17 @@ function Push-DecisionMaterial {
             }
             catch { }
         }
-        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote $($rulesHash.note) $rulesLog ($($result.elapsed_ms) ms) url=$url link=$link"
+        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote $($rulesHash.note) $rulesLog $spawnNote ($($result.elapsed_ms) ms) url=$url link=$link"
     }
     elseif ($result.status) {
         $bodySnippet = if ($result.body) {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog — HTTP $($result.status) $bodySnippet — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — HTTP $($result.status) $bodySnippet — 通知は継続"
     }
     else {
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog — $($result.error) — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — $($result.error) — 通知は継続"
     }
     if ($result.ok) { return @{ outcome = 'pushed'; reason = $null; put = $result } }
     $why = if ($result.status) { "put_http_$($result.status)" } else { 'put_error' }
@@ -8328,6 +8416,7 @@ try {
     $slotStateDir = Join-Path $dataDir 'state'
     $script:slotOpen = $null
     if ($null -ne $slotMode) { Invoke-QuarantineGc -SlotsRoot $slotMode.slots_root -StateDir $slotStateDir }
+    Invoke-PrecedentsHealth -StateDir $slotStateDir
 
     foreach ($cand in $candidates) {
         $attempt++

@@ -583,9 +583,14 @@ class MalformedHandoff(StrEnum):
     BLOCKED_ON_MALFORMED = "blocked_on_malformed"
     # ``BLOCKED-ON: self …`` — nothing observes the implementer's own job yet (see above).
     BLOCKED_ON_SELF_UNSUPPORTED = "blocked_on_self_unsupported"
+    # The ``NEXT:`` under ``BLOCKED-ON`` is ``pr-review``. ``BLOCKED-ON`` wakes someone once its
+    # condition holds, so this would start the PR gate only after the wait resolves; the gate is
+    # started now by a lone ``NEXT: pr-review <owner/repo#n>`` (T-relay-accepts-pr-review-as-
+    # blocked-on-wait msg-11407 D1). Refused before the roster check, on every arm.
+    BLOCKED_ON_PR_REVIEW_WAKE = "blocked_on_pr_review_wake"
     # The ``NEXT:`` under ``BLOCKED-ON`` is not a participant who may be woken: ``human`` /
-    # ``none`` / ``operator`` / ``pr-review``, an unknown name, or a role outside
-    # :data:`STOP_WAKE_ROLES` (the S3b-2 rule, unchanged).
+    # ``none`` / ``operator``, an unknown name, or a role outside :data:`STOP_WAKE_ROLES` (the
+    # S3b-2 rule, unchanged; ``pr-review`` has its own reason above).
     BLOCKED_ON_BAD_WAKE = "blocked_on_bad_wake"
     # The structured ``next_participant`` field contradicts the terminal form (msg-8175 §2): a
     # field on a ``STOP: done`` head, or a field naming someone other than the ``BLOCKED-ON`` wake.
@@ -939,11 +944,9 @@ def _terminal_form(
         return MalformedHandoff.BLOCKED_ON_MALFORMED
     if form.group("arm") == BLOCKED_ON_SELF_ARM:
         return MalformedHandoff.BLOCKED_ON_SELF_UNSUPPORTED
-    if (
-        name is None
-        or _PR_REVIEW_RE.match(raw_next) is not None
-        or name.casefold() in (HUMAN_TOKEN, NONE_TOKEN, OPERATOR_TOKEN)
-    ):
+    if _PR_REVIEW_RE.match(raw_next) is not None:
+        return MalformedHandoff.BLOCKED_ON_PR_REVIEW_WAKE
+    if name is None or name.casefold() in (HUMAN_TOKEN, NONE_TOKEN, OPERATOR_TOKEN):
         return MalformedHandoff.BLOCKED_ON_BAD_WAKE
     wake = name
     if check_roster:
@@ -1225,7 +1228,13 @@ _MALFORMED_CAUSES: dict[MalformedHandoff, str] = {
     MalformedHandoff.BLOCKED_ON_BAD_WAKE: (
         "`BLOCKED-ON:` の下の `NEXT:` が起こせる参加者ではありません"
         f" ({' / '.join(role.value for role in STOP_WAKE_ROLES)} の role を持つ参加者だけです。"
-        "human / none / operator / pr-review は不可)。"
+        "human / none / operator は不可)。"
+    ),
+    MalformedHandoff.BLOCKED_ON_PR_REVIEW_WAKE: (
+        f"`BLOCKED-ON:` の下の `NEXT:` に `{PR_REVIEW_TOKEN}` は書けません。"
+        "`BLOCKED-ON:` は、条件が成り立った後に参加者を起こすための形です。"
+        f"PR gate を今すぐ起動するには、`BLOCKED-ON:` 行を消し、最後の行を単独の "
+        f"`NEXT: {PR_REVIEW_TOKEN} <owner/repo#n>` にしてください。"
     ),
     MalformedHandoff.FIELD_CONFLICT: (
         "構造化フィールド `next_participant` が本文の決着・待ちの形と食い違っています。"
@@ -2136,7 +2145,8 @@ routes it exactly as it would route that handoff written now (the same gates app
 `<wake>` is a participant of this thread who holds the {_STOP_WAKE_ROLES_PROSE} role — never \
 the implementer: to resume implementation, wake the proposer, who checks the scope and hands \
 it on. There is no `{HUMAN_TOKEN}` arm or wake, and no `self` arm: a stop that needs a person \
-is `NEXT: {HUMAN_TOKEN}`.
+is `NEXT: {HUMAN_TOKEN}`. `{PR_REVIEW_TOKEN}` is never a `<wake>`: to start the PR gate, \
+end with `NEXT: {PR_REVIEW_TOKEN} <owner/repo#n>` alone.
 
 Write both forms exactly so: the keyword in capitals, single spaces, nothing else on the \
 line, not indented and not inside a code block. A misspelled `STOP:` or \
