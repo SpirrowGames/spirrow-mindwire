@@ -189,8 +189,14 @@ async def run_scheduled_tick(
     state: State,
     now: datetime,
     settings: Phase2Settings,
+    report: Phase2Report | None = None,
 ) -> Phase2Report:
     """One scheduled tick. See the module docstring for the order of steps.
+
+    ``report``, when given, is filled in place and returned. The caller that passes it
+    keeps every attempt made so far even when the tick raises part-way, so a close that
+    went through is still in the run record
+    (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
 
     Zero closes on: an incomplete listing of any project
     (``tests/test_pr_review_sweep_scheduled.py::test_incomplete_listing_of_one_project_means_zero_closes``)
@@ -201,7 +207,10 @@ async def run_scheduled_tick(
         raise ValueError("run_scheduled_tick needs an aware 'now'")
     if settings.only is not None:
         raise ValueError("run_scheduled_tick: an --only tick goes through run_only_tick")
-    report = Phase2Report(settings=settings, now=now, rows=[])
+    if report is None:
+        report = Phase2Report(settings=settings, now=now, rows=[])
+    elif report.settings is not settings:
+        raise ValueError("run_scheduled_tick: the report was built with other settings")
     state = dict(state)
     report.state = state
 

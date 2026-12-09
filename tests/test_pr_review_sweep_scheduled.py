@@ -26,6 +26,7 @@ from spirrow_mindwire.pr_review_sweep.allowlist import EntryClass
 from spirrow_mindwire.pr_review_sweep.phase1 import LedgerRow, Phase1Class
 from spirrow_mindwire.pr_review_sweep.phase2 import (
     AttemptRecord,
+    Phase2Report,
     Phase2Settings,
     close_summary,
     report_to_json,
@@ -566,3 +567,37 @@ def test_scheduled_tick_refuses_an_only_setting() -> None:
     settings = Phase2Settings(enabled=True, only=frozenset({(_MW, "x")}))
     with pytest.raises(ValueError, match="run_only_tick"):
         asyncio.run(run_scheduled_tick(chat, chat, gh, ScheduledInputs((_MW,)), {}, _NOW, settings))
+
+
+class _CloseThenCrash(_Chat):
+    """The second close raises something unexpected (not a refusal)."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == "chatroom_close_thread" and len(self.closes) >= 1:
+            self.calls.append((name, arguments))
+            raise RuntimeError("transport fell over")
+        return await super().call_tool(name, arguments)
+
+
+def test_caller_report_keeps_the_close_made_before_a_crash() -> None:
+    chat, gh = _CloseThenCrash(), _GitHub()
+    first = _pass(chat, gh, _MW, _MW, 1)
+    _pass(chat, gh, _MW, _MW, 2)
+    settings = Phase2Settings(enabled=True, max_attempts=10, run_id="run-1")
+    report = Phase2Report(settings=settings, now=_NOW, rows=[])
+    with pytest.raises(RuntimeError, match="transport fell over"):
+        asyncio.run(
+            run_scheduled_tick(chat, chat, gh, ScheduledInputs((_MW,)), {}, _NOW, settings, report)
+        )
+    assert [a.row.thread_id for a in report.closed] == [first]
+    assert {e["thread_id"] for e in report.preclassified or []} >= {first}
+
+
+def test_caller_report_with_other_settings_is_refused() -> None:
+    chat, gh = _Chat(), _GitHub()
+    settings = Phase2Settings(enabled=False, run_id="run-1")
+    other = Phase2Report(settings=Phase2Settings(enabled=False), now=_NOW, rows=[])
+    with pytest.raises(ValueError, match="other settings"):
+        asyncio.run(
+            run_scheduled_tick(chat, None, gh, ScheduledInputs((_MW,)), {}, _NOW, settings, other)
+        )

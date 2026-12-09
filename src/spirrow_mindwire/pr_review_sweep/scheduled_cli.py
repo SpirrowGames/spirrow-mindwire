@@ -58,8 +58,10 @@ from .phase2 import (
 )
 from .scheduled import ScheduledInputs, stop_reasons
 
-#: msg-11654 §4: at most 10 closes per run.
+#: msg-11654 §4: at most 10 closes per run. This is the ceiling, not only the default: a
+#: scheduled run refuses any cap outside 1..10 (:func:`check_scheduled_cap`).
 DEFAULT_SCHEDULED_MAX_ATTEMPTS = 10
+SCHEDULED_MAX_ATTEMPTS_CEILING = 10
 #: The author every scheduled close declares. The ledgers' owner (``phase2.DEFAULT_AUTHOR``)
 #: holds no role and is refused; the manual closes of msg-11608 used this pair.
 DEFAULT_SCHEDULED_AUTHOR = "Heisenberg"
@@ -67,6 +69,23 @@ DEFAULT_SCHEDULED_AUTHOR = "Heisenberg"
 LATCH_FILE = "latch.json"
 LATCH_LOG_FILE = "latch-log.jsonl"
 RUNS_DIR = "runs"
+
+
+def check_scheduled_cap(max_attempts: int) -> None:
+    """Raise ``ValueError`` for a per-run cap outside 1..10 (msg-11654 §4).
+
+    Pinned by ``tests/test_pr_review_sweep_scheduled_cli.py::test_cap_above_ten_is_refused``
+    (both ``run_once`` and ``main``).
+    """
+    if (
+        isinstance(max_attempts, bool)
+        or not isinstance(max_attempts, int)
+        or not 1 <= max_attempts <= SCHEDULED_MAX_ATTEMPTS_CEILING
+    ):
+        raise ValueError(
+            f"scheduled max_attempts must be 1..{SCHEDULED_MAX_ATTEMPTS_CEILING}, "
+            f"got {max_attempts!r}"
+        )
 
 
 def default_state_dir() -> Path:
@@ -174,7 +193,11 @@ def build_record(
     stops: list[str],
     warnings: list[str],
 ) -> dict[str, Any]:
-    """One run's record (msg-11654 §3). ``report`` is ``None`` when the run raised."""
+    """One run's record (msg-11654 §3).
+
+    ``report`` is the tick's report, complete or as far as the tick got before it raised:
+    either way every close it made is listed. ``None`` only when no report exists at all.
+    """
     closed: list[dict[str, Any]] = []
     refused: list[dict[str, Any]] = []
     not_closed: list[dict[str, Any]] = []
@@ -210,6 +233,7 @@ def build_record(
         "ended_at": _iso(ended_at),
         "requested_enable": requested_enable,
         "closing": bool(report is not None and report.settings.enabled),
+        "attempted": 0 if report is None else len(report.attempts),
         "latched_before": latched_before,
         "closed": closed,
         "refused": refused,
@@ -237,7 +261,11 @@ def append_record(state_dir: Path, record: dict[str, Any], started_at: datetime)
 
 # --- one run -------------------------------------------------------------------------------
 
-Tick = Callable[[ScheduledInputs, State, datetime, Phase2Settings], Awaitable[Phase2Report]]
+#: A tick fills the :class:`Phase2Report` it is given, in place. ``run_once`` owns that
+#: report, so the attempts a tick made before raising are not lost.
+Tick = Callable[
+    [ScheduledInputs, State, datetime, Phase2Settings, Phase2Report], Awaitable[Phase2Report]
+]
 
 
 async def run_once(
@@ -257,7 +285,12 @@ async def run_once(
     (``tests/test_pr_review_sweep_scheduled_cli.py::test_set_latch_makes_the_run_dry``).
     Any stop, or an exception from the tick, sets it
     (``tests/test_pr_review_sweep_scheduled_cli.py::test_stop_sets_the_latch``).
+    A tick that raises after closing a ledger still has that close in the record and its
+    retry state written
+    (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
+    A cap outside 1..10 raises ``ValueError`` before anything is read or written.
     """
+    check_scheduled_cap(max_attempts)
     started_at = now()
     run_id = f"{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
     latched = read_latch(state_dir)
@@ -270,17 +303,17 @@ async def run_once(
         projects, frozenset((d.project, d.thread_id) for d in config.design_threads)
     )
     state, warnings = read_state(state_dir, projects)
-    report: Phase2Report | None
+    report = Phase2Report(settings=settings, now=started_at, rows=[])
+    report.state = dict(state)
+    stops: list[str] = []
     try:
-        report = await tick(inputs, state, started_at, settings)
+        await tick(inputs, state, started_at, settings, report)
     except Exception as exc:
-        report = None
-        stops = [f"exception: {type(exc).__name__}: {exc}"]
-    else:
-        stops = stop_reasons(report)
-        warnings.extend(report.warnings)
-        if enabled:
-            write_state(state_dir, projects, report.state)
+        stops.append(f"exception: {type(exc).__name__}: {exc}")
+    stops = stop_reasons(report) + stops
+    warnings.extend(report.warnings)
+    if enabled:
+        write_state(state_dir, projects, report.state)
     ended_at = now()
     record = build_record(
         report,
@@ -394,7 +427,11 @@ def _live_tick(url: str | None) -> Tick:  # pragma: no cover - needs magickit an
     from .scheduled import SCHEDULED_READ_TOOLS, run_scheduled_tick
 
     async def tick(
-        inputs: ScheduledInputs, state: State, now: datetime, settings: Phase2Settings
+        inputs: ScheduledInputs,
+        state: State,
+        now: datetime,
+        settings: Phase2Settings,
+        report: Phase2Report,
     ) -> Phase2Report:
         inner = StreamableHttpChatroomMcp(url)
         reader = ReadOnlyMcp(inner, SCHEDULED_READ_TOOLS, label="scheduled sweep")
@@ -404,7 +441,9 @@ def _live_tick(url: str | None) -> Tick:  # pragma: no cover - needs magickit an
             else None
         )
         async with GitHubClient() as github:
-            return await run_scheduled_tick(reader, closer, github, inputs, state, now, settings)
+            return await run_scheduled_tick(
+                reader, closer, github, inputs, state, now, settings, report
+            )
 
     return tick
 
@@ -427,6 +466,7 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
     try:
         config = load_sweep_config(Path(args.config))
         Phase2Settings(max_attempts=args.max_attempts, author=args.author, role=args.role)
+        check_scheduled_cap(args.max_attempts)
     except (SweepConfigError, ValueError) as exc:
         print(f"scheduled_cli: {exc}", file=sys.stderr)
         return 2

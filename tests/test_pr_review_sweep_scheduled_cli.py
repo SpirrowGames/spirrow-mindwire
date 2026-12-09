@@ -61,18 +61,26 @@ def _row(n: int) -> LedgerRow:
 class _Tick:
     """A fake tick: records its settings and returns a canned report."""
 
-    def __init__(self, *, aborted: bool = False, raises: bool = False) -> None:
+    def __init__(
+        self, *, aborted: bool = False, raises: bool = False, raises_after_close: bool = False
+    ) -> None:
         self.aborted = aborted
         self.raises = raises
+        self.raises_after_close = raises_after_close
         self.seen: list[tuple[ScheduledInputs, Phase2Settings]] = []
 
     async def __call__(
-        self, inputs: ScheduledInputs, state: State, now: datetime, settings: Phase2Settings
+        self,
+        inputs: ScheduledInputs,
+        state: State,
+        now: datetime,
+        settings: Phase2Settings,
+        report: Phase2Report,
     ) -> Phase2Report:
         self.seen.append((inputs, settings))
         if self.raises:
             raise RuntimeError("boom")
-        report = Phase2Report(settings=settings, now=now, rows=[_row(1)])
+        report.rows = [_row(1)]
         report.preclassified = [
             {
                 "project": _P,
@@ -93,7 +101,9 @@ class _Tick:
             report.aborted = (_P, _row(3).thread_id, "thread read failed")
             report.not_reached = [(_row(1), NotReached.ABORTED)]
         elif settings.enabled:
-            report.attempts = [AttemptOutcome(_row(1), AttemptResult.CLOSED, "resolved")]
+            report.attempts.append(AttemptOutcome(_row(1), AttemptResult.CLOSED, "resolved"))
+            if self.raises_after_close:
+                raise RuntimeError("boom after a close")
         else:
             report.would_attempt = [_row(1)]
         return report
@@ -179,6 +189,27 @@ def test_exception_is_recorded_and_sets_the_latch(tmp_path: Path) -> None:
     assert path.exists()
 
 
+def test_exception_after_a_close_keeps_the_close_in_the_record(tmp_path: Path) -> None:
+    record, path = _run(_Tick(raises_after_close=True), tmp_path)
+    assert record["closed"] == [
+        {
+            "project": _P,
+            "thread_id": _row(1).thread_id,
+            "pr": _row(1).pr,
+            "merged_head": _row(1).head_sha,
+        }
+    ]
+    assert record["closing"] is True and record["attempted"] == 1
+    assert record["stops"] == ["exception: RuntimeError: boom after a close"]
+    assert [c["thread_id"] for c in record["not_closed"]] == [_row(2).thread_id]
+    assert cli.read_latch(tmp_path) is not None
+    assert (tmp_path / f"{_P}.json").exists()
+    on_disk = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert on_disk["closed"] == record["closed"]
+    shown = " | ".join(cli.digest_lines(tmp_path, _NOW))
+    assert "closed 1," in shown and _row(1).thread_id in shown
+
+
 def test_set_latch_makes_the_run_dry(tmp_path: Path) -> None:
     _run(_Tick(aborted=True), tmp_path)
     tick = _Tick()
@@ -242,6 +273,37 @@ def test_main_exit_codes(tmp_path: Path) -> None:
     assert cli.main(base, tick=_Tick()) == 0
     assert cli.main(base, tick=_Tick(aborted=True)) == 3
     assert cli.main(base, tick=_Tick(raises=True)) == 1
+
+
+@pytest.mark.parametrize("cap", [0, 11, 100, -1])
+def test_cap_above_ten_is_refused(tmp_path: Path, cap: int) -> None:
+    tick = _Tick()
+    with pytest.raises(ValueError, match=r"1\.\.10"):
+        asyncio.run(
+            cli.run_once(
+                tick,
+                _CONFIG,
+                tmp_path / "a",
+                requested_enable=True,
+                max_attempts=cap,
+                author="Heisenberg",
+                role="integrator",
+                now=lambda: _NOW,
+            )
+        )
+    config = str(_write_config(tmp_path))
+    args = ["--state-dir", str(tmp_path / "s"), "run", "--config", config, "--enable"]
+    assert cli.main([*args, "--max-attempts", str(cap)], tick=tick) == 2
+    assert tick.seen == []
+    assert not (tmp_path / "a").exists() and not (tmp_path / "s").exists()
+
+
+def test_cap_of_ten_is_accepted(tmp_path: Path) -> None:
+    config = str(_write_config(tmp_path))
+    args = ["--state-dir", str(tmp_path / "s"), "run", "--config", config, "--enable"]
+    tick = _Tick()
+    assert cli.main([*args, "--max-attempts", "10"], tick=tick) == 0
+    assert tick.seen[0][1].max_attempts == 10
 
 
 @pytest.mark.parametrize("bad", ["missing", "invalid"])
