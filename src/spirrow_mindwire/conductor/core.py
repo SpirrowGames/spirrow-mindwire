@@ -192,6 +192,7 @@ from .gate_records import (
     mergeable_unknown_since,
     normalize_sha,
     render_admission_heading,
+    render_admission_line,
     render_advisory_promoted_marker,
     render_ci_route_marker,
     render_merge_self_line,
@@ -4241,7 +4242,7 @@ class Conductor:
         """
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired. This is a machine observation of CI, not a review.\n\n"
             f"{self._gate_tail(f'NEXT: {HUMAN_TOKEN}')}"
@@ -4429,7 +4430,7 @@ class Conductor:
         )
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired: head {head[:12]} already has a gate verdict in this "
             f"thread, and that verdict's hand-off stands. To review again, push a new commit, or "
@@ -4531,7 +4532,7 @@ class Conductor:
         )
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired again: the advisory-only APPROVE on head {head[:12]} "
             f"({relay_id}) was triaged by the implementer, who handed it back in {latest_id}. "
@@ -4575,7 +4576,7 @@ class Conductor:
             base = rollup.base_sha[:12] or "<unread>"
             body = (
                 f"{render_admission_heading(pr_ref)}\n\n"
-                f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+                f"{render_admission_line(decision.admission, decision.rule)}\n\n"
                 f"{rollup.head_sha[:12]} conflicts with its base (base {base}).\n\n"
                 f"{decision.reason}\n\n"
                 f"The gate was NOT fired — a conflicting head cannot be merged, so its CI is "
@@ -4596,7 +4597,7 @@ class Conductor:
         checks_line = ", ".join(failing) if failing else "<no named failing check>"
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"CI is red on {rollup.head_sha[:12]}: {checks_line}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired — there is no review verdict to act on. Fix CI and push; "
