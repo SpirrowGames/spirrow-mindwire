@@ -418,6 +418,66 @@ def test_health_notices_once_per_streak_at_the_threshold(tmp_path: Path) -> None
     assert prec.snapshot_failure_health(tmp_path)["notices"] == []
 
 
+def _write_padded_log(tmp_path: Path, states: list[str]) -> int:
+    """Like :func:`_write_log`, with ~200-byte rows; returns the log size in bytes."""
+    pad = "x" * 200
+    body = "".join(
+        json.dumps(
+            {
+                "at": f"2026-12-09T{i:06d}Z",
+                "state": st,
+                "thread": "T-x",
+                "trigger_msg_id": f"m{i}",
+                "reason": f"snapshot write failed: E{i} {pad}",
+            }
+        )
+        + "\n"
+        for i, st in enumerate(states)
+    )
+    path = tmp_path / prec.FETCH_LOG_FILENAME
+    path.write_text(body, encoding="utf-8")
+    return path.stat().st_size
+
+
+_OLD_TAIL_BYTES = 256 * 1024  # the fixed tail the round-2 gate flagged
+
+
+def test_health_long_streak_keeps_its_first_row(tmp_path: Path) -> None:
+    sf = "snapshot_failed"
+    size = _write_padded_log(tmp_path, ["ok"] + [sf] * 2000)
+    assert size > _OLD_TAIL_BYTES
+    report = prec.snapshot_failure_health(tmp_path)
+    assert report["snapshot_failed_streak"] == 2000
+    (notice,) = report["notices"]
+    assert notice["signature"] == "2026-12-09T000001Z|T-x|m1"
+    # Growing the same run past the old tail again keeps the signature (one notice per run).
+    _write_padded_log(tmp_path, ["ok"] + [sf] * 3000)
+    assert prec.snapshot_failure_health(tmp_path)["notices"][0]["signature"] == notice["signature"]
+
+
+def test_health_streak_behind_many_non_resetting_rows_is_seen(tmp_path: Path) -> None:
+    sf = "snapshot_failed"
+    states = ["ok", sf, sf, sf] + ["no_source"] * 1000 + ["invalid"] * 1000
+    assert _write_padded_log(tmp_path, states) > _OLD_TAIL_BYTES
+    report = prec.snapshot_failure_health(tmp_path)
+    assert report["snapshot_failed_streak"] == 3
+    (notice,) = report["notices"]
+    assert notice["signature"] == "2026-12-09T000001Z|T-x|m1"
+    assert report["last_reason"].startswith("snapshot write failed: E3 ")
+
+
+def test_health_backward_scan_joins_lines_split_across_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sf = "snapshot_failed"
+    _write_log(tmp_path, [sf, "ok", sf, "no_source", sf, sf])
+    for chunk in (1, 7, 37, 10_000):
+        monkeypatch.setattr(prec, "HEALTH_CHUNK_BYTES", chunk)
+        report = prec.snapshot_failure_health(tmp_path)
+        assert report["snapshot_failed_streak"] == 3, chunk
+        assert report["notices"][0]["signature"] == "2026-12-09T00:00:02Z|T-x|m2", chunk
+
+
 def test_injector_failures_reach_the_health_notice(tmp_path: Path) -> None:
     (tmp_path / prec.SNAPSHOT_DIRNAME).write_text("not a dir", encoding="utf-8")
     inj = prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path)

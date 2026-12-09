@@ -44,7 +44,7 @@ import logging
 import os
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -576,9 +576,34 @@ def _empty(state: FetchState, reason: str | None) -> PreparedPrecedents:
 #: row raise the operator notice. One failure can be a passing glitch; three in a row means the
 #: feature has stopped injecting.
 SNAPSHOT_FAILURE_ALERT_STREAK = 3
-#: How many trailing bytes of the fetch log :func:`snapshot_failure_health` reads.
-HEALTH_TAIL_BYTES = 256 * 1024
+#: Chunk size :func:`snapshot_failure_health` reads the fetch log backward in. Only the read
+#: size: the scan continues chunk by chunk to the newest ``ok`` row or the start of the log.
+HEALTH_CHUNK_BYTES = 64 * 1024
 SNAPSHOT_FAILED_NOTICE_KEY = "__precedents__/snapshot_failed"
+
+
+def _iter_lines_backward(path: Path, chunk: int) -> Iterator[bytes]:
+    """Yield the non-empty lines of ``path`` newest first, reading ``chunk`` bytes at a time."""
+    try:
+        fh = path.open("rb")
+    except FileNotFoundError:
+        return
+    with fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        buf = b""
+        while pos > 0:
+            step = min(chunk, pos)
+            pos -= step
+            fh.seek(pos)
+            buf = fh.read(step) + buf
+            parts = buf.split(b"\n")
+            buf = parts[0]  # may be partial until the previous chunk is read
+            for part in reversed(parts[1:]):
+                if part.strip():
+                    yield part
+        if buf.strip():
+            yield buf
 
 
 def snapshot_failure_health(
@@ -586,9 +611,14 @@ def snapshot_failure_health(
 ) -> dict[str, Any]:
     """Condition 1 of the PR #679 ruling: make a run of snapshot failures visible.
 
-    Reads the tail of the fetch log and counts the ``snapshot_failed`` rows since the newest
-    ``ok`` row. Rows of the other states (``no_source``, ``invalid``, …) never attempt a snapshot,
-    so they neither count nor reset the streak; an ``ok`` row resets it. At ``threshold`` or more,
+    Reads the fetch log backward, chunk by chunk, to the newest ``ok`` row or the start of the
+    log (never a fixed tail, so a long run keeps its true first row and a run followed by many
+    non-resetting rows is still seen:
+    ``tests/test_precedents.py::test_health_long_streak_keeps_its_first_row`` and
+    ``::test_health_streak_behind_many_non_resetting_rows_is_seen``), and counts the
+    ``snapshot_failed`` rows since the newest ``ok`` row. Rows of the other states
+    (``no_source``, ``invalid``, …) never attempt a snapshot, so they neither count nor reset the
+    streak; an ``ok`` row resets it. At ``threshold`` or more,
     ``notices`` carries one operator notice whose signature is the streak's first row, so the
     wrapper's key + signature dedup sends it once per streak
     (``tests/test_precedents.py::test_health_notices_once_per_streak_at_the_threshold``).
@@ -598,60 +628,49 @@ def snapshot_failure_health(
     notice through its operator notification (Discord webhook). The reader is the operator; the
     durable fallback is the fetch log itself.
     """
-    path = state_dir / FETCH_LOG_FILENAME
-    rows: list[dict[str, Any]] = []
-    try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - HEALTH_TAIL_BYTES))
-            data = fh.read()
-    except FileNotFoundError:
-        data = b""
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    if len(data) >= HEALTH_TAIL_BYTES and lines:
-        lines = lines[1:]  # the first line of a cut tail may be partial
-    for line in lines:
+    newest: dict[str, Any] | None = None
+    first: dict[str, Any] | None = None
+    count = 0
+    for line in _iter_lines_backward(state_dir / FETCH_LOG_FILENAME, HEALTH_CHUNK_BYTES):
         try:
-            row = json.loads(line)
+            row = json.loads(line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
             continue
-        if isinstance(row, dict):
-            rows.append(row)
-    streak: list[dict[str, Any]] = []
-    for row in reversed(rows):
+        if not isinstance(row, dict):
+            continue
         state = row.get("state")
         if state == FetchState.OK.value:
             break
         if state == FetchState.SNAPSHOT_FAILED.value:
-            streak.append(row)
-    streak.reverse()
+            count += 1
+            first = row
+            if newest is None:
+                newest = row
     notices: list[dict[str, str]] = []
-    if len(streak) >= threshold:
-        first, last = streak[0], streak[-1]
+    if count >= threshold and first is not None and newest is not None:
         signature = f"{first.get('at')}|{first.get('thread')}|{first.get('trigger_msg_id')}"
         notices.append(
             {
                 "key": SNAPSHOT_FAILED_NOTICE_KEY,
                 "signature": signature,
                 "message": (
-                    f"precedents: {len(streak)} turns in a row could not save their snapshot, so "
+                    f"precedents: {count} turns in a row could not save their snapshot, so "
                     f"they ran WITHOUT discretion precedents (since {first.get('at')}). "
-                    f"Last reason: {last.get('reason')}. Check {state_dir / SNAPSHOT_DIRNAME}."
+                    f"Last reason: {newest.get('reason')}. Check {state_dir / SNAPSHOT_DIRNAME}."
                 ),
             }
         )
     return {
-        "snapshot_failed_streak": len(streak),
+        "snapshot_failed_streak": count,
         "threshold": threshold,
-        "last_reason": streak[-1].get("reason") if streak else None,
+        "last_reason": newest.get("reason") if newest is not None else None,
         "notices": notices,
     }
 
 
 __all__ = [
     "FETCH_LOG_FILENAME",
-    "HEALTH_TAIL_BYTES",
+    "HEALTH_CHUNK_BYTES",
     "MAX_PRECEDENTS",
     "NOTICE_BODY_CAP_CHARS",
     "PREAMBLE_VERSION",
