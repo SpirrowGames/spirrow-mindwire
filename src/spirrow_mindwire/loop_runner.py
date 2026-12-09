@@ -82,6 +82,11 @@ from .adapters.decider_lexora import build_decider
 from .adapters.decider_lexora import resolve_backend as resolve_decider_backend
 from .adapters.implementer import ImplementerSdkAdapter, implementer_turn_timeout_s
 from .adapters.naysayer_sdk import NaysayerSdkAdapter
+from .claude_code.tools.deploy_facts_server import (
+    DEPLOY_FACTS_ALLOWED_TOOLS,
+    DeployFactsSources,
+    daemon_checkout_dir,
+)
 from .claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
 from .clone_guard import (
     DIRTY_CLONE_EXIT_CODE,
@@ -406,7 +411,8 @@ def _assert_role_resolution(
 # (b) the ``can_use_tool`` guard injected at :func:`build_proposer` (currently
 # :class:`_PathScopeGuard`, whose ``scopeable_tools`` frozenset admits only
 # ``Read`` / ``Glob`` / ``Grep``, plus — by exact name, via ``mcp_tools`` — the
-# read-only ``mindwire-readonly`` Magickit tools of ADR-2026-12-06-26) refuses
+# read-only ``mindwire-readonly`` Magickit tools of ADR-2026-12-06-26 and the proposer-only
+# ``mindwire-deploy-facts`` tools of T-guard-i-blocks-post-merge-readonly-checks) refuses
 # anything it cannot bound; (c) the
 # tests at :file:`tests/test_loop_runner.py` that assert Bohr's built-in tool
 # 面 today does not include write/execute tools. Widening this list to add a
@@ -428,6 +434,7 @@ def build_proposer(
     model: str | None = None,
     cli_path: Path | None = None,
     readonly_mcp: McpToolCaller | None = None,
+    deploy_facts: DeployFactsSources | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -452,7 +459,18 @@ def build_proposer(
     forward through. When given, the adapter attaches that in-process server and lists its tools
     in ``allowed_tools``, and the guard admits exactly those names — both from this one argument,
     so the two cannot disagree. ``None`` leaves the proposer as it was.
+
+    ``deploy_facts`` (T-guard-i-blocks-post-merge-readonly-checks B'-1, human-approved Tier-C
+    security) attaches the in-process ``mindwire-deploy-facts`` server the same way: its three
+    read-only tools go into ``allowed_tools`` and the guard's exact-name set from this one
+    argument. Only the proposer gets it; the implementer and the naysayer builders take no such
+    argument. ``None`` attaches nothing.
     """
+    mcp_tools: frozenset[str] = frozenset()
+    if readonly_mcp is not None:
+        mcp_tools |= frozenset(READONLY_ALLOWED_TOOLS)
+    if deploy_facts is not None:
+        mcp_tools |= frozenset(DEPLOY_FACTS_ALLOWED_TOOLS)
     return Stage3ProposerAdapter(
         cwd=repo_dir,
         builtin_tools=_BOHR_BUILTIN_TOOLS,
@@ -463,13 +481,9 @@ def build_proposer(
         # way to tell a filesystem path from an MCP tool's URI-shaped ``path``,
         # so it is not asked to guess. `allowed_tools` auto-approves, which is
         # what makes a guard the only place a bound can live.
-        can_use_tool=_PathScopeGuard(
-            root=repo_dir,
-            mcp_tools=frozenset(READONLY_ALLOWED_TOOLS)
-            if readonly_mcp is not None
-            else frozenset(),
-        ),
+        can_use_tool=_PathScopeGuard(root=repo_dir, mcp_tools=mcp_tools),
         readonly_mcp=readonly_mcp,
+        deploy_facts=deploy_facts,
     )
 
 
@@ -817,7 +831,13 @@ def _build_dispatcher(
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(
-                repo_dir, model=cfg.role_model, cli_path=role_cli_path, readonly_mcp=mcp
+                repo_dir,
+                model=cfg.role_model,
+                cli_path=role_cli_path,
+                readonly_mcp=mcp,
+                deploy_facts=DeployFactsSources(
+                    logs_dir=settings.paths.logs_dir, checkout_dir=daemon_checkout_dir()
+                ),
             )
         if implementer is None:
             implementer = build_implementer(
