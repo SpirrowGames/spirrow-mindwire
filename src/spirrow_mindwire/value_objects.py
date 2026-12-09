@@ -265,6 +265,14 @@ class ChatroomEvent:
     # conductor, every role, every dispatch. Facts only: nothing routes on it and it never stops a
     # dispatch. ``None`` (no index, or no reference) leaves the prompt unchanged.
     references_notice: str | None = None
+    # T-discretion-precedents-inject-into-role-turns D-2: the human-approved discretion precedents
+    # read for THIS turn (:class:`spirrow_mindwire.precedents.PrecedentsInjector`). Set only by the
+    # conductor, for every role, every dispatch. ``None`` (no source, empty, or a failed fetch or
+    # check) leaves the prompt unchanged.
+    precedents_notice: str | None = None
+    # The same turn's ``<!-- precedents: … -->`` line; the dispatcher stamps it on the turn's post
+    # after the source/attest markers. ``None`` (precedents not wired) stamps nothing.
+    precedents_marker: str | None = None
     # The thread's tags, as the reader saw them (``chatroom_get_thread`` ``thread.tags``).
     # ``None`` = not read. The naysayer's tier routing reads the ``n3-sensitive`` marker
     # here and treats ``None`` as "marked" (ADR-14 §7.3, fail-safe to the Gemini tier).

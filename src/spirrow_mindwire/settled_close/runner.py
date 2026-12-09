@@ -21,7 +21,7 @@ table this module prints (msg-8455 §2 6-4).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -31,15 +31,12 @@ from ..magickit.client import MagickitMcpError
 from ..pr_event_advance.runner import list_open_threads
 from ..value_objects import Role
 from .classify import (
-    HUMAN_INDEPENDENCE_CLASS,
-    HUMAN_OWNER_ROLES,
     LISTED_CLASSES,
     OwnerKind,
     SettledClass,
     ThreadHead,
     Verdict,
     classify,
-    is_human_name,
     refusal_class,
 )
 from .config import SettledCloseConfig
@@ -63,17 +60,25 @@ class ToolCaller(Protocol):
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
 
 
+#: The protection judge: ``(owner, identity_record_or_None) -> is the human``. The production
+#: value is :func:`~.classify.is_protected_owner`, taken from the module once per run by
+#: :func:`~.__main__.run` and handed down; there is deliberately no default here, so no second
+#: reference to it can be bound at import time (T-settled-close-provenance-probe-log msg-11110 D-2).
+ProtectedJudge = Callable[[str, Mapping[str, Any] | None], bool]
+
+
 class OwnerLookup:
     """magickit's owner check (``_settled_identity_refusal``), one registry read per owner."""
 
-    def __init__(self, mcp: ToolCaller) -> None:
+    def __init__(self, mcp: ToolCaller, *, protected: ProtectedJudge) -> None:
         self._mcp = mcp
+        self._protected = protected
         self._cache: dict[str, OwnerKind] = {}
 
     async def kind(self, owner: str) -> OwnerKind:
         if not owner.strip():
             return OwnerKind.MISSING
-        if is_human_name(owner):
+        if self._protected(owner, None):
             return OwnerKind.HUMAN
         if owner not in self._cache:
             self._cache[owner] = await self._lookup(owner)
@@ -99,11 +104,7 @@ class OwnerLookup:
             roles = identity.get("allowed_roles") if isinstance(identity, dict) else None
             if not isinstance(roles, list):
                 return OwnerKind.UNAVAILABLE
-            if not HUMAN_OWNER_ROLES.isdisjoint(roles):
-                return OwnerKind.HUMAN
-            if identity.get("independence_class") == HUMAN_INDEPENDENCE_CLASS:
-                return OwnerKind.HUMAN
-            return OwnerKind.AGENT
+            return OwnerKind.HUMAN if self._protected(owner, identity) else OwnerKind.AGENT
         return OwnerKind.UNRESOLVED
 
 
@@ -283,6 +284,7 @@ async def run_pass(
     include_legacy: bool,
     roster: Mapping[str, Role],
     now: datetime,
+    protected: ProtectedJudge,
 ) -> PassReport:
     """Classify every open thread of ``projects``; close the ``would_close`` ones if enabled."""
     if now.tzinfo is None:
@@ -290,7 +292,7 @@ async def run_pass(
     report = PassReport(
         enabled=enabled, include_legacy=include_legacy, now=now, projects=sorted(set(projects))
     )
-    owners = OwnerLookup(mcp)
+    owners = OwnerLookup(mcp, protected=protected)
     grace = timedelta(seconds=config.grace_seconds)
     candidates: list[tuple[ThreadHead, Row]] = []
     for project in report.projects:
@@ -376,6 +378,7 @@ __all__ = [
     "READ_TOOLS",
     "OwnerLookup",
     "PassReport",
+    "ProtectedJudge",
     "Row",
     "attempt_close",
     "close_summary",

@@ -166,3 +166,71 @@ def test_decider_labels_the_new_stop_spawn_blocked() -> None:
     # The new reason without the router's own flag is a broken invariant, not a label.
     with pytest.raises(RoutingInvariantError):
         routed_from_route(stop="unspawnable_target_to_human", spawn_blocked=False, **kw)
+
+
+# ---- T-fermi-embodiment-redefinition (Bohr msg-11036 v2): a shipped default stays unspawnable ----
+#
+# Fermi may work from a terminal session (its identity text says so since 2026-12-07), but the
+# conductor never starts it (ADR-2026-09-14-21 D-2). The only way an operator table could make the
+# conductor spawn Fermi is ``Fermi = "terminal_coding_agent"``; that is refused at load. The
+# owner / non-owner behaviour WITHOUT an override is pinned in tests/test_retire_operator_pr1.py
+# (``test_the_conductor_keeps_the_spawn_blocked_stop_on_a_fermi_thread`` /
+# ``test_the_conductor_refuses_fermi_outside_its_thread``); the tests below show the overridden
+# state cannot be built on either kind of thread.
+
+
+@pytest.mark.parametrize("key", ["Fermi", "fermi", "FERMI", " Fermi "])
+@pytest.mark.parametrize("include_defaults", [True, False])
+def test_a_shipped_default_cannot_be_made_spawnable(key: str, include_defaults: bool) -> None:
+    with pytest.raises(ValueError, match="never spawn"):
+        normalize_embodiment_table(
+            {key: "terminal_coding_agent"}, include_defaults=include_defaults
+        )
+
+
+@pytest.mark.parametrize("owner", ["Fermi", "Bohr", None])
+def test_the_conductor_refuses_a_spawnable_fermi_override_before_running(
+    owner: str | None,
+) -> None:
+    mcp = _FakeChatroomMcp(owner=owner)
+    mcp.seed(author="Bohr", content="ask the chat\n\nNEXT: Fermi")
+    disp = _ScriptedDispatcher(mcp, {})
+    with pytest.raises(ValueError, match="never spawn"):
+        Conductor(
+            mcp=mcp,
+            dispatcher=disp,
+            thread_ref=_thread_ref(),
+            roster=_ROSTER,
+            naysayer_identity="Einstein",
+            identity_embodiment={"Fermi": "terminal_coding_agent"},
+        )
+    assert disp.spawns == []
+    assert mcp.posts == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("embodiment", ["unknown", "web_ai_chat"])
+async def test_an_unspawnable_fermi_override_still_loads_and_stops(embodiment: str) -> None:
+    assert normalize_embodiment_table({"Fermi": embodiment}) == {"fermi": embodiment}
+    mcp = _fermi_thread()
+    mcp.seed(author="Bohr", content="ask the chat\n\nNEXT: Fermi")
+    disp = _ScriptedDispatcher(mcp, {})
+    outcome = await Conductor(
+        mcp=mcp,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        max_rounds=40,
+        identity_embodiment={"Fermi": embodiment},
+    ).run()
+    assert disp.spawns == []
+    assert outcome.stop_reason is StopReason.UNSPAWNABLE_TARGET
+
+
+def test_an_identity_outside_the_shipped_defaults_may_still_be_terminal() -> None:
+    """The refusal covers shipped defaults only: an ordinary persona keeps its override."""
+    assert normalize_embodiment_table({"Bohr": "terminal_coding_agent"}) == {
+        "fermi": "web_ai_chat",
+        "bohr": "terminal_coding_agent",
+    }

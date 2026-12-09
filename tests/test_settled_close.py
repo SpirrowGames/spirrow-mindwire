@@ -21,6 +21,7 @@ from spirrow_mindwire.settled_close.classify import (
     SettledClass,
     ThreadHead,
     classify,
+    is_protected_owner,
     refusal_class,
 )
 from spirrow_mindwire.settled_close.config import (
@@ -363,6 +364,7 @@ def _run(room: _Chatroom, *, enabled: bool, config: SettledCloseConfig | None = 
             include_legacy=False,
             roster=_ROSTER,
             now=_NOW,
+            protected=is_protected_owner,
         )
     )
 
@@ -470,6 +472,7 @@ def test_a_listing_failure_costs_only_that_project() -> None:
             include_legacy=False,
             roster=_ROSTER,
             now=_NOW,
+            protected=is_protected_owner,
         )
     )
     assert report.errors and report.errors[0]["project"] == "bad"
@@ -506,7 +509,8 @@ def test_a_disabled_tick_makes_no_mcp_call(
         path.write_text(json.dumps(sweep), encoding="utf-8")
         argv += ["--sweep-config", str(path)]
     assert cli.main(argv) == 0
-    out = json.loads(capsys.readouterr().out)
+    # Line 1 is the report; line 2 is the provenance line (see test_settled_close_provenance.py).
+    out = json.loads(capsys.readouterr().out.splitlines()[0])
     assert out == {"phase": "settled_close", "enabled": False, "close_calls": 0}
 
 
@@ -517,7 +521,7 @@ def test_a_bad_config_fails_before_any_mcp_call(
     path = tmp_path / "sweep.json"
     path.write_text(json.dumps({"settled_close": {"enabled": "true"}}), encoding="utf-8")
     assert cli.main(["--tick", "--sweep-config", str(path)]) == 1
-    assert "settled_close.enabled" in json.loads(capsys.readouterr().out)["error"]
+    assert "settled_close.enabled" in json.loads(capsys.readouterr().out.splitlines()[0])["error"]
 
 
 def test_a_dry_run_cannot_send_a_close_even_if_asked(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -89,7 +89,10 @@ Einstein = "naysayer"
 #
 # Fermi ships as a DEFAULT in src/spirrow_mindwire/identity/embodiment.py — leaving this block out
 # entirely is the ADR's behaviour, not "spawn anything named". Entries here are merged OVER the
-# shipped defaults, which is also how one would be corrected without a release.
+# shipped defaults, which is also how one would be corrected without a release — but only to another
+# unspawnable value: `Fermi = "terminal_coding_agent"` (or any spelling of the key) fails at load,
+# because the Conductor never spawns Fermi (ADR-2026-09-14-21 D-2) even when Fermi works from a
+# terminal session.
 [conductor.identity_embodiment]
 Fermi = "web_ai_chat"
 

@@ -87,6 +87,10 @@ class _DispatchSession:
     lock: asyncio.Lock
     handle: SessionHandle | None = None
     reply_seq: int = 0
+    # T-discretion-precedents-inject-into-role-turns D-3: the ``<!-- precedents: … -->`` line of
+    # the event being delivered. Set under ``lock`` right before ``deliver_event``, read by
+    # ``_handle_reply`` (which runs inside that same delivery), so a reply carries its own turn's.
+    precedents_marker: str | None = None
 
 
 class Dispatcher:
@@ -234,8 +238,8 @@ class Dispatcher:
         # :class:`~spirrow_mindwire.spec_pin.PinDispatchAbortError` propagates: this
         # is a fail-loud operational fault (mapping refers to a spec file the
         # writer cannot construct a resolved pin from — Bohr msg-3991
-        # objection 3). Under Phase 1's empty mapping this branch is
-        # unreachable and every dispatch writes a bootstrap pin.
+        # objection 3). The mapping is keyed by (project, thread); an
+        # unmapped thread gets a bootstrap pin.
         #
         # ``write_before_dispatch_async`` defers the blocking file I/O
         # (mkstemp + write + os.replace) to the default thread-pool
@@ -293,11 +297,14 @@ class Dispatcher:
         try:
             if self._spec_pin_writer is not None:
                 await self._spec_pin_writer.write_before_dispatch_async(
-                    handle.role, handle.thread_ref.thread_id
+                    handle.role,
+                    handle.thread_ref.thread_id,
+                    project=handle.thread_ref.project_id,
                 )
             # I9: serialize deliver_event per SessionHandle (FIFO by call order; the
             # caller delivers in occurred_at order — ChatRoom msg-id monotonic).
             async with session.lock:
+                session.precedents_marker = event.precedents_marker
                 try:
                     await session.adapter.deliver_event(handle, event)
                 except asyncio.CancelledError:
@@ -462,6 +469,15 @@ class Dispatcher:
         attestation_getter = getattr(session.adapter, "attestation_record", None)
         attestation = attestation_getter(handle) if callable(attestation_getter) else None
         body = append_markers(draft.body, options, attestation)
+        if session.precedents_marker:
+            # Its own line under the source/attest block (single newline, one audit block), or
+            # after a blank line when no other marker was stamped.
+            sep = "\n" if body != draft.body else "\n\n"
+            body = (
+                f"{body.rstrip()}{sep}{session.precedents_marker}"
+                if body
+                else session.precedents_marker
+            )
         posted_msg_id = await self._gateway.post_reply(
             handle.thread_ref,
             author=handle.instance_id,  # I3 v2.2 (ADR-06 amendment): author = instance_id

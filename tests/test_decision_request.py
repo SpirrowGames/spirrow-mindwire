@@ -1356,8 +1356,329 @@ class TestCliRulesHashExtras:
         assert extras["rules_hash_error"].startswith("TierCRulesError:")
 
 
+# --------------------------------------------------------------------------- #
+# T-material-put-sends-rules-list: extras.rules_json / rules_list_error
+# (Bohr msg-11053 §1-§2, msg-11055 §1' rev.2; Einstein go on rev.2)
+# --------------------------------------------------------------------------- #
+_CATALOG_FIXTURE = Path(__file__).parent / "fixtures" / "tierc_rules_catalog_v1.toml"
+_CATALOG_FIXTURE_SHA256 = "c8713e136471a23fded53c9b22f9004f9b67a6e07990b187988c368e5d807d0b"
+_CATALOG_FIXTURE_JSON = (
+    '[{"id":"rule_1","text":"leading and trailing spaces"},'
+    '{"id":"rule_2","text":"multi-line text\\nsecond line"},'
+    '{"id":"rule_3","text":"日本語の条文：取り消せない操作の承認。二文目もある。"},'  # noqa: RUF001 (the fixture's full-width colon)
+    '{"id":"rule_4","text":"tab-led and newline-trailed"},'
+    '{"id":"rule_5","text":"literal string with \\"quotes\\" and \\\\backslash"},'
+    '{"id":"rule_6","text":"全角を含む 末尾空白"}]'
+)
+
+
+def _catalog_json(catalog: list[dict[str, str]]) -> str:
+    """The exact encoding the CLI puts in ``rules_json``."""
+    return json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+
+
+class TestRulesCatalogConversionPin:
+    """Layer A (Bohr msg-11055 §1'): the conversion raw bytes -> catalog is FROZEN.
+
+    If this test fails, the conversion rule changed. Rewriting the expected values to make it pass
+    is FORBIDDEN: magickit stores the first catalog it receives per ``rules_hash`` and answers 409
+    ``RuleCatalogConflict`` (material dropped) when the same hash later arrives with a different
+    catalog. A change has to be agreed with magickit first and shipped as a new version
+    (spirrow-magickit/T-decision-label-form-missing-article-6). The fixture bytes are pinned too
+    (``.gitattributes``: ``-text``), so an edited fixture is caught, not silently re-baselined.
+    """
+
+    def test_fixture_bytes_are_unchanged(self) -> None:
+        import hashlib
+
+        assert hashlib.sha256(_CATALOG_FIXTURE.read_bytes()).hexdigest() == _CATALOG_FIXTURE_SHA256
+
+    def test_catalog_from_the_fixture_is_pinned(self) -> None:
+        from spirrow_mindwire.decider.questions import build_rules_catalog, load_tierc_rules
+
+        rules = load_tierc_rules(_CATALOG_FIXTURE)
+        assert rules.sha256 == _CATALOG_FIXTURE_SHA256
+        assert _catalog_json(build_rules_catalog(rules)) == _CATALOG_FIXTURE_JSON
+
+    def test_catalog_carries_only_id_and_text(self) -> None:
+        from spirrow_mindwire.decider.questions import build_rules_catalog, load_tierc_rules
+
+        rules = load_tierc_rules(_CATALOG_FIXTURE)
+        assert any(r.note for r in rules.rules)  # the fixture does have notes to leave out
+        assert all(set(item) == {"id", "text"} for item in build_rules_catalog(rules))
+
+
+class TestRulesCatalogTemplate:
+    """Layer B (Bohr msg-11055 §1'): the shipped template builds a valid catalog. No exact
+    expected value: editing the template changes its hash, so it is a new version, not a 409."""
+
+    def test_template_builds_a_valid_catalog_of_every_rule(self) -> None:
+        from spirrow_mindwire.decider.questions import (
+            build_rules_catalog,
+            load_tierc_rules,
+            tierc_rules_template_path,
+            validate_rules_catalog,
+        )
+
+        rules = load_tierc_rules(tierc_rules_template_path())
+        catalog = build_rules_catalog(rules)
+        assert validate_rules_catalog(catalog) is None
+        assert len(catalog) == len(rules.rules)
+        assert [c["id"] for c in catalog] == [r.id for r in rules.rules]
+
+
+def _catalog(n: int = 2) -> list[dict[str, str]]:
+    return [{"id": f"rule_{i}", "text": f"text {i}"} for i in range(1, n + 1)]
+
+
+class TestValidateRulesCatalog:
+    """Same conditions as magickit ``_rules_payload_error`` (f3b3f36), Fermi msg-10956."""
+
+    def test_valid_catalog_passes(self) -> None:
+        from spirrow_mindwire.decider.questions import validate_rules_catalog
+
+        assert validate_rules_catalog(_catalog(1)) is None
+        assert validate_rules_catalog(_catalog(50)) is None
+        assert validate_rules_catalog([{"id": "rule_1", "text": "x" * 4000}]) is None
+
+    @pytest.mark.parametrize(
+        "catalog",
+        [
+            pytest.param({"id": "rule_1", "text": "x"}, id="not-a-list"),
+            pytest.param([], id="empty"),
+            pytest.param(_catalog(51), id="51-items"),
+            pytest.param(["rule_1"], id="item-not-object"),
+            pytest.param([{"id": "rule_01", "text": "x"}], id="id-leading-zero"),
+            pytest.param([{"id": "rule_1\n", "text": "x"}], id="id-trailing-newline"),
+            pytest.param([{"id": 1, "text": "x"}], id="id-not-str"),
+            pytest.param([{"id": "rule_1", "text": "x"}, {"id": "rule_1", "text": "y"}], id="dup"),
+            pytest.param([{"id": "rule_1", "text": " \n "}], id="text-blank"),
+            pytest.param([{"id": "rule_1", "text": None}], id="text-null"),
+            pytest.param([{"id": "rule_1", "text": "x" * 4001}], id="text-4001"),
+        ],
+    )
+    def test_receiver_violations_are_reported(self, catalog: Any) -> None:
+        from spirrow_mindwire.decider.questions import validate_rules_catalog
+
+        assert validate_rules_catalog(catalog)
+
+
+class TestCliRulesListExtras:
+    """The CLI's ``rules_json`` / ``rules_list_error`` (Bohr msg-11053 §2)."""
+
+    def _base(self) -> TestCliRulesHashExtras:
+        return TestCliRulesHashExtras()
+
+    def test_rules_json_is_built_from_the_same_load_as_the_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        from spirrow_mindwire.decider import questions as questions_mod
+
+        base = self._base()
+        base._write_rules(tmp_path, _CATALOG_FIXTURE.read_bytes())
+        real = questions_mod.load_tierc_rules
+        calls: list[Path] = []
+
+        def counting(path: Path) -> Any:
+            calls.append(path)
+            return real(path)
+
+        monkeypatch.setattr(questions_mod, "load_tierc_rules", counting)
+        extras = base._run(monkeypatch, capsys)
+        assert len(calls) == 1  # the list does not re-read the file
+        assert extras["rules_hash"] == _CATALOG_FIXTURE_SHA256
+        assert extras["rules_json"] == _CATALOG_FIXTURE_JSON
+        assert "rules_list_error" not in extras
+
+    def test_trailing_newline_id_withholds_the_list_but_keeps_the_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        # parse_tierc_rules's `^...$` + match lets "rule_1\n" through; the receiver would 400.
+        base = self._base()
+        path = base._write_rules(tmp_path, b'[[rule]]\nid = "rule_1\\n"\ntext = "cost"\n')
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == load_tierc_rules_sha(path)
+        assert "rules_json" not in extras
+        assert "is not rule_<number>" in extras["rules_list_error"]
+
+    def test_51_rules_withholds_the_list_but_keeps_the_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base = self._base()
+        data = "".join(f'[[rule]]\nid = "rule_{i}"\ntext = "t{i}"\n' for i in range(1, 52))
+        path = base._write_rules(tmp_path, data.encode("utf-8"))
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == load_tierc_rules_sha(path)
+        assert "rules_json" not in extras
+        assert "51 items" in extras["rules_list_error"]
+
+    def test_4001_char_text_withholds_the_list_but_keeps_the_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base = self._base()
+        data = f'[[rule]]\nid = "rule_1"\ntext = "{"x" * 4001}"\n'
+        path = base._write_rules(tmp_path, data.encode("utf-8"))
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == load_tierc_rules_sha(path)
+        assert "rules_json" not in extras
+        assert "4001 chars" in extras["rules_list_error"]
+
+    def test_build_failure_withholds_the_list_but_keeps_the_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        from spirrow_mindwire.decider import questions as questions_mod
+
+        base = self._base()
+        path = base._write_rules(tmp_path)
+
+        def boom(_rules: object) -> Any:
+            raise RuntimeError("cannot build")
+
+        monkeypatch.setattr(questions_mod, "build_rules_catalog", boom)
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == load_tierc_rules_sha(path)
+        assert "rules_json" not in extras
+        assert extras["rules_list_error"] == "RuntimeError: cannot build"
+
+    def test_hash_failure_sends_neither_list_key(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._base()._run(monkeypatch, capsys)
+        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert "rules_json" not in extras
+        assert "rules_list_error" not in extras
+
+    def test_composer_list_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base = self._base()
+        base._write_rules(tmp_path, _CATALOG_FIXTURE.read_bytes())
+        extras = base._run(
+            monkeypatch,
+            capsys,
+            composer_extras={"rules_json": "[]", "rules_list_error": "bogus"},
+        )
+        assert extras["rules_json"] == _CATALOG_FIXTURE_JSON
+        assert "rules_list_error" not in extras
+
+    def test_composer_list_keys_are_dropped_when_the_hash_fails(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._base()._run(
+            monkeypatch,
+            capsys,
+            composer_extras={"rules_json": "[]", "rules_list_error": "bogus"},
+        )
+        assert "rules_json" not in extras
+        assert "rules_list_error" not in extras
+
+
 def load_tierc_rules_sha(path: Path) -> str:
     """The Decider's own hash of ``path`` — what ``rules_hash`` must equal."""
     from spirrow_mindwire.decider.questions import load_tierc_rules
 
     return load_tierc_rules(path).sha256
+
+
+class TestCliSpawnBlockedExtras:
+    """The CLI's ``spawn_blocked_json`` / ``spawn_blocked_error`` (Bohr msg-11446 §2 / msg-11448).
+
+    The shipped list itself is asserted only in
+    ``tests/test_spawn_blocked_material.py::test_shipped_default_is_fermi_only``; here only the
+    CLI's three outcomes and the composer-key drop are pinned.
+    """
+
+    def _base(self) -> TestCliRulesHashExtras:
+        return TestCliRulesHashExtras()
+
+    def _write_toml(self, tmp_path: Path, text: str) -> None:
+        cfg = self._base()._data_dir(tmp_path) / "config" / "mindwire.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(text, encoding="utf-8")
+
+    def test_map_from_the_operator_table_and_shipped_default(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        from spirrow_mindwire.identity.embodiment import (
+            blocked_identities,
+            normalize_embodiment_table,
+        )
+
+        self._write_toml(
+            tmp_path,
+            '[conductor.identity_embodiment]\nSagan = "unknown"\nCurie = "terminal_coding_agent"\n',
+        )
+        extras = self._base()._run(monkeypatch, capsys)
+        assert "spawn_blocked_error" not in extras
+        sent = json.loads(extras["spawn_blocked_json"])
+        expected = blocked_identities(
+            normalize_embodiment_table({"Sagan": "unknown", "Curie": "terminal_coding_agent"})
+        )
+        assert sent == expected
+        assert "sagan" in sent and "curie" not in sent
+
+    def test_empty_map_is_sent_as_braces(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.identity import embodiment as embodiment_mod
+
+        monkeypatch.setattr(embodiment_mod, "blocked_identities", lambda _table: {})
+        extras = self._base()._run(monkeypatch, capsys)
+        assert extras["spawn_blocked_json"] == "{}"
+        assert "spawn_blocked_error" not in extras
+
+    def test_settings_load_failure_sends_an_error_and_no_map(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.decision_request import cli as cli_mod
+
+        def boom() -> Any:
+            raise ValueError("bad mindwire.toml")
+
+        monkeypatch.setattr(cli_mod, "_load_spawn_settings", boom)
+        extras = self._base()._run(monkeypatch, capsys)
+        assert "spawn_blocked_json" not in extras
+        assert extras["spawn_blocked_error"] == "ValueError: bad mindwire.toml"
+
+    def test_refused_table_sends_an_error_and_no_map(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        # A shipped default made spawnable is refused by normalize_embodiment_table: never `{}`.
+        self._write_toml(
+            tmp_path, '[conductor.identity_embodiment]\nFermi = "terminal_coding_agent"\n'
+        )
+        extras = self._base()._run(monkeypatch, capsys)
+        assert "spawn_blocked_json" not in extras
+        assert extras["spawn_blocked_error"].startswith("ValueError:")
+
+    def test_composer_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._base()._run(
+            monkeypatch,
+            capsys,
+            composer_extras={"spawn_blocked_json": '{"x":"y"}', "spawn_blocked_error": "bogus"},
+        )
+        from spirrow_mindwire.identity.embodiment import (
+            blocked_identities,
+            normalize_embodiment_table,
+        )
+
+        expected = blocked_identities(normalize_embodiment_table({}))
+        assert json.loads(extras["spawn_blocked_json"]) == expected
+        assert "spawn_blocked_error" not in extras
+
+    def test_composer_keys_are_dropped_when_the_load_fails(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.decision_request import cli as cli_mod
+
+        def boom() -> Any:
+            raise ValueError("bad")
+
+        monkeypatch.setattr(cli_mod, "_load_spawn_settings", boom)
+        extras = self._base()._run(
+            monkeypatch, capsys, composer_extras={"spawn_blocked_json": "{}"}
+        )
+        assert "spawn_blocked_json" not in extras
+        assert extras["spawn_blocked_error"] == "ValueError: bad"

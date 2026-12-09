@@ -495,7 +495,15 @@ def _parked_lane_extras(head_body: str) -> dict[str, str]:
 #: The envelope extras keys carrying the v2 Tier-C rule file hash (T-material-put-sends-rules-hash,
 #: Bohr msg-9992 §1-§2 / msg-9994, Einstein msg-9993 / approved). Only :func:`main` writes them:
 #: a same-named key from the composer is dropped, then the CLI's own values are put in.
-_RULES_HASH_KEYS: tuple[str, ...] = ("rules_hash", "rules_hash_error", "rules_snapshot")
+#: ``rules_json`` / ``rules_list_error`` carry the rule list built from the same load
+#: (T-material-put-sends-rules-list, Bohr msg-11053 §2 / msg-11055 rev.2, Einstein go on rev.2).
+_RULES_HASH_KEYS: tuple[str, ...] = (
+    "rules_hash",
+    "rules_hash_error",
+    "rules_snapshot",
+    "rules_json",
+    "rules_list_error",
+)
 
 
 def _load_rules_settings() -> MindwireSettings:
@@ -520,6 +528,9 @@ def _rules_hash_extras() -> dict[str, str]:
       :func:`resolve_tierc_rules_snapshot_dir` is **best effort** (Obj-1-1, msg-9994): a failed
       save does not withhold the hash. Verification (Done-when 1) uses the wrapper's
       ``material push`` log line; ``<sha>.toml`` is a second source only when ``saved``.
+      Plus exactly one of ``rules_json`` (the rule list from the same load, compact JSON of
+      :func:`build_rules_catalog`, already checked by :func:`validate_rules_catalog`) or
+      ``rules_list_error`` (why the list is withheld; the hash is still sent).
     * ``{"rules_hash_error": "<ExcType>: <msg>"}`` — settings load, path resolution or rule loading
       failed. No ``rules_hash`` key: the PUT still goes out (D-34 fail-open), and an omitted key
       means "not sent" on the receiver (never ``null``).
@@ -549,7 +560,73 @@ def _rules_hash_extras() -> dict[str, str]:
     except Exception:  # snapshot_tierc_rules never raises; resolver/import failures still must not.
         saved = False
     out["rules_snapshot"] = "saved" if saved else "failed"
+    # The rule list, from the SAME `rules` the hash came from (no re-read). Its own try: a failure
+    # here withholds only the list, never the hash (Bohr msg-11053 §2, D-34 fail-open).
+    try:
+        from spirrow_mindwire.decider.questions import (
+            build_rules_catalog,
+            validate_rules_catalog,
+        )
+
+        catalog = build_rules_catalog(rules)
+        problem = validate_rules_catalog(catalog)
+        if problem is None:
+            out["rules_json"] = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+        else:
+            out["rules_list_error"] = problem
+    except Exception as exc:
+        out["rules_list_error"] = f"{type(exc).__name__}: {exc}"
     return out
+
+
+#: The envelope extras keys carrying the spawnability map
+#: (T-decision-material-carries-spawn-blocked, Bohr msg-11446 §2 / msg-11448, Einstein go).
+#: Only :func:`main` writes them, like :data:`_RULES_HASH_KEYS`: a same-named key from the
+#: composer is dropped.
+_SPAWN_BLOCKED_KEYS: tuple[str, ...] = ("spawn_blocked_json", "spawn_blocked_error")
+
+
+def _load_spawn_settings() -> MindwireSettings:
+    """The settings the embodiment table is read from. A seam so tests can inject a failure."""
+    from spirrow_mindwire.config import load_settings
+
+    return load_settings()
+
+
+def _spawn_blocked_extras() -> dict[str, str]:
+    """The identities the Conductor will not spawn, for the material PUT's ``spawn_blocked``.
+
+    Built the way the Conductor builds its table: ``[conductor.identity_embodiment]`` through
+    :func:`normalize_embodiment_table` (``loop_runner`` -> ``Conductor.__init__``), then
+    :func:`blocked_identities`, which applies the Conductor's own :func:`blocked_embodiment`.
+    Keys are ADR-11 partition keys; nothing here is hard-coded.
+
+    Returns exactly one of:
+
+    * ``{"spawn_blocked_json": <compact JSON object>}`` — ``"{}"`` included, which means "nobody is
+      blocked" on the receiver;
+    * ``{"spawn_blocked_error": "<ExcType>: <msg>"}`` — settings load or table normalisation failed.
+      No ``spawn_blocked_json`` key, so the wrapper leaves the field out and the receiver reads
+      "not determined". ``{}`` is never sent in its place.
+
+    Never raises: the envelope must come back on stdout whatever happens here (I-2).
+    """
+    try:
+        from spirrow_mindwire.identity.embodiment import (
+            blocked_identities,
+            normalize_embodiment_table,
+        )
+
+        settings = _load_spawn_settings()
+        table = normalize_embodiment_table(dict(settings.conductor.identity_embodiment))
+        blocked = blocked_identities(table)
+        return {
+            "spawn_blocked_json": json.dumps(
+                blocked, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )
+        }
+    except Exception as exc:
+        return {"spawn_blocked_error": f"{type(exc).__name__}: {exc}"}
 
 
 # Module-level default: swappable in tests by monkey-patching this attribute
@@ -757,6 +834,11 @@ def main(argv: list[str] | None = None) -> int:
     rules_extras = _rules_hash_extras()
     merged = {k: v for k, v in envelope.extras.items() if k not in _RULES_HASH_KEYS}
     merged.update(rules_extras)
+    envelope = dataclasses.replace(envelope, extras=merged)
+    # The spawnability keys (_SPAWN_BLOCKED_KEYS) are this CLI's alone too (Bohr msg-11446 §2).
+    spawn_extras = _spawn_blocked_extras()
+    merged = {k: v for k, v in envelope.extras.items() if k not in _SPAWN_BLOCKED_KEYS}
+    merged.update(spawn_extras)
     envelope = dataclasses.replace(envelope, extras=merged)
     # D-33 (msg-1394 §14.3): stdout JSON is ASCII-only. The wrapper reads this pipe as UTF-8,
     # but on Windows the child's ``sys.stdout`` encoding is inherited from the console code page

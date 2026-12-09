@@ -138,6 +138,25 @@ def is_human_name(owner: str) -> bool:
     return owner in HUMAN_IDENTITY_NAMES or normalize_identity_key(owner) in HUMAN_IDENTITY_NAMES
 
 
+def is_protected_owner(owner: str, identity: Mapping[str, Any] | None) -> bool:
+    """The protection key on its own, pure: ``True`` when the owner must count as the human.
+
+    ``identity`` is the registry record (``None`` before any lookup). This is the single judge
+    :class:`~.runner.OwnerLookup` calls and the one the provenance probe of :mod:`.__main__`
+    calls (T-settled-close-provenance-probe-log, Bohr msg-11110 D-1). It touches no store and no
+    I/O. The record's *shape* checks (not a dict, ``allowed_roles`` not a list) stay in the
+    lookup, which answers ``UNAVAILABLE`` for them before this is reached.
+    """
+    if is_human_name(owner):
+        return True
+    if identity is None:
+        return False
+    roles = identity.get("allowed_roles")
+    if isinstance(roles, list) and not HUMAN_OWNER_ROLES.isdisjoint(roles):
+        return True
+    return bool(identity.get("independence_class") == HUMAN_INDEPENDENCE_CLASS)
+
+
 @dataclass(frozen=True)
 class ThreadHead:
     """One open thread and its newest message, as read this run."""
@@ -298,6 +317,7 @@ __all__ = [
     "Verdict",
     "classify",
     "is_human_name",
+    "is_protected_owner",
     "parse_timestamp",
     "refusal_class",
 ]

@@ -55,6 +55,7 @@ continuations, the highest ``n``, the cap hits and the clone refusals. Exit 0.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from collections.abc import Sequence
@@ -141,6 +142,15 @@ def _build_parser() -> argparse.ArgumentParser:
     from .session_board_recover import add_parser as add_board_recover_parser
 
     add_board_recover_parser(sub)
+    from .hooks.install import add_parser as add_hooks_parser
+
+    add_hooks_parser(sub)
+    # T-discretion-precedents-inject-into-role-turns, PR #679 ruling condition 1.
+    ph = sub.add_parser(
+        "precedents-health",
+        help="report a run of precedent snapshot failures as an operator notice",
+    )
+    ph.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -279,10 +289,26 @@ def main(argv: Sequence[str] | None = None) -> None:
             "quarantine-gc": run_gc,
         }
         raise SystemExit(runner[args.command](args))
+    if args.command == "precedents-health":
+        from .precedents import snapshot_failure_health
+
+        # Prints ``MINDWIRE_PRECEDENTS_HEALTH <json>`` (ASCII) for the sweep wrapper, which sends
+        # each notice to the operator. A read failure is exit 1: the wrapper logs it and goes on.
+        try:
+            report = snapshot_failure_health(args.state_dir)
+        except Exception as exc:
+            print(f"precedents-health failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print("MINDWIRE_PRECEDENTS_HEALTH " + json.dumps(report, sort_keys=True))
+        raise SystemExit(0)
     if args.command == "session-board-recover":
         from .session_board_recover import run as run_board_recover
 
         raise SystemExit(run_board_recover(args))
+    if args.command == "hooks":
+        from .hooks.install import run as run_hooks
+
+        raise SystemExit(run_hooks(args))
     if args.command == "continue-report":
         from .conductor.continuation_ledger import report_text
         from .config import resolve_continuation_ledger_path

@@ -1,0 +1,12 @@
+{
+  "contract": "decision material spawn_blocked v1 (T-decision-page-warns-unspawnable-next-participant msg-2076 D1 v0.3)",
+  "field": "spawn_blocked",
+  "shape": "object: ADR-11 normalised identity key -> embodiment string; {} = nobody is blocked; absent/null = not determined",
+  "material": {
+    "head_msg_id": "msg-1",
+    "composer_status": "ok",
+    "question": "Q?",
+    "options": [{"id": "a", "label": "A"}],
+    "spawn_blocked": {"fermi": "web_ai_chat"}
+  }
+}
