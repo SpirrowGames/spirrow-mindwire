@@ -76,7 +76,7 @@ class _Tick:
         now: datetime,
         settings: Phase2Settings,
         report: Phase2Report,
-    ) -> Phase2Report:
+    ) -> None:
         self.seen.append((inputs, settings))
         if self.raises:
             raise RuntimeError("boom")
@@ -106,7 +106,6 @@ class _Tick:
                 raise RuntimeError("boom after a close")
         else:
             report.would_attempt = [_row(1)]
-        return report
 
 
 def _run(tick: _Tick, state_dir: Path, *, enable: bool = True) -> tuple[dict[str, Any], Path]:

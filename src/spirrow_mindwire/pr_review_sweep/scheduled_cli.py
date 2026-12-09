@@ -261,11 +261,10 @@ def append_record(state_dir: Path, record: dict[str, Any], started_at: datetime)
 
 # --- one run -------------------------------------------------------------------------------
 
-#: A tick fills the :class:`Phase2Report` it is given, in place. ``run_once`` owns that
-#: report, so the attempts a tick made before raising are not lost.
-Tick = Callable[
-    [ScheduledInputs, State, datetime, Phase2Settings, Phase2Report], Awaitable[Phase2Report]
-]
+#: A tick fills the :class:`Phase2Report` it is given, in place, and returns nothing:
+#: ``run_once`` owns that report and reads only it, so the attempts a tick made before
+#: raising are not lost and there is no second result channel to drop by mistake.
+Tick = Callable[[ScheduledInputs, State, datetime, Phase2Settings, Phase2Report], Awaitable[None]]
 
 
 async def run_once(
@@ -432,7 +431,7 @@ def _live_tick(url: str | None) -> Tick:  # pragma: no cover - needs magickit an
         now: datetime,
         settings: Phase2Settings,
         report: Phase2Report,
-    ) -> Phase2Report:
+    ) -> None:
         inner = StreamableHttpChatroomMcp(url)
         reader = ReadOnlyMcp(inner, SCHEDULED_READ_TOOLS, label="scheduled sweep")
         closer = (
@@ -441,9 +440,7 @@ def _live_tick(url: str | None) -> Tick:  # pragma: no cover - needs magickit an
             else None
         )
         async with GitHubClient() as github:
-            return await run_scheduled_tick(
-                reader, closer, github, inputs, state, now, settings, report
-            )
+            await run_scheduled_tick(reader, closer, github, inputs, state, now, settings, report)
 
     return tick
 
