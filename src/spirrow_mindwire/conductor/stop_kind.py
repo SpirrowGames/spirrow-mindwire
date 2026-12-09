@@ -100,6 +100,10 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     # the run exits 13 before any role is spawned, the sweep reverts the launch and retries the
     # same head next tick. Not a stall of the thread (counting it as one was the bug).
     StopReason.PREFLIGHT_REFUSED: None,
+    # Not in §6.3 (T-session-board-recover-without-claim-store D-1). The session board claim did
+    # not clear, so no role was spawned; the board decides when it clears, not the head, and the
+    # sweep retries on the ordinary backoff. Not a stall of the thread.
+    StopReason.CLAIM_REFUSED: None,
     StopReason.EMPTY: StopKind.EMPTY_THREAD,
     # These three reach ``stalled`` only when J-STALL sends them there; when it sends them to
     # ``ready_for_human`` the value is unused.
