@@ -317,28 +317,139 @@ def test_injector_source_raising_is_unavailable_and_no_block(tmp_path: Path) -> 
 
 
 def test_injector_write_failure_still_returns_prepared(tmp_path: Path) -> None:
+    # The whole state dir is unusable: nothing can be saved, the turn still gets a result.
     blocker = tmp_path / "file"
     blocker.write_text("not a dir", encoding="utf-8")
     prepared = _prepare(prec.PrecedentsInjector(_FakeSource([_row("P-1")]), blocker))
-    assert prepared.state is prec.FetchState.OK
-    assert prepared.notice is not None
+    assert prepared.state is prec.FetchState.SNAPSHOT_FAILED
+    assert prepared.notice is None
 
 
-def test_snapshot_failure_still_writes_the_log_row(tmp_path: Path) -> None:
+# --------------------------------------------------------------------------- #
+# PR #679 ruling (option B): no saved snapshot -> no block, a failure row with its reason
+# --------------------------------------------------------------------------- #
+
+
+def test_snapshot_failure_injects_nothing_and_logs_the_reason(tmp_path: Path) -> None:
     # The snapshot directory is blocked by a regular file; the log directory stays writable.
     (tmp_path / prec.SNAPSHOT_DIRNAME).write_text("not a dir", encoding="utf-8")
     prepared = _prepare(prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path))
-    assert prepared.state is prec.FetchState.OK
+    assert prepared.state is prec.FetchState.SNAPSHOT_FAILED
+    assert prepared.notice is None
+    assert prepared.marker == "<!-- precedents: state=snapshot_failed -->"
+    assert prepared.set_hash is None and prepared.injected_hash is None
     rows = _log(tmp_path)
     assert len(rows) == 1
-    assert rows[0]["state"] == "ok"
-    assert rows[0]["injected_hash"] == prepared.injected_hash
-    assert rows[0]["snapshot_error"]
+    assert rows[0]["state"] == "snapshot_failed"
+    assert rows[0]["set_hash"] is None and rows[0]["injected_hash"] is None
+    assert rows[0]["reason"].startswith("snapshot write failed: ")
+    assert prec.rebuild_notice(tmp_path, rows[0]) is None
+    # The prompt is the one a turn without precedents gets.
+    with_it = _event(precedents_notice=prepared.notice, precedents_marker=prepared.marker)
+    assert build_turn_prompt(with_it, Role.PROPOSER, "close") == build_turn_prompt(
+        _event(), Role.PROPOSER, "close"
+    )
 
 
-def test_snapshot_success_row_has_no_snapshot_error(tmp_path: Path) -> None:
-    _prepare(prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path))
-    assert "snapshot_error" not in _log(tmp_path)[0]
+def test_every_injected_turn_has_a_snapshot(tmp_path: Path) -> None:
+    blocked = tmp_path / prec.SNAPSHOT_DIRNAME
+    blocked.write_text("not a dir", encoding="utf-8")
+    inj = prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path)
+    _prepare(inj, msg="m1")
+    blocked.unlink()
+    ok = _prepare(inj, msg="m2")
+    assert ok.state is prec.FetchState.OK and ok.notice is not None
+    for row in _log(tmp_path):
+        if row["state"] == "ok":
+            assert prec.rebuild_notice(tmp_path, row) == ok.notice
+
+
+def _write_log(tmp_path: Path, states: list[str]) -> None:
+    lines = [
+        json.dumps(
+            {
+                "at": f"2026-12-09T00:00:{i:02d}Z",
+                "state": st,
+                "thread": "T-x",
+                "trigger_msg_id": f"m{i}",
+                "reason": f"snapshot write failed: E{i}",
+            }
+        )
+        for i, st in enumerate(states)
+    ]
+    (tmp_path / prec.FETCH_LOG_FILENAME).write_text(
+        "".join(line + "\n" for line in lines), encoding="utf-8"
+    )
+
+
+def test_health_without_a_log_is_quiet(tmp_path: Path) -> None:
+    report = prec.snapshot_failure_health(tmp_path)
+    assert report["snapshot_failed_streak"] == 0
+    assert report["notices"] == []
+
+
+def test_health_below_the_threshold_is_quiet(tmp_path: Path) -> None:
+    _write_log(tmp_path, ["snapshot_failed", "snapshot_failed"])
+    report = prec.snapshot_failure_health(tmp_path)
+    assert report["snapshot_failed_streak"] == 2
+    assert report["notices"] == []
+
+
+def test_health_notices_once_per_streak_at_the_threshold(tmp_path: Path) -> None:
+    sf = "snapshot_failed"
+    # Other states neither count nor reset; an ok row resets.
+    _write_log(tmp_path, [sf, sf, "ok", sf, "no_source", sf, sf])
+    report = prec.snapshot_failure_health(tmp_path)
+    assert report["snapshot_failed_streak"] == 3
+    assert report["last_reason"] == "snapshot write failed: E6"
+    (notice,) = report["notices"]
+    assert notice["key"] == prec.SNAPSHOT_FAILED_NOTICE_KEY
+    assert "WITHOUT discretion precedents" in notice["message"]
+    assert "E6" in notice["message"]
+    # A longer run of the same streak keeps the signature, so the wrapper sends it once.
+    _write_log(tmp_path, [sf, sf, "ok", sf, "no_source", sf, sf, sf])
+    again = prec.snapshot_failure_health(tmp_path)["notices"][0]
+    assert again["signature"] == notice["signature"]
+    # A new streak after an ok row is a new signature.
+    _write_log(tmp_path, [sf, sf, "ok", sf, sf, sf, "ok", sf, sf, sf])
+    assert prec.snapshot_failure_health(tmp_path)["notices"][0]["signature"] != notice["signature"]
+    # And an ok row at the end clears it.
+    _write_log(tmp_path, [sf, sf, sf, "ok"])
+    assert prec.snapshot_failure_health(tmp_path)["notices"] == []
+
+
+def test_injector_failures_reach_the_health_notice(tmp_path: Path) -> None:
+    (tmp_path / prec.SNAPSHOT_DIRNAME).write_text("not a dir", encoding="utf-8")
+    inj = prec.PrecedentsInjector(_FakeSource([_row("P-1")]), tmp_path)
+    for i in range(prec.SNAPSHOT_FAILURE_ALERT_STREAK):
+        _prepare(inj, msg=f"m{i}")
+    report = prec.snapshot_failure_health(tmp_path)
+    assert report["snapshot_failed_streak"] == prec.SNAPSHOT_FAILURE_ALERT_STREAK
+    assert len(report["notices"]) == 1
+
+
+def test_health_cli_prints_the_row(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    _write_log(tmp_path, ["snapshot_failed"] * 3)
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "spirrow_mindwire.cli",
+            "precedents-health",
+            "--state-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("MINDWIRE_PRECEDENTS_HEALTH ")]
+    assert line.isascii()
+    row = json.loads(line.removeprefix("MINDWIRE_PRECEDENTS_HEALTH "))
+    assert row["snapshot_failed_streak"] == 3 and len(row["notices"]) == 1
 
 
 def test_block_sits_after_references_and_before_history() -> None:

@@ -27,6 +27,10 @@ Reader and surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts int
 thread. Its readers are the dispatched role session (through its prompt) and a later auditor
 (through the JSONL log, the snapshots, and the marker the dispatcher appends to the post).
 
+A snapshot that cannot be saved leaves the turn without a block (state ``snapshot_failed``, human
+ruling on PR #679), and a run of them reaches the operator through
+:func:`snapshot_failure_health`.
+
 Observation, never gating: a failure here never stops a dispatch
 (``tests/test_precedents.py::test_injector_source_raising_is_unavailable_and_no_block`` and
 ``tests/test_precedents.py::test_injector_write_failure_still_returns_prepared``).
@@ -93,7 +97,14 @@ CANONICAL_KEYS = (
 
 
 class FetchState(StrEnum):
-    """rev.2 D-1: the six states of one turn's fetch. Only ``ok`` carries hashes."""
+    """rev.2 D-1: the six states of one turn's fetch, plus ``snapshot_failed``. Only ``ok``
+    carries hashes.
+
+    ``snapshot_failed`` (human ruling on PR #679, option B): the set checked out but its snapshot
+    could not be saved, so the turn gets no block. Every turn that receives a block therefore has
+    a saved snapshot to rebuild it from (msg-11557)
+    (``tests/test_precedents.py::test_snapshot_failure_injects_nothing_and_logs_the_reason``).
+    """
 
     OK = "ok"
     EMPTY = "empty"
@@ -101,6 +112,7 @@ class FetchState(StrEnum):
     UNAVAILABLE = "unavailable"
     INVALID = "invalid"
     OVER_CAP_ASK = "over_cap_ask"
+    SNAPSHOT_FAILED = "snapshot_failed"
 
 
 class PrecedentSourceUnavailableError(Exception):
@@ -472,19 +484,22 @@ class PrecedentsInjector:
         self, *, project: str, thread_id: str, trigger_msg_id: str, role: Role
     ) -> PreparedPrecedents:
         prepared, injected = self._resolve(project, role)
-        # The snapshot and the log row have separate failure boundaries: a snapshot that cannot
-        # be written still leaves the log row, which then says so in ``snapshot_error``
-        # (``tests/test_precedents.py::test_snapshot_failure_still_writes_the_log_row``).
-        snapshot_error: str | None = None
         if prepared.state is FetchState.OK and prepared.injected_hash is not None:
             try:
                 # The snapshot is written from the same rows the block was rendered from.
                 _write_snapshot(self._state_dir, prepared.injected_hash, injected)
             except OSError as exc:
-                snapshot_error = f"{type(exc).__name__}: {exc}"
+                # Human ruling on PR #679 (option B): no saved snapshot, no block. The turn goes
+                # ahead without precedents and the log row says why (tests/test_precedents.py::
+                # test_snapshot_failure_injects_nothing_and_logs_the_reason).
                 logger.warning("precedents: could not write the snapshot", exc_info=True)
+                prepared = _empty(
+                    FetchState.SNAPSHOT_FAILED,
+                    f"snapshot write failed: {type(exc).__name__}: {exc}",
+                )
+        # The log row has its own failure boundary: a snapshot failure never suppresses it.
         try:
-            self._append_log(prepared, project, thread_id, trigger_msg_id, role, snapshot_error)
+            self._append_log(prepared, project, thread_id, trigger_msg_id, role)
         except OSError:
             logger.warning("precedents: could not write the fetch log", exc_info=True)
         return prepared
@@ -531,7 +546,6 @@ class PrecedentsInjector:
         thread_id: str,
         trigger_msg_id: str,
         role: Role,
-        snapshot_error: str | None = None,
     ) -> None:
         row = {
             "at": _now(),
@@ -547,8 +561,6 @@ class PrecedentsInjector:
             "preamble_version": PREAMBLE_VERSION,
             "reason": prepared.reason,
         }
-        if snapshot_error is not None:
-            row["snapshot_error"] = snapshot_error
         self._state_dir.mkdir(parents=True, exist_ok=True)
         with self.fetch_log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -560,14 +572,94 @@ def _empty(state: FetchState, reason: str | None) -> PreparedPrecedents:
     )
 
 
+#: Condition 1 of the PR #679 ruling: this many ``snapshot_failed`` rows since the last ``ok``
+#: row raise the operator notice. One failure can be a passing glitch; three in a row means the
+#: feature has stopped injecting.
+SNAPSHOT_FAILURE_ALERT_STREAK = 3
+#: How many trailing bytes of the fetch log :func:`snapshot_failure_health` reads.
+HEALTH_TAIL_BYTES = 256 * 1024
+SNAPSHOT_FAILED_NOTICE_KEY = "__precedents__/snapshot_failed"
+
+
+def snapshot_failure_health(
+    state_dir: Path, *, threshold: int = SNAPSHOT_FAILURE_ALERT_STREAK
+) -> dict[str, Any]:
+    """Condition 1 of the PR #679 ruling: make a run of snapshot failures visible.
+
+    Reads the tail of the fetch log and counts the ``snapshot_failed`` rows since the newest
+    ``ok`` row. Rows of the other states (``no_source``, ``invalid``, …) never attempt a snapshot,
+    so they neither count nor reset the streak; an ``ok`` row resets it. At ``threshold`` or more,
+    ``notices`` carries one operator notice whose signature is the streak's first row, so the
+    wrapper's key + signature dedup sends it once per streak
+    (``tests/test_precedents.py::test_health_notices_once_per_streak_at_the_threshold``).
+
+    Reader and surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to a thread.
+    ``mindwire precedents-health`` prints this dict; the conductor sweep wrapper sends each
+    notice through its operator notification (Discord webhook). The reader is the operator; the
+    durable fallback is the fetch log itself.
+    """
+    path = state_dir / FETCH_LOG_FILENAME
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - HEALTH_TAIL_BYTES))
+            data = fh.read()
+    except FileNotFoundError:
+        data = b""
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if len(data) >= HEALTH_TAIL_BYTES and lines:
+        lines = lines[1:]  # the first line of a cut tail may be partial
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    streak: list[dict[str, Any]] = []
+    for row in reversed(rows):
+        state = row.get("state")
+        if state == FetchState.OK.value:
+            break
+        if state == FetchState.SNAPSHOT_FAILED.value:
+            streak.append(row)
+    streak.reverse()
+    notices: list[dict[str, str]] = []
+    if len(streak) >= threshold:
+        first, last = streak[0], streak[-1]
+        signature = f"{first.get('at')}|{first.get('thread')}|{first.get('trigger_msg_id')}"
+        notices.append(
+            {
+                "key": SNAPSHOT_FAILED_NOTICE_KEY,
+                "signature": signature,
+                "message": (
+                    f"precedents: {len(streak)} turns in a row could not save their snapshot, so "
+                    f"they ran WITHOUT discretion precedents (since {first.get('at')}). "
+                    f"Last reason: {last.get('reason')}. Check {state_dir / SNAPSHOT_DIRNAME}."
+                ),
+            }
+        )
+    return {
+        "snapshot_failed_streak": len(streak),
+        "threshold": threshold,
+        "last_reason": streak[-1].get("reason") if streak else None,
+        "notices": notices,
+    }
+
+
 __all__ = [
     "FETCH_LOG_FILENAME",
+    "HEALTH_TAIL_BYTES",
     "MAX_PRECEDENTS",
     "NOTICE_BODY_CAP_CHARS",
     "PREAMBLE_VERSION",
     "PRECEDENTS_MARKER_PREFIX",
     "PRECEDENTS_MARKER_SUFFIX",
     "SNAPSHOT_DIRNAME",
+    "SNAPSHOT_FAILED_NOTICE_KEY",
+    "SNAPSHOT_FAILURE_ALERT_STREAK",
     "FetchState",
     "InvalidPrecedentSetError",
     "NoPrecedentSource",
@@ -587,5 +679,6 @@ __all__ = [
     "render_precedents_marker",
     "render_precedents_notice",
     "select_for_injection",
+    "snapshot_failure_health",
     "snapshot_path",
 ]
