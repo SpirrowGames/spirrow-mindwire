@@ -1,17 +1,22 @@
 """Conductor ↔ SessionBoard wiring (design v8, PR-B part 2).
 
 Claim before an exit-confirming role's spawn; a refused claim spawns nothing, posts nothing and
-stops on NO_PROGRESS; ``run_ended`` only when the run returned and ``exit_confirmed is True``.
+stops on NO_PROGRESS; ``run_ended`` only when ``exit_confirmed is True`` — after a returned stop,
+and (D8) after a raised or cancelled run, whose cleanup is bounded and re-raises the original.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
+from spirrow_mindwire.conductor import core as core_mod
 from spirrow_mindwire.conductor.core import Conductor, StopReason
 from spirrow_mindwire.conductor.session_board import (
     END_REASON_DUPLICATE,
@@ -262,14 +267,169 @@ def test_health_read_that_raises_leaves_row_open() -> None:
     assert board.ends() == []
 
 
-def test_run_that_raises_ends_nothing() -> None:
+# --- D8 (T-naysayer-go-to-implementer-stalls-without-stop-record msg-11629 / msg-11631):
+# a run whose rounds raise or are cancelled runs the same confirmed-exit cleanup, bounded, and
+# re-raises its own exception unchanged.
+
+
+class _BoomError(RuntimeError):
+    pass
+
+
+def _conductor(chat: _Chatroom, disp: Any, board_mcp: _BoardMcp) -> Conductor:
+    return Conductor(
+        mcp=chat,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        session_board=SessionBoard(
+            board_mcp, project="spirrow-mindwire", uuid_factory=lambda: _UUID
+        ),
+    )
+
+
+def _raising_dispatcher(chat: _Chatroom, **kw: Any) -> tuple[_Dispatcher, _BoomError]:
+    disp = _Dispatcher(chat, _REPLIES, **kw)
+    err = _BoomError("adapter blew up")
+
+    async def _dispatch(handle: SessionHandle, event: ChatroomEvent) -> None:
+        raise err
+
+    disp.dispatch = _dispatch  # type: ignore[method-assign]
+    return disp, err
+
+
+def _left_open(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "session_board.row_left_open" in r.msg]
+
+
+def test_run_that_raises_ends_confirmed_row_and_reraises() -> None:
     chat = _human_to_implementer()
-    disp = _Dispatcher(chat, _REPLIES, dispatch_raises=True)
+    disp, err = _raising_dispatcher(chat)
     board = _BoardMcp()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_BoomError) as info:
         _run(chat, disp, board)
+    assert info.value is err
+    assert disp.halted == [Role.IMPLEMENTER]
+    (end,) = board.ends()
+    assert end["end_reason"] == END_REASON_RUN_ENDED
+    assert end["cc_session_uuid"] == _UUID
+
+
+@pytest.mark.parametrize("evidence", [False, None])
+def test_run_that_raises_without_exit_evidence_logs_row_left_open(
+    evidence: bool | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    chat = _human_to_implementer()
+    disp, err = _raising_dispatcher(chat, exit_confirmed=evidence)
+    board = _BoardMcp()
+    with caplog.at_level(logging.WARNING), pytest.raises(_BoomError) as info:
+        _run(chat, disp, board)
+    assert info.value is err
+    assert disp.halted == [Role.IMPLEMENTER]
     assert board.ends() == []
-    assert disp.halted == []
+    (line,) = _left_open(caplog)
+    assert _UUID in line and f"exit_confirmed={evidence}" in line
+
+
+def test_cancelled_run_cleanup_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(core_mod, "ABORT_CLEANUP_TIMEOUT_S", 0.05)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    dispatching = asyncio.Event()
+
+    async def _dispatch(handle: SessionHandle, event: ChatroomEvent) -> None:
+        dispatching.set()
+        await asyncio.Event().wait()
+
+    async def _halt_forever(handle: SessionHandle) -> None:
+        await asyncio.Event().wait()
+
+    disp.dispatch = _dispatch  # type: ignore[method-assign]
+    disp.halt = _halt_forever  # type: ignore[method-assign]
+    board = _BoardMcp()
+
+    async def _main() -> float:
+        task = asyncio.create_task(_conductor(chat, disp, board).run())
+        await dispatching.wait()
+        start = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+        return time.monotonic() - start
+
+    with caplog.at_level(logging.WARNING):
+        elapsed = asyncio.run(_main())
+    assert elapsed < 2.0
+    assert board.ends() == []
+    (line,) = _left_open(caplog)
+    assert _UUID in line and "cleanup=TimeoutError" in line
+
+
+def test_cleanup_timeout_keeps_original_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(core_mod, "ABORT_CLEANUP_TIMEOUT_S", 0.05)
+    chat = _human_to_implementer()
+    disp, err = _raising_dispatcher(chat)
+
+    async def _health_forever(handle: SessionHandle) -> HealthStatus:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    disp.health = _health_forever  # type: ignore[method-assign]
+    board = _BoardMcp()
+    with caplog.at_level(logging.WARNING), pytest.raises(_BoomError) as info:
+        _run(chat, disp, board)
+    assert info.value is err
+    assert type(info.value) is _BoomError
+    assert board.ends() == []
+    (line,) = _left_open(caplog)
+    assert _UUID in line and "cleanup=TimeoutError" in line
+
+
+def test_cleanup_that_raises_keeps_original_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    chat = _human_to_implementer()
+    disp, err = _raising_dispatcher(chat)
+    board = _BoardMcp()
+    conductor = _conductor(chat, disp, board)
+
+    async def _cleanup_raises(
+        sessions: dict[str, SessionHandle], *, settled: set[str] | None = None
+    ) -> None:
+        raise ValueError("cleanup fault")
+
+    monkeypatch.setattr(conductor, "_end_board_sessions", _cleanup_raises)
+    with caplog.at_level(logging.WARNING), pytest.raises(_BoomError) as info:
+        asyncio.run(conductor.run())
+    assert info.value is err
+    assert type(info.value) is _BoomError
+    assert board.ends() == []
+    (line,) = _left_open(caplog)
+    assert _UUID in line and "cleanup=ValueError" in line
+
+
+def test_returned_stop_takes_no_abort_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stop that returns an outcome ends rows exactly as before D8, with no timeout wrapper."""
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    board = _BoardMcp()
+    conductor = _conductor(chat, disp, board)
+
+    async def _abort_not_expected(sessions: dict[str, SessionHandle]) -> None:
+        raise AssertionError("abort cleanup ran on a returned stop")
+
+    monkeypatch.setattr(conductor, "_end_board_sessions_on_abort", _abort_not_expected)
+    outcome = asyncio.run(conductor.run())
+    assert outcome.rounds >= 2
+    assert disp.halted == [Role.IMPLEMENTER]
+    (end,) = board.ends()
+    assert end["end_reason"] == END_REASON_RUN_ENDED
 
 
 def test_no_board_keeps_the_pre_board_spawn() -> None:

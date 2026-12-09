@@ -326,6 +326,10 @@ DEFAULT_REVIEW_LOGIN: str = NaysayerGatingConfig.model_fields["review_login"].de
 #: legitimate list, so a route around the invariant is structurally impossible).
 CONDUCTOR_RELAY_AUTHOR = "conductor-relay"
 
+#: Upper bound, in seconds, on the session-board cleanup a raised or cancelled run performs
+#: before re-raising (T-naysayer-go-to-implementer-stalls-without-stop-record D8, msg-11629).
+ABORT_CLEANUP_TIMEOUT_S = 30.0
+
 #: In-tick re-reads of the rollup while GitHub answers ``mergeable == UNKNOWN``
 #: (T-ci-wait-misreads-conflicting-pr-as-no-ci v0.3 §1). Asking for ``mergeable`` is what makes
 #: GitHub start computing it, and it normally settles within seconds, so most UNKNOWNs end
@@ -1043,8 +1047,25 @@ class Conductor:
         The rounds are :meth:`_run_rounds`. When they return an outcome (any stop reason), each
         session this run claimed on the session board is halted, and its row is ended with
         ``run_ended`` only if the adapter then reports ``exit_confirmed is True`` (design v8
-        §2-2). When the rounds raise or are cancelled, nothing is ended: the rows stay open for a
-        person to check (design v4, Obj-10-1).
+        §2-2).
+
+        When the rounds raise or are cancelled, the same per-claim cleanup runs, bounded by
+        :data:`ABORT_CLEANUP_TIMEOUT_S` (T-naysayer-go-to-implementer-stalls-without-stop-record
+        D8, msg-11629 / msg-11631). Before D8 nothing was ended on that path and no line was
+        logged, so a run that ended in ``adapter_error`` left its claim open and every later run
+        of that identity on that thread was refused as a duplicate. The safety condition is the
+        one above: a row is ended only on ``exit_confirmed is True``, so the run that held it is
+        known to be gone (design v4 Obj-10-1's "never two runs at once" still holds); any other
+        evidence logs ``session_board.row_left_open``. A cleanup that times out or raises also
+        logs ``session_board.row_left_open`` for each claim it had not settled. Either way the
+        rounds' own exception is re-raised unchanged (same object), so ``loop_runner.main``'s
+        ``adapter_error`` stop line and :class:`ConductorStopSlot` see what they saw before.
+        Pinned by tests/test_conductor_session_board_wiring.py::
+        test_run_that_raises_ends_confirmed_row_and_reraises,
+        test_run_that_raises_without_exit_evidence_logs_row_left_open,
+        test_cancelled_run_cleanup_is_bounded,
+        test_cleanup_timeout_keeps_original_exception and
+        test_cleanup_that_raises_keeps_original_exception.
 
         A turn the remaining budget cannot hold is not started (:class:`_BudgetYield`, raised from
         the one place each kind of turn is dispatched) and the run stops on
@@ -1053,11 +1074,15 @@ class Conductor:
         """
         sessions: dict[str, SessionHandle] = {}
         try:
-            outcome = await self._run_rounds(sessions)
-        except _BudgetYield as y:
-            outcome = self._stop(
-                y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
-            )
+            try:
+                outcome = await self._run_rounds(sessions)
+            except _BudgetYield as y:
+                outcome = self._stop(
+                    y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
+                )
+        except BaseException:
+            await self._end_board_sessions_on_abort(sessions)
+            raise
         await self._end_board_sessions(sessions)
         return outcome
 
@@ -4837,7 +4862,39 @@ class Conductor:
                 return SpawnGaveUp(notice_msg_id=posted_id)
         raise AssertionError("unreachable: the last attempt returns or raises")
 
-    async def _end_board_sessions(self, sessions: dict[str, SessionHandle]) -> None:
+    async def _end_board_sessions_on_abort(self, sessions: dict[str, SessionHandle]) -> None:
+        """Run :meth:`_end_board_sessions` for a run whose rounds raised or were cancelled (D8).
+
+        Bounded by :data:`ABORT_CLEANUP_TIMEOUT_S`. A cleanup that times out or raises is
+        swallowed here (the caller re-raises the rounds' own exception) after logging
+        ``session_board.row_left_open`` for each claim it had not yet settled. Pinned by
+        tests/test_conductor_session_board_wiring.py::test_cleanup_timeout_keeps_original_exception
+        and test_cleanup_that_raises_keeps_original_exception.
+        """
+        if self._session_board is None or self._board_dispatcher is None:
+            return
+        claims = dict(self._board_claims)
+        settled: set[str] = set()
+        try:
+            async with asyncio.timeout(ABORT_CLEANUP_TIMEOUT_S):
+                await self._end_board_sessions(sessions, settled=settled)
+        except (Exception, asyncio.CancelledError) as exc:
+            for identity, claim in claims.items():
+                if identity in settled:
+                    continue
+                logger.warning(
+                    "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
+                    "exit_confirmed=unread cleanup=%s — needs a person to check",
+                    claim.cc_session_uuid,
+                    claim.thread_id,
+                    identity,
+                    identity in sessions,
+                    type(exc).__name__,
+                )
+
+    async def _end_board_sessions(
+        self, sessions: dict[str, SessionHandle], *, settled: set[str] | None = None
+    ) -> None:
         """End each claimed row whose session is confirmed gone (design v8 §2-2).
 
         Per claim: halt the session (idempotent, so the daemon's later ``aclose`` halt is a
@@ -4845,6 +4902,10 @@ class Conductor:
         A claim with no session (the spawn gave up or raised), a health read that raised, or
         any other ``exit_confirmed`` leaves the row open and logs the uuid for a person to
         check. Pinned by tests/test_conductor_session_board_wiring.py.
+
+        ``settled``, when given, receives each identity once its row was ended or its
+        ``row_left_open`` line was logged, so :meth:`_end_board_sessions_on_abort` can name the
+        claims a cut-short cleanup never reached.
         """
         board = self._session_board
         dispatcher = self._board_dispatcher
@@ -4878,16 +4939,18 @@ class Conductor:
                     )
             if confirmed is True:
                 await board.end(claim, END_REASON_RUN_ENDED)
-                continue
-            logger.warning(
-                "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
-                "exit_confirmed=%s — needs a person to check",
-                claim.cc_session_uuid,
-                claim.thread_id,
-                identity,
-                handle is not None,
-                confirmed,
-            )
+            else:
+                logger.warning(
+                    "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
+                    "exit_confirmed=%s — needs a person to check",
+                    claim.cc_session_uuid,
+                    claim.thread_id,
+                    identity,
+                    handle is not None,
+                    confirmed,
+                )
+            if settled is not None:
+                settled.add(identity)
 
     async def _dispatch_recording(
         self,
