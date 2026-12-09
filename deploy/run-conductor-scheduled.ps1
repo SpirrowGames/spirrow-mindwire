@@ -248,8 +248,12 @@ $SlotFinishTimeoutSeconds = 300
 # A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
 # also covers the uv start-up and the one file or 1 MiB a step can overrun by.
 $QuarantineGcTimeoutSeconds = 90
-# T-discretion-precedents-inject-into-role-turns (PR #679 ruling, condition 1): reading the tail of
-# the precedents fetch log is quick; the bound only keeps a stuck uv from holding the sweep.
+# T-discretion-precedents-inject-into-role-turns (PR #679 ruling, condition 1): the health reader
+# scans the precedents fetch log backward to the newest `ok` row or the start of the file
+# (tests/test_precedents.py::test_health_streak_behind_many_non_resetting_rows_is_seen). With no
+# `ok` row — e.g. while production runs NoPrecedentSource — that is the whole accumulated log, so
+# this bound covers the reader's scan as well as a stuck uv start-up, and keeps either from
+# holding the sweep.
 $PrecedentsHealthTimeoutSeconds = 60
 # wip_gc (T-unified-stop-watchdog, msg-10652): scripts/wip_gc.py ends by itself 45 s after it starts
 # (wip_gc.RUN_DEADLINE_S; every git / gh call is bounded by the time left); this outer bound also
