@@ -12,7 +12,10 @@ What is observed: **the same thread head launched :data:`STALL_THRESHOLD` times 
   adapter that returns without posting produces no message, so none of them count as progress.
   No special case is needed to make that true.
 - The count lives in the sweep's ``head_skip`` record (``launches_same_head``). Only a committed
-  LAUNCH changes it; a DEFER (backoff) tick never does, so backoff cannot move the threshold.
+  LAUNCH increases it; a DEFER (backoff) tick never does, so backoff cannot move the threshold.
+  Only an operator's release request, applied by the sweep's own ``decide``
+  (``head_skip.operator_release``), sets it back to 0
+  (T-terminal-stop-clear-keeps-same-head-launch-count).
 - The sweep passes the count and the head it launched on to the conductor
   (``--launches-same-head K --launch-head-msg-id M``). The sweep does not import the conductor and
   gets no chatroom write path. It counts, and the conductor acts.

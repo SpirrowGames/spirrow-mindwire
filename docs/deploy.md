@@ -843,6 +843,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/logs/conductor-YYYY-MM-DD.log` | sweep log. Detail is buffered and only committed when a tick actually does something — an idle tick collapses to one line, which is what keeps a minute-scale cadence readable |
 | `<data_dir>/logs/clock-YYYY-MM-DD.log` | clock-sync log |
 | `<data_dir>/state/head_skip.json` | per-thread head-skip predicate record (nomination-target, launch attempts, cached observation) — the skip decision above. Single writer: `scripts/head_skip_decide.py`; atomic replace |
+| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (see *Releasing a park by hand* below). `pending/` is written by `head_skip_decide.py --mode request-release`; the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`) or `rejected/` (with `rejection_reason`). Never delete `applied/` |
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
@@ -1450,6 +1451,33 @@ no record on any of them).
 **A parked thread does not un-park itself.** The head has to move — a person posts, or edits the
 head's `NEXT:`. `launch_attempts` is preserved through the park, so the log still shows how long
 the spin ran before it was stopped.
+
+### Releasing a park by hand (T-terminal-stop-clear-keeps-same-head-launch-count)
+
+When the cause of a park has been removed outside the thread (2026-12-09: a duplicate session
+board row), do **not** run `--mode commit-terminal` by hand and do not edit `head_skip.json`: it
+has one writer, the sweep, and a hand-run commit-terminal also kept `launches_same_head`, so the
+first real failure after the fix reached T42's STALLED (msg-11789). Queue a release instead:
+
+```
+uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_skip.json \
+  --mode request-release --payload-file release.json
+# release.json:
+# {"thread_id": "T-a", "project": "spirrow-mindwire", "expect_head_msg_id": "msg-11076",
+#  "actor": "Fermi", "reason": "session board row closed (msg-11728); duplicate cause removed"}
+```
+
+- `expect_head_msg_id` is the head the count is on (`head_msg_id_at_launch`; also the
+  `terminal_head_msg_id` when parked). A mismatch is refused at once, and judged again when the
+  sweep applies it (then the request goes to `rejected/`). `actor` and `reason` are required.
+- The next live `decide` for that project applies it, provided the thread is a candidate (not
+  held, not quarantined): `launches_same_head` → 0 and the terminal park cleared; backoff
+  (`launch_attempts`) is untouched. The count restarts — it still counts launches: two more
+  sessions run on the same head, and the third launch stands down STALLED as usual.
+- At most one request per thread per tick. A crash between the state write and the audit file
+  is completed from the record's `release_journal` on the next tick; until then decide exits 1
+  and `commit-launch` refuses the thread, so nothing launches on an unaudited release.
+- `--mode list-releases` prints pending / applied / rejected, read-only.
 
 ### Spawn-unavailable targets stop at the human (ADR-2026-09-14-21)
 

@@ -129,6 +129,48 @@ finally {
     else { $env:MINDWIRE_HEADSKIP_MODE = $origMode }
 }
 
+Write-Host "Release recovery (T-terminal-stop-clear-keeps-same-head-launch-count D6''-9) — a failed decide or commit-launch never reaches the spawn"
+# The operator-release design re-runs an interrupted audit on the next tick, and that is safe only
+# because no conductor is spawned while decide exits non-zero (an unaudited release) or while
+# commit-launch refuses the thread. Two halves: the helpers turn a non-zero CLI exit into ok=$false,
+# and the sweep body throws on ok=$false before the spawn (`& $inner`).
+function Invoke-BoundedUvProbe { param([string]$Label, [int]$TimeoutSeconds, [string[]]$Arguments)
+    return @{ ok = $true; code = 1; stdout = ''; stderr = 'head_skip: decide failed: release R on T-a: audit file not written' } }
+function New-ProbeInputFile { param([string]$Json, [string]$Label) return 'unused' }
+function Remove-ProbeInputFile { param([string]$Path) }
+foreach ($name in 'Invoke-HeadSkipDecide', 'Invoke-HeadSkipCommitLaunch', 'Get-ProbeOutputLines', 'Get-ProbeJsonLine') {
+    Invoke-Expression (Get-FunctionAst -Name $name).Extent.Text
+}
+$HeadSkipProbeTimeoutSeconds = 5
+$decideRes = Invoke-HeadSkipDecide -Project 'p' -Candidates @(@{ thread_id = 'T-a'; head_msg_id = 'm'; control_state = 'run' }) -StateFilePath 'unused'
+Check "decide exit 1 -> ok=false" $false $decideRes.ok
+Check "decide exit 1 -> the CLI's reason is carried" $true ("$($decideRes.error)" -like '*audit file not written*')
+$commitRes = Invoke-HeadSkipCommitLaunch -Payload @{ thread_id = 'T-a' } -StateFilePath 'unused'
+Check "commit-launch exit 1 -> ok=false" $false $commitRes.ok
+
+$ifs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true)
+function Get-ThrowingFailBranch {
+    param([string]$ResultVar)
+    foreach ($i in $ifs) {
+        $cond = $i.Clauses[0].Item1.Extent.Text
+        if ($cond -match ('^-not \$' + $ResultVar + '\.ok$')) {
+            $throws = $i.Clauses[0].Item2.FindAll({ param($n) $n -is [System.Management.Automation.Language.ThrowStatementAst] }, $true)
+            if (@($throws).Count -gt 0) { return $i }
+        }
+    }
+    return $null
+}
+$decideFail = Get-ThrowingFailBranch -ResultVar 'decideResult'
+$commitFail = Get-ThrowingFailBranch -ResultVar 'commitResult'
+Check "sweep throws when decide is not ok" $true ($null -ne $decideFail)
+Check "sweep throws when commit-launch is not ok" $true ($null -ne $commitFail)
+$spawn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -like '& $inner*' }, $true)) | Select-Object -First 1
+Check "the conductor spawn (& `$inner) is found" $true ($null -ne $spawn)
+if ($null -ne $decideFail -and $null -ne $commitFail -and $null -ne $spawn) {
+    Check "decide's throw comes before the spawn" $true ($decideFail.Extent.StartOffset -lt $spawn.Extent.StartOffset)
+    Check "commit-launch's throw comes before the spawn" $true ($commitFail.Extent.StartOffset -lt $spawn.Extent.StartOffset)
+}
+
 Write-Host "Get-ConductorVerdict — 'last_msg=None' is absence, not a head called 'None'"
 # Unchanged carry-over from the prior test suite. The wrapper's own verdict parsing still owns
 # this rule regardless of what happens on the head-skip side.

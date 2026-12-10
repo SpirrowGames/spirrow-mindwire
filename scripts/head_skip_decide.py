@@ -80,6 +80,23 @@ record is restored (or the key removed when it was ``null``) only if the current
 exactly ``record``; otherwise the CLI refuses (exit 1) rather than overwrite a change it did not
 make.
 
+**Operator release (``request-release`` / ``list-releases``,
+T-terminal-stop-clear-keeps-same-head-launch-count, design v3.1 msg-11801):** an operator who has
+removed the cause of a terminal park does NOT write ``head_skip.json`` (it has one writer, this
+CLI run by the sweep). ``request-release`` only drops a request file:
+
+    {"thread_id": "T-a", "project": "spirrow-mindwire", "expect_head_msg_id": "msg-11076",
+     "actor": "Fermi", "reason": "duplicate session-board row closed (msg-11728)"}
+
+into ``<release-dir>/pending/<request_id>.json`` (``<release-dir>`` defaults to
+``head_skip-release-requests`` beside the state file). ``decide`` applies it -- count to 0,
+terminal park cleared -- inside its own single state write, at most ONE request per thread per
+write, and records the pre-release record and the time in the record's ``release_journal``
+before it writes ``applied/<request_id>.json`` (the audit record) from that journal. A request
+whose head no longer matches moves to ``rejected/``. ``commit-launch`` refuses a thread whose
+journal has no ``applied`` file yet, so no launch runs on an unaudited release.
+``list-releases`` prints all three directories, read-only.
+
 State file: one JSON object keyed by ``thread_id`` (values are Record dicts per
 :func:`~spirrow_mindwire.conductor.head_skip.record_to_json`). Written in both live modes;
 ``--mode report`` prints the verdicts but touches nothing on disk.
@@ -96,6 +113,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -113,12 +131,16 @@ from spirrow_mindwire.conductor.head_skip import (
     commit_observation,
     commit_terminal,
     decide,
+    operator_release,
     parse_head_token,
     record_from_json,
     record_to_json,
+    release_precondition_failure,
+    sanitize_release_reason,
     verdict_to_json,
 )
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
+from spirrow_mindwire.ulid_util import new_ulid
 
 # Windows stdout defaults to a legacy codepage (e.g. cp932). The machine-read
 # JSON on stdout uses ``ensure_ascii=True`` on every ``json.dumps`` call, so
@@ -414,6 +436,7 @@ def _apply_commit_launch(
     state_path: Path,
     payload: dict[str, Any],
     now: datetime,
+    release_dir: Path | None = None,
 ) -> Record:
     """Apply a commit-launch payload to the state file for one thread.
 
@@ -433,6 +456,18 @@ def _apply_commit_launch(
         raise ValueError("commit-launch payload missing thread_id")
     state = _load_state(state_path)
     prior = state.get(thread_id)
+    # commit_launch drops the release journal, so a journal whose audit file is not written yet
+    # would be lost with it. Refuse instead (design msg-11799 D4): decide writes the audit file,
+    # and this check holds whatever the wrapper does with decide's exit code. Pinned by
+    # tests/test_head_skip_release.py::test_commit_launch_refuses_while_the_audit_file_is_missing.
+    if prior is not None and prior.release_journal is not None:
+        rid = str(prior.release_journal.get("request_id") or "")
+        root = release_dir if release_dir is not None else _default_release_dir(state_path)
+        if not rid or not (root / _APPLIED / f"{rid}.json").exists():
+            raise ValueError(
+                f"commit-launch refused for {thread_id}: operator release {rid!r} is applied "
+                "but its audit file is not written yet"
+            )
     verdict = Verdict(
         decision=Decision.LAUNCH,
         reason="",  # not used by commit_launch
@@ -514,6 +549,203 @@ def _apply_commit_terminal(*, state_path: Path, payload: dict[str, Any]) -> Reco
 _ZERO_TIMEDELTA = timedelta(0)
 
 
+# --- Operator release (design v3.1, msg-11801) ---------------------------------------------------
+
+_PENDING = "pending"
+_APPLIED = "applied"
+_REJECTED = "rejected"
+#: A request id is used as a file name; anything else is rejected rather than joined into a path.
+_REQUEST_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+
+
+def _default_release_dir(state_path: Path) -> Path:
+    return state_path.parent / "head_skip-release-requests"
+
+
+def _release_dir_of(args: argparse.Namespace) -> Path:
+    # ``getattr``: callers that build a Namespace by hand (tests of the older modes) omit it.
+    explicit = getattr(args, "release_dir", None)
+    if explicit:
+        return Path(explicit)
+    return _default_release_dir(Path(args.state_file))
+
+
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.replace(tmp, path)
+
+
+def _remove_quietly(path: Path) -> None:
+    """Delete a pending request whose outcome is already on disk. A failure only leaves it for
+    the next decide, which finds the outcome file and removes the pending one."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"head_skip: release: could not remove {path}: {exc}", file=sys.stderr)
+
+
+def _read_request_dir(root: Path, sub: str) -> list[tuple[Path, dict[str, Any] | None]]:
+    """``(path, parsed-or-None)`` for every ``*.json`` in ``root/sub``, sorted by file name."""
+    d = root / sub
+    if not d.is_dir():
+        return []
+    out: list[tuple[Path, dict[str, Any] | None]] = []
+    for path in sorted(d.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            out.append((path, None))
+            continue
+        out.append((path, data if isinstance(data, dict) else None))
+    return out
+
+
+def _reject(
+    root: Path, pending_path: Path, request: dict[str, Any], why: str, now: datetime
+) -> None:
+    rid = pending_path.stem
+    try:
+        _write_json_atomic(
+            root / _REJECTED / f"{rid}.json",
+            {**request, "rejected_at": now.isoformat(), "rejection_reason": why},
+        )
+    except OSError as exc:
+        # The request stays pending and is judged again next tick; nothing in state moved.
+        print(f"head_skip: release {rid}: could not write rejected: {exc}", file=sys.stderr)
+        return
+    print(f"head_skip: release {rid} rejected: {why}", file=sys.stderr)
+    _remove_quietly(pending_path)
+
+
+def _write_applied(root: Path, journal: dict[str, Any], now: datetime) -> None:
+    """Write ``applied/<request_id>.json`` from a journal. Raises ``OSError`` on failure."""
+    rid = str(journal.get("request_id") or "")
+    _write_json_atomic(
+        root / _APPLIED / f"{rid}.json", {**journal, "audit_written_at": now.isoformat()}
+    )
+
+
+class _ReleaseAuditError(Exception):
+    """An applied release whose audit file could not be written: decide must exit 1."""
+
+
+def _apply_releases(
+    *,
+    project: str,
+    thread_ids: list[str],
+    state: dict[str, Record],
+    root: Path,
+    now: datetime,
+) -> tuple[dict[str, Record], list[str]]:
+    """Complete unaudited releases, then apply at most one pending request per thread.
+
+    Runs before the candidates are evaluated, on the state ``decide`` is about to write once.
+    Returns the new state and the thread ids whose release was applied in it (their ``applied``
+    files are written by :func:`_finish_releases` AFTER the state write). Raises
+    :class:`_ReleaseAuditError` when an earlier release's audit file cannot be written: the
+    caller exits 1 without writing state, and the journal stays for the next tick.
+
+    Only ``thread_ids`` (this decide's candidates, i.e. not held or quarantined) are touched.
+    """
+    new_state = dict(state)
+    applied_now: list[str] = []
+    pending = [
+        (path, req)
+        for path, req in _read_request_dir(root, _PENDING)
+        if req is None or str(req.get("project") or "") == project
+    ]
+    for path, req in pending:
+        if req is None or not _REQUEST_ID_RE.match(path.stem):
+            # Unreadable or unsafe -- it can never apply, and it must not sit there forever.
+            _reject(root, path, req or {}, "request file unreadable or its name is not an id", now)
+    for thread_id in thread_ids:
+        rec = new_state.get(thread_id)
+        # 1. An earlier release saved in state but not yet audited: audit it from its journal.
+        #    Never re-applied -- the journal keeps the first prior_record and applied_at.
+        if rec is not None and rec.release_journal is not None:
+            rid = str(rec.release_journal.get("request_id") or "")
+            if not (root / _APPLIED / f"{rid}.json").exists():
+                try:
+                    _write_applied(root, rec.release_journal, now)
+                except OSError as exc:
+                    raise _ReleaseAuditError(
+                        f"release {rid} on {thread_id}: audit file not written: {exc}"
+                    ) from exc
+            _remove_quietly(root / _PENDING / f"{rid}.json")
+        # 2. At most one new request per thread per state write (msg-11801 D2), and only once
+        #    the previous journal is audited (step 1 returned, so it is).
+        mine = sorted(
+            (str(req.get("requested_at") or ""), path.stem, path, req)
+            for path, req in pending
+            if req is not None
+            and _REQUEST_ID_RE.match(path.stem)
+            and str(req.get("thread_id") or "") == thread_id
+            and path.exists()
+        )
+        for _at, rid, path, req in mine:
+            if (root / _APPLIED / f"{rid}.json").exists() or (
+                root / _REJECTED / f"{rid}.json"
+            ).exists():
+                _remove_quietly(path)
+                continue
+            why = release_precondition_failure(rec, str(req.get("expect_head_msg_id") or ""))
+            if why is not None:
+                _reject(root, path, req, why, now)
+                continue
+            assert rec is not None  # release_precondition_failure rejects a missing record
+            journal = {
+                "request_id": rid,
+                "project": project,
+                "thread_id": thread_id,
+                "actor": str(req.get("actor") or ""),
+                "reason": str(req.get("reason") or ""),
+                "requested_at": str(req.get("requested_at") or ""),
+                "expect_head_msg_id": str(req.get("expect_head_msg_id") or ""),
+                "applied_at": now.isoformat(),
+                "prior_record": record_to_json(rec),
+            }
+            new_state[thread_id] = operator_release(record=rec, journal=journal)
+            applied_now.append(thread_id)
+            break
+    return new_state, applied_now
+
+
+def _finish_releases(
+    *, applied_now: list[str], state: dict[str, Record], root: Path, now: datetime
+) -> list[str]:
+    """After the state write: write each new release's audit file, then drop its request.
+
+    Returns the errors; any error means decide exits 1 (the wrapper then aborts the tick, and
+    ``commit-launch`` refuses the thread regardless), and the next decide completes the audit
+    from the journal. A pending file that cannot be removed is not an error: the audit is
+    complete, and the next decide removes it.
+    """
+    errors: list[str] = []
+    for thread_id in applied_now:
+        rec = state.get(thread_id)
+        if rec is None or rec.release_journal is None:
+            continue
+        rid = str(rec.release_journal.get("request_id") or "")
+        try:
+            _write_applied(root, rec.release_journal, now)
+        except OSError as exc:
+            errors.append(f"release {rid} on {thread_id}: audit file not written: {exc}")
+            continue
+        print(
+            f"head_skip: release {rid} applied to {thread_id} "
+            f"(actor={rec.release_journal.get('actor')})",
+            file=sys.stderr,
+        )
+        _remove_quietly(root / _PENDING / f"{rid}.json")
+    return errors
+
+
 def _main_decide(args: argparse.Namespace) -> int:
     # Candidates: file or stdin. Both must be JSON arrays.
     try:
@@ -532,6 +764,26 @@ def _main_decide(args: argparse.Namespace) -> int:
     state_path = Path(args.state_file)
     state = _load_state(state_path)
     now = _resolve_now(args.now_iso)
+    is_live = args.mode != REPORT_MODE_VALUE
+
+    # Operator releases (design v3.1). Applied here, before evaluation, so the released record is
+    # what this tick decides on and the release lands in the same single write. Report mode
+    # applies nothing and writes nothing.
+    release_root = _release_dir_of(args)
+    applied_now: list[str] = []
+    if is_live:
+        thread_ids = [
+            str(c.get("thread_id") or "")
+            for c in candidates
+            if isinstance(c, dict) and c.get("thread_id")
+        ]
+        try:
+            state, applied_now = _apply_releases(
+                project=args.project, thread_ids=thread_ids, state=state, root=release_root, now=now
+            )
+        except _ReleaseAuditError as exc:
+            print(f"head_skip: decide failed: {exc}", file=sys.stderr)
+            return 1
 
     new_state, verdicts = asyncio.run(
         _decide_all(
@@ -544,8 +796,15 @@ def _main_decide(args: argparse.Namespace) -> int:
         )
     )
 
-    if args.mode != REPORT_MODE_VALUE:
+    if is_live:
         _save_state(state_path, new_state)
+        errors = _finish_releases(
+            applied_now=applied_now, state=new_state, root=release_root, now=now
+        )
+        if errors:
+            for err in errors:
+                print(f"head_skip: decide failed: {err}", file=sys.stderr)
+            return 1
 
     print(
         json.dumps(
@@ -584,7 +843,9 @@ def _main_commit_launch(args: argparse.Namespace) -> int:
         # sweep is the state file's single writer, so nothing moves between this read and the
         # commit below.
         prior_record = _load_state(state_path).get(str(payload.get("thread_id") or ""))
-        new_record = _apply_commit_launch(state_path=state_path, payload=payload, now=now)
+        new_record = _apply_commit_launch(
+            state_path=state_path, payload=payload, now=now, release_dir=_release_dir_of(args)
+        )
     except ValueError as exc:
         print(f"head_skip: commit-launch failed: {exc}", file=sys.stderr)
         return 1
@@ -670,6 +931,61 @@ def _main_commit_terminal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _main_request_release(args: argparse.Namespace) -> int:
+    """Drop one release request into ``pending/``. Never writes ``head_skip.json``."""
+    try:
+        if args.payload_file:
+            payload_raw = Path(args.payload_file).read_text(encoding="utf-8")
+        else:
+            payload_raw = args.payload or sys.stdin.read()
+        payload = json.loads(payload_raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"head_skip: request-release payload unreadable: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(payload, dict):
+        print("head_skip: request-release payload must be a JSON object", file=sys.stderr)
+        return 1
+    fields = {
+        k: str(payload.get(k) or "").strip()
+        for k in ("thread_id", "project", "expect_head_msg_id", "actor", "reason")
+    }
+    fields["reason"] = sanitize_release_reason(fields["reason"])
+    missing = [k for k, v in fields.items() if not v]
+    if missing:
+        print(f"head_skip: request-release: required field(s) empty: {missing}", file=sys.stderr)
+        return 1
+    # An early, read-only check so a wrong head fails at the operator's prompt. decide judges it
+    # again when it applies the request; this read decides nothing.
+    record = _load_state(Path(args.state_file)).get(fields["thread_id"])
+    why = release_precondition_failure(record, fields["expect_head_msg_id"])
+    if why is not None:
+        print(f"head_skip: request-release refused: {why}", file=sys.stderr)
+        return 1
+    now = _resolve_now(args.now_iso)
+    request = {"request_id": new_ulid(), "requested_at": now.isoformat(), **fields}
+    path = _release_dir_of(args) / _PENDING / f"{request['request_id']}.json"
+    try:
+        _write_json_atomic(path, request)
+    except OSError as exc:
+        print(f"head_skip: request-release: could not write {path}: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"mode": "request-release", "request": request}, ensure_ascii=True))
+    return 0
+
+
+def _main_list_releases(args: argparse.Namespace) -> int:
+    """Print pending / applied / rejected requests. Read-only."""
+    root = _release_dir_of(args)
+    out: dict[str, Any] = {"mode": "list-releases"}
+    for sub in (_PENDING, _APPLIED, _REJECTED):
+        out[sub] = [
+            req if req is not None else {"file": path.name, "unreadable": True}
+            for path, req in _read_request_dir(root, sub)
+        ]
+    print(json.dumps(out, ensure_ascii=True))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="")
@@ -686,14 +1002,29 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         default="decide",
-        choices=("decide", "commit-launch", "revert-launch", "commit-terminal", REPORT_MODE_VALUE),
+        choices=(
+            "decide",
+            "commit-launch",
+            "revert-launch",
+            "commit-terminal",
+            "request-release",
+            "list-releases",
+            REPORT_MODE_VALUE,
+        ),
         help=(
             "decide: batch-evaluate, emit verdicts, refresh observation only (never touch "
             "launch baseline); commit-launch: apply launch baseline for one thread; "
             "revert-launch: undo one commit-launch whose session never started; "
             "commit-terminal: record (or clear) one thread's terminal stop after the session "
-            "returns; report: dry-run decide (never touch state)"
+            "returns; request-release: queue an operator release (decide applies it; this "
+            "mode never writes the state file); list-releases: print release requests; "
+            "report: dry-run decide (never touch state)"
         ),
+    )
+    parser.add_argument(
+        "--release-dir",
+        default=None,
+        help="operator release requests (default: head_skip-release-requests beside --state-file)",
     )
     parser.add_argument(
         "--url", default=None, help="magickit MCP URL (default: in-code/env default)"
@@ -724,6 +1055,10 @@ def main() -> int:
         return _main_revert_launch(args)
     if args.mode == "commit-terminal":
         return _main_commit_terminal(args)
+    if args.mode == "request-release":
+        return _main_request_release(args)
+    if args.mode == "list-releases":
+        return _main_list_releases(args)
     # decide (default) or report
     if not args.project:
         print("head_skip: --project is required in decide/report mode", file=sys.stderr)
