@@ -35,6 +35,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ..precedents import PRECEDENTS_MARKER_PREFIX, PRECEDENTS_MARKER_SUFFIX
 from ..routing import ContinueVerdict, continuation_admissible
 from ..source_marker import (
     ATTESTATION_MARKER_PREFIX,
@@ -128,10 +129,16 @@ def _is_harness_marker(line: str) -> bool:
     """Is ``line`` one of the marker lines the dispatcher appends after a reply's handoff?"""
     stripped = line.strip()
     return (
-        stripped.startswith(SOURCE_MARKER_PREFIX) and stripped.endswith(SOURCE_MARKER_SUFFIX)
-    ) or (
-        stripped.startswith(ATTESTATION_MARKER_PREFIX)
-        and stripped.endswith(ATTESTATION_MARKER_SUFFIX)
+        (stripped.startswith(SOURCE_MARKER_PREFIX) and stripped.endswith(SOURCE_MARKER_SUFFIX))
+        or (
+            stripped.startswith(ATTESTATION_MARKER_PREFIX)
+            and stripped.endswith(ATTESTATION_MARKER_SUFFIX)
+        )
+        or (
+            # T-discretion-precedents-inject-into-role-turns D-3: the third footer line.
+            stripped.startswith(PRECEDENTS_MARKER_PREFIX)
+            and stripped.endswith(PRECEDENTS_MARKER_SUFFIX)
+        )
     )
 
 

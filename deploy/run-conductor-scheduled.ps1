@@ -248,6 +248,13 @@ $SlotFinishTimeoutSeconds = 300
 # A5 D-6: the GC pass stops starting work after 20 s (clone_slot_gc.TICK_BUDGET_S); this outer bound
 # also covers the uv start-up and the one file or 1 MiB a step can overrun by.
 $QuarantineGcTimeoutSeconds = 90
+# T-discretion-precedents-inject-into-role-turns (PR #679 ruling, condition 1): the health reader
+# scans the precedents fetch log backward to the newest `ok` row or the start of the file
+# (tests/test_precedents.py::test_health_streak_behind_many_non_resetting_rows_is_seen). With no
+# `ok` row — e.g. while production runs NoPrecedentSource — that is the whole accumulated log, so
+# this bound covers the reader's scan as well as a stuck uv start-up, and keeps either from
+# holding the sweep.
+$PrecedentsHealthTimeoutSeconds = 60
 # wip_gc (T-unified-stop-watchdog, msg-10652): scripts/wip_gc.py ends by itself 45 s after it starts
 # (wip_gc.RUN_DEADLINE_S; every git / gh call is bounded by the time left); this outer bound also
 # covers the uv start-up. Once per day, post-loop.
@@ -4346,6 +4353,30 @@ function Invoke-QuarantineGc {
     catch { Write-Log "WARN quarantine-gc: $($_.Exception.Message) — the sweep goes on" }
 }
 
+# T-discretion-precedents-inject-into-role-turns (PR #679 ruling, condition 1): once per sweep tick,
+# report a run of precedent snapshot failures (each such turn ran WITHOUT precedents) to the
+# operator. The notice is sent once per run (key + signature dedup). A failure is logged and the
+# sweep goes on: this is observation, it never stops a launch.
+function Invoke-PrecedentsHealth {
+    param([string]$StateDir)
+    try {
+        $r = Invoke-BoundedUvProbe -Label 'precedents-health' -TimeoutSeconds $PrecedentsHealthTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.cli', 'precedents-health', '--state-dir', $StateDir)
+        if (-not $r.ok) { Write-Log "WARN precedents-health: did not run ($($r.error)) — the sweep goes on"; return }
+        $row = Get-SlotRow -Stdout "$($r.stdout)" -Prefix 'MINDWIRE_PRECEDENTS_HEALTH '
+        if ($null -eq $row) { Write-Log "WARN precedents-health: exit=$($r.code), no row — $($r.stderr)"; return }
+        foreach ($n in @($row.notices)) {
+            if ($null -eq $n) { continue }
+            Send-NotificationIfChanged -State $notifyState -Key $n.key -Signature $n.signature -Message $n.message
+        }
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+        if ([int]$row.snapshot_failed_streak -gt 0) {
+            Write-Log "precedents-health: snapshot_failed_streak=$($row.snapshot_failed_streak) threshold=$($row.threshold)"
+        }
+    }
+    catch { Write-Log "WARN precedents-health: $($_.Exception.Message) — the sweep goes on" }
+}
+
 function Invoke-SlotLease {
     param([string]$Action, [string]$StateDir, [string]$Repo, [string]$SlotName, [string]$TurnId)
     $r = Invoke-BoundedUvProbe -Label 'slot-lease' -TimeoutSeconds $SlotLeaseTimeoutSeconds `
@@ -8385,6 +8416,7 @@ try {
     $slotStateDir = Join-Path $dataDir 'state'
     $script:slotOpen = $null
     if ($null -ne $slotMode) { Invoke-QuarantineGc -SlotsRoot $slotMode.slots_root -StateDir $slotStateDir }
+    Invoke-PrecedentsHealth -StateDir $slotStateDir
 
     foreach ($cand in $candidates) {
         $attempt++

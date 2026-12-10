@@ -87,6 +87,10 @@ class _DispatchSession:
     lock: asyncio.Lock
     handle: SessionHandle | None = None
     reply_seq: int = 0
+    # T-discretion-precedents-inject-into-role-turns D-3: the ``<!-- precedents: … -->`` line of
+    # the event being delivered. Set under ``lock`` right before ``deliver_event``, read by
+    # ``_handle_reply`` (which runs inside that same delivery), so a reply carries its own turn's.
+    precedents_marker: str | None = None
 
 
 class Dispatcher:
@@ -300,6 +304,7 @@ class Dispatcher:
             # I9: serialize deliver_event per SessionHandle (FIFO by call order; the
             # caller delivers in occurred_at order — ChatRoom msg-id monotonic).
             async with session.lock:
+                session.precedents_marker = event.precedents_marker
                 try:
                     await session.adapter.deliver_event(handle, event)
                 except asyncio.CancelledError:
@@ -463,7 +468,13 @@ class Dispatcher:
         options = options_getter(handle) if callable(options_getter) else None
         attestation_getter = getattr(session.adapter, "attestation_record", None)
         attestation = attestation_getter(handle) if callable(attestation_getter) else None
-        body = append_markers(draft.body, options, attestation)
+        # The precedents line joins the same block; ``append_markers`` alone orders it
+        # (precedents → source → attest), so the attest stamp stays the last line that
+        # carve-out ③ reads (PR-1b, msg-11785; pinned by tests/test_precedents.py::
+        # test_dispatcher_posted_naysayer_body_with_all_three_markers_opens_carve_out_three).
+        body = append_markers(
+            draft.body, options, attestation, precedents_marker=session.precedents_marker
+        )
         posted_msg_id = await self._gateway.post_reply(
             handle.thread_ref,
             author=handle.instance_id,  # I3 v2.2 (ADR-06 amendment): author = instance_id
