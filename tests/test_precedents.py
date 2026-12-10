@@ -14,23 +14,35 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_conductor_core import _ROSTER, _FakeChatroomMcp, _ScriptedDispatcher
+from test_conductor_core import (
+    _ROSTER,
+    _ClearingDecider,
+    _conductor,
+    _design_to_code_dispatcher,
+    _FakeChatroomMcp,
+    _FakeControl,
+    _ScriptedDispatcher,
+)
 from test_conductor_core import _thread_ref as _conductor_thread_ref
+from test_dispatcher_core import _AttestingAdapter, _FakeGateway, _registry_with, _ReplyingAdapter
 from test_dispatcher_core import _event as _dispatch_event
-from test_dispatcher_core import _FakeGateway, _registry_with, _ReplyingAdapter
 from test_dispatcher_core import _thread_ref as _dispatch_thread_ref
 
 from spirrow_mindwire import precedents as prec
 from spirrow_mindwire.adapters.naysayer_lexora import _build_messages
 from spirrow_mindwire.conductor.continuation import find_continue_declaration
+from spirrow_mindwire.conductor.control import ControlState
 from spirrow_mindwire.conductor.core import Conductor
 from spirrow_mindwire.conductor.handoff import parse_next_token
 from spirrow_mindwire.conductor.tierc_gate import PRECEDENTS_BOUNCE_LINE, render_bounce_body
 from spirrow_mindwire.decider.hook import never_retry
 from spirrow_mindwire.dispatcher.core import Dispatcher
+from spirrow_mindwire.source_marker import parse_attestation_marker, render_source_marker
 from spirrow_mindwire.thread_context import build_turn_prompt
 from spirrow_mindwire.tier_c_admission_gate import decide_admission
 from spirrow_mindwire.value_objects import (
+    AttestationRecord,
+    Capability,
     ChatroomEvent,
     EventType,
     NewMessagePayload,
@@ -667,3 +679,97 @@ async def test_dispatcher_stamps_the_marker_under_the_source_block() -> None:
     # An event without a marker posts the body as before.
     await disp.dispatch(handle, replace(_dispatch_event(event_id="e2", msg_id="m2")))
     assert gateway.posts[1]["body"] == "hello\n\nNEXT: Bohr"
+
+
+# --------------------------------------------------------------------------- #
+# PR-1b (msg-11785): the precedents line goes BEFORE source/attest, so a naysayer
+# post's last line is its attest stamp again and carve-out ③ can open.
+# --------------------------------------------------------------------------- #
+
+
+class _NaysayerAttestingAdapter(_AttestingAdapter):
+    capabilities = frozenset(
+        {Capability.READ_THREAD, Capability.POST_REPLY, Capability.NAYSAYER_QUALIFIED}
+    )
+
+
+async def _dispatcher_posted_naysayer_body(reply_body: str) -> tuple[str, Any, AttestationRecord]:
+    """The body the production dispatcher posts for a naysayer with all three markers."""
+    from types import SimpleNamespace
+
+    options = SimpleNamespace(tools=[], mcp_servers={}, setting_sources=[], model="naysayer")
+    record = AttestationRecord(
+        tier="naysayer",
+        backend="codex",
+        expected="codex",
+        route="{{IP_SERVICES}}:8110",
+        probe="cost-row#1",
+        scope="turn",
+        at=datetime(2026, 12, 10, 1, 32, 50, tzinfo=UTC),
+    )
+    adapter = _NaysayerAttestingAdapter(options=options, record=record, reply_body=reply_body)
+    gateway = _FakeGateway()
+    disp = Dispatcher(registry=_registry_with(adapter), gateway=gateway)
+    handle = await disp.spawn_instance(_dispatch_thread_ref(), Role.NAYSAYER, "naysayer-1")
+    marker = prec.render_precedents_marker(prec.FetchState.NO_SOURCE, None, None)
+    await disp.dispatch(handle, replace(_dispatch_event(msg_id="m1"), precedents_marker=marker))
+    return gateway.posts[0]["body"], options, record
+
+
+@pytest.mark.anyio
+async def test_dispatcher_stamps_precedents_before_source_and_attest() -> None:
+    reply = "sound, build it\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"
+    body, options, record = await _dispatcher_posted_naysayer_body(reply)
+    lines = [line for line in body.splitlines() if line.strip()]
+    assert lines[-3] == "<!-- precedents: state=no_source -->"
+    assert lines[-2] == render_source_marker(options)
+    assert lines[-1].startswith("<!-- attest:")
+    assert parse_attestation_marker(body) == record
+    # The other readers of the same body are unaffected by the order.
+    assert prec.parse_precedents_marker(body) == prec.PrecedentsMarker(
+        prec.FetchState.NO_SOURCE, None, None
+    )
+    assert parse_next_token(body) == "Heisenberg"
+
+
+@pytest.mark.anyio
+async def test_dispatcher_posted_naysayer_body_with_all_three_markers_opens_carve_out_three() -> (
+    None
+):
+    """The regression msg-11773 / msg-11781 hit: dispatcher body → conductor ``_attested``.
+
+    PR-1 stamped the precedents line after the attest stamp, so every naysayer post
+    failed carve-out ③ as "attest なし". The body here is produced by the production
+    dispatcher posting path, then fed to the conductor's design→implement chain at
+    ``run``. ``_attested`` being True is the necessary condition restored; this test
+    also clears the decider (G3) so the whole chain reaches the implementer.
+    """
+    reply = "sound, build it\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"
+    body, _, _ = await _dispatcher_posted_naysayer_body(reply)
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="human", content="kickoff\n\nNEXT: Bohr")
+    disp = _design_to_code_dispatcher(mcp, naysayer_reply=body)
+    conductor = _conductor(
+        mcp, disp, control=_FakeControl(ControlState.RUN), decider=_ClearingDecider()
+    )
+    assert conductor._attested({"content": body})
+    await conductor.run()
+    assert [role for role, _ in disp.dispatches] == [Role.PROPOSER, Role.NAYSAYER, Role.IMPLEMENTER]
+
+
+@pytest.mark.anyio
+async def test_precedents_line_after_the_attest_stamp_keeps_carve_out_three_closed() -> None:
+    """Reverse check: PR-1's order (attest, then precedents) still reads as un-attested."""
+    reply = "sound, build it\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"
+    body, _, _ = await _dispatcher_posted_naysayer_body(reply)
+    precedents_line = "<!-- precedents: state=no_source -->"
+    pr1_order = body.replace(precedents_line + "\n", "") + "\n" + precedents_line
+    assert pr1_order.splitlines()[-1] == precedents_line
+    assert parse_attestation_marker(pr1_order) is None
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="human", content="kickoff\n\nNEXT: Bohr")
+    disp = _design_to_code_dispatcher(mcp, naysayer_reply=pr1_order)
+    await _conductor(
+        mcp, disp, control=_FakeControl(ControlState.RUN), decider=_ClearingDecider()
+    ).run()
+    assert Role.IMPLEMENTER not in [role for role, _ in disp.dispatches]
