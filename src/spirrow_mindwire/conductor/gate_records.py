@@ -85,6 +85,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Final, Literal
 
+from ..gate_admission import GateAdmission
 from ..github.client import CiState, ReviewEvent
 from ..github.reviews import parse_verdict_footer
 from ..naysayer.pr_review import (
@@ -404,6 +405,40 @@ def admission_heading_pr_ref(body: str) -> str | None:
         return None
     ref = line[len(_ADMISSION_HEADING_PREFIX) :].strip()
     return ref or None
+
+
+def render_admission_line(admission: GateAdmission, rule: str) -> str:
+    """The ``ADMISSION:`` line every admission post carries directly under its heading.
+
+    One writer for the string, read back by :func:`admission_line` (the decision material's stop
+    kind, :mod:`.stop_kind`). The five admission posts in ``conductor.core`` all write
+    ``{heading}\n\n{this line}\n\n...``.
+    """
+    return f"{_ADMISSION_LINE_PREFIX}{admission.value} (rule={rule})"
+
+
+_ADMISSION_LINE_PREFIX = "ADMISSION: "
+_ADMISSION_LINE_RE = re.compile(r"^ADMISSION: ([a-z_]+) \(rule=([^()\s]+)\)$")
+
+
+def admission_line(body: str) -> tuple[str, str] | None:
+    """``(admission, rule)`` from an admission post's ``ADMISSION:`` line, else ``None``.
+
+    Read only where :func:`render_admission_line` puts it: the body's first line must be the
+    admission heading (:func:`admission_heading_pr_ref`) and the line must be the first non-blank
+    line after it. A post quoting an ``ADMISSION:`` line further down reads as nothing, for the
+    same reason :func:`verdict_heads` reads first lines only. ``admission`` is the raw value
+    (compare it with ``GateAdmission.<X>.value``); an unknown value is returned as written.
+    """
+    if admission_heading_pr_ref(body) is None:
+        return None
+    following = [line.strip() for line in body.strip().splitlines()[1:] if line.strip()]
+    if not following:
+        return None
+    match = _ADMISSION_LINE_RE.match(following[0])
+    if match is None:
+        return None
+    return match.group(1), match.group(2)
 
 
 def relay_heading_pr_ref(body: str) -> str | None:

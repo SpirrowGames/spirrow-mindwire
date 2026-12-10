@@ -35,6 +35,7 @@ from spirrow_mindwire.conductor.gate_records import (
     render_relay_heading,
 )
 from spirrow_mindwire.conductor.handoff import parse_next_token
+from spirrow_mindwire.conductor.human_stop import HumanStop, classify_human_stop
 from spirrow_mindwire.decider.result import DecisionOutcome, DecisionResult
 from spirrow_mindwire.decider.verdict import TierCV2Verdict, TierCVerdictKind
 from spirrow_mindwire.dispatcher.core import Dispatcher
@@ -779,6 +780,22 @@ async def test_guard_i_redirect_posts_relay_when_already_consulted() -> None:
     assert relay is not None, "guard-(i) redirect must write a conductor-relay post"
     # msg-2540 §2-5 rule for a proposer author: NEXT is author-directed (Bohr can read and rewrite).
     assert parse_next_token(relay["content"]) == "Bohr"
+
+
+@pytest.mark.anyio
+async def test_the_guard_i_relay_written_is_the_human_stop_read() -> None:
+    # magickit "判例による一次対応" §C: the decision material's ``human_stop`` is read from the
+    # relay this writer posts. If the title or the author drifts, this is the test that fails.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="design\n\nNEXT: Einstein")
+    mcp.seed(author="Einstein", content=_attested("review\n\nNEXT: Bohr"))
+    mcp.seed(author="Bohr", content="disposition\n\nNEXT: Heisenberg")
+    await _conductor(mcp, _ScriptedDispatcher(mcp, {})).run()
+    relay = _last_post_by(mcp, CONDUCTOR_RELAY_AUTHOR)
+    assert relay is not None
+    result = classify_human_stop(relay["author"], relay["content"])
+    assert result.kind is HumanStop.GUARD_I_REDIRECT
+    assert result.pr_ref is None
 
 
 @pytest.mark.anyio
@@ -2526,6 +2543,34 @@ async def test_admission_does_not_re_fire_the_gate_on_an_already_reviewed_head()
     outcome = await _conductor(mcp, disp, orchestrator=gate, rollup_source=source).run()
     assert gate.fired == []
     assert outcome.stop_reason is StopReason.HUMAN
+
+
+@pytest.mark.anyio
+async def test_the_r6_note_written_is_the_human_stop_read() -> None:
+    # magickit "判例による一次対応" §C: the decision material's ``human_stop`` /
+    # ``human_stop_pr_ref`` are read from the note R6 posts. The ref is the one the note tells the
+    # human to write in ``NEXT: pr-review <ref>``.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
+    mcp.seed(
+        author="pr-gate-relay",
+        content=(
+            f"{render_relay_heading('acme/widgets#7', _HEAD)}\n\n"
+            "VERDICT: approve (ci=success)\n\ncritique\n\nNEXT: human"
+        ),
+    )
+    mcp.seed(author="Heisenberg", content="please re-check\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    source = _ScriptedRollupSource(_rollup(*_GREEN))
+    await _conductor(
+        mcp, _ScriptedDispatcher(mcp, {}), orchestrator=gate, rollup_source=source
+    ).run()
+    note = mcp.posts[-1]
+    assert note["author"] == "pr-gate-relay"
+    assert "NEXT: pr-review acme/widgets#7" in note["content"]
+    result = classify_human_stop(note["author"], note["content"])
+    assert result.kind is HumanStop.ALREADY_REVIEWED
+    assert result.pr_ref == "acme/widgets#7"
 
 
 @pytest.mark.anyio

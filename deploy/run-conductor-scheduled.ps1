@@ -5549,6 +5549,27 @@ function Get-ParkedLaneFields {
     return $out
 }
 
+# The human-stop fields of the material PUT body, read from the envelope's extras (cli.py
+# `_human_stop_extras`; magickit "判例による一次対応" §C). Returns an ordered dictionary holding only
+# the keys to send; an empty one sends none, which is how every head was sent before: magickit
+# stores NULL and drafts nothing from it.
+#
+#   human_stop — `already_reviewed` (the R6 note) or `guard_i_redirect` (the guard (i) relay).
+#   human_stop_pr_ref — the PR ref on the R6 note's heading, only with `already_reviewed`.
+#   Both are strings, sent when `-not [string]::IsNullOrEmpty` (never `if ($x)`, the "0" trap).
+#   The values are not checked here: the CLI is their only writer, and magickit validates.
+function Get-HumanStopFields {
+    param($Envelope)
+    $out = [ordered]@{}
+    $extras = Get-EnvelopeField -Object $Envelope -Name 'extras'
+    if ($null -eq $extras) { return $out }
+    $kind = Get-EnvelopeField -Object $extras -Name 'human_stop'
+    if (-not [string]::IsNullOrEmpty($kind)) { $out['human_stop'] = "$kind" }
+    $ref = Get-EnvelopeField -Object $extras -Name 'human_stop_pr_ref'
+    if (-not [string]::IsNullOrEmpty($ref)) { $out['human_stop_pr_ref'] = "$ref" }
+    return $out
+}
+
 # The v2 Tier-C rule file hash for the material PUT body, read from the envelope's extras (cli.py
 # `_rules_hash_extras`; T-material-put-sends-rules-hash, Bohr msg-9992 §3 / msg-9994). Returns
 # @{ hash; note }:
@@ -5845,6 +5866,10 @@ function Push-DecisionMaterial {
     # extras -> body mapping lives in Get-ParkedLaneFields; read its comment before touching it.
     $parked = Get-ParkedLaneFields -Envelope $Envelope
     foreach ($k in $parked.Keys) { $body[$k] = $parked[$k] }
+    # Which conductor stop the head is (R6 note / guard (i) relay), for magickit's drafts.
+    # Get-HumanStopFields' comment says what an absent key means.
+    $humanStop = Get-HumanStopFields -Envelope $Envelope
+    foreach ($k in $humanStop.Keys) { $body[$k] = $humanStop[$k] }
     # The v2 rule file hash (T-material-put-sends-rules-hash). Get-RulesHashField's comment says
     # what an absent key means on the receiver.
     $rulesHash = Get-RulesHashField -Envelope $Envelope
