@@ -112,9 +112,17 @@ class LexoraHTTPError(LexoraError):
     the message when present.
     """
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, status_code: int | None = None, detail: str | None = None
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        #: The response body's ``detail`` member, verbatim, when the body is a JSON object whose
+        #: ``detail`` is a string; ``None`` otherwise. Set by ``chat_completion`` only. It is the
+        #: structured input of :func:`spirrow_mindwire.lexora.hold.classify_lexora_failure`,
+        #: which must never re-parse ``str(exc)`` (T-transient-naysayer-502-should-not-quarantine
+        #: D-0).
+        self.detail = detail
 
 
 class LexoraTimeoutError(LexoraHTTPError):
@@ -395,6 +403,7 @@ class LexoraClient:
             raise LexoraHTTPError(
                 f"/v1/chat/completions ({model}) returned {resp.status_code}: {detail}",
                 status_code=resp.status_code,
+                detail=_detail_member(resp),
             )
         try:
             payload = resp.json()
@@ -443,6 +452,17 @@ class LexoraClient:
                 f"/v1/decide: expected a JSON object, got {type(payload).__name__}"
             )
         return payload
+
+
+def _detail_member(resp: httpx.Response) -> str | None:
+    """The body's ``detail`` member when it is a string, else ``None`` (no best-effort text)."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if isinstance(body, dict) and isinstance(body.get("detail"), str):
+        return str(body["detail"])
+    return None
 
 
 def _error_detail(resp: httpx.Response) -> str:
