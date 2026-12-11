@@ -712,11 +712,18 @@ def main(worktree: Path) -> None:
             bg=True,
         )
 
-    s_b1 = worktree / ".m9e" / "b1.sentinel"
+    def fresh_sentinel(name: str) -> Path:
+        """A sentinel left by an earlier run must not count as this case's execution."""
+        path = worktree / ".m9e" / name
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return path
+
+    s_b1 = fresh_sentinel("b1.sentinel")
     r = run_case(worktree, marker, [bg_step(s_b1), fg, end], lambda lg: hooks_with(lg, marker))
     emit("b1_tool_executions", s_b1.exists())
     emit_r("b1", r)
-    s_obs = worktree / ".m9e" / "b1obs.sentinel"
+    s_obs = fresh_sentinel("b1obs.sentinel")
     r = run_case(
         worktree,
         marker,
@@ -731,7 +738,7 @@ def main(worktree: Path) -> None:
     emit("b1obs_unclassified_blocks", total(r, "unclassified"))
 
     # B2: auto-background on timeout (CLI condition found in the bundled CLI; see PR body).
-    s_b2 = worktree / ".m9e" / "b2.sentinel"
+    s_b2 = fresh_sentinel("b2.sentinel")
     b2_cmd = f": && for i in 1 2 3 4; do sleep 1; done; {emit_cmd(marker)}; : > '{s_b2.as_posix()}'"
     b2 = Step("tool", "Bash", {"command": b2_cmd, "description": "m9e b2", "timeout": 1500})
     r = run_case(worktree, marker, [b2, fg, end], lambda lg: hooks_with(lg, marker))
@@ -796,9 +803,12 @@ def main(worktree: Path) -> None:
     emit("s3c_harness_stderr_markers", buf.getvalue().decode("utf-8", "replace").count(marker))
     emit("s3c_cli_stderr_markers", run.stderr_markers)
     t0 = time.perf_counter()
+    s3d_from = len(CHILD_MS)  # only timings S3d itself contributed count as S3d's
     run = fault_case("s3d", "s3d", 2)
-    emit("s3d_hook_ms", round(CHILD_MS[-1]) if CHILD_MS else 0)
-    emit("s3d_hook_within_matcher_timeout", (CHILD_MS[-1] if CHILD_MS else 1e9) < 30000)
+    s3d_ms = CHILD_MS[s3d_from:]
+    emit("s3d_hook_timed", len(s3d_ms) > 0)
+    emit("s3d_hook_ms", round(s3d_ms[-1]) if s3d_ms else 0)
+    emit("s3d_hook_within_matcher_timeout", bool(s3d_ms) and s3d_ms[-1] < 30000)
     emit("s3d_case_ms", round((time.perf_counter() - t0) * 1000))
 
     # S3e: shim import failure fails the builder before any session (no stub request possible).
