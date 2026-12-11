@@ -53,10 +53,13 @@ than silently pointing at the loopback default.
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import hashlib
 import logging
 import math
 import os
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,9 +71,9 @@ from ..decider.questions import (
     TIERC_ESCALATION_QUESTIONS_VERSION,
     TIERC_QUESTIONS_VERSION,
     TierCRules,
-    load_tierc_rules,
 )
 from ..decider.result import DecisionOutcome, DecisionResult
+from ..decider.rules_source import LoadedRules, RulesSourceLike, TierCRulesSourceError
 from ..decider.state import DecisionState
 from ..decider.verdict import (
     TIER_C_GENUINE_KEYS,
@@ -89,6 +92,9 @@ logger = logging.getLogger(__name__)
 DECIDER_TIMEOUT_SECONDS = 5.0
 """Client timeout for ``/v1/decide`` (msg-4180 §2-4): Lexora's own upstream timeout is 2000 ms,
 plus headroom so Lexora's fallback-to-Null answer arrives before we cut the connection."""
+
+MAGICKIT_WARN_INTERVAL_S = 600.0
+"""At most one "Magickit not used" WARNING per 10 minutes (Bohr msg-11809 §7)."""
 
 HUMAN_NEXT = "human"
 _BACKEND_ENV = "MINDWIRE_DECIDER_BACKEND"
@@ -355,6 +361,15 @@ class DeciderLexoraAdapter:
     A fresh client per call (closed in ``finally``): the hook fires only on ``NEXT: human``
     turns, so pooling buys nothing and a per-call client leaves no teardown for the Conductor.
     ``rules`` set = tierc-v2 (the rules file read once at build time); ``None`` = tierc-v1.
+
+    ``rules_source`` set = tierc-v2 read from spirrow-docs (T-tierc-rules-source-in-spirrow-docs,
+    Bohr msg-11809 §4 / Obj-1-3): every :meth:`evaluate` / :meth:`clear_proceed` obtains a fresh,
+    immutable :class:`LoadedRules` (Magickit → clone → clone-stale) and judges with that one; the
+    result carries its ``rules_commit`` / ``rules_via`` / ``rules_fetched_at`` / ``rules_note``
+    (Obj-1-4). When no valid version can be obtained the Decider is **not called** — one ERROR
+    line, ``None`` returned, so the escalation reaches the human unjudged and is never bounced;
+    there is no fallback to an earlier in-memory version.
+    pin: ``tests/test_tierc_rules_wiring.py::TestPerJudgementRules``.
     """
 
     def __init__(
@@ -366,13 +381,25 @@ class DeciderLexoraAdapter:
         policy: str = POLICY_LIVE_TIERC,
         rules: TierCRules | None = None,
         v2_thresholds: TierCV2Thresholds | None = None,
+        rules_source: RulesSourceLike | None = None,
+        snapshot_dir: Path | None = None,
+        initial: LoadedRules | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._tierc_mode = tierc_mode
         self._client_factory = client_factory
         self._thresholds = thresholds
         self._policy = policy
-        self._rules = rules
+        self._rules = initial.rules if initial is not None else rules
         self._v2_thresholds = v2_thresholds
+        self._rules_source = rules_source
+        self._snapshot_dir = snapshot_dir
+        self._monotonic = monotonic
+        self._magickit_warned_at: float | None = None
+        # Change detection only (the "rules changed" INFO + snapshot): never judged with.
+        self._last_version: tuple[str, str] | None = (
+            (initial.commit, initial.sha256) if initial is not None else None
+        )
 
     @property
     def tierc_mode(self) -> str:
@@ -381,6 +408,64 @@ class DeciderLexoraAdapter:
     @property
     def rules(self) -> TierCRules | None:
         return self._rules
+
+    async def _acquire(self, kind: str) -> tuple[bool, TierCRules | None, LoadedRules | None]:
+        """``(ok, rules, loaded)``. Without a source: the build-time rules. With one: a fresh
+        :class:`LoadedRules`, or ``ok=False`` (ERROR logged) when none can be obtained."""
+        if self._rules_source is None:
+            return True, self._rules, None
+        try:
+            loaded = await asyncio.to_thread(self._rules_source.load)
+        except TierCRulesSourceError as exc:
+            logger.error(
+                "tierc rules unavailable: %s — Jev did not judge this %s (no bounce)", exc, kind
+            )
+            return False, None, None
+        self._warn_magickit(self._rules_source.last_magickit_error)
+        version = (loaded.commit, loaded.sha256)
+        if version != self._last_version:
+            old = self._last_version
+            logger.info(
+                "tierc rules changed %s/%s -> %s/%s via=%s",
+                old[0] if old else "-",
+                old[1] if old else "-",
+                loaded.commit,
+                loaded.sha256,
+                loaded.via,
+            )
+            self._last_version = version
+            if self._snapshot_dir is not None:
+                snapshot_tierc_rules(loaded.rules, self._snapshot_dir)
+        if loaded.note is not None:
+            logger.warning("tierc rules: %s", loaded.note)
+        self._rules = loaded.rules
+        return True, loaded.rules, loaded
+
+    def _warn_magickit(self, error: str | None) -> None:
+        """One WARNING per :data:`MAGICKIT_WARN_INTERVAL_S` while Magickit is not the route
+        (Bohr msg-11809 §7: Magickit may be down, or its endpoint not yet deployed)."""
+        if error is None:
+            return
+        now = self._monotonic()
+        if (
+            self._magickit_warned_at is not None
+            and now - self._magickit_warned_at < MAGICKIT_WARN_INTERVAL_S
+        ):
+            return
+        self._magickit_warned_at = now
+        logger.warning("tierc rules: Magickit not used, read the spirrow-docs clone: %s", error)
+
+    @staticmethod
+    def _stamp(dr: DecisionResult, loaded: LoadedRules | None) -> DecisionResult:
+        if loaded is None:
+            return dr
+        return dataclasses.replace(
+            dr,
+            rules_commit=loaded.commit,
+            rules_via=loaded.via,
+            rules_fetched_at=loaded.fetched_at,
+            rules_note=loaded.note,
+        )
 
     def is_target(self, state: DecisionState) -> bool:
         """Whether this Decider evaluates ``state`` at all, gate aside (PR-gate advisory on #345).
@@ -400,18 +485,22 @@ class DeciderLexoraAdapter:
         """
         if not self.is_target(state):
             return None
-        if self._rules is None and state.gate_result is None:
+        ok, rules, loaded = await self._acquire("escalation")
+        if not ok:
+            return None
+        if rules is None and state.gate_result is None:
             return None
         client = self._client_factory()
         try:
-            return await decide_once(
+            dr = await decide_once(
                 state,
                 client=client,
                 policy=self._policy,
                 thresholds=self._thresholds,
-                rules=self._rules,
+                rules=rules,
                 v2_thresholds=self._v2_thresholds,
             )
+            return self._stamp(dr, loaded)
         finally:
             try:
                 await client.aclose()
@@ -429,16 +518,20 @@ class DeciderLexoraAdapter:
         """
         if self._tierc_mode == "off" or self._rules is None:
             return None
+        ok, rules, loaded = await self._acquire("proceed handoff")
+        if not ok or rules is None:
+            return None
         client = self._client_factory()
         try:
-            return await decide_once(
+            dr = await decide_once(
                 state,
                 client=client,
                 policy=POLICY_LIVE_PROCEED,
-                rules=self._rules,
+                rules=rules,
                 v2_thresholds=self._v2_thresholds,
                 proceed=True,
             )
+            return self._stamp(dr, loaded)
         finally:
             try:
                 await client.aclose()
@@ -577,9 +670,9 @@ def build_decider(
     thresholds: TierCThresholds | None = None,
     client_factory: Callable[[], DecideClient] | None = None,
     questions: QuestionSet = "tierc-v2",
-    rules_path: Path | None = None,
     v2_thresholds: TierCV2Thresholds | None = None,
     snapshot_dir: Path | None = None,
+    rules_source: RulesSourceLike | None = None,
 ) -> DeciderLexoraAdapter | None:
     """Composition-root factory. ``None`` = Decider off (no HTTP will ever be made).
 
@@ -590,16 +683,17 @@ def build_decider(
     ``[tierc_gate] mode = "enforce"``, is also acted on by the Conductor
     (:meth:`~spirrow_mindwire.conductor.core.Conductor._enforce_tierc_gate`).
 
-    ``questions="tierc-v2"`` reads the rules file at ``rules_path`` **once, here** (msg-4384: no
-    hot-reload; edit the file, then restart). A missing, unreadable or malformed file raises
-    :class:`~spirrow_mindwire.decider.questions.TierCRulesError` (a ``ValueError``) — the same
-    refuse-to-start policy as a missing ``MINDWIRE_LEXORA_URL``. The packaged template is never
-    read as a fallback (msg-4382: one canonical copy).
-
     ``snapshot_dir`` given → the loaded bytes are saved to ``<snapshot_dir>/<rules_sha256>.toml``
-    right after the read (:func:`snapshot_tierc_rules`, msg-4631 / 4633 / 5130). That step never
-    raises: a snapshot failure is an ERROR log line and the Decider is built as usual. Only a
-    missing / malformed rules file — the evaluation's own input — refuses startup.
+    (:func:`snapshot_tierc_rules`, msg-4631 / 4633 / 5130). That step never raises: a snapshot
+    failure is an ERROR log line and the Decider is built as usual.
+
+    ``questions="tierc-v2"`` requires ``rules_source`` (T-tierc-rules-source-in-spirrow-docs,
+    Bohr msg-11809 §3-4; the local rules file and ``rules_path`` are gone, §5): at build the
+    spirrow-docs clone must exist and resolve
+    ``origin/main`` even when Magickit answers (the fallback route is a start condition), and one
+    valid version must load — otherwise ``ValueError`` (refuse to start). After that the adapter
+    re-reads the source for every judgement (no restart needed, Fermi msg-11806 D-6).
+    pin: ``tests/test_tierc_rules_wiring.py::TestBuildDecider``.
     """
     backend = resolve_backend(config_backend)
     # mode "off" returns here, before any check below: it is valid under every backend and
@@ -622,24 +716,41 @@ def build_decider(
                 f"decider backend 'lexora' requires {_URL_ENV} to be set (msg-4180 §4)"
             )
         client_factory = _default_client_factory(url)
-    rules: TierCRules | None = None
-    if questions == "tierc-v2":
-        if rules_path is None:
-            raise ValueError("[decider.tierc].questions='tierc-v2' requires a rules file path")
-        rules = load_tierc_rules(rules_path)
+    if questions == "tierc-v2" and rules_source is not None:
+        try:
+            rules_source.check_clone()
+            initial = rules_source.load()
+        except TierCRulesSourceError as exc:
+            raise ValueError(f"tierc rules source: {exc}") from exc
         logger.info(
-            "decider tierc-v2 rules loaded from %s (rules_sha256=%s, %d rules)",
-            rules.source,
-            rules.sha256,
-            len(rules.rules),
+            "decider tierc-v2 rules loaded via=%s rules_commit=%s (rules_sha256=%s, %d rules)%s",
+            initial.via,
+            initial.commit,
+            initial.sha256,
+            len(initial.rules.rules),
+            f" magickit: {rules_source.last_magickit_error}"
+            if rules_source.last_magickit_error
+            else "",
         )
+        if initial.note is not None:
+            logger.warning("tierc rules: %s", initial.note)
         if snapshot_dir is not None:
-            snapshot_tierc_rules(rules, snapshot_dir)
+            snapshot_tierc_rules(initial.rules, snapshot_dir)
+        return DeciderLexoraAdapter(
+            tierc_mode=tierc_mode,
+            client_factory=client_factory,
+            thresholds=thresholds,
+            v2_thresholds=v2_thresholds,
+            rules_source=rules_source,
+            snapshot_dir=snapshot_dir,
+            initial=initial,
+        )
+    if questions == "tierc-v2":
+        raise ValueError("[decider.tierc].questions='tierc-v2' requires a rules source")
     return DeciderLexoraAdapter(
         tierc_mode=tierc_mode,
         client_factory=client_factory,
         thresholds=thresholds,
-        rules=rules,
         v2_thresholds=v2_thresholds,
     )
 

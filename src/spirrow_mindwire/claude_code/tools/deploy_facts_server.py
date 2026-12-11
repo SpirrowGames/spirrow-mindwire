@@ -146,7 +146,22 @@ _PUSH_OUTCOME = {
 _HEAD_AT_START_RE = re.compile(r"\A head=(msg-\d{1,12})(?= )")
 _RULES_HASH_ANCHOR = " rules_hash="
 _RULES_HASH_VALUE_RE = re.compile(
-    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules=)"
+    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules_commit=| rules=)"
+)
+# `` rules_commit=<40 hex>`` (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §2): the
+# spirrow-docs commit of the version on the PUT. Get-RulesHashField writes it inside one
+# contiguous token run that starts at the (once-only) `` rules_hash=`` anchor:
+# ``rules_hash=<v>[ rules_snapshot=<w>][ rules_commit=<sha>][ rules_origin=<o>] rules=``.
+# The commit is read only at that position — never by searching ``rest`` for its own anchor,
+# so a `` rules_commit=`` inside diagnostic text (a lone one included) is never taken for the
+# field (#694 PR-gate round 1 Obj-2). A ``(rules_hash_error: …)`` after the hash breaks the run,
+# and the CLI sends no commit with an error anyway.
+_RULES_COMMIT_RUN_RE = re.compile(
+    r"(?:[0-9a-f]{8,128}|absent)"
+    r"(?: rules_snapshot=[a-z]{1,16})?"
+    r"(?: rules_commit=(?P<commit>[0-9a-f]{40}))?"
+    r"(?: rules_origin=[a-z]{1,16})?"
+    r" rules="
 )
 _RULES_ANCHOR = " rules="
 _RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
@@ -254,7 +269,8 @@ def parse_material_push_records(
 ) -> dict[str, Any]:
     """Material-push records with fixed fields only.
 
-    ``{time, outcome, key, head, rules_hash, rules_state, rules_n}``. ``outcome`` is ``pushed`` /
+    ``{time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n}``
+    (``rules_commit``: T-tierc-rules-source-in-spirrow-docs). ``outcome`` is ``pushed`` /
     ``failed`` / ``rules_rejected`` / ``skipped``; ``rules_state`` is ``sent`` / ``absent`` /
     ``dropped`` or ``None`` when the line carries no ``rules=`` token or it cannot be told apart
     from diagnostic text on the line (:func:`_push_fields`). The reason text of
@@ -284,10 +300,11 @@ def parse_material_push_records(
             continue
         kind = m.group("kind")
         outcome = _PUSH_OUTCOME.get(kind, "rules_rejected")
-        head = rules_hash = rules_state = None
+        head = rules_hash = rules_state = rules_commit = None
         rules_n: int | None = None
         if outcome != "skipped":
             head, rules_hash, rules_state, rules_n = _push_fields(m.group("rest"))
+            rules_commit = _rules_commit_field(m.group("rest"))
         records.append(
             {
                 "time": when.isoformat(),
@@ -295,6 +312,7 @@ def parse_material_push_records(
                 "key": line_key,
                 "head": head,
                 "rules_hash": rules_hash,
+                "rules_commit": rules_commit,
                 "rules_state": rules_state,
                 "rules_n": rules_n,
             }
@@ -323,6 +341,19 @@ def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | N
         elif rm:
             rules_state = rm.group(3) or rm.group(4)
     return head, rules_hash, rules_state, rules_n
+
+
+def _rules_commit_field(rest: str) -> str | None:
+    """``rules_commit`` inside the structured token run after the once-only `` rules_hash=``
+    anchor, or ``None`` (absent from that run, the hash anchor not unique, or the run broken).
+    A `` rules_commit=`` anywhere else on the line — diagnostic text — is ignored. pin:
+    ``tests/test_deploy_facts_server.py::test_rules_commit_is_read_after_the_snapshot_token`` and
+    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field``."""
+    if rest.count(_RULES_HASH_ANCHOR) != 1:
+        return None
+    at = rest.index(_RULES_HASH_ANCHOR) + len(_RULES_HASH_ANCHOR)
+    m = _RULES_COMMIT_RUN_RE.match(rest, at)
+    return m.group("commit") if m else None
 
 
 def _bounded(records: list[dict[str, Any]], dropped: int) -> dict[str, Any]:
@@ -529,8 +560,9 @@ class DeployFactsTools:
             tool(
                 "material_push_records",
                 "Decision-material push records from the conductor log (yesterday and today): "
-                "time, outcome, key, head, rules_hash, rules_state, rules_n. A field is null when "
-                "the line does not carry it or it cannot be told apart from error text on it. "
+                "time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n. "
+                "A field is null when the line does not carry it or it cannot be told apart "
+                "from error text on it. "
                 "Optional `since` and `key` (<project>/<thread_id>). Read-only; raw log lines are "
                 "never returned.",
                 {

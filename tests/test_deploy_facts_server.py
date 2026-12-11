@@ -53,7 +53,16 @@ SECRETS = (
 )
 
 DEPLOY_FIELDS = {"time", "kind", "from_sha", "to_sha"}
-PUSH_FIELDS = {"time", "outcome", "key", "head", "rules_hash", "rules_state", "rules_n"}
+PUSH_FIELDS = {
+    "time",
+    "outcome",
+    "key",
+    "head",
+    "rules_hash",
+    "rules_commit",
+    "rules_state",
+    "rules_n",
+}
 RULES_SHA = "ab" * 32
 
 
@@ -251,6 +260,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-x",
             "head": "msg-777",
             "rules_hash": RULES_SHA,
+            "rules_commit": None,
             "rules_state": "sent",
             "rules_n": 6,
         },
@@ -260,6 +270,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-y",
             "head": "msg-778",  # not msg-999 from the HTTP body snippet
             "rules_hash": "absent",
+            "rules_commit": None,
             "rules_state": "dropped",
             "rules_n": None,
         },
@@ -269,6 +280,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-x",
             "head": "msg-779",
             "rules_hash": RULES_SHA,
+            "rules_commit": None,
             "rules_state": "sent",
             "rules_n": 6,
         },
@@ -278,6 +290,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-z",
             "head": None,
             "rules_hash": None,
+            "rules_commit": None,
             "rules_state": None,
             "rules_n": None,
         },
@@ -587,3 +600,51 @@ def test_the_wrapper_still_writes_the_lines_this_parses(fragment: str) -> None:
     """If the wrapper's log format moves, this goes red instead of the parser silently dropping."""
     wrapper = Path(__file__).resolve().parents[1] / "deploy" / "run-conductor-scheduled.ps1"
     assert fragment in wrapper.read_text(encoding="utf-8")
+
+
+def test_rules_commit_is_read_after_the_snapshot_token() -> None:
+    """T9 (Bohr msg-11809 §2): ``rules_commit`` sits after ``rules_snapshot=``; the existing
+    fields read the same with it present, and a copy in diagnostic text never replaces it."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        _push_fields,
+        _rules_commit_field,
+    )
+
+    commit = "c" * 40
+    rest = (
+        f" head=msg-7 jev=present rules_hash={RULES_SHA} rules_snapshot=saved "
+        f"rules_commit={commit} rules_origin=judged rules=sent(n=6) spawn_blocked=absent"
+    )
+    assert _rules_commit_field(rest) == commit
+    assert _push_fields(rest) == ("msg-7", RULES_SHA, "sent", 6)
+    no_snap = f" head=msg-7 rules_hash={RULES_SHA} rules_commit={commit} rules=absent"
+    assert _rules_commit_field(no_snap) == commit
+    assert _push_fields(no_snap) == ("msg-7", RULES_SHA, "absent", None)
+    assert _rules_commit_field(f" head=msg-7 rules_hash={RULES_SHA} rules=absent") is None
+    other = "d" * 40
+    assert _rules_commit_field(f"{rest} — HTTP 500 rules_commit={other} rules=x") == commit
+    assert _rules_commit_field(rest.replace(commit, "c" * 12)) is None
+
+
+def test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field() -> None:
+    """#694 PR-gate round 1 Obj-2: a line whose structured run carries no commit, with a lone
+    `` rules_commit=<40 hex>`` in its diagnostic tail, reads ``rules_commit=None`` — through the
+    helper and through the record the tool returns."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        _rules_commit_field,
+        parse_material_push_records,
+    )
+
+    commit = "c" * 40
+    rest = (
+        f" head=msg-7 jev=absent rules_hash=absent rules=absent spawn_blocked=absent"
+        f" — HTTP 500 rules_commit={commit} rules=absent"
+    )
+    assert _rules_commit_field(rest) is None
+    # A diagnostic inside the hash-error note breaks the run too.
+    err = f" head=msg-7 rules_hash=absent (rules_hash_error: x rules_commit={commit}) rules=absent"
+    assert _rules_commit_field(err) is None
+    line = f"[2026-12-11 10:00:00Z] [wrapper] material push FAILED (non-fatal): proj/T-x{rest}"
+    out = parse_material_push_records([line], None, None)
+    assert out["dropped_lines"] == 0
+    assert [r["rules_commit"] for r in out["records"]] == [None]

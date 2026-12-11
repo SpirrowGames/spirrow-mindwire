@@ -1542,6 +1542,13 @@ foreach ($shape in @('hashtable', 'pscustomobject')) {
     CheckTrue "${shape}: pushed log line carries rules_hash=<sha>" `
         ($logged -match "material push: p/T-rh head=msg-777 .*rules_hash=$rulesSha rules_snapshot=saved") $logged
 
+    $commitSha = 'c' * 40
+    $json = Invoke-RulesHashPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_snapshot = 'saved'; rules_commit = $commitSha; rules_origin = 'judged' })
+    $logged = $script:logLines -join "`n"
+    CheckTrue "${shape}: log line carries rules_commit and rules_origin after the snapshot" `
+        ($logged -match "rules_hash=$rulesSha rules_snapshot=saved rules_commit=$commitSha rules_origin=judged ") $logged
+    CheckTrue "${shape}: rules_commit is not put on the PUT body" (-not ($json -match '"rules_commit"')) $json
+
     $json = Invoke-RulesHashPush (New-ParkedEnvelope $shape @{})
     CheckTrue "${shape}: rules_hash absent -> key absent from the body" `
         (-not (($json | ConvertFrom-Json).PSObject.Properties.Name -contains 'rules_hash')) $json

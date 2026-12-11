@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE
 
 from spirrow_mindwire.decider.questions import (
     SHOULD_ASK_HUMAN_KEY,
     load_tierc_rules,
-    tierc_rules_template_path,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -273,7 +273,7 @@ def test_is_role_next_human() -> None:
 
 
 def _rules() -> Any:
-    return load_tierc_rules(tierc_rules_template_path())
+    return load_tierc_rules(TIERC_RULES_FIXTURE)
 
 
 def test_v4_candidate_differs_by_the_one_sentence_only() -> None:

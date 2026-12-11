@@ -66,6 +66,11 @@ class DecisionResult:
       fallback is not needed). ``None`` whenever ``matched_rule`` is ``None`` (msg-4629 §2), so
       ``"choice"`` always comes with a value.
     * ``rules_sha256`` — sha256 of the rules file the questions were built from.
+    * ``rules_commit`` / ``rules_via`` / ``rules_fetched_at`` / ``rules_note`` — the spirrow-docs
+      version the rules came from (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809
+      Obj-1-4): commit sha, route (``magickit`` / ``clone`` / ``clone-stale``), fetch time, and
+      the "fetch 失敗、コミット <sha> で判定" note on a stale read. ``None`` when the adapter was
+      built from a local file (the legacy path removed in PR-B2b).
     """
 
     outcome: DecisionOutcome
@@ -81,6 +86,10 @@ class DecisionResult:
     matched_rule_source: str | None = None
     matched_rule_error: str | None = None
     rules_sha256: str | None = None
+    rules_commit: str | None = None
+    rules_via: str | None = None
+    rules_fetched_at: str | None = None
+    rules_note: str | None = None
 
     def __post_init__(self) -> None:
         # msg-4186 invariants (msg-4184 §4 as amended): verdict present iff EVALUATED; a missing
@@ -119,7 +128,7 @@ class DecisionResult:
 def decision_result_to_dict(dr: DecisionResult) -> dict[str, Any]:
     """Flat JSON-ready view shared by ``log_decision`` and the replay record (msg-4182)."""
     v = dr.verdict
-    return {
+    out: dict[str, Any] = {
         "outcome": dr.outcome.value,
         "decision_id": dr.decision_id,
         "provider": dr.provider,
@@ -134,6 +143,15 @@ def decision_result_to_dict(dr: DecisionResult) -> dict[str, Any]:
         "matched_rule_error": dr.matched_rule_error,
         "rules_sha256": dr.rules_sha256,
     }
+    # The spirrow-docs version fields ride on the same line only when known (Obj-1-4), so a
+    # row from the legacy local-file path keeps its old key set.
+    if dr.rules_commit is not None:
+        out["rules_commit"] = dr.rules_commit
+        out["rules_via"] = dr.rules_via
+        out["rules_fetched_at"] = dr.rules_fetched_at
+        if dr.rules_note is not None:
+            out["rules_note"] = dr.rules_note
+    return out
 
 
 def _verdict_to_dict(v: AnyTierCVerdict | None) -> dict[str, Any] | None:
