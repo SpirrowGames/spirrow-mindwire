@@ -117,6 +117,7 @@ from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..magickit.client import McpToolCaller, ThreadResolvedError
 from ..naysayer.review_rounds import render_review_round_line
+from ..precedents import PrecedentsInjector, PreparedPrecedents
 from ..repo_projects import PrProject, RepoProjectMap
 from ..routing import (
     GuardIClosure,
@@ -765,6 +766,7 @@ class Conductor:
         clone_retreat_log_path: Path | None = None,
         references_index_path: Path | None = None,
         session_board: SessionBoard | None = None,
+        precedents_injector: PrecedentsInjector | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -812,6 +814,11 @@ class Conductor:
         # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: the per-tick index of
         # cross-thread references. Prompt content only; nothing routes on it. ``None`` = not wired.
         self._references_index_path = references_index_path
+        # T-discretion-precedents-inject-into-role-turns D-1: read and checked once per dispatched
+        # turn (never cached across turns, so a withdrawal reaches the next turn that starts).
+        # Prompt content and a post marker only; nothing routes on it. ``None`` = not wired: no
+        # block, no marker, no log row.
+        self._precedents_injector = precedents_injector
         self._clone_retreat_checked = False
         # T-dirty-clone-check-disagreement (PR #590 gate Obj-3): the unpushed notice for a
         # re-admitted relay, attached to the next implementer dispatch and cleared once sent.
@@ -4680,6 +4687,7 @@ class Conductor:
         review_round: int | None = None,
         review_round_notice: str | None = None,
         conditional_proceed_notice: str | None = None,
+        precedents: PreparedPrecedents | None = None,
     ) -> ChatroomEvent:
         """Build the event for ``msg``, carrying the thread as ground truth (D-3).
 
@@ -4721,7 +4729,27 @@ class Conductor:
             # built in handoff.py from the same roster resolve_handoff reads.
             roster_notice=build_roster_notice(self._roster),
             references_notice=self._references_notice(),
+            precedents_notice=precedents.notice if precedents is not None else None,
+            precedents_marker=precedents.marker if precedents is not None else None,
         )
+
+    def _prepare_precedents(self, role: Role, msg: dict[str, Any]) -> PreparedPrecedents | None:
+        """D-1: this turn's precedents, fetched and checked now. Never raises, never gates."""
+        injector = self._precedents_injector
+        if injector is None:
+            return None
+        try:
+            return injector.prepare(
+                project=self._thread_ref.project_id,
+                thread_id=self._thread_ref.thread_id,
+                trigger_msg_id=_msg_id(msg),
+                role=role,
+            )
+        except Exception:
+            # prepare() already maps source/check/write failures to a state; this is the guard
+            # for a bug in it. No block and no marker: the turn goes ahead as before.
+            logger.warning("precedents: prepare failed; dispatching without", exc_info=True)
+            return None
 
     def _references_notice(self) -> str | None:
         """D-2 (msg-9729): this thread's observed cross-thread references from the per-tick index.
@@ -5018,6 +5046,7 @@ class Conductor:
                         conditional_proceed_notice=(
                             self._conditional_proceed_notice if role is Role.NAYSAYER else None
                         ),
+                        precedents=self._prepare_precedents(role, msg),
                     ),
                 )
         except asyncio.CancelledError:
