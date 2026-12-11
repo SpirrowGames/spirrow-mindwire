@@ -1,7 +1,9 @@
 """Conductor ↔ SessionBoard wiring (design v8, PR-B part 2).
 
 Claim before an exit-confirming role's spawn; a refused claim spawns nothing, posts nothing and
-stops on NO_PROGRESS; ``run_ended`` only when the run returned and ``exit_confirmed is True``.
+stops on NO_PROGRESS; ``run_ended`` only when ``exit_confirmed is True`` — whether the rounds
+returned or raised (T-session-board-rows-leak-without-host-crash D-1) — and every row left open is
+reported (D-2).
 """
 
 from __future__ import annotations
@@ -12,16 +14,23 @@ from typing import Any
 
 import pytest
 
+from spirrow_mindwire.conductor import core as core_mod
 from spirrow_mindwire.conductor.core import Conductor, StopReason
 from spirrow_mindwire.conductor.session_board import (
     END_REASON_DUPLICATE,
     END_REASON_RUN_ENDED,
+    ROW_OPEN_CLEANUP_INCOMPLETE,
+    ROW_OPEN_END_UNCONFIRMED,
+    ROW_OPEN_EXIT_UNCONFIRMED,
+    ROW_OPEN_NOT_SPAWNED,
     TOOL_DECLARE,
     TOOL_LIST,
+    RowOpenNotice,
     SessionBoard,
 )
 from spirrow_mindwire.dispatcher.core import Dispatcher
 from spirrow_mindwire.dispatcher.registry import InMemoryAdapterRegistry
+from spirrow_mindwire.exceptions import SpawnRefusedBeforeStart
 from spirrow_mindwire.ulid_util import new_ulid
 from spirrow_mindwire.value_objects import (
     Capability,
@@ -81,13 +90,18 @@ class _Chatroom:
 class _BoardMcp:
     """Fake magickit for the board: answers declare/list from a scripted list of other rows."""
 
-    def __init__(self, *, others: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self, *, others: list[dict[str, Any]] | None = None, end_status: str = "declared"
+    ) -> None:
         self.others = others or []
+        self.end_status = end_status
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         self.calls.append((name, dict(arguments)))
         if name == TOOL_DECLARE:
+            if arguments["kind"] == "end":
+                return {"status": self.end_status}
             return {"status": "declared"}
         if name == TOOL_LIST:
             mine = [
@@ -170,15 +184,27 @@ class _Dispatcher:
         )
 
 
-def _run(chat: _Chatroom, disp: Any, board_mcp: _BoardMcp | None) -> Any:
-    import asyncio
+_TOKEN = "tok-secret-0123456789abcdef"
 
+
+def _conductor(
+    chat: _Chatroom,
+    disp: Any,
+    board_mcp: _BoardMcp | None,
+    sink: list[RowOpenNotice] | None = None,
+) -> Conductor:
     board = (
-        SessionBoard(board_mcp, project="spirrow-mindwire", uuid_factory=lambda: _UUID)
+        SessionBoard(
+            board_mcp,
+            project="spirrow-mindwire",
+            uuid_factory=lambda: _UUID,
+            token_factory=lambda: _TOKEN,
+            row_open_sink=sink.append if sink is not None else None,
+        )
         if board_mcp is not None
         else None
     )
-    conductor = Conductor(
+    return Conductor(
         mcp=chat,
         dispatcher=disp,
         thread_ref=_thread_ref(),
@@ -186,7 +212,17 @@ def _run(chat: _Chatroom, disp: Any, board_mcp: _BoardMcp | None) -> Any:
         naysayer_identity="Einstein",
         session_board=board,
     )
-    return asyncio.run(conductor.run())
+
+
+def _run(
+    chat: _Chatroom,
+    disp: Any,
+    board_mcp: _BoardMcp | None,
+    sink: list[RowOpenNotice] | None = None,
+) -> Any:
+    import asyncio
+
+    return asyncio.run(_conductor(chat, disp, board_mcp, sink).run())
 
 
 def _human_to_implementer() -> _Chatroom:
@@ -224,9 +260,11 @@ def test_no_exit_evidence_leaves_row_open(evidence: bool | None) -> None:
     chat = _human_to_implementer()
     disp = _Dispatcher(chat, _REPLIES, exit_confirmed=evidence)
     board = _BoardMcp()
-    _run(chat, disp, board)
+    sink: list[RowOpenNotice] = []
+    _run(chat, disp, board, sink)
     assert disp.halted == [Role.IMPLEMENTER]
     assert board.ends() == []
+    assert [(n.cause, n.exit_confirmed) for n in sink] == [(ROW_OPEN_EXIT_UNCONFIRMED, evidence)]
 
 
 def test_duplicate_spawns_nothing_posts_nothing_and_stops_no_progress() -> None:
@@ -262,14 +300,224 @@ def test_health_read_that_raises_leaves_row_open() -> None:
     assert board.ends() == []
 
 
-def test_run_that_raises_ends_nothing() -> None:
+def test_raised_run_ends_confirmed_and_reraises() -> None:
+    """D-1: a run whose rounds raised still ends a row whose session is confirmed gone, and the
+    caller sees the run's own exception object."""
     chat = _human_to_implementer()
     disp = _Dispatcher(chat, _REPLIES, dispatch_raises=True)
     board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    with pytest.raises(RuntimeError, match="adapter blew up"):
+        _run(chat, disp, board, sink)
+    assert disp.halted == [Role.IMPLEMENTER]
+    (end,) = board.ends()
+    assert end["end_reason"] == END_REASON_RUN_ENDED
+    assert end["cc_session_uuid"] == _UUID
+    assert sink == []
+
+
+@pytest.mark.parametrize("evidence", [False, None])
+def test_raised_run_without_exit_evidence_reports_row_open(evidence: bool | None) -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES, exit_confirmed=evidence, dispatch_raises=True)
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
     with pytest.raises(RuntimeError):
-        _run(chat, disp, board)
+        _run(chat, disp, board, sink)
     assert board.ends() == []
-    assert disp.halted == []
+    assert [(n.cc_session_uuid, n.cause, n.exit_confirmed) for n in sink] == [
+        (_UUID, ROW_OPEN_EXIT_UNCONFIRMED, evidence)
+    ]
+
+
+def test_cancelled_run_ends_and_reraises_cancel() -> None:
+    import asyncio
+
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    entered = asyncio.Event()
+
+    async def _hang(handle: SessionHandle, event: ChatroomEvent) -> None:
+        entered.set()
+        await asyncio.sleep(3600)
+
+    disp.dispatch = _hang  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+
+    async def _main() -> None:
+        task = asyncio.create_task(_conductor(chat, disp, board, sink).run())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_main())
+    assert disp.halted == [Role.IMPLEMENTER]
+    assert [e["end_reason"] for e in board.ends()] == [END_REASON_RUN_ENDED]
+    assert sink == []
+
+
+def test_cleanup_timeout_reports_and_reraises_original(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    monkeypatch.setattr(core_mod, "BOARD_CLEANUP_TIMEOUT_S", 0.05)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES, dispatch_raises=True)
+
+    async def _slow_halt(handle: SessionHandle) -> None:
+        await asyncio.sleep(3600)
+
+    disp.halt = _slow_halt  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    with pytest.raises(RuntimeError, match="adapter blew up"):
+        _run(chat, disp, board, sink)
+    assert board.ends() == []
+    assert [(n.cc_session_uuid, n.cause) for n in sink] == [(_UUID, ROW_OPEN_CLEANUP_INCOMPLETE)]
+
+
+class _CleanupBoom(BaseException):
+    pass
+
+
+def test_cleanup_that_raises_reports_and_reraises_original() -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES, dispatch_raises=True)
+
+    async def _boom_halt(handle: SessionHandle) -> None:
+        raise _CleanupBoom()
+
+    disp.halt = _boom_halt  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    with pytest.raises(RuntimeError, match="adapter blew up"):
+        _run(chat, disp, board, sink)
+    assert board.ends() == []
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_second_cancel_during_cleanup_still_reports_and_reraises_cancel() -> None:
+    import asyncio
+
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    entered = asyncio.Event()
+    halting = asyncio.Event()
+
+    async def _hang(handle: SessionHandle, event: ChatroomEvent) -> None:
+        entered.set()
+        await asyncio.sleep(3600)
+
+    async def _slow_halt(handle: SessionHandle) -> None:
+        halting.set()
+        await asyncio.sleep(3600)
+
+    disp.dispatch = _hang  # type: ignore[method-assign]
+    disp.halt = _slow_halt  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+
+    async def _main() -> None:
+        task = asyncio.create_task(_conductor(chat, disp, board, sink).run())
+        await entered.wait()
+        task.cancel()
+        await halting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_main())
+    assert board.ends() == []
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_spawn_refused_before_start_ends_the_row() -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+
+    async def _refuse(*a: Any, **k: Any) -> SessionHandle:
+        raise SpawnRefusedBeforeStart("pre-start check refused")
+
+    disp.spawn_instance = _refuse  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    with pytest.raises(SpawnRefusedBeforeStart):
+        _run(chat, disp, board, sink)
+    assert [e["end_reason"] for e in board.ends()] == [END_REASON_RUN_ENDED]
+    assert sink == []
+
+
+def test_spawn_of_unknown_start_state_leaves_row_open_and_reports() -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+
+    async def _fail(*a: Any, **k: Any) -> SessionHandle:
+        raise RuntimeError("spawn failed, process may exist")
+
+    disp.spawn_instance = _fail  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    with pytest.raises(RuntimeError, match="process may exist"):
+        _run(chat, disp, board, sink)
+    assert board.ends() == []
+    assert [(n.cause, n.exit_confirmed) for n in sink] == [(ROW_OPEN_NOT_SPAWNED, None)]
+
+
+def test_end_outcome_unknown_twice_reports_end_unconfirmed() -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    board = _BoardMcp(end_status="outcome_unknown")
+    sink: list[RowOpenNotice] = []
+    _run(chat, disp, board, sink)
+    assert len(board.ends()) == 2
+    assert [(n.cause, n.exit_confirmed) for n in sink] == [(ROW_OPEN_END_UNCONFIRMED, True)]
+
+
+def test_row_open_notice_has_no_token(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    import logging
+
+    from spirrow_mindwire.loop_runner import SESSION_BOARD_ROW_OPEN_PREFIX, print_row_open_notice
+
+    caplog.set_level(logging.DEBUG)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES, exit_confirmed=None, dispatch_raises=True)
+    board_mcp = _BoardMcp()
+    board = SessionBoard(
+        board_mcp,
+        project="spirrow-mindwire",
+        uuid_factory=lambda: _UUID,
+        token_factory=lambda: _TOKEN,
+        row_open_sink=print_row_open_notice,
+    )
+    conductor = Conductor(
+        mcp=chat,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        session_board=board,
+    )
+    import asyncio
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(conductor.run())
+    out = capsys.readouterr().out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith(SESSION_BOARD_ROW_OPEN_PREFIX)]
+    payload = json.loads(line[len(SESSION_BOARD_ROW_OPEN_PREFIX) :])
+    assert payload == {
+        "uuid": _UUID,
+        "project": "spirrow-mindwire",
+        "thread": _THREAD,
+        "identity": "Heisenberg",
+        "cause": ROW_OPEN_EXIT_UNCONFIRMED,
+        "exit_confirmed": None,
+    }
+    assert _TOKEN not in out
+    assert _TOKEN not in caplog.text
 
 
 def test_no_board_keeps_the_pre_board_spawn() -> None:

@@ -8788,6 +8788,12 @@ try {
             Send-NotificationIfChanged -State $notifyState -Key $holderNotice.key `
                 -Signature $holderNotice.signature -Message $holderNotice.message
         }
+        # D-2 (T-session-board-rows-leak-without-host-crash): rows the run left open. Read here,
+        # before anything branches on the exit code, so a raised run (exit 1) still notifies.
+        foreach ($rowOpenNotice in @(Get-SessionBoardRowOpenNotices -Output $output)) {
+            Send-NotificationIfChanged -State $notifyState -Key $rowOpenNotice.key `
+                -Signature $rowOpenNotice.signature -Message $rowOpenNotice.message
+        }
         # A3 (msg-8047 D-4, msg-9400 §1-§2, msg-9402 Obj-36-4): once the run's end is confirmed —
         # including the hard budget's confirmed kill (exit 6) — the slot is checked, recorded, and
         # only then released or quarantined. Exit 7 is a kill that could not be confirmed: a session
