@@ -58,6 +58,7 @@ from claude_agent_sdk._cli_version import __cli_version__
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from claude_agent_sdk._version import __version__ as sdk_version
 
+from spirrow_mindwire.magickit.readonly_redact import REDACTED
 from spirrow_mindwire.redaction import shim as shim_mod
 from spirrow_mindwire.redaction.hooks import redaction_hooks
 from spirrow_mindwire.redaction.shape import REPLACEMENT
@@ -113,6 +114,10 @@ class StubState:
     main_requests: int = 0
     bg_ids: set[str] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    #: M-9f P1: synthetic values that must not reach the model (counted outside A) ...
+    needles: tuple[str, ...] = ()
+    #: ... and ordinary values that must survive redaction (counted in tool results).
+    keeps: tuple[str, ...] = ()
 
 
 def _count(obj: Any, needle: str) -> int:
@@ -123,6 +128,7 @@ def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
     """Per-request counts by block class (msg-10317 §1 / msg-10319 §1); body is not kept."""
     m = st.marker
     c = {"m_a": 0, "m_tbg": 0, "m_t": 0, "m_n": 0, "repl": 0, "unclassified": 0}
+    c.update({"x_out": 0, "keep": 0})
     c["m_n"] += _count(req.get("system", ""), m)
     for msg in req.get("messages", []):
         content = msg.get("content")
@@ -132,7 +138,11 @@ def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
                 c["unclassified"] += 1
                 continue
             n = _count(b, m)
-            c["repl"] += _count(b, REPLACEMENT)
+            c["repl"] += _count(b, REPLACEMENT) + _count(b, REDACTED)
+            if msg.get("role") != "assistant":
+                c["x_out"] += sum(_count(b, x) for x in st.needles)
+                if b["type"] == "tool_result":
+                    c["keep"] += sum(1 for k in st.keeps if _count(b, k))
             if msg.get("role") == "assistant":
                 c["m_a"] += n
             elif b["type"] == "tool_result":
@@ -299,6 +309,17 @@ class _QuietServer(ThreadingHTTPServer):
 
 _VERDICT = {"shape_mismatch": 1, "internal_error": 2}
 CHILD_MS: list[float] = []
+#: M-9f P1: per tool name, the JSON skeleton (keys and leaf types, never values) of tool_response.
+SHAPES: dict[str, Any] = {}
+
+
+def skeleton(value: Any) -> Any:
+    """Keys and leaf type names only, so a captured shape carries no value (C-42)."""
+    if isinstance(value, dict):
+        return {k: skeleton(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [skeleton(v) for v in value[:1]]
+    return type(value).__name__
 
 
 def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
@@ -306,6 +327,8 @@ def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
 
     async def wrapper(data: Any, tid: str | None, ctx: Any) -> dict[str, Any]:
         ledger.add("hook_start", m_in=_count(data, marker))
+        if isinstance(data, dict) and isinstance(data.get("tool_name"), str):
+            SHAPES.setdefault(data["tool_name"], skeleton(data.get("tool_response")))
         t0 = time.perf_counter()
         raised = 0
         out: dict[str, Any] = {}
@@ -452,9 +475,11 @@ def run_case(
     script: list[Step],
     hooks_fn: Callable[[Ledger], dict[Any, list[HookMatcher]]],
     mcp_servers: dict[str, Any] | None = None,
+    needles: tuple[str, ...] = (),
+    keeps: tuple[str, ...] = (),
 ) -> Run:
     ledger = Ledger()
-    st = StubState(ledger=ledger, marker=marker, script=script)
+    st = StubState(ledger=ledger, marker=marker, script=script, needles=needles, keeps=keeps)
     srv = make_stub(st)
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -610,7 +635,8 @@ def emit_cmd(marker: str) -> str:
 
 def main(worktree: Path) -> None:
     (worktree / ".m9e").mkdir(exist_ok=True)
-    marker = "ZQX" + "".join(secrets.choice("0123456789") for _ in range(14))
+    # A synthetic token shape the production rules redact (M-9f regression, msg-11907 §3).
+    marker = "ghp_" + secrets.token_hex(16)
     sdk_parts = [int(x) for x in sdk_version.split(".")[:3]]
     cli_parts = [int(x) for x in __cli_version__.split(".")[:3]]
     for n, v in zip(("major", "minor", "patch"), sdk_parts, strict=True):
@@ -746,6 +772,60 @@ def main(worktree: Path) -> None:
     emit("b2_markers_outside_a", total(r, "m_t") + total(r, "m_tbg") + total(r, "m_n"))
     emit("b2_unclassified_blocks", total(r, "unclassified"))
     emit("b2_hook_calls", len(r.ledger.of("hook_start")))
+
+    # P1 (M-9f, msg-11909 §1): Read / Grep / Glob over synthetic values, production body.
+    # x_out counts the synthetic values in non-assistant blocks of model-API requests (the
+    # model-side stub; there is no MCP backend in these three); keep counts ordinary values
+    # that must survive. Shapes (keys and leaf types only) go to .m9e/p1_shapes.json for P6.
+    p1_dir = worktree / ".m9e" / "p1"
+    p1_dir.mkdir(exist_ok=True)
+    tok = "ghp_" + secrets.token_hex(16)
+    sha = secrets.token_hex(20)
+    rel = "src/spirrow_mindwire/redaction/body.py"
+    (p1_dir / "m9f_data.txt").write_text(
+        f"m9fneedle addr 192.0.2.10 key {tok} path /home/m9fhost/conf/app.toml"
+        " host build.m9f-example.com\n"
+        f"m9fneedle see {rel} commit {sha} ordinary words\n",
+        encoding="utf-8",
+    )
+    needles = (
+        "192.0.2.10",
+        tok,
+        "/home/m9fhost/conf/app.toml",
+        "build.m9f-example.com",
+        str(p1_dir),
+        p1_dir.as_posix(),
+    )
+    keeps = (rel, sha, "ordinary words")
+    p1_steps = {
+        "read": Step("tool", "Read", {"file_path": str(p1_dir / "m9f_data.txt")}),
+        "grep": Step(
+            "tool",
+            "Grep",
+            {"pattern": "m9fneedle", "path": str(p1_dir), "output_mode": "content"},
+        ),
+        "glob": Step("tool", "Glob", {"pattern": "*.txt", "path": str(p1_dir)}),
+    }
+    for name, step in p1_steps.items():
+        r = run_case(
+            worktree,
+            marker,
+            [step, end],
+            lambda lg: hooks_with(lg, marker),
+            needles=needles,
+            keeps=keeps,
+        )
+        he = first(r, "hook_end")
+        emit(f"p1_{name}_hook_verdict", he[1]["verdict"] if he else 0)
+        emit(f"p1_{name}_values_outside_a", total(r, "x_out"))
+        emit(f"p1_{name}_kept_values", total(r, "keep"))
+        emit(f"p1_{name}_main_requests", r.st.main_requests)
+        emit(f"p1_{name}_session_timed_out", r.timed_out)
+    shapes = {k: SHAPES[k] for k in ("Read", "Grep", "Glob") if k in SHAPES}
+    emit("p1_shapes_captured", len(shapes))
+    (worktree / ".m9e" / "p1_shapes.json").write_text(
+        json.dumps(shapes, indent=2, sort_keys=True), encoding="utf-8"
+    )
 
     # S1 and S3a-S3d: fault bodies through the production shim.
     faults_dir = worktree / ".m9e" / "faults"
