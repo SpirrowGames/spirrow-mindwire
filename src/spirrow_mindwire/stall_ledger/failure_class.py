@@ -78,6 +78,26 @@ _SIGNATURES: tuple[FailureSignature, ...] = (
         pattern=re.compile(r"ChatroomThreadResolvedError|\bThreadResolvedError\b"),
         description="Role reply was discarded: the thread was resolved before post",
     ),
+    # T-transient-naysayer-502-should-not-quarantine D-5 (Bohr msg-11759): the run printed the
+    # one ``MINDWIRE_LEXORA_FAILURE {...}`` line (``spirrow_mindwire.lexora.hold.
+    # lexora_failure_line``, JSON with ``sort_keys``). Matched on the fixed line head only —
+    # anchored at the start of a line, the reason read from that same line's JSON — never from
+    # Lexora's free text, which the Python side already classified (D-1). Ahead of the SDK /
+    # timeout signatures because the traceback printed with it can carry their tokens.
+    # Pinned by ``tests/test_stall_ledger_failure_class.py::TestLexoraFailureLine``.
+    *(
+        FailureSignature(
+            label=f"lexora_{_reason}",
+            pattern=re.compile(
+                r"^MINDWIRE_LEXORA_FAILURE \{[^\n]*\"lexora_reason\": \""
+                + _reason
+                + r"\"[^\n]*\}$",
+                re.MULTILINE,
+            ),
+            description=f"Lexora refused the naysayer call (reason={_reason})",
+        )
+        for _reason in ("quota_hold", "failure_hold", "codex_failed")
+    ),
     FailureSignature(
         label="sdk-error-during-execution",
         # M-2 top signature: msg-2354 §1 records this as 25/20/5/0 occurrences on

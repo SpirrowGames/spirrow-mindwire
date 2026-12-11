@@ -228,6 +228,11 @@ ROUTED = [
     ("$notice.key", "dirty clone, a candidate exits 8", "(b) above"),
     ('"__quarantine_transition__/$k"', "quarantine turns escalated / stale", "(a) msg-10538"),
     ('"__quarantine__/$($cand.key)"', "quarantine of a thread", "(a) msg-10538"),
+    # T-transient-naysayer-502-should-not-quarantine D-4: the naysayer-hold cap writes the same
+    # quarantine.json record under the same "__quarantine__/<key>" key (held in $nhQuarantineKey),
+    # once before the launch (deadline passed while waiting) and once after an exit-16 run.
+    ("$nhQuarantineKey", "quarantine of a thread, naysayer hold cap (pre-launch)", "(a) msg-10538"),
+    ("$nhQuarantineKey", "quarantine of a thread, naysayer hold cap (exit 16)", "(a) msg-10538"),
     # PR-2b (Takahito 2026-12-04): test_unified_stop_watchdog_pr2b.py is the (b) for each of these.
     ("$notice.key", "git-sync deferred (exit 9)", "(b) pr2b HELD_BACK"),
     ("$notice.key", "ref snapshot unrecorded", "(b) pr2b HELD_BACK"),

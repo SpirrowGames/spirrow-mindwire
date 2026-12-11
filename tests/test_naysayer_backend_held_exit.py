@@ -427,3 +427,21 @@ async def test_resume_2_gate_hold_then_one_review_and_no_implementer() -> None:
     relays = [p for p in mcp.posts if p["author"] == "pr-gate-relay"]
     assert len(relays) == 1  # exactly one review relayed after the hold
     assert disp.dispatches == []  # the implementer was not started
+
+
+def test_exit_code_and_payload_marker_are_pinned_to_the_sweep() -> None:
+    """The wrapper's ``$NaysayerBackendHeldExitCode`` is this module's exit code, its branch sits
+    above the generic non-zero one, and it reads the payload row this module prints (D-3a)."""
+    import re
+
+    sweep = (
+        Path(__file__).resolve().parents[1] / "deploy" / "run-conductor-scheduled.ps1"
+    ).read_text(encoding="utf-8")
+    m = re.search(r"^\$NaysayerBackendHeldExitCode\s*=\s*(\d+)\s*$", sweep, re.MULTILINE)
+    assert m is not None and int(m.group(1)) == NAYSAYER_BACKEND_HELD_EXIT_CODE
+    assert f"^{NAYSAYER_HELD_PAYLOAD_MARKER}" in sweep
+    branch = sweep.index("if ($code -eq $NaysayerBackendHeldExitCode) {")
+    generic = sweep.index(
+        "        if ($code -ne 0) {\n            $dispositions[$cand.key] = 'failed'"
+    )
+    assert branch < generic

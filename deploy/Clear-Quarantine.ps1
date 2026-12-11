@@ -105,6 +105,21 @@ $history += $entry
 # outside reader; making it always an array closes that surprise once.
 [System.IO.File]::WriteAllText($quarantineHistoryPath, (ConvertTo-Json -InputObject $history -Depth 6 -AsArray), $utf8NoBom)
 
+# T-transient-naysayer-502-should-not-quarantine D-3b: a clear ends the thread's naysayer hold
+# episode, so the thread starts from a fresh 6 h / 30-hold budget. The sweep already drops the
+# episode when it quarantines; this removes one that is still there (an older sweep, a hand edit).
+$naysayerHoldStatePath = Join-Path $DataDir "state\naysayer-hold.json"
+if (Test-Path -LiteralPath $naysayerHoldStatePath) {
+    $nraw = Get-Content -LiteralPath $naysayerHoldStatePath -Raw -Encoding utf8
+    $nobj = if ($nraw.Trim()) { $nraw | ConvertFrom-Json } else { $null }
+    if ($null -ne $nobj -and ($nobj.PSObject.Properties.Name -contains $Thread)) {
+        $nstate = [ordered]@{}
+        foreach ($p in $nobj.PSObject.Properties) { if ($p.Name -ne $Thread) { $nstate[$p.Name] = $p.Value } }
+        [System.IO.File]::WriteAllText($naysayerHoldStatePath, ($nstate | ConvertTo-Json -Depth 5), $utf8NoBom)
+        Write-Host "naysayer-hold: episode ended for $Thread"
+    }
+}
+
 # Nothing to do for the head-skip state file. state/head_skip.json is owned by the CLI (single
 # writer, atomic replace) and its schema records a per-thread Record rather than a head/control
 # pair. A cleared thread with a prior record and unchanged nomination will DEFER on backoff for

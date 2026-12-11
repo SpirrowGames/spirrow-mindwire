@@ -239,3 +239,40 @@ class TestThreadResolvedOnPost:
 
     def test_is_listed_first(self) -> None:
         assert known_labels()[0] == "thread-resolved-on-post"
+
+
+class TestLexoraFailureLine:
+    """T-transient-naysayer-502-should-not-quarantine D-5: the reason Lexora returned is the
+    quarantine's ``failure_class``, read from the fixed ``MINDWIRE_LEXORA_FAILURE`` line head
+    that ``lexora_failure_line`` prints — not ``unknown`` (requirement 3)."""
+
+    def _line(self, reason: str) -> str:
+        from spirrow_mindwire.lexora.hold import LexoraFailure, lexora_failure_line
+
+        return lexora_failure_line(LexoraFailure(status=502, reason=reason))  # type: ignore[arg-type]
+
+    def test_each_reason_is_its_own_label(self) -> None:
+        for reason in ("quota_hold", "failure_hold", "codex_failed"):
+            tail = "Traceback (most recent call last):\n  ...\n" + self._line(reason) + "\n"
+            assert classify_failure(tail) == f"lexora_{reason}"
+
+    def test_wins_over_sdk_and_timeout_tokens_in_the_traceback(self) -> None:
+        tail = "ClaudeCodeSdkDeliveryError: SDK is_error\nTimeoutError\n" + self._line(
+            "codex_failed"
+        )
+        assert classify_failure(tail) == "lexora_codex_failed"
+
+    def test_line_head_only_not_free_text(self) -> None:
+        # The reason appearing in free text, or the marker not at the start of a line, is
+        # not the fixed line: the extractor never re-parses Lexora's text (D-5).
+        assert classify_failure("naysayer codex unavailable (reason=quota_hold)") == UNKNOWN_LABEL
+        assert (
+            classify_failure('echo MINDWIRE_LEXORA_FAILURE {"lexora_reason": "quota_hold"}')
+            == UNKNOWN_LABEL
+        )
+
+    def test_unknown_reason_in_the_line_is_unknown(self) -> None:
+        line = (
+            'MINDWIRE_LEXORA_FAILURE {"hold_until": null, "lexora_reason": "other", "status": 502}'
+        )
+        assert classify_failure(line) == UNKNOWN_LABEL
