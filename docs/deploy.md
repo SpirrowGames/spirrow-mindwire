@@ -1441,6 +1441,7 @@ Alerts fire for every human-terminal `StopReason`, not just `human`:
 | `no_handoff_to_human` | yes — `NEXT:` unparseable, routed to the human |
 | `no_progress_to_human` | yes — the dispatched role posted nothing |
 | `self_handoff_to_human` | yes — the head hands to its own author; nobody was spawned |
+| `claim_refused` | yes, once per (claim verdict, head) — the session board claim did not clear; nobody was spawned (see below) |
 | `round_cap` | yes — runaway backstop tripped |
 | `empty_thread` | yes — almost always a typo in the priority list |
 | `none` | **no** — a settled thread is the normal end; the sweep just moves on |
@@ -1467,6 +1468,29 @@ no record on any of them).
 **A parked thread does not un-park itself.** The head has to move — a person posts, or edits the
 head's `NEXT:`. `launch_attempts` is preserved through the park, so the log still shows how long
 the spin ran before it was stopped.
+
+### A refused session board claim retries, it does not park (2026-12-09)
+
+T-session-board-recover-without-claim-store, Bohr msg-11737 D-1. When the session board claim
+does not clear — another open row holds the same thread and identity (`duplicate`), the list read
+was behind (`stale_read`), or the board failed (`undeclared` / `unreadable`) — the conductor
+spawns nothing and stops on `claim_refused`. Its stop line carries `claim_verdict=<verdict>` and,
+on a duplicate, `claim_holder=<uuid of the other row>`.
+
+- **Not terminal.** Whether the claim clears is decided by the board, not by the head, so
+  `claim_refused` is not in `TERMINAL_STOP_REASONS`. The sweep retries the same head on the
+  ordinary backoff (capped at 60 min); once the blocking row has ended, the next launch claims
+  and the thread resumes with no head move. Until 2026-12-09 this stop was
+  `no_progress_to_human`, which parked the thread behind a head move even after the row was
+  closed.
+- **Not a stall.** `commit-terminal` takes back the `launches_same_head` step of a refused
+  launch, so refusals never reach the stall watchdog's threshold. A row that never ends keeps the
+  thread retrying once per backoff step, each one an MCP claim and no inference.
+- **Notice.** The Discord line reads 「session board の claim を取得できなかったため、role は起動して
+  いません（verdict: …, holder: …）」. It is a raw ping (no decision card: nobody has to decide
+  anything). Its signature is `claim_refused:<verdict>:<last_msg>`, so it is sent once per head
+  and verdict: the same cause on the same head is not repeated, and a change of cause (a duplicate
+  that becomes a board fault) on the same head is sent again.
 
 ### Spawn-unavailable targets stop at the human (ADR-2026-09-14-21)
 

@@ -100,11 +100,14 @@ $map = Get-StopReasonPhraseMap
 # NEXT: named an identity no adapter can run, so the request was never delivered and must be heard.
 # 2026-11-20 (T-preflight-failure-counts-toward-stall D-1''): grew to eleven with 'preflight_refused' —
 # the preflight refused the run and no role was spawned; the operator must hear that, not STALLED.
-$expectedKeys = @('human', 'no_handoff_to_human', 'no_progress_to_human', 'self_handoff_to_human', 'stalled_to_human', 'preflight_refused', 'operator_work_to_human', 'malformed_handoff', 'unspawnable_target_to_human', 'round_cap', 'empty_thread')
+# 2026-12-09 (T-session-board-recover-without-claim-store D-1): grew to twelve with 'claim_refused' —
+# the session board claim did not clear and no role was started; the operator hears it once per
+# (verdict, head), and it is no longer folded into 'no_progress_to_human'.
+$expectedKeys = @('human', 'no_handoff_to_human', 'no_progress_to_human', 'self_handoff_to_human', 'stalled_to_human', 'preflight_refused', 'claim_refused', 'operator_work_to_human', 'malformed_handoff', 'unspawnable_target_to_human', 'round_cap', 'empty_thread')
 foreach ($k in $expectedKeys) {
     CheckTrue "map has key '$k'" ($map.ContainsKey($k))
 }
-Check 'map has exactly 11 keys (narrowing = notification loss, §4 §W-4)' 11 $map.Count
+Check 'map has exactly 12 keys (narrowing = notification loss, §4 §W-4)' 12 $map.Count
 
 Write-Host 'Get-StopReasonPhraseMap — returns a fresh hashtable each call (no shared state)'
 $m1 = Get-StopReasonPhraseMap
@@ -153,9 +156,10 @@ foreach ($k in $map.Keys) {
 # ---------------------------------------------------------------------------------------
 Write-Host ''
 Write-Host 'unspawnable_target_to_human — the header names the target, or 不明'
-$templated = @($map.Keys | Where-Object { $map[$_].Contains('{0}') })
-Check 'exactly one template phrase in the map' 1 $templated.Count
-Check 'the template phrase is unspawnable_target_to_human' 'unspawnable_target_to_human' "$($templated[0])"
+$templated = @($map.Keys | Where-Object { $map[$_].Contains('{0}') } | Sort-Object)
+Check 'exactly two template phrases in the map' 2 $templated.Count
+Check 'the template phrases are claim_refused and unspawnable_target_to_human' `
+    'claim_refused,unspawnable_target_to_human' ($templated -join ',')
 $hNamed = New-NotificationHeader -ThreadId 'T-x' -Project 'p' -StopReason 'unspawnable_target_to_human' `
     -Rounds 0 -LastMsgId 'msg-1' -BlockedTarget 'fermi'
 CheckTrue 'named: header says 指名先（fermi）は' ($hNamed.Contains('指名先（fermi）は')) $hNamed
@@ -174,6 +178,22 @@ foreach ($empty in @('', $null)) {
 $hDefault = New-NotificationHeader -ThreadId 'T-x' -Project 'p' -StopReason 'unspawnable_target_to_human' `
     -Rounds 0 -LastMsgId 'msg-1'
 CheckTrue 'no -BlockedTarget at all: header says 指名先（不明）は' ($hDefault.Contains('指名先（不明）は')) $hDefault
+
+# T-session-board-recover-without-claim-store (Bohr msg-11737 D-1 / msg-11739 Obj-1-6): the header
+# says the claim could not be taken and names the verdict the runner passes in {0}; it does not
+# claim that another row is open (stale reads and board faults stop the same way).
+Write-Host ''
+Write-Host 'claim_refused — the header names the claim verdict, or 不明'
+$hClaim = New-NotificationHeader -ThreadId 'T-x' -Project 'p' -StopReason 'claim_refused' `
+    -Rounds 0 -LastMsgId 'msg-1' -BlockedTarget 'verdict: stale_read'
+CheckTrue 'claim: header says the claim could not be taken' ($hClaim.Contains('claim を取得できなかった')) $hClaim
+CheckTrue 'claim: header names the verdict' ($hClaim.Contains('（verdict: stale_read）')) $hClaim
+CheckTrue 'claim: header does NOT say another row is open' (-not $hClaim.Contains('開いている')) $hClaim
+CheckTrue 'claim: header does NOT say 判断待ち' (-not $hClaim.Contains('判断待ち')) $hClaim
+CheckTrue 'claim: reason=<raw> survives' ($hClaim.Contains('reason=claim_refused')) $hClaim
+$hClaimEmpty = New-NotificationHeader -ThreadId 'T-x' -Project 'p' -StopReason 'claim_refused' `
+    -Rounds 0 -LastMsgId 'msg-1' -BlockedTarget ''
+CheckTrue 'claim empty: header says （不明）' ($hClaimEmpty.Contains('（不明）')) $hClaimEmpty
 
 # ---------------------------------------------------------------------------------------
 # D-4-5: unknown reason must not throw, must degrade loudly, must NOT contain "判断待ち".

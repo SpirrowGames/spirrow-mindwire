@@ -3307,7 +3307,8 @@ function Get-ConductorVerdict {
     param([string[]]$Output)
 
     $line = $Output | Where-Object { $_ -match 'conductor stopped:' } | Select-Object -Last 1
-    $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null }
+    $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null
+                  claim_verdict = $null; claim_holder = $null }
     if (-not $line) { return $verdict }
     if ($line -match 'reason=(\S+)') { $verdict.reason = $Matches[1] }
     if ($line -match 'error_code=(\S+)') { $verdict.error_code = $Matches[1] }
@@ -3318,7 +3319,36 @@ function Get-ConductorVerdict {
     # indistinguishable from a real head in both the state file and the log.
     if ($line -match 'last_msg=(\S+)' -and $Matches[1] -ne 'None') { $verdict.last_msg = $Matches[1] }
     if ($line -match '(^|\s)blocked_target=(\S+)') { $verdict.blocked_target = $Matches[2] }
+    if ($line -match '(^|\s)claim_verdict=(\S+)') { $verdict.claim_verdict = $Matches[2] }
+    if ($line -match '(^|\s)claim_holder=(\S+)') { $verdict.claim_holder = $Matches[2] }
     return $verdict
+}
+
+# T-session-board-recover-without-claim-store (Bohr msg-11737 D-1 / msg-11739 Obj-1-6): the claim
+# detail a `reason=claim_refused` notice shows, from the stop line's `claim_verdict=` (always on that
+# line: duplicate / stale_read / undeclared / unreadable) and `claim_holder=` (the first other open
+# row's uuid, on a duplicate). It fills the `{0}` of the 'claim_refused' phrase (deploy/lib/
+# StopReason.ps1) through the -BlockedTarget slot; an empty result reads as 不明 there. Every other
+# reason gets its own `blocked_target=` back unchanged.
+function Get-StopPhraseDetail {
+    param([hashtable]$Verdict)
+    if ("$($Verdict.reason)" -ne 'claim_refused') { return "$($Verdict.blocked_target)" }
+    if (-not $Verdict.claim_verdict) { return '' }
+    $detail = "verdict: $($Verdict.claim_verdict)"
+    if ($Verdict.claim_holder) { $detail += ", holder: $($Verdict.claim_holder)" }
+    return $detail
+}
+
+# The notification signature of one stopped run: `<reason>:<last_msg>`, so a thread that changes
+# *how* it is stuck re-alerts even when last_msg has not moved. A `claim_refused` stop also keys on
+# its claim verdict (`claim_refused:<verdict>:<last_msg>`, msg-11739 Obj-1-6): a duplicate that
+# turns into a board fault on the same head is a different cause and is heard again.
+function Get-StopNotificationSignature {
+    param([hashtable]$Verdict)
+    if ("$($Verdict.reason)" -eq 'claim_refused') {
+        return "claim_refused:$($Verdict.claim_verdict):$($Verdict.last_msg)"
+    }
+    return "$($Verdict.reason):$($Verdict.last_msg)"
 }
 
 # --- adapter-error quarantine wording (T-successful-turn-quarantined-on-sdk-lifecycle-failure) ---
@@ -6529,7 +6559,10 @@ function Send-HumanParkAlert {
     # notification is the raw ping alone — the phrase and last_msg, never the task text (the
     # author's free text stays off every machine-read surface, D2'); the task itself is on the
     # digest's operator-work lane.
-    if ($StopReason -eq 'operator_work_to_human') {
+    # T-session-board-recover-without-claim-store D-1: a refused session board claim is not a
+    # decision either. Nobody has to choose anything; the blocking row has to end, and the next
+    # backoff launch resumes on its own once it has. Same raw ping, no composer, no card.
+    if ($StopReason -in @('operator_work_to_human', 'claim_refused')) {
         Send-NotificationIfChanged -State $NotifyState -Key $Key `
             -Signature $Signature -Message $RawFallback
         return
@@ -9414,8 +9447,9 @@ try {
 
         if ($verdict.reason -and $needsHuman.ContainsKey($verdict.reason)) {
             # Signature carries the reason too, so a thread that changes *how* it is stuck re-alerts
-            # even when last_msg has not moved.
-            $sig = "$($verdict.reason):$($verdict.last_msg)"
+            # even when last_msg has not moved (and a claim_refused stop its verdict).
+            $sig = Get-StopNotificationSignature -Verdict $verdict
+            $phraseDetail = Get-StopPhraseDetail -Verdict $verdict
 
             # T-decision-request-composer S2 + T-decision-material-push (msg-1445 §W-3): the whole
             # "the loop is parked on a human decision" sequence is one call. Send-HumanParkAlert
@@ -9428,7 +9462,7 @@ try {
             # every other reason the two are the same string.
             $rawFallback = ("MindWire: **$thread** ($($cand.project)) — " +
                             (Get-StopReasonPhrase -StopReason $verdict.reason `
-                                -BlockedTarget "$($verdict.blocked_target)") +
+                                -BlockedTarget $phraseDetail) +
                             " (reason=$($verdict.reason), rounds=$($verdict.rounds), $($verdict.last_msg))。" +
                             "chatroom を確認してください。")
             Send-HumanParkAlert -PendingDecisionsState $pendingDecisionsState `
@@ -9437,7 +9471,7 @@ try {
                 -Project $cand.project -ThreadId $thread `
                 -Signature $sig -LastMsgId $verdict.last_msg `
                 -StopReason $verdict.reason -Rounds $verdict.rounds `
-                -RawFallback $rawFallback -BlockedTarget "$($verdict.blocked_target)"
+                -RawFallback $rawFallback -BlockedTarget $phraseDetail
         }
 
         if ($verdict.rounds -gt 0) {
