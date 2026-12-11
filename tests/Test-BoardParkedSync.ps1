@@ -47,6 +47,9 @@ function New-Row {
         key = "p1/$Tid"; project = 'p1'; thread_id = $Tid; head_msg_id = $Head; token = 'human'
         lane = $Lane; operator_task = 'secret free text'; protocol_violation = $false
         last_msg_at = $LastMsgAt; jev_ask_score = 0.9; jev_line = 'jev free text'
+        # T-discretion-precedents-inject-into-role-turns PR-3: the precedents keys of the material
+        # PUT must not ride along on the parked index either (W6 stays five keys).
+        precedents_state = 'ok'; precedents_hash = ('a' * 64); precedents_injected_hash = ('b' * 64)
     }
 }
 $base = 'http://board.example:8000/'
@@ -73,6 +76,7 @@ foreach ($r in @($body.rows)) {
 Check 'W6: each row carries exactly the five contract keys' $keysOk
 $rawBody = New-ParkedIndexBody -Probe $probe -GeneratedAt $now1
 Check 'W6: no free text on the wire' (-not $rawBody.Contains('secret free text') -and -not $rawBody.Contains('jev free text'))
+Check 'W6: no precedents key on the wire (PR-3)' (-not $rawBody.Contains('precedents'))
 
 # --- W2: complete and empty -> rows [] ----------------------------------------------------------
 Reset-Fake

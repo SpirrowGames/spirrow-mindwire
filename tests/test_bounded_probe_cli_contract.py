@@ -99,7 +99,9 @@ def test_every_call_site_was_found() -> None:
     # T-unified-stop-watchdog (msg-10652) adds the daily wip_gc -> scripts/wip_gc.py: twenty-nine.
     # T-discretion-precedents-inject-into-role-turns (PR #679 ruling) adds
     # Invoke-PrecedentsHealth -> -m spirrow_mindwire.cli precedents-health: thirty.
-    assert len(_SITES) == 30, _SITES
+    # PR-3 of the same thread adds Get-OperatorWorkMaterial -> operator_work_material.py:
+    # thirty-one.
+    assert len(_SITES) == 31, _SITES
 
 
 def test_wip_gc_call_site_resolves_to_its_script() -> None:
@@ -158,6 +160,14 @@ def test_jev_material_call_site_resolves_to_the_2e_2b_2_script() -> None:
     assert sites.get('"jev-material-$Project"') == (
         "jev_material.py",
         ["--annotations", "--project", "--thread-id", "--head-msg-id"],
+    )
+
+
+def test_operator_work_material_call_site_resolves_to_the_pr3_script() -> None:
+    sites = {label: (target, flags) for label, target, flags in _SITES}
+    assert sites.get('"operator-work-material-$Project"') == (
+        "operator_work_material.py",
+        ["--project", "--thread-id"],
     )
 
 

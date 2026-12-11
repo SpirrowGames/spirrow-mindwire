@@ -90,6 +90,7 @@ from .exceptions import (
     DecisionComposerError,
     DecisionComposerTimeoutError,
 )
+from .operator_work import PRECEDENTS_KEYS, precedents_fields
 from .ports import DecisionRequestComposer
 from .stub import DEFAULT_STUB_IDENTITY, FailingStubComposer, StubComposer
 from .value_objects import (
@@ -728,6 +729,16 @@ def main(argv: list[str] | None = None) -> int:
             "$DecisionComposerTimeoutSeconds; kept as a knob for tests."
         ),
     )
+    parser.add_argument(
+        "--precedents-fields",
+        action="store_true",
+        help=(
+            "PR-3 (T-discretion-precedents-inject-into-role-turns, rev.3 Obj-2-2): copy the head's "
+            "own precedents marker into extras (precedents_state / precedents_hash / "
+            "precedents_injected_hash). The wrapper passes it only while "
+            "MINDWIRE_MATERIAL_PUT_OPERATOR_WORK is on; without it the envelope is unchanged."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.input == "-":
@@ -745,6 +756,9 @@ def main(argv: list[str] | None = None) -> int:
     # Parked-lane keys (_PARKED_LANE_KEYS): written AFTER the composer-extras merge below so the
     # tail fetch is their only source (Bohr msg-6236 §4).
     parked_extras: dict[str, str] = {}
+    # Precedents keys (PRECEDENTS_KEYS): from the same head as the parked-lane keys, only when
+    # --precedents-fields is given, and written after the composer merge like them.
+    precedents_extras: dict[str, str] = {}
     if args.tail > 0:
         try:
             (
@@ -799,9 +813,10 @@ def main(argv: list[str] | None = None) -> int:
                 # the lane on the material and ``head_msg_id_read`` cannot describe two different
                 # messages. Classified on the pre-cap body: the markers sit at the end. A fetcher
                 # that returns no raw body falls back to the (possibly capped) tail body.
-                parked_extras = _parked_lane_extras(
-                    head_body_raw if head_body_raw is not None else fetched_tail[-1].body
-                )
+                head_body = head_body_raw if head_body_raw is not None else fetched_tail[-1].body
+                parked_extras = _parked_lane_extras(head_body)
+                if args.precedents_fields:
+                    precedents_extras = precedents_fields(head_body)
 
     composer = _build_composer(
         args.backend,
@@ -828,6 +843,13 @@ def main(argv: list[str] | None = None) -> int:
     if parked_extras or any(k in envelope.extras for k in _PARKED_LANE_KEYS):
         merged = {k: v for k, v in envelope.extras.items() if k not in _PARKED_LANE_KEYS}
         merged.update(parked_extras)
+        envelope = dataclasses.replace(envelope, extras=merged)
+    # The precedents keys are this CLI's alone while --precedents-fields is given: a same-named key
+    # from the composer is dropped, and a head with no marker sends none of the three (rev.2 D-3).
+    # Without the flag nothing is touched, so the envelope is what it was before PR-3.
+    if args.precedents_fields:
+        merged = {k: v for k, v in envelope.extras.items() if k not in PRECEDENTS_KEYS}
+        merged.update(precedents_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The rules-hash keys (_RULES_HASH_KEYS) are this CLI's alone, like the parked-lane keys: drop
     # any the composer returned, then put in the values computed here (Obj-1-3, msg-9994).

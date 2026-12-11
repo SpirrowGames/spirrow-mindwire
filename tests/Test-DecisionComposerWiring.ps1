@@ -97,7 +97,13 @@ $needed = @(
     'Set-MaterialMissing',
     'Clear-MaterialMissingIfAdvanced',
     'Invoke-MaterialMissingRetry',
-    'Get-MaterialMissingDigestLines'
+    'Get-MaterialMissingDigestLines',
+    # T-discretion-precedents-inject-into-role-turns PR-3 (D-6): the switch, the precedents keys and
+    # the operator-work material push. Get-OperatorWorkMaterial is replaced by a stub (the seam).
+    'Test-MaterialPutOperatorWork',
+    'Get-PrecedentsFields',
+    'Get-OperatorWorkMaterial',
+    'Push-OperatorWorkMaterial'
 )
 foreach ($name in $needed) {
     $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
@@ -106,6 +112,17 @@ foreach ($name in $needed) {
 }
 # The real Get-JevMaterial, kept before the stub below replaces it (2e-2b-2 tests at the end).
 $script:realGetJevMaterial = ${function:Get-JevMaterial}
+# The real Get-OperatorWorkMaterial, kept for its output-parsing tests (PR-3 section at the end).
+$script:realGetOperatorWorkMaterial = ${function:Get-OperatorWorkMaterial}
+# PR-3: every test above the PR-3 section runs with the switch off, as production does by default.
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
+$script:owCalls = 0
+$script:owReturn = @{ material = $null; skip = 'lane=decision'; error = $null }
+function Get-OperatorWorkMaterial {
+    param([string]$Project, [string]$ThreadId)
+    $script:owCalls++
+    return $script:owReturn
+}
 
 # The wrapper's Invoke-ComposerCli is what we override for A-2 / A-3 without ever running uv.
 # The counter records how many times the composer was actually shelled out to.
@@ -1789,6 +1806,191 @@ Check 'rules retry 400 again with spawn_blocked: outcome missing' 'missing' $r.o
 Check 'rules retry 400 again with spawn_blocked: reason put_http_400' 'put_http_400' $r.reason
 CheckTrue 'rules retry 400 again with spawn_blocked: FAILED line carries retry=http_400' `
     ($script:logLines[1] -match '^material push FAILED \(non-fatal\): p/T-rl .*rules=dropped \(first_put=http_400/InvalidMaterialPayload\) retry=http_400 spawn_blocked=sent\(n=1\) — HTTP 400') ($script:logLines -join "`n")
+# ===============================================================================================
+# T-discretion-precedents-inject-into-role-turns PR-3 (Bohr msg-11551 D-6, msg-11555 Obj-2-2,
+# msg-11771 against magickit A-6; Einstein go msg-11983). Behind MINDWIRE_MATERIAL_PUT_OPERATOR_WORK
+# (off by default): off sends exactly what was sent before; on sends the operator-work material
+# (head_msg_id / parked_lane / operator_task in full) and the head's precedents keys, and records a
+# refusal from magickit's actual answer.
+# ===============================================================================================
+Write-Host ''
+Write-Host '--- PR-3: operator-work material and precedents keys ---'
+$script:owLog = New-Object System.Collections.Generic.List[string]
+function Write-Log { param([string]$Message) $script:owLog.Add($Message) }
+$script:owBodies = New-Object System.Collections.Generic.List[string]
+$script:owPutReturn = @{ ok = $true; status = 200; body = '{"stored":true}'; elapsed_ms = 5; error = $null }
+function Invoke-MaterialPut {
+    param([string]$Url, [string]$BodyJson, [int]$TimeoutSec = 10)
+    $script:owBodies.Add($BodyJson)
+    $script:callOrder.Add('material')
+    return $script:owPutReturn
+}
+function Reset-Ow {
+    Reset-MaterialSpy
+    $script:owLog.Clear(); $script:owBodies.Clear(); $script:owCalls = 0
+    $script:owPutReturn = @{ ok = $true; status = 200; body = '{"stored":true}'; elapsed_ms = 5; error = $null }
+}
+function Invoke-OwAlert {
+    param([string]$Sig = 'operator_work_to_human:msg-9', [hashtable]$Notified = @{})
+    Send-HumanParkAlert -PendingDecisionsState @{} -NotifyState $Notified `
+        -Key 'p/T-op' -Project 'p' -ThreadId 'T-op' -Signature $Sig -LastMsgId 'msg-9' `
+        -StopReason 'operator_work_to_human' -Rounds 0 -RawFallback 'raw ping for T-op'
+}
+$longTask = 'run the migration by hand on the host; ' + ('x' * 600)
+$okMaterial = [PSCustomObject]@{
+    head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = $longTask
+    precedents_state = 'ok'; precedents_hash = ('a' * 64); precedents_injected_hash = ('b' * 64)
+}
+$precEnvelope = [PSCustomObject]@{
+    composer_status = 'ok'
+    signature       = 'human:msg-1'
+    extras          = [PSCustomObject]@{
+        head_msg_id_read = 'msg-777'; precedents_state = 'ok'
+        precedents_hash = ('a' * 64); precedents_injected_hash = ('b' * 64)
+    }
+    output          = [PSCustomObject]@{ question = 'Adopt A or B?' }
+}
+
+# --- off (the default) ---------------------------------------------------------------------------
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
+CheckTrue 'PR-3 switch: unset is off' (-not (Test-MaterialPutOperatorWork))
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = 'yes'
+CheckTrue 'PR-3 switch: a value other than on is off' (-not (Test-MaterialPutOperatorWork))
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = ' ON '
+CheckTrue 'PR-3 switch: on (case and spaces ignored)' (Test-MaterialPutOperatorWork)
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
+
+Reset-Ow
+$script:owReturn = @{ material = $okMaterial; skip = $null; error = $null }
+Invoke-OwAlert
+Check 'PR-3 operator work: flag off: the material script is not run' 0 $script:owCalls
+Check 'PR-3 operator work: flag off: no PUT' 0 $script:owBodies.Count
+Check 'PR-3 operator work: flag off: notification is the raw fallback' 'raw ping for T-op' $script:notificationLastMessage
+Check 'PR-3 operator work: flag off: no log line' 0 $script:owLog.Count
+
+Reset-Ow
+$offPush = Push-DecisionMaterial -NotifyState @{} -Key 'p/T-d' -Signature 'human:msg-1' `
+    -Project 'p' -ThreadId 'T-d' -StopReason 'human' -Envelope $precEnvelope
+$plainPush = $null
+$offBody = $script:owBodies[0]
+$offLine = $script:owLog[0]
+Reset-Ow
+$plainEnvelope = [PSCustomObject]@{
+    composer_status = 'ok'; signature = 'human:msg-1'
+    extras = [PSCustomObject]@{ head_msg_id_read = 'msg-777' }
+    output = [PSCustomObject]@{ question = 'Adopt A or B?' }
+}
+$plainPush = Push-DecisionMaterial -NotifyState @{} -Key 'p/T-d' -Signature 'human:msg-1' `
+    -Project 'p' -ThreadId 'T-d' -StopReason 'human' -Envelope $plainEnvelope
+Check 'PR-3 decision PUT: flag off: body is byte-identical to a head without precedents extras' $script:owBodies[0] $offBody
+CheckTrue 'PR-3 decision PUT: flag off: no precedents key in the body' (-not $offBody.Contains('precedents')) $offBody
+Check 'PR-3 decision PUT: flag off: log line is identical too' $script:owLog[0] $offLine
+Check 'PR-3 composer args: flag off: no --precedents-fields' `
+    'run --no-sync python -m spirrow_mindwire.decision_request.cli --backend claude-code --identity "Composer" --tail 5' `
+    (Get-ComposerCliArguments -Backend 'claude-code' -Identity 'Composer' -TailCount 5)
+
+# --- on ------------------------------------------------------------------------------------------
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = 'on'
+Check 'PR-3 composer args: flag on: --precedents-fields appended' `
+    'run --no-sync python -m spirrow_mindwire.decision_request.cli --backend claude-code --identity "Composer" --tail 5 --precedents-fields' `
+    (Get-ComposerCliArguments -Backend 'claude-code' -Identity 'Composer' -TailCount 5 -PrecedentsFields $true)
+
+Reset-Ow
+$script:owReturn = @{ material = $okMaterial; skip = $null; error = $null }
+$notified = @{}
+Invoke-OwAlert -Notified $notified
+Check 'PR-3 operator work: flag on: one PUT' 1 $script:owBodies.Count
+Check 'PR-3 operator work: flag on: PUT before the notification' 'material,notification' ($script:callOrder -join ',')
+$b = $script:owBodies[0] | ConvertFrom-Json
+Check 'PR-3 operator work: body keys are the A-6 three plus the precedents keys' `
+    'head_msg_id,parked_lane,operator_task,precedents_state,precedents_hash,precedents_injected_hash' `
+    (@($b.PSObject.Properties.Name) -join ',')
+Check 'PR-3 operator work: head_msg_id is the head the script read' 'msg-9' $b.head_msg_id
+Check 'PR-3 operator work: parked_lane=operator_work' 'operator_work' $b.parked_lane
+Check 'PR-3 operator work: operator_task is the full text, not cut (> 500 chars)' $longTask $b.operator_task
+Check 'PR-3 operator work: precedents_hash copied' ('a' * 64) $b.precedents_hash
+Check 'PR-3 operator work: notification is still the raw fallback' 'raw ping for T-op' $script:notificationLastMessage
+CheckTrue 'PR-3 operator work: pushed line names the task length' `
+    ($script:owLog[0] -match '^material push \(operator_work\): p/T-op head=msg-9 operator_task_chars=639 precedents=ok') ($script:owLog -join "`n")
+Invoke-OwAlert -Notified $notified
+Check 'PR-3 operator work: same signature: no second PUT (DM-3)' 1 $script:owBodies.Count
+Check 'PR-3 operator work: same signature: no second notification' 1 $script:notificationCallCount
+
+Reset-Ow
+$script:owReturn = @{ material = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = 'press the button' }; skip = $null; error = $null }
+Invoke-OwAlert
+$b = $script:owBodies[0] | ConvertFrom-Json
+Check 'PR-3 operator work: head without a marker: no precedents key at all' 'head_msg_id,parked_lane,operator_task' (@($b.PSObject.Properties.Name) -join ',')
+CheckTrue 'PR-3 operator work: head without a marker: log says precedents=absent' ($script:owLog[0] -match 'precedents=absent') ($script:owLog -join "`n")
+
+# A refusal is recorded from magickit's actual answer, distinct from a server error and from no answer.
+Reset-Ow
+$script:owReturn = @{ material = $okMaterial; skip = $null; error = $null }
+$script:owPutReturn = @{ ok = $false; status = 400; body = '{"detail":"operator_task longer than 500"}'; elapsed_ms = 3; error = 'HTTP 400' }
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's1' -Project 'p' -ThreadId 'T-op'
+Check 'PR-3 operator work: 400: outcome refused' 'refused' $r.outcome
+Check 'PR-3 operator work: 400: the task was sent, not dropped or cut locally' $longTask (($script:owBodies[0] | ConvertFrom-Json).operator_task)
+CheckTrue 'PR-3 operator work: 400: REFUSED by magickit line with status, body and length' `
+    ($script:owLog[0] -match '^material push REFUSED by magickit \(operator_work, non-fatal\): p/T-op head=msg-9 operator_task_chars=639 precedents=ok — HTTP 400 \{"detail":"operator_task longer than 500"\}') ($script:owLog -join "`n")
+Reset-Ow
+$script:owReturn = @{ material = $okMaterial; skip = $null; error = $null }
+$script:owPutReturn = @{ ok = $false; status = 503; body = 'down'; elapsed_ms = 3; error = 'HTTP 503' }
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's1' -Project 'p' -ThreadId 'T-op'
+Check 'PR-3 operator work: 503: outcome failed, not refused' 'failed' $r.outcome
+CheckTrue 'PR-3 operator work: 503: FAILED (HTTP 503) line' ($script:owLog[0] -match '^material push FAILED \(operator_work, HTTP 503, non-fatal\)') ($script:owLog -join "`n")
+Reset-Ow
+$script:owReturn = @{ material = $okMaterial; skip = $null; error = $null }
+$script:owPutReturn = @{ ok = $false; status = $null; body = $null; elapsed_ms = 3; error = 'HttpRequestException: connection refused' }
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's1' -Project 'p' -ThreadId 'T-op'
+Check 'PR-3 operator work: no answer: outcome failed' 'failed' $r.outcome
+CheckTrue 'PR-3 operator work: no answer: FAILED (transport) line, never REFUSED' `
+    ($script:owLog[0] -match '^material push FAILED \(operator_work, transport, non-fatal\).*connection refused') ($script:owLog -join "`n")
+
+# The head moved or could not be read: no PUT, one line, the notification still goes out.
+Reset-Ow
+$script:owReturn = @{ material = $null; skip = 'lane=decision'; error = $null }
+Invoke-OwAlert
+Check 'PR-3 operator work: head is not operator work: no PUT' 0 $script:owBodies.Count
+Check 'PR-3 operator work: head is not operator work: notification fired' 1 $script:notificationCallCount
+CheckTrue 'PR-3 operator work: head is not operator work: skip line names why' ($script:owLog[0] -match '^material push skipped \(operator_work\): p/T-op — lane=decision') ($script:owLog -join "`n")
+Reset-Ow
+$script:owReturn = @{ material = $null; skip = $null; error = 'timed out' }
+Invoke-OwAlert
+Check 'PR-3 operator work: read failure: no PUT' 0 $script:owBodies.Count
+Check 'PR-3 operator work: read failure: notification fired' 1 $script:notificationCallCount
+
+# Decision PUT with the switch on: the head's precedents keys ride along; no marker, none of them.
+Reset-Ow
+$null = Push-DecisionMaterial -NotifyState @{} -Key 'p/T-d' -Signature 'human:msg-1' `
+    -Project 'p' -ThreadId 'T-d' -StopReason 'human' -Envelope $precEnvelope
+$b = $script:owBodies[0] | ConvertFrom-Json
+Check 'PR-3 decision PUT: flag on: precedents_state carried' 'ok' $b.precedents_state
+Check 'PR-3 decision PUT: flag on: precedents_injected_hash carried' ('b' * 64) $b.precedents_injected_hash
+CheckTrue 'PR-3 decision PUT: flag on: log line names precedents=ok' ($script:owLog[0] -match 'precedents=ok') ($script:owLog -join "`n")
+Reset-Ow
+$null = Push-DecisionMaterial -NotifyState @{} -Key 'p/T-d' -Signature 'human:msg-1' `
+    -Project 'p' -ThreadId 'T-d' -StopReason 'human' -Envelope $plainEnvelope
+CheckTrue 'PR-3 decision PUT: flag on, no marker: no precedents key' (-not $script:owBodies[0].Contains('precedents')) $script:owBodies[0]
+
+# The real seam's output parsing (Invoke-BoundedUvProbe stubbed; nothing shells out).
+$script:probeAnswer = $null
+function Invoke-BoundedUvProbe { param([string[]]$Arguments, [int]$TimeoutSeconds, [string]$Label) return $script:probeAnswer }
+$script:repoRoot = $repoRoot
+$script:OperatorWorkMaterialProbeTimeoutSeconds = 60
+$script:probeAnswer = @{ ok = $true; stdout = '{"material":{"head_msg_id":"msg-9","parked_lane":"operator_work","operator_task":"t"}}'; stderr = '' }
+$r = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-op'
+Check 'PR-3 seam: material parsed' 'msg-9' $r.material.head_msg_id
+$script:probeAnswer = @{ ok = $true; stdout = '{"material":null,"skip":"lane=decision"}'; stderr = '' }
+$r = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-op'
+CheckTrue 'PR-3 seam: skip parsed' ($null -eq $r.material -and $r.skip -eq 'lane=decision' -and $null -eq $r.error)
+$script:probeAnswer = @{ ok = $false; code = 1; stdout = ''; stderr = 'operator_work_material: thread unreadable: X' }
+$r = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-op'
+CheckTrue 'PR-3 seam: failed script is an error, not a skip' ($null -eq $r.material -and $r.error -match 'exit 1 — operator_work_material: thread unreadable') "$($r.error)"
+$script:probeAnswer = @{ ok = $true; stdout = 'not json'; stderr = '' }
+$r = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-op'
+Check 'PR-3 seam: unparseable output is an error' 'output unparseable' $r.error
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
+
 function Write-Log { param([string]$Message) }
 
 Write-Host ''
