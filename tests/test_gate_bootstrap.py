@@ -2024,6 +2024,77 @@ def test_inspect_gate_stale_worktree_records_upstream_sha(tmp_path: Path) -> Non
     assert evidence is not None and evidence[1] == origin_head
 
 
+def _stale_clone(tmp_path: Path) -> tuple[Path, str]:
+    """A clone parked on a gate-less branch while ``origin/main`` carries the gate."""
+    origin = tmp_path / "origin"
+    origin_head = _declared_repo(origin)
+    _git(origin, "branch", "-M", "main")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+    _git(clone, "config", "user.email", "tests@spirrow-mindwire.invalid")
+    _git(clone, "config", "user.name", "gate-bootstrap tests")
+    _git(clone, "config", "commit.gpgsign", "false")
+    _git(clone, "checkout", "-q", "-b", "old-branch")
+    (clone / ".mindwire-gate").unlink()
+    _git(clone, "commit", "-q", "-am", "drop gate on old-branch")
+    return clone, origin_head
+
+
+def test_inspect_gate_stale_worktree_sha_is_the_commit_checked(tmp_path: Path) -> None:
+    """PR #690 gate round 1: the ref moves between resolution and the gate check.
+
+    A real-git runner moves the upstream ref to a gate-less commit right
+    after the gate check (a concurrent fetch). The verdict and the
+    recorded sha must still name the same commit — the one that carries the
+    gate — never the gate-less commit the ref now points at.
+    """
+    clone, origin_head = _stale_clone(tmp_path)
+    # The gate-less commit B the "fetch" moves the refs to.
+    _git(clone, "update-ref", "refs/remotes/origin/moved", "HEAD")
+    gateless = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert gateless != origin_head
+
+    from spirrow_mindwire.gate_bootstrap import _GitRunner
+
+    class _MovingRefRunner(_GitRunner):
+        def ref_carries_gate(self, repo_dir: Path, ref: str) -> bool:
+            carries = super().ref_carries_gate(repo_dir, ref)
+            # The concurrent fetch lands right after the gate check. Code that
+            # resolves the sha only now would record the gate-less commit.
+            # origin/HEAD is symbolic to origin/main, so this moves both.
+            _git(repo_dir, "update-ref", "refs/remotes/origin/main", gateless)
+            return carries
+
+    result = inspect_gate("spirrow-x", clone, git=_MovingRefRunner())
+    assert result.status == GateStatus.STALE_WORKTREE
+    assert result.upstream_sha == origin_head
+    # The ref really did move: judging the ref name now would find no gate.
+    assert not _GitRunner().ref_carries_gate(clone, "origin/main")
+    # The recorded sha is the commit that carries the gate.
+    assert _GitRunner().ref_carries_gate(clone, result.upstream_sha)
+
+
+def test_inspect_gate_stale_worktree_unresolved_sha_records_none(tmp_path: Path) -> None:
+    """An unresolvable sha keeps the verdict but records no sha, so no close is issued."""
+    clone, _ = _stale_clone(tmp_path)
+
+    from spirrow_mindwire.gate_bootstrap import _GitRunner
+
+    class _NoShaRunner(_GitRunner):
+        def resolve_sha(self, repo_dir: Path, ref: str) -> str | None:
+            return None
+
+    result = inspect_gate("spirrow-x", clone, git=_NoShaRunner())
+    assert result.status == GateStatus.STALE_WORKTREE
+    assert result.upstream_sha is None
+    assert self_close_evidence_or_none(result) is None
+
+
 def _fixture_cases() -> list[dict[str, Any]]:
     data = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
     cases: list[dict[str, Any]] = data["cases"]

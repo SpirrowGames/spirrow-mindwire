@@ -496,14 +496,24 @@ def inspect_gate(
             ),
         )
 
-    if git.ref_carries_gate(repo_dir, ref):
+    # Resolve the mutable ref ONCE and judge the gate against that immutable
+    # sha, so the verdict and the sha the self-close trailer records name the
+    # same commit even if a concurrent fetch moves the ref in between
+    # (PR #690 gate round 1). Pinned by
+    # ``tests/test_gate_bootstrap.py::test_inspect_gate_stale_worktree_sha_is_the_commit_checked``.
+    # An unresolvable sha falls back to judging the ref name (the verdict is
+    # unchanged) with ``upstream_sha=None``, so no close is issued — pinned
+    # by ``tests/test_gate_bootstrap.py::``
+    # ``test_inspect_gate_stale_worktree_unresolved_sha_records_none``.
+    upstream_sha = git.resolve_sha(repo_dir, ref)
+    if git.ref_carries_gate(repo_dir, upstream_sha if upstream_sha is not None else ref):
         return RepoInspection(
             project=project,
             inspected_at=inspected_at,
             repo_dir=repo_dir,
             status=GateStatus.STALE_WORKTREE,
             upstream_ref=ref,
-            upstream_sha=git.resolve_sha(repo_dir, ref),
+            upstream_sha=upstream_sha,
             reason=(
                 f".mindwire-gate present at {ref}:.mindwire-gate but not in worktree — "
                 "checkout is on an older branch; alert suppressed"
