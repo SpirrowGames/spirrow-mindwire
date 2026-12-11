@@ -1290,9 +1290,14 @@ def _ruleset_actively_enforces(
 # Design: Bohr msg-11656 §D2 (v0.1), Obj-1-4 / Obj-1-7 answered in msg-11658 (v0.2), unchanged
 # through v0.8 (msg-11662 / 11664), S2 scope msg-11711, Einstein go msg-11870 / msg-11965.
 #
-# * P4a — the clone has ``refs/remotes/origin/develop`` after ``git fetch --prune origin``. The
-#   same clone ref is what gh guard D1 reads (``gh_develop_missing``), so the two never disagree,
-#   and ``--prune`` makes a develop deleted on the remote disappear here too (Obj-1-7). A fetch
+# * P4a — the clone has ``refs/remotes/origin/develop`` after a pruning fetch. The same clone
+#   ref is what gh guard D1 reads (``gh_develop_missing``), so the two never disagree (Obj-1-7:
+#   the clone ref, not ``ls-remote``). The fetch names its refspec explicitly,
+#   ``+refs/heads/*:refs/remotes/origin/*``, instead of relying on the clone's configured one: a
+#   clone whose configured refspec covers only main (``clone --single-branch``) would otherwise
+#   fetch successfully without ever getting develop, and P4a would ask the human to create a
+#   branch that exists (PR #693 gate round 1 Obj-2). The explicit refspec succeeds whether or not
+#   develop exists, and ``--prune`` drops a develop deleted on the remote (Obj-1-7). A fetch
 #   that FAILED is not evidence that develop is missing (Obj-1-4): it defers the run as
 #   ``develop_check_unavailable`` (exit 11, no "create develop" task, the next tick checks again).
 #   A fetch that succeeded with no ref refuses the run as ``develop_branch_missing`` (exit 13),
@@ -1311,6 +1316,8 @@ DEVELOP_BRANCH = "develop"
 REQUIRED_DEFAULT_BRANCH = "main"
 DEVELOP_BRANCH_MISSING = "develop_branch_missing"
 DEVELOP_CHECK_UNAVAILABLE = "develop_check_unavailable"
+#: Named explicitly so the fetch does not depend on the clone's configured refspec (Obj-2 above).
+_P4_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
 # Under the shared P1 deadline (150s), so a hung fetch cannot hold the run past it.
 P4_FETCH_TIMEOUT_S = 120.0
 
@@ -1325,7 +1332,8 @@ any other failure raises."""
 def _develop_missing_text(owner_repo: str) -> str:
     return (
         f"{DEVELOP_BRANCH_MISSING}: preflight P4a failed: {owner_repo} has no `develop` branch "
-        f"(`git fetch --prune origin` succeeded and `refs/remotes/origin/develop` is absent). "
+        f"(`git fetch --prune origin {_P4_REFSPEC}` succeeded and "
+        f"`refs/remotes/origin/develop` is absent). "
         f"The role is NOT started; do not fall back to main. "
         f"HUMAN-TASK: {owner_repo} に main の先端から develop を作る "
         f"(default branch は main のまま、develop を名指しする ruleset は作らない; "
@@ -1366,13 +1374,13 @@ def preflight_develop_flow(
 
     # P4a. Fetch first: the ref read is only evidence once the fetch has succeeded.
     try:
-        run_git(repo_dir, ["fetch", "--prune", "origin"], P4_FETCH_TIMEOUT_S)
+        run_git(repo_dir, ["fetch", "--prune", "origin", _P4_REFSPEC], P4_FETCH_TIMEOUT_S)
     except Exception as exc:
         detail = _cap(str(exc) or type(exc).__name__)
         raise PreflightDeferredError(
             owner=first_owner,
             repo=first_repo,
-            endpoint="git fetch --prune origin",
+            endpoint=f"git fetch --prune origin {_P4_REFSPEC}",
             attempts=1,
             last_stderr=detail,
             reason=DEVELOP_CHECK_UNAVAILABLE,

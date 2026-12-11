@@ -526,39 +526,24 @@ async def test_d3_advisory_chain_on_develop_triages_once_then_merges() -> None:
     assert prior_advisory_approvals(pairs, _PR) == 2
 
 
-# ---- D2: the replay paths carry no base; the relay reads it once, only when it matters ------- #
+# ---- D2, narrowed by PR #693 gate round 1 Obj-1: the replay paths carry no base, and the relay
+# no longer reads one for them. Only the base the review captured can authorize a MERGE, so a
+# replayed / skipped APPROVE waits for the human whatever the PR's base is now. ---------------- #
 
 
 @pytest.mark.anyio
-async def test_d2_replay_approve_reads_the_base_once_and_merges_on_develop() -> None:
-    driver = _BaseDriver("develop")
-    outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
-    relay = await _relay_with(_ThreadMcp(), outcome, driver)
-    assert relay["route"] is RelayRoute.MERGE
-    assert driver.base_reads == [PrRef("o", "r", 7)]
-
-
-@pytest.mark.anyio
-async def test_d2_replay_approve_on_main_reads_once_and_waits() -> None:
-    driver = _BaseDriver("main")
+@pytest.mark.parametrize("current_base", ["develop", "main", RuntimeError("github down")])
+async def test_d2_replay_approve_without_captured_base_waits_and_reads_nothing(
+    current_base: str | Exception,
+) -> None:
+    driver = _BaseDriver(current_base)
     outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
     relay = await _relay_with(_ThreadMcp(), outcome, driver)
     assert relay["route"] is RelayRoute.HUMAN
     assert is_merge_wait_relay(relay["content"])
-    assert len(driver.base_reads) == 1
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "exc", [MagickitMcpError("x"), RuntimeError("github down"), KeyError("base")]
-)
-async def test_d2_base_read_failure_fails_to_the_human(exc: Exception) -> None:
-    driver = _BaseDriver(exc)
-    outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
-    relay = await _relay_with(_ThreadMcp(), outcome, driver)
-    assert relay["route"] is RelayRoute.HUMAN
-    assert is_merge_wait_relay(relay["content"])
-    assert len(driver.base_reads) == 1
+    assert not is_merge_self_relay(relay["content"])
+    assert driver.base_reads == []
+    assert verdict_base(relay["content"]) is None
 
 
 @pytest.mark.anyio

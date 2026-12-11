@@ -4545,7 +4545,14 @@ class Conductor:
             else None
         )
         base_ref = await self._read_pr_base_ref(pr_ref)
-        relay_route = advisory_promotion_route(relay_body, implementer, base_ref, ci_state)
+        # PR #693 gate round 1 Obj-1: a promotion may merge only on the base the promoted verdict
+        # was given against. A relay whose verdict-base marker is missing or names another base
+        # routes as an unread base would: the merge wait, never MERGE
+        # (tests/test_advisory_promotion.py::test_promotion_never_merges_off_another_base).
+        route_base = (
+            base_ref if base_ref is not None and verdict_base(relay_body) == base_ref else None
+        )
+        relay_route = advisory_promotion_route(relay_body, implementer, route_base, ci_state)
         relay_id = _msg_id(relay) or "<unknown>"
         latest_id = _msg_id(latest) or "<unknown>"
         if relay_route is RelayRoute.MERGE and implementer:

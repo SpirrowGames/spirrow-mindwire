@@ -76,8 +76,9 @@ def _p4(tmp_path: Path, git: _Git, responses: dict[str, Any] | None = None) -> N
 def test_passes_when_develop_exists_default_is_main_and_no_ruleset(tmp_path: Path) -> None:
     git = _Git()
     _p4(tmp_path, git)
-    # The fetch prunes, and the ref is read only after it (Obj-1-7).
-    assert git.calls == [["fetch", "--prune", "origin"]]
+    # The fetch prunes (Obj-1-7) and names its refspec, so it does not depend on the clone's
+    # configured one (PR #693 gate round 1 Obj-2); the clone ref is read only after it.
+    assert git.calls == [["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"]]
     assert git.reads == ["refs/remotes/origin/develop"]
 
 
@@ -198,3 +199,55 @@ def test_loop_runner_preflight_runs_p4_after_p0_to_p3(
     with pytest.raises(PreflightError) as ei:
         loop_runner._preflight(Stage3LoopConfig(repo_dir=tmp_path))
     assert order == ["gate", "p4"] and ei.value.check == "P4"
+
+
+def test_real_git_single_branch_clone_with_develop_on_the_remote_passes(tmp_path: Path) -> None:
+    # PR #693 gate round 1 Obj-2: a clone whose refspec fetches only main has no
+    # refs/remotes/origin/develop after a plain fetch. P4a's fetch names its own refspec,
+    # so it gets develop's tracking ref anyway, and passes; it does not ask the human to create it.
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    clone = tmp_path / "clone"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(tmp_path, "init", "-q", "-b", "main", str(seed))
+    git(
+        seed,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+    )
+    git(seed, "push", "-q", str(remote), "main", "main:develop")
+    git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--single-branch",
+        "--branch",
+        "main",
+        f"file://{remote.as_posix()}",
+        str(clone),
+    )
+    probe = subprocess.run(
+        ["git", "-C", str(clone), "show-ref", "--verify", "--quiet", "refs/remotes/origin/develop"]
+    )
+    assert probe.returncode == 1  # the single-branch clone really lacks the tracking ref
+
+    preflight_develop_flow(
+        clone,
+        api_caller=_api(_healthy()),
+        remote_reader=lambda _p: [("origin", _URL)],
+        sleep=lambda _s: None,
+    )
+    probe = subprocess.run(
+        ["git", "-C", str(clone), "show-ref", "--verify", "--quiet", "refs/remotes/origin/develop"]
+    )
+    assert probe.returncode == 0  # fetched explicitly, so gh guard D1 sees it too

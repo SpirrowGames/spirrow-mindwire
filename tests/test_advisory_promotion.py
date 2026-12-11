@@ -498,3 +498,31 @@ async def test_unread_current_base_keeps_head_only_r6_but_never_reaches_merge_se
     assert render_merge_self_line(_PR, _HEAD) not in body
     assert advisory_promoted_route(body, _HEAD) == ADVISORY_PROMOTED_MERGE_WAIT
     assert outcome.stop_reason is StopReason.MERGE_WAIT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marker_base", ["main", None])
+async def test_promotion_never_merges_off_another_base(marker_base: str | None) -> None:
+    # PR #693 gate round 1 Obj-1: the promotion may merge only on the base the promoted verdict
+    # was given against. Admission's (head, base) key already keeps such a relay out of R6; this
+    # pins the promotion's own check, driven on the method: a relay reviewed on main (or with no
+    # marker) is never promoted to MERGE on develop.
+    mcp = _FakeChatroomMcp()
+    relay_body = _advisory_relay(base="main")
+    if marker_base is None:
+        relay_body = relay_body.replace(f"{render_verdict_base_marker('main')}\n\n", "")
+    mcp.seed(author=RELAY_AUTHOR, content=relay_body)
+    mcp.seed(author="Heisenberg", content=_TRIAGED)
+    gate = _BaseReadingGate(mcp, "develop")
+    conductor = _conductor(mcp, _ScriptedDispatcher(mcp, {}), orchestrator=gate)
+    messages = (await mcp.call_tool("chatroom_get_thread", {}))["messages"]
+    decision = AdmissionResult(
+        admission=GateAdmission.ALREADY_REVIEWED, rule="R6", reason="already reviewed"
+    )
+    note, route = await conductor._post_advisory_promotion(
+        _PR, decision, _rollup(*_GREEN), messages[0], messages[1]
+    )
+    body = note["content"]
+    assert route.value != "merge"
+    assert render_merge_self_line(_PR, _HEAD) not in body
+    assert advisory_promoted_route(body, _HEAD) == ADVISORY_PROMOTED_MERGE_WAIT

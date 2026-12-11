@@ -13,6 +13,9 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.conductor.gate_records import (
+    RelayRoute,
+    is_merge_self_relay,
+    is_merge_wait_relay,
     render_relay_heading,
     render_verdict_base_marker,
     verdict_base,
@@ -144,21 +147,61 @@ async def test_a_review_without_its_base_writes_no_marker() -> None:
     assert verdict_heads_on_base([body], "main") == frozenset()
 
 
-@pytest.mark.anyio
-async def test_the_routing_base_read_is_not_used_for_the_marker() -> None:
-    # An APPROVE with green CI and an implementer reads the base at relay time to route it.
-    # That read decides the route only; the marker still names no base.
-    driver = _BaseDriver("develop")
-    outcome = PrReviewOutcome(
+def _approve(base_ref: str | None) -> PrReviewOutcome:
+    return PrReviewOutcome(
         verdict=ReviewEvent.APPROVE,
         body="ok",
         ci_state=CiState.SUCCESS,
         head_sha=_HEAD,
-        base_ref=None,
+        base_ref=base_ref,
     )
-    body = await _post(outcome, driver)
-    assert len(driver.reads) == 1
+
+
+async def _relay_of(outcome: PrReviewOutcome, driver: _BaseDriver) -> dict[str, Any]:
+    orch = PrReviewOrchestrator(_ThreadMcp(), driver=driver)  # type: ignore[arg-type]
+    return await orch._post_design_relay(
+        project="p", design_thread="T-x", pr_ref=_PR, outcome=outcome, implementer="H"
+    )
+
+
+@pytest.mark.anyio
+async def test_retargeted_approve_reviewed_on_main_never_merges() -> None:
+    # PR #693 gate round 1 Obj-1: a green APPROVE reviewed against main, the PR then retargeted
+    # to develop before the relay. The route is decided on the reviewed base (main), so the
+    # relay is the merge wait, carries no MERGE-SELF line, and never reads the moved base.
+    driver = _BaseDriver("develop")
+    relay = await _relay_of(_approve("main"), driver)
+    body = str(relay["content"])
+    assert relay["route"] is RelayRoute.HUMAN
+    assert is_merge_wait_relay(body)
+    assert not is_merge_self_relay(body)
+    assert driver.reads == []
+    assert verdict_base(body) == "main"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("current_base", ["develop", "main"])
+async def test_approve_without_captured_base_never_merges(current_base: str) -> None:
+    # A replayed / head-unchanged-skip APPROVE captured no base. It is never merged, even when
+    # the PR's base is develop now: the relay does not read the base, routes to the merge wait,
+    # and writes no marker, so admission reading the base never reuses the verdict.
+    driver = _BaseDriver(current_base)
+    relay = await _relay_of(_approve(None), driver)
+    body = str(relay["content"])
+    assert relay["route"] is RelayRoute.HUMAN
+    assert not is_merge_self_relay(body)
+    assert driver.reads == []
     assert verdict_base(body) is None
+    assert verdict_heads_on_base([body], current_base) == frozenset()
+
+
+@pytest.mark.anyio
+async def test_approve_on_the_captured_develop_base_still_merges() -> None:
+    driver = _BaseDriver(AssertionError("not read"))
+    relay = await _relay_of(_approve("develop"), driver)
+    assert relay["route"] is RelayRoute.MERGE
+    assert is_merge_self_relay(str(relay["content"]))
+    assert verdict_base(str(relay["content"])) == "develop"
 
 
 @pytest.mark.anyio
