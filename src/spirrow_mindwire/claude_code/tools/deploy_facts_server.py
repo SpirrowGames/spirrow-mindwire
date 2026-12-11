@@ -149,10 +149,20 @@ _RULES_HASH_VALUE_RE = re.compile(
     r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules_commit=| rules=)"
 )
 # `` rules_commit=<40 hex>`` (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §2): the
-# spirrow-docs commit of the version on the PUT, written after ``rules_snapshot=`` and before
-# `` rules_origin=`` / `` rules=``. Same once-only anchor rule as ``rules_hash``.
-_RULES_COMMIT_ANCHOR = " rules_commit="
-_RULES_COMMIT_VALUE_RE = re.compile(r"([0-9a-f]{40})(?= rules_origin=| rules=)")
+# spirrow-docs commit of the version on the PUT. Get-RulesHashField writes it inside one
+# contiguous token run that starts at the (once-only) `` rules_hash=`` anchor:
+# ``rules_hash=<v>[ rules_snapshot=<w>][ rules_commit=<sha>][ rules_origin=<o>] rules=``.
+# The commit is read only at that position — never by searching ``rest`` for its own anchor,
+# so a `` rules_commit=`` inside diagnostic text (a lone one included) is never taken for the
+# field (#694 PR-gate round 1 Obj-2). A ``(rules_hash_error: …)`` after the hash breaks the run,
+# and the CLI sends no commit with an error anyway.
+_RULES_COMMIT_RUN_RE = re.compile(
+    r"(?:[0-9a-f]{8,128}|absent)"
+    r"(?: rules_snapshot=[a-z]{1,16})?"
+    r"(?: rules_commit=(?P<commit>[0-9a-f]{40}))?"
+    r"(?: rules_origin=[a-z]{1,16})?"
+    r" rules="
+)
 _RULES_ANCHOR = " rules="
 _RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
 
@@ -334,14 +344,16 @@ def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | N
 
 
 def _rules_commit_field(rest: str) -> str | None:
-    """``rules_commit`` at its structural position in ``rest``, or ``None`` (absent, or the anchor
-    is not unique on the line). pin: ``tests/test_deploy_facts_server.py::``
-    ``test_rules_commit_is_read_after_the_snapshot_token``."""
-    if rest.count(_RULES_COMMIT_ANCHOR) != 1:
+    """``rules_commit`` inside the structured token run after the once-only `` rules_hash=``
+    anchor, or ``None`` (absent from that run, the hash anchor not unique, or the run broken).
+    A `` rules_commit=`` anywhere else on the line — diagnostic text — is ignored. pin:
+    ``tests/test_deploy_facts_server.py::test_rules_commit_is_read_after_the_snapshot_token`` and
+    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field``."""
+    if rest.count(_RULES_HASH_ANCHOR) != 1:
         return None
-    at = rest.index(_RULES_COMMIT_ANCHOR) + len(_RULES_COMMIT_ANCHOR)
-    m = _RULES_COMMIT_VALUE_RE.match(rest, at)
-    return m.group(1) if m else None
+    at = rest.index(_RULES_HASH_ANCHOR) + len(_RULES_HASH_ANCHOR)
+    m = _RULES_COMMIT_RUN_RE.match(rest, at)
+    return m.group("commit") if m else None
 
 
 def _bounded(records: list[dict[str, Any]], dropped: int) -> dict[str, Any]:

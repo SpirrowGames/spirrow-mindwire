@@ -530,9 +530,17 @@ def _rules_hash_extras(head: tuple[str, str, str] | None = None) -> dict[str, st
       That version is sent as is; its text comes from the snapshot ``<snapshot_dir>/<sha>.toml``
       and is checked against the sha. Nothing is fetched. A missing / mismatching snapshot still
       sends the hash and commit, with ``rules_list_error`` instead of ``rules_json``.
-    * **fetched** — no annotation (Decider off, or no judgement for this head): there is no
-      judgement to match, so the current version is read Magickit → clone ``origin/main``. This
-      CLI **never fetches** the clone (``allow_fetch=False``); only the Conductor does.
+      An annotation that records ``rules_sha256`` but no ``rules_commit`` sends the hash (and
+      the snapshot-checked list) without a commit.
+    * **no version** — an annotation for ``head`` that records no ``rules_sha256`` (written
+      before the field existed), or an annotation store that cannot be read: a judgement exists
+      or may exist, so the current rules are **not** sent in its place; the result is
+      ``rules_hash_error`` only (#694 PR-gate round 1 Obj-1).
+    * **fetched** — confirmed absence (no annotation file, or no annotation for this head; or
+      ``head`` unknown): there is no judgement to match, so the current version is read Magickit
+      → clone ``origin/main``. This CLI **never fetches** the clone (``allow_fetch=False``); only
+      the Conductor does. A malformed annotation line is skipped by the reader and counts as
+      absence.
     pin: ``tests/test_decision_request.py::TestCliRulesOrigin``.
 
     The local ``<data_dir>/config/tierc_rules.toml`` is never read.
@@ -555,18 +563,32 @@ def _rules_hash_extras(head: tuple[str, str, str] | None = None) -> dict[str, st
         if head is not None:
             try:
                 anns, _skipped = read_annotations(resolve_tierc_annotations_path(settings))
-            except OSError:
-                anns = {}
+            except OSError as exc:
+                # Whether Jev judged this head cannot be told: current rules would risk pairing
+                # an existing judgement with other articles (#694 PR-gate round 1 Obj-1).
+                return {
+                    "rules_hash_error": (
+                        f"annotation store unreadable, judged version unknown: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                }
             ann = anns.get(head)
-            if ann is not None and ann.rules_sha256 and ann.rules_commit:
+            if ann is not None:
+                if not ann.rules_sha256:
+                    # A judgement exists but names no version (written before the field
+                    # existed): the current rules are not sent in its place.
+                    return {
+                        "rules_hash_error": (
+                            "judgement for this head records no rules version; "
+                            "current rules withheld"
+                        )
+                    }
                 judged = ann
         if judged is not None:
-            assert judged.rules_sha256 is not None and judged.rules_commit is not None
-            out = {
-                "rules_hash": judged.rules_sha256,
-                "rules_commit": judged.rules_commit,
-                "rules_origin": "judged",
-            }
+            assert judged.rules_sha256 is not None
+            out = {"rules_hash": judged.rules_sha256, "rules_origin": "judged"}
+            if judged.rules_commit:
+                out["rules_commit"] = judged.rules_commit
             snap = resolve_tierc_rules_snapshot_dir(settings) / f"{judged.rules_sha256}.toml"
             try:
                 rules = parse_tierc_rules(snap.read_bytes(), source=str(snap))

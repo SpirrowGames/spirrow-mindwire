@@ -1604,7 +1604,7 @@ class TestCliRulesOrigin:
     def _base(self) -> TestCliRulesHashExtras:
         return TestCliRulesHashExtras()
 
-    def _annotate(self, tmp_path: Path, *, commit: str, sha: str) -> None:
+    def _annotate(self, tmp_path: Path, *, commit: str | None, sha: str | None) -> None:
         from spirrow_mindwire.decider.annotation import TierCAnnotation, append_annotation
 
         append_annotation(
@@ -1675,6 +1675,54 @@ class TestCliRulesOrigin:
         extras = base._run(monkeypatch, capsys)
         assert extras["rules_hash"] == sha and extras["rules_snapshot"] == "mismatch"
         assert "rules_json" not in extras
+
+    def test_judgement_without_a_rules_version_withholds_current_rules(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """#694 PR-gate round 1 Obj-1: a pre-migration annotation (no ``rules_sha256`` / no
+        ``rules_commit``) is a judgement whose version is unknown — the current rules are not
+        sent in its place."""
+        base = self._base()
+        base._write_rules(tmp_path)
+        self._annotate(tmp_path, commit=None, sha=None)
+        extras = base._run(monkeypatch, capsys)
+        assert "rules_hash_error" in extras
+        for key in ("rules_hash", "rules_commit", "rules_origin", "rules_json"):
+            assert key not in extras
+
+    def test_judgement_with_hash_but_no_commit_keeps_the_judged_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """#694 PR-gate round 1 Obj-1: a known judged hash is kept; no commit is invented."""
+        from test_tierc_rules_source import _git
+
+        base = self._base()
+        base._write_rules(tmp_path)
+        sha = load_tierc_rules_sha_bytes(_RULES_TOML)
+        self._annotate(tmp_path, commit=None, sha=sha)
+        snaps = base._data_dir(tmp_path) / "decider" / "rules"
+        snaps.mkdir(parents=True, exist_ok=True)
+        (snaps / f"{sha}.toml").write_bytes(_RULES_TOML)
+        base.docs.publish(self._V2, "v2")
+        _git(base.docs.clone, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        extras = base._run(monkeypatch, capsys)
+        assert (extras["rules_hash"], extras["rules_origin"]) == (sha, "judged")
+        assert "rules_commit" not in extras
+        assert [r["id"] for r in json.loads(extras["rules_json"])] == ["rule_1", "rule_2"]
+
+    def test_unreadable_annotation_store_withholds_current_rules(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """#694 PR-gate round 1 Obj-1: an annotation store that exists but cannot be read is not
+        confirmed absence."""
+        base = self._base()
+        base._write_rules(tmp_path)
+        store = base._data_dir(tmp_path) / "state" / "tierc_annotations.jsonl"
+        store.mkdir(parents=True)  # exists, but opening it raises OSError
+        extras = base._run(monkeypatch, capsys)
+        assert "annotation store unreadable" in extras["rules_hash_error"]
+        for key in ("rules_hash", "rules_commit", "rules_origin", "rules_json"):
+            assert key not in extras
 
     def test_no_judgement_reads_the_clone_without_fetching(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
