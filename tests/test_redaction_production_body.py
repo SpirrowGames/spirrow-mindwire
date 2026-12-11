@@ -14,6 +14,7 @@ import secrets
 from typing import Any
 
 import anyio
+import pytest
 
 from spirrow_mindwire.redaction import body
 from spirrow_mindwire.redaction.shape import same_shape
@@ -174,3 +175,52 @@ def test_p6_glob_shape() -> None:
         "truncated": False,
     }
     _p6(response, ("/home/m9fhost",), (_REL,))
+
+
+# MCP shapes captured by the P1 session on synthetic backends (harness .m9e/p1_mcp_shapes.json,
+# run at 65e3019c on 2026-12-11, SDK 0.1.77 / CLI 2.1.133): all 14 proposer MCP full names, each
+# a list of ``{"type": str, "text": str}`` content blocks (msg-11909 §1, msg-11916 §2 item 2).
+_MCP_CAPTURED = (
+    "mcp__mindwire-deploy-facts__deploy_records",
+    "mcp__mindwire-deploy-facts__deployed_contains",
+    "mcp__mindwire-deploy-facts__material_push_records",
+    "mcp__mindwire-readonly__chatroom_get_thread",
+    "mcp__mindwire-readonly__chatroom_list_events",
+    "mcp__mindwire-readonly__chatroom_list_threads",
+    "mcp__mindwire-readonly__deploy_history",
+    "mcp__mindwire-readonly__deploy_status",
+    "mcp__mindwire-readonly__deploy_targets",
+    "mcp__mindwire-readonly__get_identity",
+    "mcp__mindwire-readonly__get_task",
+    "mcp__mindwire-readonly__host_task_targets",
+    "mcp__mindwire-readonly__list_tasks",
+    "mcp__mindwire-readonly__service_health",
+)
+
+
+def test_p6_every_proposer_mcp_name_has_a_captured_shape() -> None:
+    """A name added to either server without a session capture fails here (msg-11909 §1)."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import DEPLOY_FACTS_ALLOWED_TOOLS
+    from spirrow_mindwire.claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
+
+    assert set(_MCP_CAPTURED) == set(READONLY_ALLOWED_TOOLS) | set(DEPLOY_FACTS_ALLOWED_TOOLS)
+
+
+@pytest.mark.parametrize("name", _MCP_CAPTURED)
+def test_p6_mcp_content_block_shape(name: str) -> None:
+    tok = _token()
+    payload = {
+        "id": "msg-1",
+        "body": f"addr 192.0.2.10 key {tok} path /home/m9fhost/conf/app.toml"
+        f" host build.m9f-example.com see {_REL} commit {_SHA} already <HOST_1>",
+        "items": [{"note": "ordinary words", "n": 3}],
+    }
+    response = [{"type": "text", "text": json.dumps(payload)}]
+    updated = _updated(body.decide({**_input(response), "tool_name": name}))
+    assert same_shape(response, updated)
+    assert updated[0]["type"] == "text"
+    text = updated[0]["text"]
+    for v in ("192.0.2.10", tok, "/home/m9fhost", "build.m9f-example.com"):
+        assert v not in text
+    for v in (_REL, _SHA, "<HOST_1>", "ordinary words", '"items"', '"note"'):
+        assert v in text
