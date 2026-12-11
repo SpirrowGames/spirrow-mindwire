@@ -97,7 +97,9 @@ def test_every_call_site_was_found() -> None:
     # A5 (D-5) adds the exit-8 slot-finish call with --guard-reason: twenty-seven.
     # A5 (D-6) adds Invoke-QuarantineGc -> -m spirrow_mindwire.cli quarantine-gc: twenty-eight.
     # T-unified-stop-watchdog (msg-10652) adds the daily wip_gc -> scripts/wip_gc.py: twenty-nine.
-    assert len(_SITES) == 29, _SITES
+    # T-discretion-precedents-inject-into-role-turns (PR #679 ruling) adds
+    # Invoke-PrecedentsHealth -> -m spirrow_mindwire.cli precedents-health: thirty.
+    assert len(_SITES) == 30, _SITES
 
 
 def test_wip_gc_call_site_resolves_to_its_script() -> None:
