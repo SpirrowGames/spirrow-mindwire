@@ -134,6 +134,7 @@ from ._sdk_job_hook import (
     JobState,
 )
 from ._session_isolation import session_isolation_kwargs
+from ._turn_observer import ObservingClient, TurnObserver, log_turn_observation
 from ._turn_telemetry import (
     TurnTelemetryState,
     log_context_usage,
@@ -516,6 +517,23 @@ class _Session:
     telemetry: TurnTelemetryState = field(default_factory=TurnTelemetryState)
 
 
+def _turn_clock_block(started: datetime, turn_timeout_seconds: float) -> str:
+    """D3 (T-implementer-long-job-outlives-turn-budget v3 §3): the turn's wall clock, in UTC."""
+    ceiling = started + timedelta(seconds=turn_timeout_seconds)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    return (
+        "TURN CLOCK: this turn started at "
+        f"{started.strftime(fmt)} and is cut off at {ceiling.strftime(fmt)} (UTC); "
+        "work cut off there is not posted. Check the time with `date -u` before anything long.\n"
+        "- Commit and push before you start a long gate run, so a cut-off loses nothing.\n"
+        "- Do not start what cannot finish before the cut-off; stop at a clean point and use "
+        "CONTINUE instead.\n"
+        "- Nobody receives the result of a background job after your turn ends: never end a "
+        "turn waiting on one. A job that runs for hours does not fit one turn; hand it back to "
+        "the proposer to re-scope."
+    )
+
+
 def _build_prompt(event: ChatroomEvent, own_role: Role) -> str:
     return build_turn_prompt(
         event, own_role, "Carry out the work in your role, then reply in the thread."
@@ -832,6 +850,10 @@ class ImplementerSdkAdapter:
             # the caller's UUID (``--session-id``), so the value declared before spawn is the
             # session's real id. Checked against the real CLI: msg-10355.
             kwargs["session_id"] = cc_session_uuid
+        # T-implementer-long-job-outlives-turn-budget v5 §2: partial stream events feed the
+        # observation-only watchdog (``_turn_observer``); the reply body is still built from
+        # complete AssistantMessage blocks only.
+        kwargs["include_partial_messages"] = True
         return ClaudeAgentOptions(**kwargs)
 
     async def spawn(
@@ -1076,13 +1098,18 @@ class ImplementerSdkAdapter:
         # raises ``SdkTurnTimeoutError`` which we wrap as
         # ``adapter.turn_timeout``.
         observed_uuid: list[str] = []
+        observing = ObservingClient(session.client, TurnObserver())
         try:
-            prompt = _build_prompt(event, session.own_role)
+            prompt = (
+                _build_prompt(event, session.own_role)
+                + "\n\n"
+                + _turn_clock_block(datetime.now(UTC), self._turn_timeout_seconds)
+            )
             log_prompt(event, prompt, session.telemetry)
             await session.client.query(prompt)
             job_state = session.job_state
             body = await _drain_reply_bounded(
-                session.client,
+                observing,
                 turn_timeout_seconds=self._turn_timeout_seconds,
                 on_init=observed_uuid.append,
                 on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
@@ -1119,6 +1146,13 @@ class ImplementerSdkAdapter:
             # T45: recorded on success AND failure (a timed-out turn is the one whose
             # transcript is wanted).
             await _note_cc_session_uuid(session, handle, next(iter(observed_uuid), None))
+            # Observation only (v6 §1): never raises into the turn.
+            with contextlib.suppress(Exception):
+                log_turn_observation(
+                    observing.observer.summary(
+                        outcome="result" if observing.saw_result else "no_result"
+                    )
+                )
 
         session.last_active_at = datetime.now(UTC)
         session.state = SessionState.IDLE

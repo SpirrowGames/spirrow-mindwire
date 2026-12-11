@@ -49,6 +49,10 @@ _NOT_SDK_BACKED: dict[str, str] = {
         "builds the env-override dict an adapter splats into its options.env; constructs no "
         "ClaudeAgentOptions and spawns nothing — isolation is applied by that adapter"
     ),
+    "_turn_observer.py": (
+        "watches the messages an existing session already streams (observation only); "
+        "constructs no ClaudeAgentOptions and spawns nothing"
+    ),
     "_turn_telemetry.py": (
         "builds the PreCompact hook value and log lines for options an adapter builds; "
         "constructs no ClaudeAgentOptions and spawns nothing — isolation is applied by the "
