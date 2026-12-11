@@ -218,3 +218,37 @@ ADR 番号 `21` は、`spec/adr_index.yaml` の既存最大連番が `20`（ADR-
 
 - D-1 の embodiment 表（`web_ai_chat`）と D-2（Conductor は Fermi を spawn しない）を「Fermi は人が駆動する identity なので embodiment に関係なく spawn しない」に意味付け直すことは、この節では扱わない（実態は terminal からの投稿もある: msg-8871 / msg-8898）。同スレッドの残件 R-1 として独立スレッドで扱い、その thread_id を同スレッドに記録するまでスレッドを close しない（msg-8935 §3）。
 - `NEXT: operator` の廃止（`HUMAN-TASK:` 形式への移行と cutoff）は同スレッドの設計の範囲で、この ADR は改訂しない。
+
+---
+
+## 8. Amendment (2026-12-11): Claude Duet — identity Noether と embodiment `duet_app`
+
+- **Status**: Accepted（**Takahito 承認済み 2026-12-11**、claude.ai セッションでの直接の承認。chatroom `spirrow-mindwire/T-noether-duet-background-identity` msg-11815 の裁定 D-1〜D-4）。設計は同スレッドの Bohr 設計 v1 / v2（msg-11825 / msg-11827）、Einstein の承認 msg-11828 / msg-11849。
+- **変えること**: Fermi の D-1（4 レイヤーの値）に embodiment `duet_app` の使い方を 1 つ足し、Fermi とは別の identity Noether を登録する。D-2〜D-6 と §7 は変えない。
+
+### 8.1 Noether（Duet のバックグラウンド監視・読み取り）
+
+| レイヤー | 値 |
+|---|---|
+| identity_name | `Noether` |
+| independence_class | `main-chain`（中身は Claude で、ループと同じ訓練分布） |
+| role | `allowed_roles = [reviewer]` のみ。読んで報告するだけで、起票・提案・裁定はしない |
+| embodiment（稼働形態） | `duet_app` |
+
+- Conductor は Noether を spawn しない（D-2 と同じ理由: `duet_app` を起動できる adapter はここに無い）。Noether は「自動起動できない identity」であり、人ではない。
+- 実装は Fermi と同じ出荷時既定の表（`src/spirrow_mindwire/identity/embodiment.py` の `DEFAULT_IDENTITY_EMBODIMENT`）に `Noether = duet_app` の 1 行を足すだけで、専用の admission 判定は作らない（Bohr msg-11825 DECIDED-1）。`NEXT: Noether` は D-3 と同じ spawn 不能の停止（`unspawnable_target_to_human`、`blocked_target=noether`）になる。§7 の owner 判定は Fermi に固有で、Noether には適用しない。
+- 運用側の表で Noether を `terminal_coding_agent` に上書きすることは、出荷時既定の上書き禁止（D-2）により load 時に拒否される。
+
+### 8.2 Fermi の embodiment `duet_app`
+
+- Duet のスレッドで Takahito が直接指示した裁定を chatroom に伝えるときは、Noether ではなく **Fermi** で投稿し、embodiment に `duet_app` を申告する。本文には従来どおり「Takahito 承認済み YYYY-MM-DD」を書く（D-5）。
+- Conductor の表にある Fermi の既定値 `web_ai_chat` は変えない。この表は spawn できるかどうかを決めるためのもので、投稿ごとの embodiment の申告ではない。
+
+### 8.3 Fermi 一本にしない理由（裁定 D-4）
+
+1. Duet が Takahito の不在中に Fermi として読むと Fermi の既読が進み、Fermi の既読が「Takahito がまだ見ていないもの」を表さなくなる。
+2. Fermi の `independence_class = human` は「Takahito が同席している」ことの記録であり、不在中の自律動作をそれで記録すると意味が崩れる。
+
+### 8.4 値の語彙と先行条件
+
+- `duet_app` は Prismind の `EMBODIMENT_VALUES` に入っていなければならない（mindwire の写しは部分集合でなければならない）。mindwire の変更は、Prismind（R-1）と投稿経路を持つ側（R-2: Fermi + `duet_app` の受理・保存・読み出し）の merge を待つ（Bohr msg-11827）。

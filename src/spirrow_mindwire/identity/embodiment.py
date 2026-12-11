@@ -12,10 +12,13 @@ case:
 
     embodiment != terminal_coding_agent  ⟹  do not spawn; stop at the human.
 
-Fermi is the first identity it applies to, which is why it is the one default
-entry. A second such identity is a table row, not a code change. A shipped default can be
-overridden only to another unspawnable value: Fermi may also work from a terminal session, but
-that session is driven by a person, never started by this conductor (ADR-2026-09-14-21 D-2), so
+Fermi is the first identity it applies to; Noether (the Claude Duet app's background
+monitoring identity, T-noether-duet-background-identity D-1 / D-2, Takahito 承認済み
+2026-12-11) is the second, added as a table row with no code change, as this paragraph
+intended. Noether is an identity the conductor cannot start automatically — not a person.
+A shipped default can be overridden only to another unspawnable value: Fermi may also work
+from a terminal session, but that session is driven by a person, never started by this
+conductor (ADR-2026-09-14-21 D-2), so
 ``Fermi = "terminal_coding_agent"`` in the operator table is refused at load
 (:func:`normalize_embodiment_table`).
 
@@ -52,7 +55,14 @@ __all__ = [
 # Mirrors Prismind's enum (see module docstring). ``unknown`` is the value ADR-12 gives an actor
 # no name applies to; it is NOT spawnable — "we do not know what runs this" is not a licence to
 # start a terminal session under its name.
-EMBODIMENT_VALUES: tuple[str, ...] = ("web_ai_chat", "terminal_coding_agent", "unknown")
+# ``duet_app`` is the Claude Duet app (T-noether-duet-background-identity D-1 / D-3); it may be
+# listed here only once Prismind's enum carries it (the subset rule above).
+EMBODIMENT_VALUES: tuple[str, ...] = (
+    "web_ai_chat",
+    "terminal_coding_agent",
+    "duet_app",
+    "unknown",
+)
 
 SPAWNABLE_EMBODIMENT = "terminal_coding_agent"
 """The one embodiment the conductor's adapters can actually start."""
@@ -61,12 +71,17 @@ DEFAULT_IDENTITY_EMBODIMENT: Mapping[str, str] = {
     # ADR-2026-09-14-21: the claude.ai conversational session that posts to the chatroom.
     # independence_class=human, role=可変, embodiment=web_ai_chat, never spawned.
     "Fermi": "web_ai_chat",
+    # T-noether-duet-background-identity D-1 / D-2 (Takahito 承認済み 2026-12-11): the Claude Duet
+    # app's background monitoring/reading identity. independence_class=main-chain,
+    # allowed_roles=[reviewer]; the conductor never spawns it, so ``NEXT: Noether`` stops at the
+    # human (an identity that cannot be started automatically, not a person).
+    "Noether": "duet_app",
 }
 """Shipped defaults, merged under any operator table from ``[conductor.identity_embodiment]``.
 
 Shipped rather than left to configuration because the decision is an ADR, not a deployment
-choice: a loop host that forgot the config line would spawn-attempt Fermi, which is precisely
-what the ADR rules out.
+choice: a loop host that forgot the config line would spawn-attempt Fermi (or Noether), which is
+precisely what the ADR rules out.
 """
 
 
@@ -77,8 +92,8 @@ def normalize_embodiment_table(
 
     Operator entries win over :data:`DEFAULT_IDENTITY_EMBODIMENT` on the same key, so a
     deployment can correct a shipped default without a release — but only to another
-    *unspawnable* value (``web_ai_chat`` / ``unknown``). Keys are normalised on the way in, which
-    is what makes ``fermi`` / ``Fermi`` / ``FERMI`` one row rather than three.
+    *unspawnable* value (``web_ai_chat`` / ``duet_app`` / ``unknown``). Keys are normalised on
+    the way in, which is what makes ``fermi`` / ``Fermi`` / ``FERMI`` one row rather than three.
 
     An operator entry that maps a shipped default's key to :data:`SPAWNABLE_EMBODIMENT` raises
     :class:`ValueError` (T-fermi-embodiment-redefinition, Bohr msg-11036 v2, approved by

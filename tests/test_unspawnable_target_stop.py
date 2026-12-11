@@ -33,6 +33,8 @@ from spirrow_mindwire.decider.hook import (
 )
 from spirrow_mindwire.identity.embodiment import (
     DEFAULT_IDENTITY_EMBODIMENT,
+    EMBODIMENT_VALUES,
+    SPAWNABLE_EMBODIMENT,
     normalize_embodiment_table,
 )
 from spirrow_mindwire.identity.normalize import normalize_identity_key
@@ -143,7 +145,7 @@ def test_an_operator_key_holding_equals_fails_at_load() -> None:
 
 def test_the_shipped_defaults_pass_the_equals_check() -> None:
     table = normalize_embodiment_table(None)
-    assert table == {"fermi": "web_ai_chat"}
+    assert table == {"fermi": "web_ai_chat", "noether": "duet_app"}
     for name in DEFAULT_IDENTITY_EMBODIMENT:
         key = normalize_identity_key(name)
         assert "=" not in key and not any(c.isspace() for c in key)
@@ -179,7 +181,9 @@ def test_decider_labels_the_new_stop_spawn_blocked() -> None:
 # state cannot be built on either kind of thread.
 
 
-@pytest.mark.parametrize("key", ["Fermi", "fermi", "FERMI", " Fermi "])
+@pytest.mark.parametrize(
+    "key", ["Fermi", "fermi", "FERMI", " Fermi ", "Noether", "noether", " NOETHER "]
+)
 @pytest.mark.parametrize("include_defaults", [True, False])
 def test_a_shipped_default_cannot_be_made_spawnable(key: str, include_defaults: bool) -> None:
     with pytest.raises(ValueError, match="never spawn"):
@@ -211,7 +215,7 @@ def test_the_conductor_refuses_a_spawnable_fermi_override_before_running(
 @pytest.mark.anyio
 @pytest.mark.parametrize("embodiment", ["unknown", "web_ai_chat"])
 async def test_an_unspawnable_fermi_override_still_loads_and_stops(embodiment: str) -> None:
-    assert normalize_embodiment_table({"Fermi": embodiment}) == {"fermi": embodiment}
+    assert normalize_embodiment_table({"Fermi": embodiment})["fermi"] == embodiment
     mcp = _fermi_thread()
     mcp.seed(author="Bohr", content="ask the chat\n\nNEXT: Fermi")
     disp = _ScriptedDispatcher(mcp, {})
@@ -232,5 +236,49 @@ def test_an_identity_outside_the_shipped_defaults_may_still_be_terminal() -> Non
     """The refusal covers shipped defaults only: an ordinary persona keeps its override."""
     assert normalize_embodiment_table({"Bohr": "terminal_coding_agent"}) == {
         "fermi": "web_ai_chat",
+        "noether": "duet_app",
         "bohr": "terminal_coding_agent",
     }
+
+
+# ---- T-noether-duet-background-identity (Bohr msg-11827 v2, Einstein go msg-11828) ----
+#
+# D-1 / D-2 (Takahito 承認済み 2026-12-11): Noether is the Claude Duet app's background identity
+# (embodiment ``duet_app``). The conductor never spawns it, through the same shipped-default row
+# as Fermi — an identity that cannot be started automatically, not a person.
+
+
+def test_duet_app_is_an_embodiment_value_and_unspawnable() -> None:
+    assert "duet_app" in EMBODIMENT_VALUES
+    assert SPAWNABLE_EMBODIMENT != "duet_app"
+    assert DEFAULT_IDENTITY_EMBODIMENT["Noether"] == "duet_app"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("owner", ["Fermi", "Bohr", None])
+async def test_next_noether_is_not_spawned_and_the_notice_names_duet_app(
+    owner: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    mcp = _FakeChatroomMcp(owner=owner)
+    mcp.seed(author="Bohr", content="ask the reader\n\nNEXT: Noether")
+    disp = _ScriptedDispatcher(mcp, {})
+    caplog.set_level(logging.INFO, logger="spirrow_mindwire.conductor.core")
+
+    outcome = await Conductor(
+        mcp=mcp,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        max_rounds=40,
+    ).run()
+
+    assert disp.spawns == []
+    assert outcome.stop_reason is StopReason.UNSPAWNABLE_TARGET
+    (line,) = _stop_lines(caplog)
+    assert "blocked_target=noether" in line.split()
+    (post,) = _relay_posts(mcp)
+    body = post["content"]
+    assert "`duet_app`" in body
+    assert "依頼は `Noether` に配送されていません" in body
+    assert body.rstrip().endswith("NEXT: human")

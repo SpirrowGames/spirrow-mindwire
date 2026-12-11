@@ -482,13 +482,14 @@ class ConductorConfig(_StrictModel):
     """Identities the conductor must NOT spawn, by稼働形態 (ADR-2026-09-14-21 D-2 / D-3).
 
     ``{"Fermi": "web_ai_chat"}`` shape; the values are Prismind's ``embodiment`` enum
-    (``web_ai_chat`` / ``terminal_coding_agent`` / ``unknown``). Anything other than
+    (``web_ai_chat`` / ``terminal_coding_agent`` / ``duet_app`` / ``unknown``). Anything other than
     ``terminal_coding_agent`` means "no adapter here can start this" and a ``NEXT:`` naming it
     stops at the human instead of spawning.
 
-    The ADR's own entry (Fermi) ships as a default in
-    :data:`~spirrow_mindwire.identity.embodiment.DEFAULT_IDENTITY_EMBODIMENT` and does NOT need
-    to be repeated here — a loop host that never wrote this block still refuses to spawn Fermi.
+    The ADR's own entries (Fermi, and Noether = ``duet_app`` from
+    T-noether-duet-background-identity) ship as defaults in
+    :data:`~spirrow_mindwire.identity.embodiment.DEFAULT_IDENTITY_EMBODIMENT` and do NOT need
+    to be repeated here — a loop host that never wrote this block still refuses to spawn them.
     Entries here are merged OVER the defaults on the normalised key, so this is also how a
     shipped default would be corrected without a release — but never to
     ``terminal_coding_agent``: a shipped default mapped to the spawnable value is refused at

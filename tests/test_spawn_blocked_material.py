@@ -2,7 +2,8 @@
 
 What this pins:
 
-* :func:`blocked_identities` over the shipped table is ``{"fermi": "web_ai_chat"}`` — the ONE
+* :func:`blocked_identities` over the shipped table is
+  ``{"fermi": "web_ai_chat", "noether": "duet_app"}`` — the ONE
   place the shipped list is asserted (msg-11448 §5, Obj-1-1); an operator row adds to it and a
   ``terminal_coding_agent`` row is left out;
 * it agrees, key by key, with ``Conductor._spawn_blocked`` built from the same table, and both
@@ -50,10 +51,13 @@ def _assert_spawn_blocked_shape(value: Any) -> None:
         assert normalize_identity_key(k) == k
 
 
-def test_shipped_default_is_fermi_only() -> None:
-    # The single place the shipped list is asserted: when T-fermi-embodiment-redefinition changes
-    # the default, this is the test that changes.
-    assert blocked_identities(normalize_embodiment_table({})) == {"fermi": "web_ai_chat"}
+def test_shipped_defaults_are_fermi_and_noether() -> None:
+    # The single place the shipped list is asserted: when a shipped default changes
+    # (T-fermi-embodiment-redefinition, T-noether-duet-background-identity), this test changes.
+    assert blocked_identities(normalize_embodiment_table({})) == {
+        "fermi": "web_ai_chat",
+        "noether": "duet_app",
+    }
 
 
 def test_operator_rows_add_and_terminal_rows_are_left_out() -> None:
