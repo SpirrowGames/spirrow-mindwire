@@ -77,15 +77,17 @@ def test_claim_refused_launch_is_not_counted_toward_stall() -> None:
 
 
 def test_refused_claim_takes_back_only_its_own_step() -> None:
-    """Two silent launches on the head, then a refused claim: the count stays at the two real
-    launches, so a refusal neither adds to a real stall nor hides one."""
-    base = Record(head_msg_id_at_launch="m1", launches_same_head=2)
+    """Two silent launches on the head, then a third launch whose claim is refused. The launch
+    decision has already counted that third launch (the fixture's 3 = two real launches plus the
+    refused one's step); committing the refusal takes back only that step, so the count returns
+    to the two real launches: a refusal neither adds to a real stall nor hides one."""
+    base = Record(head_msg_id_at_launch="m1", launches_same_head=3)
     rec = commit_terminal(reason=CLAIM_REFUSED_STOP_REASON, head_msg_id="m1", record=base)
-    assert rec.launches_same_head == 1
+    assert rec.launches_same_head == 2
     # Other reasons leave the launch family alone, as before.
     for reason in ("no_progress_to_human", "human", "resume_retry", "hold"):
         other = commit_terminal(reason=reason, head_msg_id="m1", record=base)
-        assert other.launches_same_head == 2
+        assert other.launches_same_head == 3
     # Never below zero (a record written before the field existed reads 0).
     zero = commit_terminal(reason=CLAIM_REFUSED_STOP_REASON, head_msg_id="m1", record=None)
     assert zero.launches_same_head == 0
