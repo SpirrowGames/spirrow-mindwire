@@ -550,6 +550,9 @@ def build_implementer(
         ledger_journal=None if ledger_journal_dir is None else LedgerJournal(ledger_journal_dir),
         turn_launch_factory=turn_launch_factory,
         readonly_mcp=readonly_mcp,
+        # T-implementer-long-job-outlives-turn-budget v6 §2: a halt whose Job exit cannot be
+        # confirmed ends the run with exit 7 so slot-finish does not run over a live writer.
+        exit_on_unconfirmed_job=True,
     )
 
 

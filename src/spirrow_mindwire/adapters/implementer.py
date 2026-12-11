@@ -64,12 +64,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from claude_agent_sdk import (
     ClaudeAgentOptions,
@@ -86,6 +88,7 @@ from ..claude_code.tools.readonly_server import (
     build_readonly_mcp_server,
 )
 from ..conductor.handoff import build_handoff_protocol_block
+from ..conductor.run_budget import RUN_KILL_UNCONFIRMED_EXIT_CODE
 from ..dispatcher.event_log import spawn_ready_event
 from ..exceptions import (
     AdapterDeliveryError,
@@ -158,6 +161,77 @@ from .claude_code_sdk import (
 _DEFAULT_SPAWN_TIMEOUT_SECONDS = DEFAULT_CONNECT_TIMEOUT_SECONDS
 _DEFAULT_TURN_TIMEOUT_SECONDS = 30 * 60.0  # 30 minutes — a long turn is fine,
 # a session that eats hours is what we exist to break.
+
+
+#: T-implementer-long-job-outlives-turn-budget v6 §2 — how long the turn drain may take to
+#: honour its cancel once the turn budget has fired. Past it the drain is "unconfirmed" and the
+#: process leaves through :func:`_exit_shutdown_unconfirmed` instead of the asyncio runner.
+_DRAIN_CANCEL_CONFIRM_S = 10.0
+
+#: v6 §2 — how long ``halt`` waits for the Job's ``ActiveProcesses`` to read 0 after terminating it.
+_JOB_EXIT_CONFIRM_S = 15.0
+
+#: The error code on the stop line of the shutdown-unconfirmed exit.
+SHUTDOWN_UNCONFIRMED_CODE = "adapter.shutdown_unconfirmed"
+
+#: Called with ``(what, job_state)`` when a shutdown step cannot be confirmed; never returns.
+ShutdownUnconfirmedHook = Callable[[str, "JobState | None"], NoReturn]
+
+
+def _exit_shutdown_unconfirmed(what: str, job_state: JobState | None) -> NoReturn:
+    """Leave the process with exit 7 without running the asyncio runner's teardown (v6 §2).
+
+    Reached only when a shutdown step could not be confirmed (``what`` names it: ``drain`` or
+    ``job``).
+    The runner's teardown would cancel and then await every task still alive — including the
+    one that just ignored its cancel — so it could wait forever; ``os._exit`` skips the runner,
+    ``finally`` blocks and ``atexit``. Order: terminate the Job once whatever the result, then
+    flush one stop line, then exit with :data:`RUN_KILL_UNCONFIRMED_EXIT_CODE`, on which the
+    sweep wrapper skips slot-finish and keeps the lease. Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_drain_ignoring_cancel_exits_7_under_real_runner.
+    """
+    if job_state is not None:
+        with contextlib.suppress(Exception):
+            _sdk_job_hook.terminate_and_confirm_exit(job_state)
+    with contextlib.suppress(Exception):
+        sys.stdout.write(
+            f"conductor stopped: reason=adapter_error error_code={SHUTDOWN_UNCONFIRMED_CODE} "
+            f"unconfirmed={what}\n"
+        )
+        sys.stdout.flush()
+    os._exit(RUN_KILL_UNCONFIRMED_EXIT_CODE)
+
+
+async def _drain_reply_bounded(
+    client: _SdkClient,
+    *,
+    turn_timeout_seconds: float,
+    on_init: Callable[[str], None],
+    on_unconfirmed: Callable[[], NoReturn],
+) -> str:
+    """Run the turn drain as its own task under the turn budget (v6 §2, v12 B-1).
+
+    Returns the drain's result, or re-raises what the drain raised. When the budget fires the
+    drain is cancelled and given :data:`_DRAIN_CANCEL_CONFIRM_S` to finish; if it ends inside
+    that window the turn raises :class:`SdkTurnTimeoutError` as before, and if it does not,
+    ``on_unconfirmed`` is called (it does not return). Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py.
+    """
+    task = asyncio.ensure_future(_drain_reply(client, on_init=on_init))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=turn_timeout_seconds)
+    except BaseException:
+        task.cancel()
+        raise
+    if task in done:
+        return task.result()
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=_DRAIN_CANCEL_CONFIRM_S)
+    if task not in done:
+        on_unconfirmed()
+    with contextlib.suppress(BaseException):
+        task.result()
+    raise SdkTurnTimeoutError(f"SDK turn did not finish inside {turn_timeout_seconds}s")
 
 
 def _read_float_env(name: str, default: float) -> float:
@@ -548,6 +622,8 @@ class ImplementerSdkAdapter:
         client_factory: Any = None,
         spawn_timeout_seconds: float | None = None,
         turn_timeout_seconds: float | None = None,
+        on_shutdown_unconfirmed: ShutdownUnconfirmedHook | None = None,
+        exit_on_unconfirmed_job: bool = False,
         sdk_executable_path: str | None = None,
         job_module: Any = None,
         ledger_mcp: McpToolCaller | None = None,
@@ -621,6 +697,12 @@ class ImplementerSdkAdapter:
                 _DEFAULT_SPAWN_TIMEOUT_SECONDS,
             )
         )
+        self._on_shutdown_unconfirmed: ShutdownUnconfirmedHook = (
+            on_shutdown_unconfirmed or _exit_shutdown_unconfirmed
+        )
+        # v6 §2 second entry: opt-in, set by the production wiring (loop_runner.build_implementer)
+        # so a test's fake job module that cannot confirm an exit never ends the test process.
+        self._exit_on_unconfirmed_job = exit_on_unconfirmed_job
         self._turn_timeout_seconds = (
             turn_timeout_seconds
             if turn_timeout_seconds is not None
@@ -998,10 +1080,12 @@ class ImplementerSdkAdapter:
             prompt = _build_prompt(event, session.own_role)
             log_prompt(event, prompt, session.telemetry)
             await session.client.query(prompt)
-            body = await _drain_reply(
+            job_state = session.job_state
+            body = await _drain_reply_bounded(
                 session.client,
                 turn_timeout_seconds=self._turn_timeout_seconds,
                 on_init=observed_uuid.append,
+                on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
             )
             await log_context_usage(session.client, session.telemetry)
             await session.ctx.on_reply(
@@ -1080,12 +1164,22 @@ class ImplementerSdkAdapter:
                 # halt error, and the close below runs whatever it did.
                 with contextlib.suppress(Exception):
                     session.exit_confirmed = (
-                        self._job_module.terminate_and_confirm_exit(session.job_state) is True
+                        self._job_module.terminate_and_confirm_exit(
+                            session.job_state, timeout_s=_JOB_EXIT_CONFIRM_S
+                        )
+                        is True
                     )
                 # Cleanup diagnostic only — do not override the halt
                 # error with a close diagnostic.
                 with contextlib.suppress(Exception):
                     self._job_module.close_handle(session.job_state)
+                if self._exit_on_unconfirmed_job and not session.exit_confirmed:
+                    # v6 §2: the Job was terminated once above; its process count did not read
+                    # 0, so a writer may still be touching the clone. Exit 7 keeps the sweep
+                    # wrapper from running slot-finish (SlotSaver) over it. Pinned by
+                    # tests/test_implementer_shutdown_unconfirmed.py::
+                    #     test_halt_with_unconfirmed_job_calls_unconfirmed_hook
+                    self._on_shutdown_unconfirmed("job", None)
         if halt_error is not None:
             session.state = SessionState.FAILED
             session.error = ErrorInfo(
