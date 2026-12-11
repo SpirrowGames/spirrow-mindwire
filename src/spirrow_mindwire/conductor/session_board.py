@@ -203,6 +203,39 @@ class HolderNotice:
         }
 
 
+#: Why a claimed row was left open at the end of a run (T-session-board-rows-leak-without-host-
+#: crash D-2). ``exit_unconfirmed``: the session was halted but the adapter did not report
+#: ``exit_confirmed is True``. ``end_unconfirmed``: the end was sent but the board did not confirm
+#: it. ``not_spawned``: the spawn raised and its process may exist. ``cleanup_incomplete``: the
+#: end attempt itself timed out, raised or was cancelled before it reached this claim.
+ROW_OPEN_EXIT_UNCONFIRMED = "exit_unconfirmed"
+ROW_OPEN_END_UNCONFIRMED = "end_unconfirmed"
+ROW_OPEN_NOT_SPAWNED = "not_spawned"
+ROW_OPEN_CLEANUP_INCOMPLETE = "cleanup_incomplete"
+
+
+@dataclass(frozen=True)
+class RowOpenNotice:
+    """A claimed row this run could not end, for a person to check (D-2). Carries no token."""
+
+    cc_session_uuid: str
+    project: str
+    thread_id: str
+    identity: str
+    cause: str
+    exit_confirmed: bool | None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "uuid": self.cc_session_uuid,
+            "project": self.project,
+            "thread": self.thread_id,
+            "identity": self.identity,
+            "cause": self.cause,
+            "exit_confirmed": self.exit_confirmed,
+        }
+
+
 #: ``session_declare`` answers ``outcome_unknown`` when it cannot tell whether its write landed,
 #: and says "resend to find out". A start with the same uuid is idempotent on the board (T45
 #: rule 5, msg-10346 §0), so a start is sent at most this many times in all.
@@ -263,6 +296,42 @@ def _status(payload: Any) -> str | None:
     return None
 
 
+async def list_board_rows(
+    mcp: McpToolCaller, project: str, identity: str | None = None
+) -> tuple[list[Mapping[str, Any]] | None, str]:
+    """One ``session_list`` read of ``project`` (optionally one ``identity``). Never raises.
+
+    Returns the rows, or ``None`` when the answer is not usable, with a short detail that never
+    carries the exception's message (a caller echoing the request would leak nothing today, but
+    the rule is the same as :meth:`SessionBoard._call_status`). The one reader of the board shared
+    by :meth:`SessionBoard.claim` and ``mindwire session-board-audit``
+    (T-session-board-rows-leak-without-host-crash v2 Obj-1-4). One call, no paging: the claim has
+    always read the board in one answer.
+    """
+    args: dict[str, Any] = {"project": project}
+    if identity is not None:
+        args["identity"] = identity
+    try:
+        payload = await mcp.call_tool(TOOL_LIST, args)
+    except Exception as exc:
+        return None, f"list raised {type(exc).__name__}"
+    return SessionBoard._items(payload), f"list status={_status(payload)}"
+
+
+def classify_holder_record(
+    record: ClaimRecord | None,
+    *,
+    here: str,
+    alive: Callable[[int, float | None], bool],
+) -> str:
+    """``local_alive`` / ``local_dead`` / ``unknown`` for a row, from this host's claim record."""
+    if record is None or record.hostname != here or record.conductor_pid is None:
+        return HOLDER_UNKNOWN
+    if alive(record.conductor_pid, record.conductor_create_time):
+        return HOLDER_LOCAL_ALIVE
+    return HOLDER_LOCAL_DEAD
+
+
 class SessionBoard:
     """Declares and compares implementer sessions for one project (design v8)."""
 
@@ -278,6 +347,7 @@ class SessionBoard:
         turn_id: str | None = None,
         repo_dir: str | None = None,
         holder_sink: Callable[[HolderNotice], None] | None = None,
+        row_open_sink: Callable[[RowOpenNotice], None] | None = None,
         process_alive: Callable[[int, float | None], bool] | None = None,
     ) -> None:
         """``claim_store`` ``None`` keeps the token in memory only (a host without turn
@@ -293,6 +363,7 @@ class SessionBoard:
         self._turn_id = turn_id
         self._repo_dir = repo_dir
         self._holder_sink = holder_sink
+        self._row_open_sink = row_open_sink
         self._alive = process_alive or process_matches
 
     @property
@@ -362,17 +433,7 @@ class SessionBoard:
             self._log_claim(claim)
             return claim
 
-        try:
-            payload = await self._mcp.call_tool(
-                TOOL_LIST, {"project": self._project, "identity": identity}
-            )
-        except Exception as exc:
-            payload = None
-            # Type only, never the message: see _call_status.
-            list_detail = f"list raised {type(exc).__name__}"
-        else:
-            list_detail = f"list status={_status(payload)}"
-        items = self._items(payload)
+        items, list_detail = await list_board_rows(self._mcp, self._project, identity)
         if items is None:
             claim = made(ClaimVerdict.UNREADABLE, detail=list_detail)
         else:
@@ -422,6 +483,43 @@ class SessionBoard:
         )
         return False
 
+    def report_row_open(
+        self, claim: SessionClaim, cause: str, exit_confirmed: bool | None = None
+    ) -> None:
+        """Log and hand to the sink one row this run leaves open (D-2). Never raises.
+
+        Synchronous on purpose: it runs from ``Conductor.run``'s cleanup ``finally``, where a
+        cancel must not cut it short. Pinned by
+        tests/test_conductor_session_board_wiring.py::test_row_open_notice_has_no_token.
+        """
+        logger.warning(
+            "session_board.row_left_open uuid=%s thread=%s identity=%s cause=%s "
+            "exit_confirmed=%s — needs a person to check",
+            claim.cc_session_uuid,
+            claim.thread_id,
+            claim.identity,
+            cause,
+            exit_confirmed,
+        )
+        if self._row_open_sink is None:
+            return
+        notice = RowOpenNotice(
+            cc_session_uuid=claim.cc_session_uuid,
+            project=self._project,
+            thread_id=claim.thread_id,
+            identity=claim.identity,
+            cause=cause,
+            exit_confirmed=exit_confirmed,
+        )
+        try:
+            self._row_open_sink(notice)
+        except Exception as exc:
+            logger.warning(
+                "session_board.row_open_notice_failed uuid=%s (%s)",
+                claim.cc_session_uuid,
+                type(exc).__name__,
+            )
+
     def _forget(self, cc_uuid: str) -> None:
         if self._store is None:
             return
@@ -448,12 +546,7 @@ class SessionBoard:
             else:
                 if here is None:
                     here = self._facts().hostname
-                if record.hostname != here or record.conductor_pid is None:
-                    classes.append(HOLDER_UNKNOWN)
-                elif self._alive(record.conductor_pid, record.conductor_create_time):
-                    classes.append(HOLDER_LOCAL_ALIVE)
-                else:
-                    classes.append(HOLDER_LOCAL_DEAD)
+                classes.append(classify_holder_record(record, here=here, alive=self._alive))
             if classes[-1] != HOLDER_LOCAL_ALIVE and self._holder_sink is not None:
                 notice = HolderNotice(
                     holder=holder,
@@ -535,6 +628,10 @@ __all__ = [
     "HOLDER_LOCAL_ALIVE",
     "HOLDER_LOCAL_DEAD",
     "HOLDER_UNKNOWN",
+    "ROW_OPEN_CLEANUP_INCOMPLETE",
+    "ROW_OPEN_END_UNCONFIRMED",
+    "ROW_OPEN_EXIT_UNCONFIRMED",
+    "ROW_OPEN_NOT_SPAWNED",
     "SOURCE_LOOP",
     "START_ATTEMPTS",
     "TOOL_DECLARE",
@@ -542,8 +639,11 @@ __all__ = [
     "ClaimVerdict",
     "EndOutcome",
     "HolderNotice",
+    "RowOpenNotice",
     "SessionBoard",
     "SessionClaim",
     "classify_end",
+    "classify_holder_record",
     "declare_end",
+    "list_board_rows",
 ]

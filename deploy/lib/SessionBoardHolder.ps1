@@ -42,3 +42,34 @@ function Get-SessionBoardHolderNotices {
     }
     return ,$notices
 }
+
+# T-session-board-rows-leak-without-host-crash D-2: a claimed row the run could not end. The
+# conductor prints one `MINDWIRE_SESSION_BOARD_ROW_OPEN {json}` line per such row (loop_runner.py
+# print_row_open_notice), on every exit path including a raised run. The sweep reads these lines
+# BEFORE it looks at the exit code, so a run that exits non-zero still notifies (pinned by
+# tests/Test-SessionBoardHolder.ps1, 'row-open notice survives a non-zero exit' and the source-order
+# check). Key = row uuid, signature = cause: one notice per row and cause. Same reader and surface
+# as the holder notice above (operator, Discord; never a chatroom post).
+
+$SessionBoardRowOpenPrefix = 'MINDWIRE_SESSION_BOARD_ROW_OPEN '
+
+function Get-SessionBoardRowOpenNotices {
+    param([string[]]$Output)
+    $notices = @()
+    $seen = @{}
+    foreach ($line in @($Output)) {
+        $text = "$line"
+        if (-not $text.StartsWith($SessionBoardRowOpenPrefix)) { continue }
+        try { $row = $text.Substring($SessionBoardRowOpenPrefix.Length) | ConvertFrom-Json -ErrorAction Stop }
+        catch { continue }
+        $uuid = "$($row.uuid)"
+        $cause = "$($row.cause)"
+        if (-not $uuid -or -not $cause -or $seen.ContainsKey($uuid)) { continue }
+        $seen[$uuid] = $true
+        $where = "$($row.project)/$($row.thread) ($($row.identity))"
+        $message = "⚠ session board の行を閉じられないまま run が終わりました: $where`nuuid=$uuid cause=$cause exit_confirmed=$($row.exit_confirmed)`n" +
+            "この行が残る間、同じスレッド・同じ identity の次の起動は重複で止まります。プロセスが残っていないことを確かめてから閉じてください。"
+        $notices += @{ key = "__session_board_row_open__/$uuid"; signature = $cause; message = $message }
+    }
+    return ,$notices
+}
