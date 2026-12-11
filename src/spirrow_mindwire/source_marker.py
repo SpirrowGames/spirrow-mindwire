@@ -307,7 +307,10 @@ def parse_attestation_marker(body: str) -> AttestationRecord | None:
     :mod:`spirrow_mindwire.route_authority` to avoid.
 
     **Only the last non-empty line is examined.** That is exactly where
-    :func:`append_markers` puts the stamp, and the restriction is what stops a
+    :func:`append_markers` puts the stamp — after the precedents and source
+    lines, always last (pinned by
+    ``tests/test_source_marker.py::test_append_markers_line_order_over_every_combination``)
+    — and the restriction is what stops a
     body that merely *quotes* a marker from reading as a stamped one. Naysayer
     critiques quote marker lines routinely (this arc's own review turns did), so
     a whole-body scan would attest posts that were never attested.
@@ -404,6 +407,7 @@ def append_markers(
     body: str,
     options: Any | None,
     attestation: AttestationRecord | None = None,
+    precedents_marker: str | None = None,
 ) -> str:
     """Append the harness marker block: each line rendered iff its input exists.
 
@@ -442,10 +446,29 @@ def append_markers(
 
     When both are present the attestation goes on the line **directly below**
     the source marker (single newline), so the two read as one audit block.
+
+    **Line order is decided here and nowhere else** (T-discretion-precedents-
+    inject-into-role-turns PR-1b, msg-11785): ``precedents`` → ``source`` →
+    ``attest``, single newlines, one block. ``precedents_marker`` is the
+    already-rendered ``<!-- precedents: … -->`` line
+    (:func:`spirrow_mindwire.precedents.render_precedents_marker`); it is taken
+    as a string because this module does not own its form. **The ``attest:``
+    line, when present, is always the last non-empty line** — that is the one
+    line :func:`parse_attestation_marker` reads, and the conductor's carve-out ③
+    reads nothing else. PR-1 stamped the precedents line *after* this block from
+    the dispatcher, which made the precedents line last and closed carve-out ③
+    on every naysayer post; pinned by
+    ``tests/test_source_marker.py::test_append_markers_line_order_over_every_combination``
+    and, through the dispatcher and the conductor,
+    ``tests/test_precedents.py::test_dispatcher_posted_naysayer_body_with_all_three_markers_opens_carve_out_three``.
+    The precedents line's readers do not depend on its position
+    (:func:`spirrow_mindwire.precedents.parse_precedents_marker` takes the last
+    precedents line anywhere in the body).
     """
     markers = [
         marker
         for marker in (
+            precedents_marker or None,
             render_source_marker(options) if options is not None else None,
             render_attestation_marker(attestation) if attestation is not None else None,
         )

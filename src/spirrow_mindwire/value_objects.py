@@ -271,7 +271,8 @@ class ChatroomEvent:
     # check) leaves the prompt unchanged.
     precedents_notice: str | None = None
     # The same turn's ``<!-- precedents: … -->`` line; the dispatcher stamps it on the turn's post
-    # after the source/attest markers. ``None`` (precedents not wired) stamps nothing.
+    # through ``append_markers``, BEFORE the source/attest lines so the attest stamp stays last
+    # (PR-1b). ``None`` (precedents not wired) stamps nothing.
     precedents_marker: str | None = None
     # The thread's tags, as the reader saw them (``chatroom_get_thread`` ``thread.tags``).
     # ``None`` = not read. The naysayer's tier routing reads the ``n3-sensitive`` marker

@@ -468,16 +468,13 @@ class Dispatcher:
         options = options_getter(handle) if callable(options_getter) else None
         attestation_getter = getattr(session.adapter, "attestation_record", None)
         attestation = attestation_getter(handle) if callable(attestation_getter) else None
-        body = append_markers(draft.body, options, attestation)
-        if session.precedents_marker:
-            # Its own line under the source/attest block (single newline, one audit block), or
-            # after a blank line when no other marker was stamped.
-            sep = "\n" if body != draft.body else "\n\n"
-            body = (
-                f"{body.rstrip()}{sep}{session.precedents_marker}"
-                if body
-                else session.precedents_marker
-            )
+        # The precedents line joins the same block; ``append_markers`` alone orders it
+        # (precedents → source → attest), so the attest stamp stays the last line that
+        # carve-out ③ reads (PR-1b, msg-11785; pinned by tests/test_precedents.py::
+        # test_dispatcher_posted_naysayer_body_with_all_three_markers_opens_carve_out_three).
+        body = append_markers(
+            draft.body, options, attestation, precedents_marker=session.precedents_marker
+        )
         posted_msg_id = await self._gateway.post_reply(
             handle.thread_ref,
             author=handle.instance_id,  # I3 v2.2 (ADR-06 amendment): author = instance_id
