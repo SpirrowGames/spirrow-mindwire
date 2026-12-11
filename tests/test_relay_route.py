@@ -575,9 +575,9 @@ async def test_d2_base_is_not_read_when_it_cannot_change_the_answer() -> None:
     for outcome, impl in cases:
         driver = _BaseDriver(AssertionError("must not be read"))
         relay = await _relay_with(_ThreadMcp(), outcome, driver, implementer=impl)
-        # The route never reads it here. The one read a reviewed head gets is for the verdict's
-        # base marker (R6 keyed by (head, base)); a failed read writes no marker.
-        assert len(driver.base_reads) == (1 if outcome.head_sha else 0), outcome
+        # Nothing reads it here: the route cannot change, and the verdict-base marker names only
+        # a base the review itself captured (none here), never one read at relay time.
+        assert driver.base_reads == [], outcome
         assert verdict_base(relay["content"]) is None
         assert relay["route"] is not RelayRoute.MERGE
 

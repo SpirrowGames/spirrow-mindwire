@@ -171,7 +171,12 @@ class GitSyncHook:
 
         try:
             await asyncio.to_thread(
-                self._run, ["fetch", self._remote], timeout=GIT_NETWORK_TIMEOUT_S
+                # --prune (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-7): a branch deleted
+                # on the remote (develop included) must not survive here as a stale tracking ref,
+                # which gh guard D1 and preflight P4a read.
+                self._run,
+                ["fetch", "--prune", self._remote],
+                timeout=GIT_NETWORK_TIMEOUT_S,
             )
         except _GitFailedError as exc:
             raise park(GitParkCode.FETCH_FAILED, None, exc.detail) from None

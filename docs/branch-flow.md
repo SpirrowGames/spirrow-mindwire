@@ -6,10 +6,18 @@ restating it, and a target repository carries at most a one-line pointer to this
 in T-enforce-develop-branch-flow-all-repos (Takahito's ruling 2026-12-09; design v0.1 D5, Bohr
 msg-11656, approved through v0.8, Einstein msg-11673).
 
-**Why the SOT is here and not in each target repository.** The implementer runs with
-`setting_sources=[]` and does not read a target repository's `CLAUDE.md` or docs. The rule binds
-the loop only through code, and the code that enforces it lives in this repository (below). This
-closes the follow-up the old "Where this rule has to live" note in `deploy.md` left open.
+**Why the platform SOT is here.** The implementer runs with `setting_sources=[]` and does not
+read a target repository's `CLAUDE.md` or docs. The rule binds the loop only through code, and the
+code that enforces it lives in this repository (below).
+
+**What is still open (Einstein msg-11965 Obj-1-2, Bohr msg-11966).** This file is the
+mindwire-side SOT only. The follow-up the "Where this rule has to live" note in `deploy.md` opened
+is NOT closed. Two items remain, both for S3 of T-enforce-develop-branch-flow-all-repos (the step
+that creates `develop` in the seven repositories):
+
+- each target repository gets the rule, or a pointer to this file, in its own tree;
+- voxelworld's `EPHEMERAL-DEVELOP-PROCEDURE-V1` is checked against the three fast-path conditions
+  below.
 
 ## The flow
 
@@ -55,5 +63,6 @@ break anything; it only sends the sync down the back-merge path.
 |---|---|---|
 | A PR targets `develop`; `main` only for a release head | gh guard D1, `src/spirrow_mindwire/gh_write_guard.py` (`_pr_create_base_key`) | `gh pr create` is denied as `gh_base_not_develop` |
 | `develop` exists in the clone | gh guard D1 | `gh pr create --base develop` is denied as `gh_develop_missing`; the deny text says to stop and ask for develop to be created, never to fall back to `main` |
-| A verdict counts only on the base it was given against | R6 key (head, base), `conductor/gate_records.py` (`verdict_heads_on_base`) | a PR whose base moved is reviewed again |
+| `develop` exists on the remote, the default branch is `main`, no ruleset names `develop` | preflight P4, `src/spirrow_mindwire/preflight.py` (`preflight_develop_flow`), run before every role turn after `git fetch --prune origin` | that project's role is not started. A missing develop refuses the run as `develop_branch_missing` with the "create develop" HUMAN-TASK text (exit 13); a fetch or API call that failed defers it as `develop_check_unavailable`, with no create task, and the next tick checks again (exit 11) |
+| A verdict counts only on the base it was given against | R6 key (head, base), `conductor/gate_records.py` (`verdict_heads_on_base`); the relay's marker names only the base the review itself read | a PR whose base moved is reviewed again; a verdict whose review did not capture its base is never reused |
 | A failed loop merge into `develop` reaches a person | `MERGE_SELF_INSTRUCTION`, `conductor/gate_records.py` | the implementer queries develop and the PR, then hands a manual develop merge to the human |

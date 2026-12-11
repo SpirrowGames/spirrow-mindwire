@@ -613,7 +613,6 @@ class PrReviewOrchestrator:
         # implementer, green CI and a known head that would otherwise stop at the human. Without
         # a reviewed head there is nothing to bind the merge to, so the base counts as unknown.
         base_ref = outcome.base_ref if outcome.head_sha else None
-        base_read = False
         route = decide_relay_route(
             outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
         )
@@ -626,7 +625,6 @@ class PrReviewOrchestrator:
             and outcome.head_sha
         ):
             base_ref = await self._read_base_ref(pr_ref)
-            base_read = True
             route = decide_relay_route(
                 outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
             )
@@ -654,13 +652,17 @@ class PrReviewOrchestrator:
             # human either. The verdict stands on GitHub; the thread settles.
             route = RelayRoute.HUMAN
             tail = [RECEIVING_TERMINAL]
-        # R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1): name
-        # the base this verdict was given against, read once here when no earlier step read it.
-        # An unread base writes no marker, and an unmarked verdict never suppresses a re-review
-        # (gate_records.verdict_heads_on_base; tests/test_verdict_base_key.py).
-        verdict_base_ref = base_ref
-        if verdict_base_ref is None and outcome.head_sha and not base_read:
-            verdict_base_ref = outcome.base_ref or await self._read_base_ref(pr_ref)
+        # R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1, and
+        # Einstein msg-11965 Obj-1-1): the marker names ONLY the base the review itself read,
+        # together with the head it reviewed (``outcome.base_ref``, from the same
+        # ``fetch_pr_base_and_head`` call). A base read here, after the review, could name a base
+        # the PR moved to in between and so record a main review as a develop one; the routing
+        # read above is never used for the marker, and nothing here reads the base again. A
+        # review that did not capture its base writes no marker, and an unmarked verdict is never
+        # reused by admission (tests/test_verdict_base_key.py::
+        # test_relay_marks_the_reviewed_base_not_the_moved_one,
+        # test_a_review_without_its_base_writes_no_marker).
+        verdict_base_ref = outcome.base_ref if outcome.head_sha else None
         base_line = (
             f"{render_verdict_base_marker(verdict_base_ref)}\n\n" if verdict_base_ref else ""
         )

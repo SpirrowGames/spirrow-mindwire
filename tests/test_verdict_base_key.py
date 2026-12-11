@@ -121,10 +121,44 @@ async def test_relay_names_the_base_the_gate_read() -> None:
 
 
 @pytest.mark.anyio
-async def test_relay_reads_the_base_once_when_the_gate_did_not() -> None:
+async def test_relay_marks_the_reviewed_base_not_the_moved_one() -> None:
+    # Einstein msg-11965 Obj-1-1: reviewed against main, the PR then moved to develop before the
+    # relay. The marker names main (what was reviewed) and the relay never reads the base again,
+    # so on develop the verdict does not count and the gate fires again for the same head.
+    driver = _BaseDriver("develop")
+    body = await _post(_outcome("main"), driver)
+    assert verdict_base(body) == "main"
+    assert driver.reads == []
+    assert verdict_heads_on_base([body], "develop") == frozenset()
+    assert verdict_heads_on_base([body], "main") == {_HEAD}
+
+
+@pytest.mark.anyio
+async def test_a_review_without_its_base_writes_no_marker() -> None:
+    # A review that did not capture its base (replay, head-unchanged skip) writes no marker and
+    # does not read one at relay time, so admission never reuses it.
     driver = _BaseDriver("main")
-    assert verdict_base(await _post(_outcome(None), driver)) == "main"
+    body = await _post(_outcome(None), driver)
+    assert verdict_base(body) is None
+    assert driver.reads == []
+    assert verdict_heads_on_base([body], "main") == frozenset()
+
+
+@pytest.mark.anyio
+async def test_the_routing_base_read_is_not_used_for_the_marker() -> None:
+    # An APPROVE with green CI and an implementer reads the base at relay time to route it.
+    # That read decides the route only; the marker still names no base.
+    driver = _BaseDriver("develop")
+    outcome = PrReviewOutcome(
+        verdict=ReviewEvent.APPROVE,
+        body="ok",
+        ci_state=CiState.SUCCESS,
+        head_sha=_HEAD,
+        base_ref=None,
+    )
+    body = await _post(outcome, driver)
     assert len(driver.reads) == 1
+    assert verdict_base(body) is None
 
 
 @pytest.mark.anyio

@@ -200,9 +200,11 @@ batch 1, V-4: **feature → develop → release → main**.
 
 > **Where this rule has to live.** The implementer runs with `setting_sources=[]` (SDK isolation, a
 > deliberate credential-surface fix — see the adapter), so it does **not** read any `CLAUDE.md`. A
-> branch rule recorded only there binds humans and not the loop. The follow-up this note used to
-> leave open is closed: the SOT is [`branch-flow.md`](branch-flow.md), in this repository next to
-> the code that enforces it, and a target repository carries at most a one-line pointer to it.
+> branch rule recorded only there binds humans and not the loop. The mindwire-side SOT is now
+> [`branch-flow.md`](branch-flow.md), next to the code that enforces it. The follow-up is **still
+> open** for the target repositories: each one gets the rule or a pointer to `branch-flow.md` in
+> its own tree, and voxelworld's `EPHEMERAL-DEVELOP-PROCEDURE-V1` is checked against the
+> fast-path conditions in `branch-flow.md`. Both are S3 of T-enforce-develop-branch-flow-all-repos.
 
 ## Cost levers (optional, default-off)
 

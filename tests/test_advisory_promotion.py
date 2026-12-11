@@ -198,6 +198,7 @@ async def test_3_unread_base_promotes_to_the_merge_wait(base: Exception | None) 
     assert disp.dispatches == []
     body = mcp.posts[-1]["content"]
     assert f"{MERGE_WAIT_LINE}\nNEXT: human" in body
+    assert MERGE_SELF_MARK not in body
     assert advisory_promoted_route(body, _HEAD) == ADVISORY_PROMOTED_MERGE_WAIT
     assert outcome.stop_reason is StopReason.MERGE_WAIT
 
@@ -465,3 +466,35 @@ async def test_r6_does_not_hold_a_verdict_written_without_a_base() -> None:
     gate = _BaseReadingGate(mcp, "develop")
     await _run(mcp, gate)
     assert gate.fired == [_PR]
+
+
+class _FlakyBaseGate(_BaseReadingGate):
+    """The first base read fails; any later one would answer ``develop``."""
+
+    async def read_base_ref(self, pr_ref: str) -> str | None:
+        self.base_reads.append(pr_ref)
+        if len(self.base_reads) == 1:
+            raise RuntimeError("github down")
+        return "develop"
+
+
+@pytest.mark.anyio
+async def test_unread_current_base_keeps_head_only_r6_but_never_reaches_merge_self() -> None:
+    # Heisenberg's own decision, kept by Bohr msg-11966 / Einstein go: when admission cannot read
+    # the PR's base now, R6 stays head-only (the gate is not fired again), and from there the
+    # promotion cannot reach a merge: it takes the merge wait, writes no MERGE-SELF line and
+    # dispatches no implementer, even though a later read would have answered develop.
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp, base="develop")
+    gate = _FlakyBaseGate(mcp, None)
+    outcome, disp = await _run(mcp, gate)
+    assert gate.fired == []  # head-only R6 held the reviewed head
+    assert gate.base_reads == [
+        _PR
+    ]  # read once per run; the failed answer is what the promotion uses
+    assert disp.dispatches == []
+    body = mcp.posts[-1]["content"]
+    assert MERGE_SELF_MARK not in body
+    assert render_merge_self_line(_PR, _HEAD) not in body
+    assert advisory_promoted_route(body, _HEAD) == ADVISORY_PROMOTED_MERGE_WAIT
+    assert outcome.stop_reason is StopReason.MERGE_WAIT
