@@ -838,7 +838,6 @@ def main(worktree: Path) -> None:
     # each on a synthetic backend; every name called once in one session per server. The
     # backend side is counted apart from the model-API stub (msg-11910).
     from claude_agent_sdk.types import McpSdkServerConfig
-    from spirrow_mindwire.value_objects import Role
 
     from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
         DEPLOY_FACTS_ALLOWED_TOOLS,
@@ -852,6 +851,7 @@ def main(worktree: Path) -> None:
         READONLY_TOOL_SPECS,
         build_readonly_mcp_server,
     )
+    from spirrow_mindwire.value_objects import Role
 
     backend_calls = [0]
     synthetic_text = (
