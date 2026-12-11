@@ -32,6 +32,7 @@ from spirrow_mindwire.conductor.gate_records import (
     prior_advisory_approvals,
     render_merge_self_line,
     render_relay_heading,
+    verdict_base,
 )
 from spirrow_mindwire.conductor.handoff import parse_next_token
 from spirrow_mindwire.github.client import CiState, PrRef, ReviewEvent
@@ -574,7 +575,10 @@ async def test_d2_base_is_not_read_when_it_cannot_change_the_answer() -> None:
     for outcome, impl in cases:
         driver = _BaseDriver(AssertionError("must not be read"))
         relay = await _relay_with(_ThreadMcp(), outcome, driver, implementer=impl)
-        assert driver.base_reads == [], outcome
+        # The route never reads it here. The one read a reviewed head gets is for the verdict's
+        # base marker (R6 keyed by (head, base)); a failed read writes no marker.
+        assert len(driver.base_reads) == (1 if outcome.head_sha else 0), outcome
+        assert verdict_base(relay["content"]) is None
         assert relay["route"] is not RelayRoute.MERGE
 
 

@@ -533,6 +533,41 @@ def verdict_heads(bodies: Iterable[str]) -> frozenset[str]:
     return frozenset(heads)
 
 
+# ---- R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1) ------- #
+#
+# A verdict reviews the diff of a head AGAINST a base. With the same head, a new base can bring
+# changes the first review never saw (a main-bound PR moved to develop), so a verdict only counts
+# for R6 on the base it was given against. The verdict relay names that base in this marker; a
+# relay without it (every relay written before this change) matches no base, so the gate fires
+# again once and the new verdict carries the marker. A relay whose base could not be read gets no
+# marker either: an unknown base never suppresses a review.
+_VERDICT_BASE_OPEN = "<!-- mindwire:verdict-base v1 base="
+_VERDICT_BASE_RE = re.compile(r"^<!-- mindwire:verdict-base v1 base=(?P<base>[^\s>]+) -->$")
+
+
+def render_verdict_base_marker(base: str) -> str:
+    """The line a verdict relay carries naming the base its verdict was given against."""
+    return f"{_VERDICT_BASE_OPEN}{base} -->"
+
+
+def verdict_base(body: str) -> str | None:
+    """The base named by ``body``'s verdict-base marker, or ``None`` when it has none (or more
+    than one disagreeing — a body that names two bases is not trusted to name either)."""
+    found = {m.group("base") for ln in body.splitlines() if (m := _VERDICT_BASE_RE.match(ln))}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def verdict_heads_on_base(bodies: Iterable[str], base: str | None) -> frozenset[str]:
+    """:func:`verdict_heads` over only the relays whose verdict was given against ``base``.
+
+    ``base`` ``None`` answers the empty set; the conductor does not call this with an unread
+    base (it keeps the head-only :func:`verdict_heads` then — see ``Conductor._admit``).
+    Pinned by tests/test_verdict_base_key.py."""
+    if base is None:
+        return frozenset()
+    return verdict_heads(b for b in bodies if verdict_base(b) == base)
+
+
 # ---- U3' (T-tier-c-admission-gate, Bohr msg-4774 / msg-4776, Einstein go) -------------------- #
 #
 # Where a verdict relay sends the loop next. Before this, the rule lived twice — once in
@@ -988,5 +1023,8 @@ __all__ = [
     "render_merge_self_line",
     "render_mergeable_unknown_marker",
     "render_relay_heading",
+    "render_verdict_base_marker",
+    "verdict_base",
     "verdict_heads",
+    "verdict_heads_on_base",
 ]

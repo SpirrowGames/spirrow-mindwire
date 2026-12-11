@@ -37,6 +37,7 @@ from .conductor.gate_records import (
     render_ci_hold_marker,
     render_merge_self_line,
     render_relay_heading,
+    render_verdict_base_marker,
 )
 from .conductor.handoff import (
     HUMAN_TOKEN,
@@ -612,6 +613,7 @@ class PrReviewOrchestrator:
         # implementer, green CI and a known head that would otherwise stop at the human. Without
         # a reviewed head there is nothing to bind the merge to, so the base counts as unknown.
         base_ref = outcome.base_ref if outcome.head_sha else None
+        base_read = False
         route = decide_relay_route(
             outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
         )
@@ -624,6 +626,7 @@ class PrReviewOrchestrator:
             and outcome.head_sha
         ):
             base_ref = await self._read_base_ref(pr_ref)
+            base_read = True
             route = decide_relay_route(
                 outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
             )
@@ -651,9 +654,20 @@ class PrReviewOrchestrator:
             # human either. The verdict stands on GitHub; the thread settles.
             route = RelayRoute.HUMAN
             tail = [RECEIVING_TERMINAL]
+        # R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1): name
+        # the base this verdict was given against, read once here when no earlier step read it.
+        # An unread base writes no marker, and an unmarked verdict never suppresses a re-review
+        # (gate_records.verdict_heads_on_base; tests/test_verdict_base_key.py).
+        verdict_base_ref = base_ref
+        if verdict_base_ref is None and outcome.head_sha and not base_read:
+            verdict_base_ref = outcome.base_ref or await self._read_base_ref(pr_ref)
+        base_line = (
+            f"{render_verdict_base_marker(verdict_base_ref)}\n\n" if verdict_base_ref else ""
+        )
         body = (
             f"{render_relay_heading(pr_ref, outcome.head_sha)}\n\n"
             f"VERDICT: {outcome.verdict.value} (ci={outcome.ci_state.value})\n\n"
+            f"{base_line}"
             f"{outcome.body}\n\n" + "\n\n".join(tail)
         )
         # T-pr-event-advances-thread R2: a CI-PENDING hold names its head in a ci-hold marker so

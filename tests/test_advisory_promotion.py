@@ -47,6 +47,7 @@ from spirrow_mindwire.conductor.gate_records import (
     render_advisory_promoted_marker,
     render_merge_self_line,
     render_relay_heading,
+    render_verdict_base_marker,
     verdict_heads,
 )
 from spirrow_mindwire.gate_admission import AdmissionResult, GateAdmission
@@ -76,21 +77,37 @@ def _critique(event: ReviewEvent, objections: str | None, head: str = _HEAD) -> 
     return "\n\n".join(parts)
 
 
-def _relay(event: ReviewEvent, objections: str | None, tail: str, head: str = _HEAD) -> str:
+#: The base the seeded verdicts were given against, as production's relay names it (R6 is keyed
+#: by (head, base): T-enforce-develop-branch-flow-all-repos). A test whose PR sits on another
+#: base reseeds with it via :func:`_seed_triaged`'s ``base``.
+_SEED_BASE = "develop"
+
+
+def _relay(
+    event: ReviewEvent,
+    objections: str | None,
+    tail: str,
+    head: str = _HEAD,
+    base: str = _SEED_BASE,
+) -> str:
     return (
         f"{render_relay_heading(_PR, head)}\n\n"
         f"VERDICT: {event.value} (ci=success)\n\n"
+        f"{render_verdict_base_marker(base)}\n\n"
         f"{_critique(event, objections, head)}\n\n{tail}"
     )
 
 
-def _advisory_relay(implementer: str = "Heisenberg", head: str = _HEAD) -> str:
+def _advisory_relay(
+    implementer: str = "Heisenberg", head: str = _HEAD, base: str = _SEED_BASE
+) -> str:
     """The IMPLEMENTER-route relay of a first advisory APPROVE, as production writes it."""
     return _relay(
         ReviewEvent.APPROVE,
         _ADVISORY,
         f"{ADVISORY_SELF_TRIAGE_INSTRUCTION}\nNEXT: {implementer}",
         head,
+        base,
     )
 
 
@@ -112,9 +129,11 @@ class _BaseReadingGate(_ScriptedPrGate):
         return self._base
 
 
-def _seed_triaged(mcp: _FakeChatroomMcp, *, nominator: str = "Heisenberg") -> None:
+def _seed_triaged(
+    mcp: _FakeChatroomMcp, *, nominator: str = "Heisenberg", base: str = _SEED_BASE
+) -> None:
     mcp.seed(author="Heisenberg", content=f"opened\n\nNEXT: pr-review {_PR}")
-    mcp.seed(author=RELAY_AUTHOR, content=_advisory_relay())
+    mcp.seed(author=RELAY_AUTHOR, content=_advisory_relay(base=base))
     mcp.seed(author=nominator, content=_TRIAGED)
 
 
@@ -156,7 +175,7 @@ async def test_1_develop_base_promotes_to_merge_and_dispatches_the_implementer()
 @pytest.mark.anyio
 async def test_2_main_base_promotes_to_the_merge_wait() -> None:
     mcp = _FakeChatroomMcp()
-    _seed_triaged(mcp)
+    _seed_triaged(mcp, base="main")
     gate = _BaseReadingGate(mcp, "main")
     outcome, disp = await _run(mcp, gate)
     assert gate.fired == []
@@ -217,14 +236,14 @@ async def test_4a_renomination_after_a_merge_promotion_goes_to_the_human_once() 
 @pytest.mark.anyio
 async def test_4b_renomination_after_a_merge_wait_promotion_stays_a_merge_wait() -> None:
     mcp = _FakeChatroomMcp()
-    _seed_triaged(mcp)
+    _seed_triaged(mcp, base="main")
     gate = _BaseReadingGate(mcp, "main")
     await _run(mcp, gate)
     mcp.seed(author="Heisenberg", content=f"still waiting\n\nNEXT: pr-review {_PR}")
     outcome, disp = await _run(mcp, gate)
     assert gate.fired == []
     assert disp.dispatches == []
-    assert gate.base_reads == [_PR]  # the base is read for the promotion only
+    assert gate.base_reads == [_PR, _PR]  # one read per run (the R6 key), reused by the promotion
     body = mcp.posts[-1]["content"]
     assert advisory_promoted_route(body, _HEAD) is None
     assert f"{MERGE_WAIT_LINE}\nNEXT: human" in body
@@ -267,7 +286,7 @@ async def test_5_other_verdict_relays_keep_the_existing_r6(relay: str, stop: Sto
     gate = _BaseReadingGate(mcp, "develop")
     outcome, disp = await _run(mcp, gate)
     assert gate.fired == []
-    assert gate.base_reads == []
+    assert gate.base_reads == [_PR]  # the (head, base) R6 key reads it once; nothing else does
     assert disp.dispatches == []
     assert advisory_promoted_route(mcp.posts[-1]["content"], _HEAD) is None
     assert outcome.stop_reason is stop
@@ -280,7 +299,7 @@ async def test_5_other_verdict_relays_keep_the_existing_r6(relay: str, stop: Sto
 @pytest.mark.parametrize("base", ["develop", "main"])
 async def test_6_the_promotion_note_is_not_a_verdict_nor_an_advisory_approve(base: str) -> None:
     mcp = _FakeChatroomMcp()
-    _seed_triaged(mcp)
+    _seed_triaged(mcp, base=base)
     await _run(mcp, _BaseReadingGate(mcp, base))
     note = mcp.posts[0]["content"]
     assert advisory_promoted_route(note, _HEAD) is not None
@@ -303,7 +322,7 @@ async def test_7_a_nomination_by_another_role_is_not_promoted() -> None:
     gate = _BaseReadingGate(mcp, "develop")
     outcome, disp = await _run(mcp, gate)
     assert gate.fired == []
-    assert gate.base_reads == []
+    assert gate.base_reads == [_PR]  # the (head, base) R6 key reads it once; nothing else does
     assert disp.dispatches == []
     assert advisory_promoted_route(mcp.posts[-1]["content"], _HEAD) is None
     assert outcome.stop_reason is StopReason.HUMAN
@@ -316,7 +335,7 @@ async def test_7_a_relay_that_named_someone_else_is_not_promoted() -> None:
     mcp.seed(author="Heisenberg", content=_TRIAGED)
     gate = _BaseReadingGate(mcp, "develop")
     outcome, _ = await _run(mcp, gate)
-    assert gate.base_reads == []
+    assert gate.base_reads == [_PR]  # the (head, base) R6 key reads it once; nothing else does
     assert advisory_promoted_route(mcp.posts[-1]["content"], _HEAD) is None
     assert outcome.stop_reason is StopReason.HUMAN
 
@@ -337,7 +356,7 @@ async def test_7_a_nomination_older_than_the_relay_is_not_promoted() -> None:
         _PR, decision, _rollup(*_GREEN), messages, messages[0]
     )
     assert route.value == "human"
-    assert gate.base_reads == []
+    assert gate.base_reads == [_PR]  # the (head, base) R6 key reads it once; nothing else does
     assert advisory_promoted_route(note["content"], _HEAD) is None
 
 
@@ -353,7 +372,7 @@ async def test_8_a_receiving_thread_is_never_promoted(base: str | None) -> None:
     """A review-request receiving thread settles on R6, whatever the base: no promotion note, no
     MERGE-SELF / MERGE-WAIT tail, no implementer dispatch, ``STOP: done`` and SETTLED."""
     mcp = _FakeChatroomMcp()
-    _seed_triaged(mcp)
+    _seed_triaged(mcp, base=base or "develop")
     gate = _BaseReadingGate(mcp, base)
     disp = _ScriptedDispatcher(mcp, {})
     conductor = Conductor(
@@ -371,7 +390,7 @@ async def test_8_a_receiving_thread_is_never_promoted(base: str | None) -> None:
     )
     outcome = await conductor.run()
     assert gate.fired == []
-    assert gate.base_reads == []
+    assert gate.base_reads == [_PR]  # the (head, base) R6 key reads it once; nothing else does
     assert disp.dispatches == []
     body = mcp.posts[-1]["content"]
     assert advisory_promoted_route(body, _HEAD) is None
@@ -420,3 +439,29 @@ def test_promotion_route_is_the_second_advisory_approve_row(
 ) -> None:
     assert advisory_promotion_route(_advisory_relay(), "Heisenberg", base, ci) is expected
     assert advisory_promotion_route(_advisory_relay(), None, base, ci) is RelayRoute.HUMAN
+
+
+# ---- R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos S2) --------------------- #
+
+
+@pytest.mark.anyio
+async def test_r6_does_not_hold_a_head_whose_base_moved() -> None:
+    # The verdict was given against main; the PR now targets develop, so the diff under review
+    # can differ and the gate fires again instead of R6 reusing the main-bound verdict.
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp, base="main")
+    gate = _BaseReadingGate(mcp, "develop")
+    await _run(mcp, gate)
+    assert gate.fired == [_PR]
+
+
+@pytest.mark.anyio
+async def test_r6_does_not_hold_a_verdict_written_without_a_base() -> None:
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content=f"opened\n\nNEXT: pr-review {_PR}")
+    legacy = _advisory_relay().replace(f"{render_verdict_base_marker(_SEED_BASE)}\n\n", "")
+    mcp.seed(author=RELAY_AUTHOR, content=legacy)
+    mcp.seed(author="Heisenberg", content=_TRIAGED)
+    gate = _BaseReadingGate(mcp, "develop")
+    await _run(mcp, gate)
+    assert gate.fired == [_PR]

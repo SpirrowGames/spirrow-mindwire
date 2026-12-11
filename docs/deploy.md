@@ -168,6 +168,10 @@ Two things to know before setting them:
 
 ## Target-repo branch flow (V-4, 2026-08-02)
 
+> **The branch rule for every repository the loop works in is now
+> [`branch-flow.md`](branch-flow.md)** (T-enforce-develop-branch-flow-all-repos). That file is the
+> SOT; this section is kept as the history of how the voxelworld flow came about.
+
 The dogfooding target (spirrow-voxelworld, renamed from `Spirrow-VoxelWorld` on 2026-09-11) switched
 to a release-train flow with dev-speed plan
 batch 1, V-4: **feature → develop → release → main**.
@@ -196,9 +200,9 @@ batch 1, V-4: **feature → develop → release → main**.
 
 > **Where this rule has to live.** The implementer runs with `setting_sources=[]` (SDK isolation, a
 > deliberate credential-surface fix — see the adapter), so it does **not** read any `CLAUDE.md`. A
-> branch rule recorded only there binds humans and not the loop. spirrow-voxelworld currently has no
-> branch-policy document of its own, so this section is the de-facto record; the SOT belongs in the
-> target repo, and moving it there is an open follow-up.
+> branch rule recorded only there binds humans and not the loop. The follow-up this note used to
+> leave open is closed: the SOT is [`branch-flow.md`](branch-flow.md), in this repository next to
+> the code that enforces it, and a target repository carries at most a one-line pointer to it.
 
 ## Cost levers (optional, default-off)
 
