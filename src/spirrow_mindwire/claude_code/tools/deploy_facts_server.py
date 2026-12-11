@@ -146,8 +146,13 @@ _PUSH_OUTCOME = {
 _HEAD_AT_START_RE = re.compile(r"\A head=(msg-\d{1,12})(?= )")
 _RULES_HASH_ANCHOR = " rules_hash="
 _RULES_HASH_VALUE_RE = re.compile(
-    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules=)"
+    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules_commit=| rules=)"
 )
+# `` rules_commit=<40 hex>`` (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §2): the
+# spirrow-docs commit of the version on the PUT, written after ``rules_snapshot=`` and before
+# `` rules_origin=`` / `` rules=``. Same once-only anchor rule as ``rules_hash``.
+_RULES_COMMIT_ANCHOR = " rules_commit="
+_RULES_COMMIT_VALUE_RE = re.compile(r"([0-9a-f]{40})(?= rules_origin=| rules=)")
 _RULES_ANCHOR = " rules="
 _RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
 
@@ -254,7 +259,8 @@ def parse_material_push_records(
 ) -> dict[str, Any]:
     """Material-push records with fixed fields only.
 
-    ``{time, outcome, key, head, rules_hash, rules_state, rules_n}``. ``outcome`` is ``pushed`` /
+    ``{time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n}``
+    (``rules_commit``: T-tierc-rules-source-in-spirrow-docs). ``outcome`` is ``pushed`` /
     ``failed`` / ``rules_rejected`` / ``skipped``; ``rules_state`` is ``sent`` / ``absent`` /
     ``dropped`` or ``None`` when the line carries no ``rules=`` token or it cannot be told apart
     from diagnostic text on the line (:func:`_push_fields`). The reason text of
@@ -284,10 +290,11 @@ def parse_material_push_records(
             continue
         kind = m.group("kind")
         outcome = _PUSH_OUTCOME.get(kind, "rules_rejected")
-        head = rules_hash = rules_state = None
+        head = rules_hash = rules_state = rules_commit = None
         rules_n: int | None = None
         if outcome != "skipped":
             head, rules_hash, rules_state, rules_n = _push_fields(m.group("rest"))
+            rules_commit = _rules_commit_field(m.group("rest"))
         records.append(
             {
                 "time": when.isoformat(),
@@ -295,6 +302,7 @@ def parse_material_push_records(
                 "key": line_key,
                 "head": head,
                 "rules_hash": rules_hash,
+                "rules_commit": rules_commit,
                 "rules_state": rules_state,
                 "rules_n": rules_n,
             }
@@ -323,6 +331,17 @@ def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | N
         elif rm:
             rules_state = rm.group(3) or rm.group(4)
     return head, rules_hash, rules_state, rules_n
+
+
+def _rules_commit_field(rest: str) -> str | None:
+    """``rules_commit`` at its structural position in ``rest``, or ``None`` (absent, or the anchor
+    is not unique on the line). pin: ``tests/test_deploy_facts_server.py::``
+    ``test_rules_commit_is_read_after_the_snapshot_token``."""
+    if rest.count(_RULES_COMMIT_ANCHOR) != 1:
+        return None
+    at = rest.index(_RULES_COMMIT_ANCHOR) + len(_RULES_COMMIT_ANCHOR)
+    m = _RULES_COMMIT_VALUE_RE.match(rest, at)
+    return m.group(1) if m else None
 
 
 def _bounded(records: list[dict[str, Any]], dropped: int) -> dict[str, Any]:
@@ -529,8 +548,9 @@ class DeployFactsTools:
             tool(
                 "material_push_records",
                 "Decision-material push records from the conductor log (yesterday and today): "
-                "time, outcome, key, head, rules_hash, rules_state, rules_n. A field is null when "
-                "the line does not carry it or it cannot be told apart from error text on it. "
+                "time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n. "
+                "A field is null when the line does not carry it or it cannot be told apart "
+                "from error text on it. "
                 "Optional `since` and `key` (<project>/<thread_id>). Read-only; raw log lines are "
                 "never returned.",
                 {

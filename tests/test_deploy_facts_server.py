@@ -53,7 +53,16 @@ SECRETS = (
 )
 
 DEPLOY_FIELDS = {"time", "kind", "from_sha", "to_sha"}
-PUSH_FIELDS = {"time", "outcome", "key", "head", "rules_hash", "rules_state", "rules_n"}
+PUSH_FIELDS = {
+    "time",
+    "outcome",
+    "key",
+    "head",
+    "rules_hash",
+    "rules_commit",
+    "rules_state",
+    "rules_n",
+}
 RULES_SHA = "ab" * 32
 
 
@@ -251,6 +260,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-x",
             "head": "msg-777",
             "rules_hash": RULES_SHA,
+            "rules_commit": None,
             "rules_state": "sent",
             "rules_n": 6,
         },
@@ -260,6 +270,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-y",
             "head": "msg-778",  # not msg-999 from the HTTP body snippet
             "rules_hash": "absent",
+            "rules_commit": None,
             "rules_state": "dropped",
             "rules_n": None,
         },
@@ -269,6 +280,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-x",
             "head": "msg-779",
             "rules_hash": RULES_SHA,
+            "rules_commit": None,
             "rules_state": "sent",
             "rules_n": 6,
         },
@@ -278,6 +290,7 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "key": "spirrow-mindwire/T-z",
             "head": None,
             "rules_hash": None,
+            "rules_commit": None,
             "rules_state": None,
             "rules_n": None,
         },
@@ -587,3 +600,26 @@ def test_the_wrapper_still_writes_the_lines_this_parses(fragment: str) -> None:
     """If the wrapper's log format moves, this goes red instead of the parser silently dropping."""
     wrapper = Path(__file__).resolve().parents[1] / "deploy" / "run-conductor-scheduled.ps1"
     assert fragment in wrapper.read_text(encoding="utf-8")
+
+
+def test_rules_commit_is_read_after_the_snapshot_token() -> None:
+    """T9 (Bohr msg-11809 §2): ``rules_commit`` sits after ``rules_snapshot=``; the existing
+    fields read the same with it present, and a second anchor withholds it."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        _push_fields,
+        _rules_commit_field,
+    )
+
+    commit = "c" * 40
+    rest = (
+        f" head=msg-7 jev=present rules_hash={RULES_SHA} rules_snapshot=saved "
+        f"rules_commit={commit} rules_origin=judged rules=sent(n=6) spawn_blocked=absent"
+    )
+    assert _rules_commit_field(rest) == commit
+    assert _push_fields(rest) == ("msg-7", RULES_SHA, "sent", 6)
+    no_snap = f" head=msg-7 rules_hash={RULES_SHA} rules_commit={commit} rules=absent"
+    assert _rules_commit_field(no_snap) == commit
+    assert _push_fields(no_snap) == ("msg-7", RULES_SHA, "absent", None)
+    assert _rules_commit_field(f" head=msg-7 rules_hash={RULES_SHA} rules=absent") is None
+    assert _rules_commit_field(f"{rest} — HTTP 500 rules_commit={commit} rules=x") is None
+    assert _rules_commit_field(rest.replace(commit, "c" * 12)) is None

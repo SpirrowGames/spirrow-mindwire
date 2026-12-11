@@ -101,6 +101,7 @@ from .value_objects import (
 
 if TYPE_CHECKING:
     from spirrow_mindwire.config import MindwireSettings
+    from spirrow_mindwire.decider.questions import TierCRules
 
 INPUT_SCHEMA_VERSION = 1
 
@@ -503,6 +504,8 @@ _RULES_HASH_KEYS: tuple[str, ...] = (
     "rules_snapshot",
     "rules_json",
     "rules_list_error",
+    "rules_commit",
+    "rules_origin",
 )
 
 
@@ -513,43 +516,82 @@ def _load_rules_settings() -> MindwireSettings:
     return load_settings()
 
 
-def _rules_hash_extras() -> dict[str, str]:
-    """Hash the v2 Tier-C rule file as it is now, for the material PUT's ``rules_hash``.
+def _rules_hash_extras(head: tuple[str, str, str] | None = None) -> dict[str, str]:
+    """The six articles' version for the material PUT: ``rules_hash`` (+ ``rules_commit``,
+    ``rules_origin``, ``rules_snapshot``, ``rules_json``).
 
-    Uses the same path and the same hash as the live Decider (:func:`resolve_tierc_rules_path`,
-    :func:`load_tierc_rules` -> :attr:`TierCRules.sha256`, hex sha256 of the raw bytes), so the
-    value equals ``rules_sha256`` in the Decider log for the same file content. It does not
-    depend on ``[decider]`` being enabled: ``build_decider`` returns before loading the rules when
-    the Decider is off, and the rules hash is sent anyway (msg-1393 §2).
+    T-tierc-rules-source-in-spirrow-docs (Bohr msg-11809 Obj-1-2): the canonical text is
+    spirrow-docs ``main``, and the PUT must carry the version Jev **judged** with, not whatever
+    ``main`` says by the time the PUT goes out. So:
 
-    Returns one of:
+    * **judged** — the Tier-C annotation for ``head`` = ``(project, thread_id, msg_id)`` — the
+      same key the wrapper's Jev lookup uses (``head_msg_id_read``) — names the
+      version (``rules_commit`` / ``rules_sha256``, written by the Conductor at judgement time).
+      That version is sent as is; its text comes from the snapshot ``<snapshot_dir>/<sha>.toml``
+      and is checked against the sha. Nothing is fetched. A missing / mismatching snapshot still
+      sends the hash and commit, with ``rules_list_error`` instead of ``rules_json``.
+    * **fetched** — no annotation (Decider off, or no judgement for this head): there is no
+      judgement to match, so the current version is read Magickit → clone ``origin/main``. This
+      CLI **never fetches** the clone (``allow_fetch=False``); only the Conductor does.
+    pin: ``tests/test_decision_request.py::TestCliRulesOrigin``.
 
-    * ``{"rules_hash": <sha>, "rules_snapshot": "saved" | "failed"}`` — the snapshot under
-      :func:`resolve_tierc_rules_snapshot_dir` is **best effort** (Obj-1-1, msg-9994): a failed
-      save does not withhold the hash. Verification (Done-when 1) uses the wrapper's
-      ``material push`` log line; ``<sha>.toml`` is a second source only when ``saved``.
-      Plus exactly one of ``rules_json`` (the rule list from the same load, compact JSON of
-      :func:`build_rules_catalog`, already checked by :func:`validate_rules_catalog`) or
-      ``rules_list_error`` (why the list is withheld; the hash is still sent).
-    * ``{"rules_hash_error": "<ExcType>: <msg>"}`` — settings load, path resolution or rule loading
-      failed. No ``rules_hash`` key: the PUT still goes out (D-34 fail-open), and an omitted key
-      means "not sent" on the receiver (never ``null``).
+    The local ``<data_dir>/config/tierc_rules.toml`` is never read.
 
-    Never raises: the envelope must come back on stdout whatever happens here (I-2).
+    Returns either the keys above or ``{"rules_hash_error": "<ExcType>: <msg>"}`` with no
+    ``rules_hash`` (D-34 fail-open: the PUT still goes out). Never raises (I-2).
     """
     try:
         from spirrow_mindwire.config import (
-            resolve_tierc_rules_path,
+            resolve_tierc_annotations_path,
+            resolve_tierc_docs_clone,
             resolve_tierc_rules_snapshot_dir,
         )
-        from spirrow_mindwire.decider.questions import load_tierc_rules
+        from spirrow_mindwire.decider.annotation import read_annotations
+        from spirrow_mindwire.decider.questions import TierCRulesError, parse_tierc_rules
+        from spirrow_mindwire.decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 
         settings = _load_rules_settings()
-        path = resolve_tierc_rules_path(settings)
-        rules = load_tierc_rules(path)
+        judged = None
+        if head is not None:
+            try:
+                anns, _skipped = read_annotations(resolve_tierc_annotations_path(settings))
+            except OSError:
+                anns = {}
+            ann = anns.get(head)
+            if ann is not None and ann.rules_sha256 and ann.rules_commit:
+                judged = ann
+        if judged is not None:
+            assert judged.rules_sha256 is not None and judged.rules_commit is not None
+            out = {
+                "rules_hash": judged.rules_sha256,
+                "rules_commit": judged.rules_commit,
+                "rules_origin": "judged",
+            }
+            snap = resolve_tierc_rules_snapshot_dir(settings) / f"{judged.rules_sha256}.toml"
+            try:
+                rules = parse_tierc_rules(snap.read_bytes(), source=str(snap))
+            except (OSError, TierCRulesError) as exc:
+                out["rules_snapshot"] = "missing"
+                out["rules_list_error"] = f"snapshot unreadable: {type(exc).__name__}: {exc}"
+                return out
+            if rules.sha256 != judged.rules_sha256:
+                out["rules_snapshot"] = "mismatch"
+                out["rules_list_error"] = f"snapshot {snap.name} hashes to {rules.sha256}"
+                return out
+            out["rules_snapshot"] = "present"
+            _add_rules_list(out, rules)
+            return out
+        source = TierCRulesSource(
+            clone=resolve_tierc_docs_clone(settings),
+            docs_path=settings.decider.tierc.source.docs_path,
+            magickit=magickit_mcp_fetcher(),
+            allow_fetch=False,
+        )
+        loaded = source.load()
     except Exception as exc:
         return {"rules_hash_error": f"{type(exc).__name__}: {exc}"}
-    out = {"rules_hash": rules.sha256}
+    rules = loaded.rules
+    out = {"rules_hash": rules.sha256, "rules_commit": loaded.commit, "rules_origin": "fetched"}
     # Everything snapshot-related, including resolving the snapshot directory, sits in this
     # snapshot-only try: a failure here must not withhold the hash already computed above.
     try:
@@ -560,8 +602,14 @@ def _rules_hash_extras() -> dict[str, str]:
     except Exception:  # snapshot_tierc_rules never raises; resolver/import failures still must not.
         saved = False
     out["rules_snapshot"] = "saved" if saved else "failed"
-    # The rule list, from the SAME `rules` the hash came from (no re-read). Its own try: a failure
-    # here withholds only the list, never the hash (Bohr msg-11053 §2, D-34 fail-open).
+    _add_rules_list(out, rules)
+    return out
+
+
+def _add_rules_list(out: dict[str, str], rules: TierCRules) -> None:
+    """``rules_json`` or ``rules_list_error`` from the SAME ``rules`` the hash came from (no
+    re-read). Its own try: a failure withholds only the list, never the hash (Bohr msg-11053 §2,
+    D-34 fail-open)."""
     try:
         from spirrow_mindwire.decider.questions import (
             build_rules_catalog,
@@ -576,7 +624,6 @@ def _rules_hash_extras() -> dict[str, str]:
             out["rules_list_error"] = problem
     except Exception as exc:
         out["rules_list_error"] = f"{type(exc).__name__}: {exc}"
-    return out
 
 
 #: The envelope extras keys carrying the spawnability map
@@ -831,7 +878,8 @@ def main(argv: list[str] | None = None) -> int:
         envelope = dataclasses.replace(envelope, extras=merged)
     # The rules-hash keys (_RULES_HASH_KEYS) are this CLI's alone, like the parked-lane keys: drop
     # any the composer returned, then put in the values computed here (Obj-1-3, msg-9994).
-    rules_extras = _rules_hash_extras()
+    head_read = envelope.extras.get("head_msg_id_read") or request.last_msg_id
+    rules_extras = _rules_hash_extras((request.project, request.thread_id, str(head_read)))
     merged = {k: v for k, v in envelope.extras.items() if k not in _RULES_HASH_KEYS}
     merged.update(rules_extras)
     envelope = dataclasses.replace(envelope, extras=merged)

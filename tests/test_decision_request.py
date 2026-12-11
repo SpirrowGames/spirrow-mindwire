@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE
 
 from spirrow_mindwire.decision_request import (
     ComposerStatus,
@@ -72,6 +73,9 @@ def _isolate_rules_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.delenv("MINDWIRE_DECIDER__TIERC__RULES_SNAPSHOT_DIR", raising=False)
     monkeypatch.delenv("MINDWIRE_DECIDER__MODE", raising=False)
     monkeypatch.delenv("MINDWIRE_DECIDER__TIERC__MODE", raising=False)
+    # The six articles come from spirrow-docs (Magickit → clone); never reach the host's Magickit.
+    monkeypatch.delenv("MINDWIRE_MAGICKIT_MCP_URL", raising=False)
+    monkeypatch.delenv("MINDWIRE_DECIDER__TIERC__SOURCE__DOCS_CLONE", raising=False)
 
 
 def _sample_input(
@@ -1160,11 +1164,26 @@ class TestCliRulesHashExtras:
     def _data_dir(self, tmp_path: Path) -> Path:
         return tmp_path / "mindwire-data"
 
+    def _config_toml(self, tmp_path: Path) -> Path:
+        cfg = self._data_dir(tmp_path) / "config" / "mindwire.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        return cfg
+
     def _write_rules(self, tmp_path: Path, data: bytes = _RULES_TOML) -> Path:
-        path = self._data_dir(tmp_path) / "config" / "tierc_rules.toml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        return path
+        """Publish ``data`` to spirrow-docs ``main`` and make the read-only clone at
+        ``<data_dir>/spirrow-docs-ro`` (T-tierc-rules-source-in-spirrow-docs). Returns the
+        published file (same bytes) so a test can hash it."""
+        from test_tierc_rules_source import Docs
+
+        from spirrow_mindwire.decider.rules_source import DEFAULT_DOCS_PATH
+
+        docs = Docs(tmp_path / "docs-src")
+        docs.publish(data)
+        docs.clone = self._data_dir(tmp_path) / "spirrow-docs-ro"
+        docs.clone.parent.mkdir(parents=True, exist_ok=True)
+        docs.make_clone()
+        self.docs = docs
+        return docs.work / DEFAULT_DOCS_PATH
 
     def _run(
         self,
@@ -1174,6 +1193,8 @@ class TestCliRulesHashExtras:
         composer_extras: dict[str, str] | None = None,
     ) -> dict[str, str]:
         # Asserts rc == 0 and composer_status == "ok" (the envelope survives every failure).
+        # Magickit is unreachable here, so the read goes to the spirrow-docs clone.
+        monkeypatch.delenv("MINDWIRE_MAGICKIT_MCP_URL", raising=False)
         return TestCliParkedLaneExtras()._run(
             monkeypatch,
             capsys,
@@ -1204,7 +1225,7 @@ class TestCliRulesHashExtras:
         from spirrow_mindwire.config import load_settings
 
         path = self._write_rules(tmp_path)
-        (path.parent / "mindwire.toml").write_text(
+        self._config_toml(tmp_path).write_text(
             '[decider]\nmode = "off"\n\n[decider.tierc]\nmode = "off"\n', encoding="utf-8"
         )
         settings = load_settings()
@@ -1219,7 +1240,7 @@ class TestCliRulesHashExtras:
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
         assert "rules_snapshot" not in extras
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
 
     def test_malformed_rules_file_omits_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -1227,7 +1248,7 @@ class TestCliRulesHashExtras:
         self._write_rules(tmp_path, b"this is = = not toml")
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
 
     def test_settings_load_failure_omits_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -1248,8 +1269,8 @@ class TestCliRulesHashExtras:
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
         # No seam: an unknown key in the real mindwire.toml (extra="forbid") fails load_settings.
-        path = self._write_rules(tmp_path)
-        (path.parent / "mindwire.toml").write_text("no_such_key = 1\n", encoding="utf-8")
+        self._write_rules(tmp_path)
+        self._config_toml(tmp_path).write_text("no_such_key = 1\n", encoding="utf-8")
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
         assert extras["rules_hash_error"].startswith("ValidationError:")
@@ -1264,7 +1285,7 @@ class TestCliRulesHashExtras:
         def boom(_settings: object) -> Path:
             raise RuntimeError("cannot resolve")
 
-        monkeypatch.setattr(config_mod, "resolve_tierc_rules_path", boom)
+        monkeypatch.setattr(config_mod, "resolve_tierc_docs_clone", boom)
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
         assert extras["rules_hash_error"] == "RuntimeError: cannot resolve"
@@ -1272,17 +1293,17 @@ class TestCliRulesHashExtras:
     def test_rules_load_failure_omits_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
-        from spirrow_mindwire.decider import questions as questions_mod
+        from spirrow_mindwire.decider import rules_source as rules_source_mod
 
         self._write_rules(tmp_path)
 
-        def boom(_path: Path) -> Any:
-            raise questions_mod.TierCRulesError("injected")
+        def boom(_self: object) -> Any:
+            raise rules_source_mod.TierCRulesSourceError("injected")
 
-        monkeypatch.setattr(questions_mod, "load_tierc_rules", boom)
+        monkeypatch.setattr(rules_source_mod.TierCRulesSource, "load", boom)
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
-        assert extras["rules_hash_error"] == "TierCRulesError: injected"
+        assert extras["rules_hash_error"] == "TierCRulesSourceError: injected"
 
     def test_unwritable_snapshot_dir_still_sends_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -1353,7 +1374,7 @@ class TestCliRulesHashExtras:
         )
         assert "rules_hash" not in extras
         assert "rules_snapshot" not in extras
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
 
 
 # --------------------------------------------------------------------------- #
@@ -1416,11 +1437,10 @@ class TestRulesCatalogTemplate:
         from spirrow_mindwire.decider.questions import (
             build_rules_catalog,
             load_tierc_rules,
-            tierc_rules_template_path,
             validate_rules_catalog,
         )
 
-        rules = load_tierc_rules(tierc_rules_template_path())
+        rules = load_tierc_rules(TIERC_RULES_FIXTURE)
         catalog = build_rules_catalog(rules)
         assert validate_rules_catalog(catalog) is None
         assert len(catalog) == len(rules.rules)
@@ -1472,18 +1492,18 @@ class TestCliRulesListExtras:
     def test_rules_json_is_built_from_the_same_load_as_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
-        from spirrow_mindwire.decider import questions as questions_mod
+        from spirrow_mindwire.decider import rules_source as rules_source_mod
 
         base = self._base()
         base._write_rules(tmp_path, _CATALOG_FIXTURE.read_bytes())
-        real = questions_mod.load_tierc_rules
-        calls: list[Path] = []
+        real = rules_source_mod.TierCRulesSource.load
+        calls: list[object] = []
 
-        def counting(path: Path) -> Any:
-            calls.append(path)
-            return real(path)
+        def counting(self: Any) -> Any:
+            calls.append(self)
+            return real(self)
 
-        monkeypatch.setattr(questions_mod, "load_tierc_rules", counting)
+        monkeypatch.setattr(rules_source_mod.TierCRulesSource, "load", counting)
         extras = base._run(monkeypatch, capsys)
         assert len(calls) == 1  # the list does not re-read the file
         assert extras["rules_hash"] == _CATALOG_FIXTURE_SHA256
@@ -1544,7 +1564,7 @@ class TestCliRulesListExtras:
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         extras = self._base()._run(monkeypatch, capsys)
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
         assert "rules_json" not in extras
         assert "rules_list_error" not in extras
 
@@ -1571,6 +1591,123 @@ class TestCliRulesListExtras:
         )
         assert "rules_json" not in extras
         assert "rules_list_error" not in extras
+
+
+class TestCliRulesOrigin:
+    """T11 (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 Obj-1-2): the PUT carries the
+    version Jev judged with (``rules_origin=judged``) even when ``main`` has moved since, reads
+    the current version only when there is no judgement (``fetched``), and never fetches."""
+
+    _V2 = _RULES_TOML + b'\n[[rule]]\nid = "rule_3"\ntext = "new article"\n'
+    _KEY = ("spirrow-voxelworld", "T-slope-extension-dead-mode", "msg-2")  # head_msg_id_read
+
+    def _base(self) -> TestCliRulesHashExtras:
+        return TestCliRulesHashExtras()
+
+    def _annotate(self, tmp_path: Path, *, commit: str, sha: str) -> None:
+        from spirrow_mindwire.decider.annotation import TierCAnnotation, append_annotation
+
+        append_annotation(
+            self._base()._data_dir(tmp_path) / "state" / "tierc_annotations.jsonl",
+            TierCAnnotation(
+                project=self._KEY[0],
+                thread_id=self._KEY[1],
+                msg_id=self._KEY[2],
+                ask_score=0.7,
+                matched_rule="rule_1",
+                questions_version="tierc-v5",
+                decision_id="d-1",
+                logged_at="2026-12-11T00:00:00+00:00",
+                rules_sha256=sha,
+                rules_commit=commit,
+                rules_via="clone",
+            ),
+        )
+
+    def _judged_setup(
+        self, tmp_path: Path, *, snapshot: bool
+    ) -> tuple[TestCliRulesHashExtras, str, str]:
+        from test_tierc_rules_source import _git
+
+        from spirrow_mindwire.decider.questions import parse_tierc_rules
+
+        base = self._base()
+        base._write_rules(tmp_path)
+        commit = _git(base.docs.clone, "rev-parse", "refs/remotes/origin/main")
+        sha = parse_tierc_rules(_RULES_TOML, source="t").sha256
+        self._annotate(tmp_path, commit=commit, sha=sha)
+        if snapshot:
+            snaps = base._data_dir(tmp_path) / "decider" / "rules"
+            snaps.mkdir(parents=True, exist_ok=True)
+            (snaps / f"{sha}.toml").write_bytes(_RULES_TOML)
+        # main moves on, and the Conductor's clone has fetched it.
+        base.docs.publish(self._V2, "v2")
+        _git(base.docs.clone, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        return base, commit, sha
+
+    def test_judged_version_is_sent_after_main_moved(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base, commit, sha = self._judged_setup(tmp_path, snapshot=True)
+        extras = base._run(monkeypatch, capsys)
+        assert (extras["rules_hash"], extras["rules_commit"], extras["rules_origin"]) == (
+            sha,
+            commit,
+            "judged",
+        )
+        assert [r["id"] for r in json.loads(extras["rules_json"])] == ["rule_1", "rule_2"]
+
+    def test_judged_without_snapshot_sends_the_version_but_no_list(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base, commit, sha = self._judged_setup(tmp_path, snapshot=False)
+        extras = base._run(monkeypatch, capsys)
+        assert (extras["rules_hash"], extras["rules_commit"]) == (sha, commit)
+        assert extras["rules_origin"] == "judged" and extras["rules_snapshot"] == "missing"
+        assert "rules_json" not in extras and "rules_list_error" in extras
+
+    def test_judged_with_a_tampered_snapshot_sends_no_list(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base, _commit, sha = self._judged_setup(tmp_path, snapshot=True)
+        snap = base._data_dir(tmp_path) / "decider" / "rules" / f"{sha}.toml"
+        snap.write_bytes(self._V2)
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == sha and extras["rules_snapshot"] == "mismatch"
+        assert "rules_json" not in extras
+
+    def test_no_judgement_reads_the_clone_without_fetching(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        from test_tierc_rules_source import _git
+
+        base = self._base()
+        path = base._write_rules(tmp_path)
+        before = _git(base.docs.clone, "rev-parse", "refs/remotes/origin/main")
+        base.docs.publish(self._V2, "v2")  # on the remote only: the CLI must not fetch it
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_origin"] == "fetched"
+        assert extras["rules_commit"] == before
+        assert extras["rules_hash"] == load_tierc_rules_sha_bytes(_RULES_TOML)
+        assert path.read_bytes() == self._V2  # (the work tree moved on; the clone did not)
+        assert _git(base.docs.clone, "rev-parse", "refs/remotes/origin/main") == before
+
+    def test_local_rules_file_is_never_read(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """T6 (PUT side): ``<data_dir>/config/tierc_rules.toml`` is not the source."""
+        base = self._base()
+        base._write_rules(tmp_path)
+        local = base._config_toml(tmp_path).with_name("tierc_rules.toml")
+        local.write_bytes(self._V2)
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == load_tierc_rules_sha_bytes(_RULES_TOML)
+
+
+def load_tierc_rules_sha_bytes(data: bytes) -> str:
+    from spirrow_mindwire.decider.questions import parse_tierc_rules
+
+    return parse_tierc_rules(data, source="t").sha256
 
 
 def load_tierc_rules_sha(path: Path) -> str:

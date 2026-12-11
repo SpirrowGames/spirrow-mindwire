@@ -432,47 +432,64 @@ Three rules are load-bearing:
 > unread announcement that `spec/process/README.md` (the fail-open-placement rule) exists to prevent. Alerts are deduped on the reason, so a
 > week spent on a feature branch costs one message, not 2016.
 
-### Tier-C rules file (six articles)
+### Tier-C rules (six articles) — read from spirrow-docs
 
-T-tier-c-six-articles-security-boundary (Bohr msg-9912 A → msg-9914 Obj-1 → msg-9916 Obj-2-1 /
-Obj-2-3, Einstein msg-9913 / 9915 / 9917). Jev judges escalations by the **runtime** rules file,
-`<data_dir>/config/tierc_rules.toml` (or `[decider.tierc].rules_path`), never by the packaged
-template `src/spirrow_mindwire/decider/tierc_rules.default.toml`. `mindwire init-config tierc-rules`
-never overwrites an existing file, so a sync that brings in the six-article template leaves the
-runtime file on the five articles of 2026-09-28. **A code deploy does not move it; this step does.**
+T-tierc-rules-source-in-spirrow-docs (Fermi msg-11806 D-1…D-6, Bohr msg-11809 rev.2, Einstein
+msg-11810). The canonical text of the six articles is `spirrow-mindwire/spec/tierc_rules.toml` on
+spirrow-docs `main`. It changes only through a spirrow-docs PR that Takahito merges. The conductor
+no longer has a local rules file: `<data_dir>/config/tierc_rules.toml`, `[decider.tierc].rules_path`,
+the packaged template and `mindwire init-config tierc-rules` are gone.
 
-At startup the conductor compares the runtime file's rule ids, `text` and `note` with the template
-and, if they differ, logs one WARNING naming both `rules_sha256` values and the ids that are
-missing (`missing rule_6`), worded differently, or not in the template
-(`preflight.tierc_rules_drift`). It is a warning, never a refusal: the runtime file may differ on
-purpose. A missing or malformed runtime file still refuses startup exactly as before.
+How the conductor reads it, for **every** Jev judgement (no restart needed after a change):
 
-Steps (they belong to the production deploy, which needs Takahito's instruction):
+1. **Magickit** — the MCP tool `get_tierc_rules` over the existing `MINDWIRE_MAGICKIT_MCP_URL`. The
+   answer is used only when its commit is a full sha, its path matches, its sha256 matches the
+   content and the content parses.
+2. **Clone** — otherwise the read-only clone at `[decider.tierc.source].docs_clone` (default
+   `<data_dir>/spirrow-docs-ro`): `git fetch` (at most once per `fetch_min_interval_s`, default
+   300 s), then `git show <sha>:<path>` of `origin/main`. Nothing is checked out.
+3. **Clone, stale** — when the fetch fails, the last fetched `origin/main` is used and every
+   judgement records `rules_note="fetch 失敗、コミット <sha> で判定 (…)"` (`rules_via=clone-stale`).
+4. **Nothing valid** — the escalation is not judged (it reaches the human, never bounced) and the
+   log has `ERROR tierc rules unavailable: …`. There is no fallback to an earlier version.
 
-1. Diff the runtime file against the template.
-2. Carry any deliberate edits of the runtime file into the new one; with none, copy the template
-   over it. `rule_6` is wording Takahito confirmed: it takes the template's `text` and `note`
-   unchanged.
-3. Restart the conductor. Its startup log has `decider tierc-v2 rules loaded from … (rules_sha256=…)`
-   and writes the snapshot `<data_dir>/decider/rules/<sha256>.toml`.
-4. Check the startup log for the rules WARNING.
+At startup the clone must exist and resolve `origin/main` **even when Magickit answers**, and one
+valid version must load; otherwise the conductor refuses to start. A `rules_path` left in
+`mindwire.toml` also refuses startup (the settings do not load). A leftover
+`<data_dir>/config/tierc_rules.toml` is not read; the conductor says so once at startup.
 
-**The deploy is done when all four hold, recorded in the thread** — not when the warning is gone:
+Every `decider_decision` line and every Jev annotation carries `rules_commit`, `rules_sha256`,
+`rules_via` and `rules_fetched_at`. `rules_sha256` is the sha256 of the blob bytes, so the same
+commit gives the same value on every route. The decision-material PUT sends the version Jev judged
+with, taken from the annotation and the snapshot `<data_dir>/decider/rules/<sha256>.toml`. It
+re-reads (without fetching) only when there was no judgement. The `material push` log line ends
+its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
 
-1. **Content.** The runtime file has `rule_1` … `rule_6`, and `rule_6`'s `text` and `note` equal
-   the template's exactly. If `rule_6` differs, the deploy is not done.
-2. **Deliberate differences.** Every rule id that still differs from the template is listed, each
-   with one line saying why it was kept.
-3. **Hash.** The runtime file's `rules_sha256` equals the sha256 of the snapshot written at that
-   restart (`<data_dir>/decider/rules/<sha256>.toml`).
-4. **Warning.** If the WARNING is still logged, the record says why, and the ids it names are the
-   ones listed in 2.
+**Setup on each executor** (once; D-5):
 
-The record also gives the restart time, taken from that startup log line. The 14-day measurement
-window is `[restart time, restart time + 14 days)` — the restart, not the time the record is
-posted — and is run with `scripts/tierc_gate_measure.py --since <restart> --until <restart + 14d>`;
-its `security` section counts from the decisions log, its `formal_recheck` section is a rerun of
-the label gate and is not an outcome.
+1. Register a **read-only** deploy key for spirrow-docs and place its private key on the executor
+   (no write access). Point the clone's SSH at it.
+2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
+3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present.
+4. Order: the spirrow-docs PR that adds `spirrow-mindwire/spec/tierc_rules.toml` must be merged
+   **before** this code is deployed. If it is not, the clone has no file and the conductor refuses
+   to start. That is safe, but it does not run.
+5. Restart the conductor and check its startup log for
+   `decider tierc-v2 rules loaded via=<magickit|clone> rules_commit=<sha> (rules_sha256=…)`.
+   Until Magickit's `get_tierc_rules` is deployed, `via=clone` is expected, with at most one
+   `Magickit not used` WARNING per 10 minutes.
+
+**Changing an article:** open a PR on spirrow-docs and have Takahito merge it. Nothing is
+restarted. How long until Jev judges with the new text is a typical wait **while reads succeed**:
+
+- via Magickit: Magickit's own spirrow-docs sync interval, plus about one conductor tick;
+- via the clone: up to `fetch_min_interval_s` (300 s by default), plus about one conductor tick.
+
+Network and processing time (the fetch itself, Magickit's response) come on top of these figures.
+While Magickit and GitHub are unreachable there is **no** upper bound: Jev keeps judging with the
+last fetched commit and says so on every judgement (`clone-stale`) until a fetch succeeds. The
+change is visible in the log as `tierc rules changed <old commit>/<old sha> -> <new>/<new> via=…`,
+and the new text is saved as a snapshot.
 
 ### Migration boundary — lease-state substrate change (T-exclusive-resource-lease-queue PR 4)
 

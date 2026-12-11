@@ -5587,6 +5587,14 @@ function Get-RulesHashField {
     }
     if (-not [string]::IsNullOrEmpty($err)) { $out.note += " (rules_hash_error: $err)" }
     if (-not [string]::IsNullOrEmpty($snap)) { $out.note += " rules_snapshot=$snap" }
+    # T-tierc-rules-source-in-spirrow-docs (Bohr msg-11809 §2 / Obj-1-2): the spirrow-docs commit
+    # of the version on the PUT, and whether it is the version Jev judged with (`judged`) or one
+    # read at PUT time because no judgement exists (`fetched`). Log line only — the PUT body is
+    # unchanged. Read by deploy_facts_server._push_fields.
+    $commit = Get-EnvelopeField -Object $extras -Name 'rules_commit'
+    $origin = Get-EnvelopeField -Object $extras -Name 'rules_origin'
+    if (-not [string]::IsNullOrEmpty($commit)) { $out.note += " rules_commit=$commit" }
+    if (-not [string]::IsNullOrEmpty($origin)) { $out.note += " rules_origin=$origin" }
 
     $listJson = Get-EnvelopeField -Object $extras -Name 'rules_json'
     $listErr = Get-EnvelopeField -Object $extras -Name 'rules_list_error'

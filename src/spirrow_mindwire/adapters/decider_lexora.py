@@ -71,10 +71,9 @@ from ..decider.questions import (
     TIERC_ESCALATION_QUESTIONS_VERSION,
     TIERC_QUESTIONS_VERSION,
     TierCRules,
-    load_tierc_rules,
 )
 from ..decider.result import DecisionOutcome, DecisionResult
-from ..decider.rules_source import LoadedRules, TierCRulesSource, TierCRulesSourceError
+from ..decider.rules_source import LoadedRules, RulesSourceLike, TierCRulesSourceError
 from ..decider.state import DecisionState
 from ..decider.verdict import (
     TIER_C_GENUINE_KEYS,
@@ -382,7 +381,7 @@ class DeciderLexoraAdapter:
         policy: str = POLICY_LIVE_TIERC,
         rules: TierCRules | None = None,
         v2_thresholds: TierCV2Thresholds | None = None,
-        rules_source: TierCRulesSource | None = None,
+        rules_source: RulesSourceLike | None = None,
         snapshot_dir: Path | None = None,
         initial: LoadedRules | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -671,10 +670,9 @@ def build_decider(
     thresholds: TierCThresholds | None = None,
     client_factory: Callable[[], DecideClient] | None = None,
     questions: QuestionSet = "tierc-v2",
-    rules_path: Path | None = None,
     v2_thresholds: TierCV2Thresholds | None = None,
     snapshot_dir: Path | None = None,
-    rules_source: TierCRulesSource | None = None,
+    rules_source: RulesSourceLike | None = None,
 ) -> DeciderLexoraAdapter | None:
     """Composition-root factory. ``None`` = Decider off (no HTTP will ever be made).
 
@@ -685,19 +683,13 @@ def build_decider(
     ``[tierc_gate] mode = "enforce"``, is also acted on by the Conductor
     (:meth:`~spirrow_mindwire.conductor.core.Conductor._enforce_tierc_gate`).
 
-    ``questions="tierc-v2"`` reads the rules file at ``rules_path`` **once, here** (msg-4384: no
-    hot-reload; edit the file, then restart). A missing, unreadable or malformed file raises
-    :class:`~spirrow_mindwire.decider.questions.TierCRulesError` (a ``ValueError``) — the same
-    refuse-to-start policy as a missing ``MINDWIRE_LEXORA_URL``. The packaged template is never
-    read as a fallback (msg-4382: one canonical copy).
-
     ``snapshot_dir`` given → the loaded bytes are saved to ``<snapshot_dir>/<rules_sha256>.toml``
-    right after the read (:func:`snapshot_tierc_rules`, msg-4631 / 4633 / 5130). That step never
-    raises: a snapshot failure is an ERROR log line and the Decider is built as usual. Only a
-    missing / malformed rules file — the evaluation's own input — refuses startup.
+    (:func:`snapshot_tierc_rules`, msg-4631 / 4633 / 5130). That step never raises: a snapshot
+    failure is an ERROR log line and the Decider is built as usual.
 
-    ``rules_source`` given (tierc-v2 only; T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809
-    §3-4) replaces ``rules_path``: at build the spirrow-docs clone must exist and resolve
+    ``questions="tierc-v2"`` requires ``rules_source`` (T-tierc-rules-source-in-spirrow-docs,
+    Bohr msg-11809 §3-4; the local rules file and ``rules_path`` are gone, §5): at build the
+    spirrow-docs clone must exist and resolve
     ``origin/main`` even when Magickit answers (the fallback route is a start condition), and one
     valid version must load — otherwise ``ValueError`` (refuse to start). After that the adapter
     re-reads the source for every judgement (no restart needed, Fermi msg-11806 D-6).
@@ -724,7 +716,6 @@ def build_decider(
                 f"decider backend 'lexora' requires {_URL_ENV} to be set (msg-4180 §4)"
             )
         client_factory = _default_client_factory(url)
-    rules: TierCRules | None = None
     if questions == "tierc-v2" and rules_source is not None:
         try:
             rules_source.check_clone()
@@ -755,22 +746,11 @@ def build_decider(
             initial=initial,
         )
     if questions == "tierc-v2":
-        if rules_path is None:
-            raise ValueError("[decider.tierc].questions='tierc-v2' requires a rules file path")
-        rules = load_tierc_rules(rules_path)
-        logger.info(
-            "decider tierc-v2 rules loaded from %s (rules_sha256=%s, %d rules)",
-            rules.source,
-            rules.sha256,
-            len(rules.rules),
-        )
-        if snapshot_dir is not None:
-            snapshot_tierc_rules(rules, snapshot_dir)
+        raise ValueError("[decider.tierc].questions='tierc-v2' requires a rules source")
     return DeciderLexoraAdapter(
         tierc_mode=tierc_mode,
         client_factory=client_factory,
         thresholds=thresholds,
-        rules=rules,
         v2_thresholds=v2_thresholds,
     )
 

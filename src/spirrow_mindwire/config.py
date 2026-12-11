@@ -640,10 +640,10 @@ class DeciderTierCConfig(_StrictModel):
     ``tierc-v2`` (五ヶ条)、``tierc-v1`` は v1 replay 比較のために残す。 v2 では grey-zone
     gating (D18) は無く、``NEXT: human`` の対象ターンは全件 Lexora に送る。
 
-    :attr:`rules_path` は五ヶ条ルールファイルの正本 (msg-4382 Objection 3)。未指定なら
-    ``<data_dir>/config/tierc_rules.toml`` (mindwire.toml と同じディレクトリ —
-    :func:`resolve_tierc_rules_path`)。初回配置は ``mindwire init-config tierc-rules``。
-    起動時に 1 回だけ読む ∴ 文言を直したら conductor を再起動する (msg-4384)。
+    :attr:`rules_path` は**削除済み** (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §5)。
+    六ヶ条の正本は spirrow-docs の ``main`` で、:attr:`source` から読む。設定に残っていると
+    設定の読み込みが失敗する (= 起動を拒否する): ローカルファイルが使われていると思い込んだまま
+    動かないため。pin: ``tests/test_tierc_rules_drift.py::TestLocalFileRetired``。
 
     :attr:`rules_snapshot_dir` は読み込んだルールの退避先 (T-decider-tierc-v2-all-escalations
     msg-4631 / 4633 / 5130)。未指定なら ``<data_dir>/decider/rules``
@@ -657,6 +657,17 @@ class DeciderTierCConfig(_StrictModel):
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
     source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
+
+    @field_validator("rules_path")
+    @classmethod
+    def _rules_path_removed(cls, value: Path | None) -> Path | None:
+        if value is not None:
+            raise ValueError(
+                "[decider.tierc].rules_path was removed: the six articles are read from "
+                "spirrow-docs main ([decider.tierc.source]); delete the key "
+                "(T-tierc-rules-source-in-spirrow-docs)"
+            )
+        return value
 
 
 class DeciderConfig(_StrictModel):
@@ -1104,17 +1115,9 @@ def resolve_tierc_annotations_path(settings: MindwireSettings) -> Path:
 
 
 TIERC_RULES_FILENAME = "tierc_rules.toml"
-"""The canonical Tier-C rules file name under ``<data_dir>/config/`` (msg-4382 Objection 3)."""
-
-
-def resolve_tierc_rules_path(settings: MindwireSettings) -> Path:
-    """``[decider.tierc].rules_path`` when set (``expanduser`` applied), else
-    ``<data_dir>/config/tierc_rules.toml`` — beside ``mindwire.toml``, outside the installed
-    package, so a package update never overwrites Takahito's edits."""
-    configured = settings.decider.tierc.rules_path
-    if configured is not None:
-        return configured.expanduser()
-    return settings.paths.config_dir / TIERC_RULES_FILENAME
+"""The name of the retired local Tier-C rules file under ``<data_dir>/config/``. It is never read
+(T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §5); the Conductor only says so at start
+when one is still there."""
 
 
 def resolve_tierc_docs_clone(settings: MindwireSettings) -> Path:
@@ -1224,6 +1227,5 @@ __all__ = [
     "resolve_tier_c_decisions_log_path",
     "resolve_tierc_annotations_path",
     "resolve_tierc_docs_clone",
-    "resolve_tierc_rules_path",
     "resolve_tierc_rules_snapshot_dir",
 ]

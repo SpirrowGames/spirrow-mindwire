@@ -126,6 +126,7 @@ from .conductor.stand_down import post_stand_down_notice, resolve_launch
 from .conductor.summon import ResumeNotice, parse_resume_notice
 from .conductor.tierc_gate import TierCGate
 from .config import (
+    TIERC_RULES_FILENAME,
     MindwireSettings,
     NaysayerGatingConfig,
     Stage3LoopConfig,
@@ -1334,6 +1335,13 @@ def build_conductor(
         )
     except ValueError as exc:
         raise SystemExit(f"decider misconfigured ([decider] in mindwire.toml): {exc}") from exc
+    # §5 (msg-11809): the local rules file is retired. Say once that it is not read, so nobody
+    # edits it believing it is live.
+    retired = settings.paths.config_dir / TIERC_RULES_FILENAME
+    if retired.exists():
+        logger.info(
+            "decider: %s is not read (the six articles come from spirrow-docs main)", retired
+        )
     # One INFO line each, on every start, whatever the value (DECIDED 2e-1b, the msg-4748
     # recurrence fix): the Decider sat at backend=off for days with nothing in the log to say so.
     # ``built`` is whether a Decider object exists — the only fact the hook acts on.
