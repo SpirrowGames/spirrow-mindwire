@@ -388,7 +388,7 @@ def _classify_exception(exc: BaseException, timeout_s: float) -> tuple[FailureKi
     return "terminal", _cap(str(exc)), "other"
 
 
-PreflightCheck = Literal["P0", "P1", "P2", "P3", "unexpected", "config"]
+PreflightCheck = Literal["P0", "P1", "P2", "P3", "P4", "unexpected", "config"]
 """Which pre-spawn check refused the run (T-preflight-failure-counts-toward-stall D-1).
 
 ``"config"`` is the D-2' inventory's finding: a daemon configuration error (``load_settings``,
@@ -1284,6 +1284,170 @@ def _ruleset_actively_enforces(
 
 
 # --------------------------------------------------------------------------- #
+# P4 — the develop branch flow (T-enforce-develop-branch-flow-all-repos D2)
+# --------------------------------------------------------------------------- #
+#
+# Design: Bohr msg-11656 §D2 (v0.1), Obj-1-4 / Obj-1-7 answered in msg-11658 (v0.2), unchanged
+# through v0.8 (msg-11662 / 11664), S2 scope msg-11711, Einstein go msg-11870 / msg-11965.
+#
+# * P4a — the clone has ``refs/remotes/origin/develop`` after ``git fetch --prune origin``. The
+#   same clone ref is what gh guard D1 reads (``gh_develop_missing``), so the two never disagree,
+#   and ``--prune`` makes a develop deleted on the remote disappear here too (Obj-1-7). A fetch
+#   that FAILED is not evidence that develop is missing (Obj-1-4): it defers the run as
+#   ``develop_check_unavailable`` (exit 11, no "create develop" task, the next tick checks again).
+#   A fetch that succeeded with no ref refuses the run as ``develop_branch_missing`` (exit 13),
+#   with the same "create develop" HUMAN-TASK text as D1.
+# * P4b — the repository's default branch is ``main``.
+# * P4c — no ruleset applies to ``develop`` (``rules/branches/develop`` is empty): a ruleset on
+#   develop stops the loop merging there (docs/onboarding-a-project.md).
+#
+# A failing project's role is not started; other projects are not affected, because each run
+# is one project's clone. P4 runs after :func:`preflight_gate` passed, from
+# ``loop_runner._preflight``, and is a separate function so P0-P3's callers and their fixtures
+# are unchanged. It re-reads ``repos/<o>/<r>`` for P4b (one more API call per run) rather than
+# changing what ``preflight_gate`` returns.
+
+DEVELOP_BRANCH = "develop"
+REQUIRED_DEFAULT_BRANCH = "main"
+DEVELOP_BRANCH_MISSING = "develop_branch_missing"
+DEVELOP_CHECK_UNAVAILABLE = "develop_check_unavailable"
+# Under the shared P1 deadline (150s), so a hung fetch cannot hold the run past it.
+P4_FETCH_TIMEOUT_S = 120.0
+
+GitRunner = Callable[[Path, list[str], float], None]
+"""Run ``git -C repo_dir <args>`` with a timeout; raise on a non-zero exit or a timeout."""
+
+RefReader = Callable[[Path, str], bool]
+"""Does ``repo_dir`` hold the fully-qualified ref? ``False`` only when git says it is absent;
+any other failure raises."""
+
+
+def _develop_missing_text(owner_repo: str) -> str:
+    return (
+        f"{DEVELOP_BRANCH_MISSING}: preflight P4a failed: {owner_repo} has no `develop` branch "
+        f"(`git fetch --prune origin` succeeded and `refs/remotes/origin/develop` is absent). "
+        f"The role is NOT started; do not fall back to main. "
+        f"HUMAN-TASK: {owner_repo} に main の先端から develop を作る "
+        f"(default branch は main のまま、develop を名指しする ruleset は作らない; "
+        f"docs/branch-flow.md). The next fetch picks it up."
+    )
+
+
+def preflight_develop_flow(
+    repo_dir: Path,
+    *,
+    api_caller: ApiCaller | None = None,
+    remote_reader: RemoteReader | None = None,
+    git_runner: GitRunner | None = None,
+    ref_reader: RefReader | None = None,
+    clock: Clock | None = None,
+    sleep: Sleep | None = None,
+    deadline_s: float = PREFLIGHT_DEADLINE_S,
+) -> None:
+    """P4a/P4b/P4c. Raise :class:`PreflightError` (check P4, exit 13) on a confirmed
+    violation, :class:`PreflightDeferredError` (exit 11) when it could not be confirmed.
+
+    Pinned by tests/test_preflight_p4_develop.py.
+    """
+    api = api_caller or _default_api_caller
+    remotes_of = remote_reader or _default_remote_reader
+    run_git = git_runner or _default_git_runner
+    has_ref = ref_reader or _default_ref_reader
+    now = clock or time.monotonic
+    fetcher = _P1Fetcher(api, deadline=now() + deadline_s, clock=now, sleep=sleep or time.sleep)
+
+    repos: dict[tuple[str, str], None] = {}
+    for _name, url in remotes_of(repo_dir):
+        m = _SPIRROWGAMES_REPO_RE.match(url)
+        if m:  # P2/P1 already refused any remote that does not parse
+            repos[(m["owner"], m["repo"])] = None
+    slug = ", ".join(f"{o}/{r}" for o, r in repos) or str(repo_dir)
+    first_owner, first_repo = next(iter(repos), ("", str(repo_dir)))
+
+    # P4a. Fetch first: the ref read is only evidence once the fetch has succeeded.
+    try:
+        run_git(repo_dir, ["fetch", "--prune", "origin"], P4_FETCH_TIMEOUT_S)
+    except Exception as exc:
+        detail = _cap(str(exc) or type(exc).__name__)
+        raise PreflightDeferredError(
+            owner=first_owner,
+            repo=first_repo,
+            endpoint="git fetch --prune origin",
+            attempts=1,
+            last_stderr=detail,
+            reason=DEVELOP_CHECK_UNAVAILABLE,
+            checked=[],
+            unchecked=["refs/remotes/origin/develop"],
+        ) from exc
+    try:
+        present = has_ref(repo_dir, f"refs/remotes/origin/{DEVELOP_BRANCH}")
+    except Exception as exc:
+        raise PreflightError(
+            f"preflight P4a failed: could not read refs/remotes/origin/develop in {repo_dir}: "
+            f"{_cap(str(exc))}. Fail-closed.",
+            check="P4",
+        ) from exc
+    if not present:
+        raise PreflightError(_develop_missing_text(slug), check="P4")
+
+    # P4b / P4c, per repo the remotes name.
+    undetermined: list[_Undetermined] = []
+    problems: list[str] = []
+    for owner, repo in repos:
+        meta = fetcher.fetch(f"repos/{owner}/{repo}")
+        if meta.kind == "undetermined":
+            undetermined.append(_Undetermined(owner, repo, meta.endpoint, meta.reason))
+            continue
+        if meta.kind == "terminal":
+            problems.append(
+                f"preflight P4b failed: could not fetch repos/{owner}/{repo}: "
+                f"{meta.detail}. Fail-closed."
+            )
+            continue
+        default_branch = meta.value.get("default_branch") if isinstance(meta.value, dict) else None
+        if default_branch != REQUIRED_DEFAULT_BRANCH:
+            problems.append(
+                f"preflight P4b failed: {owner}/{repo}'s default branch is {default_branch!r}, "
+                f"not 'main' (docs/branch-flow.md). Set it back to main."
+            )
+        rules = fetcher.fetch(f"repos/{owner}/{repo}/rules/branches/{DEVELOP_BRANCH}")
+        if rules.kind == "undetermined":
+            undetermined.append(_Undetermined(owner, repo, rules.endpoint, rules.reason))
+            continue
+        if rules.kind == "terminal":
+            problems.append(
+                f"preflight P4c failed: could not fetch rules for "
+                f"{owner}/{repo}@develop: {rules.detail}. Fail-closed."
+            )
+            continue
+        if not isinstance(rules.value, list) or rules.value:
+            ids = sorted(
+                {str(r.get("ruleset_id")) for r in rules.value if isinstance(r, dict)}
+                if isinstance(rules.value, list)
+                else {"?"}
+            )
+            problems.append(
+                f"preflight P4c failed: a ruleset applies to {owner}/{repo}@develop "
+                f"(ruleset ids {ids}); it stops the loop merging into develop. Remove develop "
+                f"from it (docs/onboarding-a-project.md)."
+            )
+    if problems:
+        raise PreflightError("\n".join(problems), check="P4")
+    if undetermined:
+        first = undetermined[0]
+        raise PreflightDeferredError(
+            owner=first.owner,
+            repo=first.repo,
+            endpoint=first.endpoint,
+            attempts=fetcher.attempts_total,
+            last_stderr=fetcher.last_detail,
+            reason=DEVELOP_CHECK_UNAVAILABLE,
+            checked=fetcher.checked,
+            unchecked=fetcher.unchecked,
+        )
+
+
+# --------------------------------------------------------------------------- #
 # Default I/O — subprocess-based; injectable for tests
 # --------------------------------------------------------------------------- #
 
@@ -1332,6 +1496,35 @@ def _default_hooks_path_reader(repo_dir: Path) -> str | None:
             proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
         )
     return proc.stdout.strip()
+
+
+def _default_git_runner(repo_dir: Path, args: list[str], timeout_s: float) -> None:
+    """``git -C repo_dir <args>``; raises on a non-zero exit (stderr carried) or a timeout."""
+    subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=timeout_s,
+    )
+
+
+def _default_ref_reader(repo_dir: Path, ref: str) -> bool:
+    """``git show-ref --verify --quiet <ref>``: exit 0 present, 1 absent, anything else raises."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "show-ref", "--verify", "--quiet", ref],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise subprocess.CalledProcessError(
+        proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+    )
 
 
 def _default_api_caller(endpoint: str, timeout_s: float) -> Any:
@@ -1432,6 +1625,8 @@ def tierc_rules_drift(runtime: Path, template: Path | None = None) -> str | None
 
 
 __all__ = [
+    "DEVELOP_BRANCH_MISSING",
+    "DEVELOP_CHECK_UNAVAILABLE",
     "PREFLIGHT_CALL_TIMEOUT_S",
     "PREFLIGHT_DEADLINE_S",
     "PREFLIGHT_DEFERRED_EXIT_CODE",
@@ -1455,6 +1650,7 @@ __all__ = [
     "emit_preflight_deferred_payload",
     "emit_preflight_ok",
     "emit_preflight_refused_payload",
+    "preflight_develop_flow",
     "preflight_gate",
     "tierc_rules_drift",
 ]

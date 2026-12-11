@@ -533,6 +533,41 @@ def verdict_heads(bodies: Iterable[str]) -> frozenset[str]:
     return frozenset(heads)
 
 
+# ---- R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1) ------- #
+#
+# A verdict reviews the diff of a head AGAINST a base. With the same head, a new base can bring
+# changes the first review never saw (a main-bound PR moved to develop), so a verdict only counts
+# for R6 on the base it was given against. The verdict relay names that base in this marker; a
+# relay without it (every relay written before this change) matches no base, so the gate fires
+# again once and the new verdict carries the marker. A relay whose base could not be read gets no
+# marker either: an unknown base never suppresses a review.
+_VERDICT_BASE_OPEN = "<!-- mindwire:verdict-base v1 base="
+_VERDICT_BASE_RE = re.compile(r"^<!-- mindwire:verdict-base v1 base=(?P<base>[^\s>]+) -->$")
+
+
+def render_verdict_base_marker(base: str) -> str:
+    """The line a verdict relay carries naming the base its verdict was given against."""
+    return f"{_VERDICT_BASE_OPEN}{base} -->"
+
+
+def verdict_base(body: str) -> str | None:
+    """The base named by ``body``'s verdict-base marker, or ``None`` when it has none (or more
+    than one disagreeing — a body that names two bases is not trusted to name either)."""
+    found = {m.group("base") for ln in body.splitlines() if (m := _VERDICT_BASE_RE.match(ln))}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def verdict_heads_on_base(bodies: Iterable[str], base: str | None) -> frozenset[str]:
+    """:func:`verdict_heads` over only the relays whose verdict was given against ``base``.
+
+    ``base`` ``None`` answers the empty set; the conductor does not call this with an unread
+    base (it keeps the head-only :func:`verdict_heads` then — see ``Conductor._admit``).
+    Pinned by tests/test_verdict_base_key.py."""
+    if base is None:
+        return frozenset()
+    return verdict_heads(b for b in bodies if verdict_base(b) == base)
+
+
 # ---- U3' (T-tier-c-admission-gate, Bohr msg-4774 / msg-4776, Einstein go) -------------------- #
 #
 # Where a verdict relay sends the loop next. Before this, the rule lived twice — once in
@@ -675,6 +710,15 @@ def is_merge_self_relay(body: str) -> bool:
 #: :data:`ADVISORY_SELF_TRIAGE_INSTRUCTION` it must never contain a column-zero ``MERGE-WAIT:`` /
 #: ``MERGE-SELF:`` line, an objections sentinel, a verdict footer, or a line that parses as a
 #: ``NEXT:`` hand-off — the relay readers re-parse relay bodies (pinned in test_relay_route.py).
+#:
+#: T-enforce-develop-branch-flow-all-repos design v0.5-v0.8 (Bohr msg-11666 / 11668 / 11670 /
+#: 11672, Einstein go msg-11673) replaced the old "report the error to the proposer, never
+#: ``NEXT: human``" row 5: a failed merge or push is no longer proof that develop was not updated,
+#: so the implementer first re-queries develop and the PR once (table B, evaluated top to bottom so
+#: no two classes overlap), retries only on a non-fast-forward rejection while the head is still
+#: not contained, and otherwise hands a manual develop merge to the human. The hand-off lines are
+#: quoted inline (in backticks, never at column zero) so the relay body never parses as one —
+#: tests/test_relay_route.py::test_merge_self_instruction_is_inert_to_every_relay_reader.
 MERGE_SELF_INSTRUCTION = (
     "base が自動 merge の許可リスト (develop) にある PR の APPROVE で、CI は緑。human に merge を"
     "頼まず、自分で merge すること。PR とレビューした sha は、上の `MERGE-SELF:` 行の `pr=` と "
@@ -682,27 +726,52 @@ MERGE_SELF_INSTRUCTION = (
     "セッションが止まる)。merge は detached HEAD 上の `git merge` と `git push` で行い、手元の "
     "develop ブランチには触らない。\n"
     "\n"
-    "手順 (状態を読み直すのは 1 回だけ。merge の再試行はしない):\n"
+    "手順:\n"
     "1. `gh pr view <n> --repo <owner/repo> --json state,headRefOid,mergeCommit` で状態を読み、"
-    "下の表の 1〜3 行目に当たればその行に従う。`gh pr view` が失敗した、または結果を読めなかった"
-    "場合は merge を実行せず、5 行目に従う。\n"
+    "表 A の 1〜3 行目に当たればその行に従う。`gh pr view` が失敗した、または結果を読めなかった"
+    "場合は merge を実行せず、手順 4 の「結果不明」に従う。\n"
     "2. 1〜3 行目のどれにも当たらない (open で、headRefOid がレビューした sha と一致する) ときに"
     "限り、次の順で merge する:\n"
-    "   a. `git status --porcelain` に何か出たら、何も始めずに 5 行目に従う。\n"
+    "   a. `git status --porcelain` に何か出たら、何も始めずに手順 3 に進む。\n"
     '   b. `git fetch origin develop "refs/pull/<n>/head"` を実行し、'
     "`git cat-file -e <レビューした sha>` で sha が取れたかを確かめる。取れていなければ手順 3 に"
     "進む。\n"
     "   c. `git switch --detach origin/develop`\n"
     '   d. `git merge --no-ff <レビューした sha> -m "Merge PR #<n> into develop"`\n'
-    "   e. `git push origin HEAD:refs/heads/develop` (force は付けない)。push が通ったら 4 行目に"
-    "従う。\n"
+    "   e. `git push origin HEAD:refs/heads/develop` (force は付けない)。push が通ったら表 A の "
+    "4 行目に従う。\n"
     "   どこで止まっても片付けは 2 つだけ: `git rev-parse -q --verify MERGE_HEAD` が通る (conflict"
     " の途中) なら `git merge --abort`、そのあと既定ブランチへ `git switch` で戻る。\n"
-    "3. fetch・merge・push のどれかが失敗したら、もう一度だけ `gh pr view` で状態を読み直し、"
-    "1〜3 行目で分類し直す。読み直しに失敗した場合も 5 行目に従う。\n"
-    "4. 読み直しても 1〜3 行目のどれにも当たらない場合だけ、5 行目に従う。\n"
+    "3. 手順 2 のどこかで止まった、または fetch・merge・push のどれかが失敗した (push の失敗は "
+    "remote が更新されなかったことを意味しない) ら、まず次の 4 つを 1 回ずつ実行して状態を照会する"
+    " (読むだけで、書き込みはしない):\n"
+    "   a. `git fetch origin develop`\n"
+    "   b. `gh pr view` (手順 1 と同じ形) で state と headRefOid を読む\n"
+    "   c. `git cat-file -e <レビューした sha>^{commit}`\n"
+    "   d. `git merge-base --is-ancestor <レビューした sha> origin/develop` の終了コード "
+    "(0 = 含む、1 = 含まない、それ以外 = 判定できない)\n"
+    "   結果を表 B で上から順に評価し、最初に当たった行で分類を決める。\n"
+    "4. 分類ごとにすること:\n"
+    "   - 更新済み: push は失敗に終わったが develop には入っていた、と書き、表 A の 1 行目と同じ"
+    "く merge commit を報告して proposer に `NEXT:` で渡す。人への作業は出さない。\n"
+    "   - 照会時点で未包含: headRefOid がレビューした sha と違えば表 A の 3 行目に従う。一致して"
+    "いて、失敗が push の non-fast-forward による拒否で、まだ再試行していなければ、手順 2 の b "
+    "から 1 回だけやり直す (再試行はこの場合の 1 回だけ)。それ以外は、「照会時点 (<時刻>) で "
+    "origin/develop <sha> は head <sha> を含まず、PR は OPEN」と書き (push が届かなかったとは"
+    "書かない)、返信の最後を `HUMAN-TASK: <owner/repo#n> を develop へ手で merge する (merge の"
+    "前に、develop に head <sha> が入っていないことをもう一度確かめる。head <sha> は gate "
+    "APPROVE・CI success 済み。loop の <コマンド> は <分類> で失敗)`、`TIER-C-CHECK: none`、"
+    "`NEXT: human` の 3 行にする。\n"
+    "   - 結果不明: 「push の結果は不明」と書き、push したかどうかは断定しない。返信の最後を "
+    "`HUMAN-TASK: <owner/repo#n> について remote の develop を確かめ、head <sha> が入っていな"
+    "ければ develop へ手で merge する (loop の <コマンド> は <分類> で失敗し、状態の照会もでき"
+    "なかった)`、`TIER-C-CHECK: none`、`NEXT: human` の 3 行にする。\n"
+    "   人に渡すときの本文には、対象の PR と merge しようとした head の sha、失敗したコマンドと"
+    "エラーの分類 (認証・権限・ruleset や hook の拒否・conflict・non-fast-forward・不明) を書く。"
+    "値や秘密は書かない。\n"
     "\n"
-    "| 状態 (読み直した結果も含む) | すること |\n"
+    "表 A (手順 1 の状態):\n"
+    "| 状態 | すること |\n"
     "|---|---|\n"
     "| 1. merge 済み | 既存の merge commit を報告し、proposer に `NEXT:` で渡す |\n"
     "| 2. merge されずに close 済み | 「merge されずに close された。最終 head は <sha>。この"
@@ -710,11 +779,20 @@ MERGE_SELF_INSTRUCTION = (
     "| 3. open で、head がレビューした sha と違う | 報告し、`NEXT: pr-review <PR>` で gate に"
     "戻す |\n"
     "| 4. merge に成功 | merge commit を報告し、proposer に `NEXT:` で渡す |\n"
-    "| 5. 読み直しても open で head が一致したまま merge が失敗した (conflict、branch "
-    "protection、権限など)、作業ツリーがきれいでない、または状態が読めない | エラーの本文を"
-    "そのまま報告し、proposer に `NEXT:` で渡す |\n"
     "\n"
-    "どの行でも `TIER-C:` 行や `NEXT: human` は書かないこと。"
+    "表 B (手順 3 の照会。上から順に評価する):\n"
+    "| 順 | 条件 | 分類 |\n"
+    "|---|---|---|\n"
+    "| 1 | `git fetch origin develop` が失敗した | 結果不明 |\n"
+    "| 2 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |\n"
+    "| 3 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |\n"
+    "| 4 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |\n"
+    "| 5 | 祖先判定が 0、かつ PR が MERGED | 更新済み |\n"
+    "| 6 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |\n"
+    "| 7 | 上のどれにも当たらない組み合わせ (0 と OPEN、1 と MERGED、CLOSED など) | 結果不明 |\n"
+    "\n"
+    "`TIER-C:` 行は書かないこと (develop への merge は Tier A)。人に渡すのは手順 4 の 2 つの"
+    "場合だけ。"
 )
 
 #: Objection-parse statuses that mean "no advisory to triage". ``MISSING`` is here on purpose:
@@ -945,5 +1023,8 @@ __all__ = [
     "render_merge_self_line",
     "render_mergeable_unknown_marker",
     "render_relay_heading",
+    "render_verdict_base_marker",
+    "verdict_base",
     "verdict_heads",
+    "verdict_heads_on_base",
 ]

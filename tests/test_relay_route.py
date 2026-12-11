@@ -32,6 +32,7 @@ from spirrow_mindwire.conductor.gate_records import (
     prior_advisory_approvals,
     render_merge_self_line,
     render_relay_heading,
+    verdict_base,
 )
 from spirrow_mindwire.conductor.handoff import parse_next_token
 from spirrow_mindwire.github.client import CiState, PrRef, ReviewEvent
@@ -574,7 +575,10 @@ async def test_d2_base_is_not_read_when_it_cannot_change_the_answer() -> None:
     for outcome, impl in cases:
         driver = _BaseDriver(AssertionError("must not be read"))
         relay = await _relay_with(_ThreadMcp(), outcome, driver, implementer=impl)
+        # Nothing reads it here: the route cannot change, and the verdict-base marker names only
+        # a base the review itself captured (none here), never one read at relay time.
         assert driver.base_reads == [], outcome
+        assert verdict_base(relay["content"]) is None
         assert relay["route"] is not RelayRoute.MERGE
 
 
@@ -597,6 +601,10 @@ def test_merge_self_instruction_is_inert_to_every_relay_reader() -> None:
     assert parse_verdict_footer(instr) is None
     assert parse_objections(instr).status is ObjectionParse.MISSING
     assert not any(ln.startswith("TIER-C:") for ln in instr.splitlines())
+    # v0.8 quotes the human hand-off lines inline; none may stand at column zero, where the
+    # conductor would read it as this relay's own HUMAN-TASK / TIER-C-CHECK / NEXT line.
+    for prefix in ("HUMAN-TASK:", "TIER-C-CHECK:", "NEXT:", "STOP:", "BLOCKED-ON:", "ASK:"):
+        assert not any(ln.lstrip().startswith(prefix) for ln in instr.splitlines()), prefix
     assert _SENTINEL not in instr
     # The same holds for the reworded advisory instruction (D3).
     assert parse_next_token(ADVISORY_SELF_TRIAGE_INSTRUCTION) is None
@@ -627,16 +635,19 @@ async def test_merge_relay_parses_as_its_critique(objections: str | None) -> Non
 
 
 def test_merge_self_instruction_snapshot() -> None:
-    """D3 v0.5.1 wording (msg-7580 steps 1-4 and table rows 1-5, msg-7582 Observation 1, msg-7591
-    detached-HEAD merge, msg-7592 advisory 1 merge message). The branch is taken by the
-    implementer's model, so the text is the contract: change it on purpose, here."""
+    """D3 v0.5.1 wording (msg-7580 steps, msg-7582 Observation 1, msg-7591 detached-HEAD merge,
+    msg-7592 advisory 1 merge message) with the failure branch replaced by
+    T-enforce-develop-branch-flow-all-repos v0.8 (msg-11672 table B, msg-11666 / 11668 / 11670
+    hand-offs). The branch is taken by the implementer's model, so the text is the contract:
+    change it on purpose, here."""
     instr = MERGE_SELF_INSTRUCTION
     for needle in (
         # steps
         "1. `gh pr view <n> --repo <owner/repo> --json state,headRefOid,mergeCommit`",
-        "`gh pr view` が失敗した、または結果を読めなかった場合は merge を実行せず、5 行目に従う",
+        "`gh pr view` が失敗した、または結果を読めなかった場合は merge を実行せず、"
+        "手順 4 の「結果不明」",
         "2. 1〜3 行目のどれにも当たらない",
-        "a. `git status --porcelain` に何か出たら、何も始めずに 5 行目に従う",
+        "a. `git status --porcelain` に何か出たら、何も始めずに手順 3 に進む",
         'b. `git fetch origin develop "refs/pull/<n>/head"`',
         "`git cat-file -e <レビューした sha>` で sha が取れたかを確かめる",
         "取れていなければ手順 3 に進む",
@@ -645,27 +656,50 @@ def test_merge_self_instruction_snapshot() -> None:
         "e. `git push origin HEAD:refs/heads/develop` (force は付けない)",
         "`git merge --abort`",
         "手元の develop ブランチには触らない",
-        "3. fetch・merge・push のどれかが失敗したら",
-        "もう一度だけ `gh pr view` で状態を読み直し、1〜3 行目で分類し直す",
-        "読み直しに失敗した場合も 5 行目に従う",
-        "4. 読み直しても 1〜3 行目のどれにも当たらない場合だけ、5 行目に従う",
-        "状態を読み直すのは 1 回だけ。merge の再試行はしない",
-        # table
+        # v0.6-v0.8: query before concluding anything about the push
+        "push の失敗は remote が更新されなかったことを意味しない",
+        "a. `git fetch origin develop`",
+        "c. `git cat-file -e <レビューした sha>^{commit}`",
+        "d. `git merge-base --is-ancestor <レビューした sha> origin/develop` の終了コード",
+        "(0 = 含む、1 = 含まない、それ以外 = 判定できない)",
+        "結果を表 B で上から順に評価し、最初に当たった行で分類を決める",
+        # table B (msg-11672), verbatim order
+        "| 1 | `git fetch origin develop` が失敗した | 結果不明 |",
+        "| 2 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |",
+        "| 3 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |",
+        "| 4 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |",
+        "| 5 | 祖先判定が 0、かつ PR が MERGED | 更新済み |",
+        "| 6 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |",
+        "| 7 | 上のどれにも当たらない組み合わせ",
+        # per-class handling
+        "- 更新済み: push は失敗に終わったが develop には入っていた",
+        "人への作業は出さない",
+        "失敗が push の non-fast-forward による拒否で、まだ再試行していなければ",
+        "1 回だけやり直す (再試行はこの場合の 1 回だけ)",
+        "PR は OPEN」と書き (push が届かなかったとは書かない)",
+        "develop へ手で merge する (merge の前に、develop に head <sha> が入っていないことを"
+        "もう一度確かめる。",
+        "「push の結果は不明」と書き、push したかどうかは断定しない",
+        "head <sha> が入っていなければ develop へ手で merge する",
+        "`TIER-C-CHECK: none`、`NEXT: human` の 3 行にする",
+        "値や秘密は書かない",
+        # table A
         "| 1. merge 済み | 既存の merge commit を報告し、proposer に `NEXT:` で渡す |",
         "| 2. merge されずに close 済み |",
         "このスレッドの作業はこの PR では landing していない",
         "| 3. open で、head がレビューした sha と違う |",
         "報告し、`NEXT: pr-review <PR>` で gate に戻す |",
         "| 4. merge に成功 | merge commit を報告し、proposer に `NEXT:` で渡す |",
-        "| 5. 読み直しても open で head が一致したまま merge が失敗した",
-        "または状態が読めない | エラーの本文をそのまま報告し、proposer に `NEXT:` で渡す |",
-        # never the human, never gh pr merge
-        "`TIER-C:` 行や `NEXT: human` は書かないこと",
+        # never Tier C, never gh pr merge
+        "`TIER-C:` 行は書かないこと (develop への merge は Tier A)",
         "`gh pr merge` は使わない",
     ):
         assert needle in instr, needle
+    # The pre-v0.8 rule this replaced must be gone: it sent every failure to the proposer.
+    assert "merge の再試行はしない" not in instr
+    assert "どの行でも `TIER-C:` 行や `NEXT: human` は書かないこと" not in instr
     digest = hashlib.sha256(instr.encode("utf-8")).hexdigest()
-    assert digest == "b9775532fc5e61fd5fc33fcd9bcb3ae745abc4c0a00db893750b147f876a8da1"
+    assert digest == "537bf675fe54a7bf69f35bb1b1417d1a0090027702336317e6d392fcc9b77da6"
 
 
 # ---- msg-7591 "実装時の要件": every command the instruction tells the implementer to run ------ #
@@ -698,6 +732,12 @@ _EXPECTED_COMMANDS = [
     "git rev-parse -q --verify MERGE_HEAD",
     "git merge --abort",
     "git switch",
+    # v0.8 step 3: the read-only query (msg-11672), then table B names the fetch again
+    "git fetch origin develop",
+    "gh pr view",
+    "git cat-file -e <レビューした sha>^{commit}",
+    "git merge-base --is-ancestor <レビューした sha> origin/develop",
+    "git fetch origin develop",
     "gh pr view",
 ]
 

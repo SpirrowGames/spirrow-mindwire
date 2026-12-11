@@ -188,6 +188,7 @@ from .preflight import (
     emit_preflight_deferred_payload,
     emit_preflight_ok,
     emit_preflight_refused_payload,
+    preflight_develop_flow,
     preflight_gate,
     tierc_rules_drift,
 )
@@ -1844,6 +1845,9 @@ def _preflight(cfg: Stage3LoopConfig) -> None:
         return
     try:
         repos = preflight_gate(Path(cfg.repo_dir))
+        # P4 (T-enforce-develop-branch-flow-all-repos D2): develop exists after a pruning fetch,
+        # the default branch is main, and no ruleset names develop. Same exits as P0-P3.
+        preflight_develop_flow(Path(cfg.repo_dir))
     except (PreflightError, PreflightDeferredError):
         # PreflightDeferredError: transiently unconfirmed, not a failure of the thread —
         # ``main`` maps it to exit PREFLIGHT_DEFERRED_EXIT_CODE (the role is still not started).

@@ -37,6 +37,7 @@ from .conductor.gate_records import (
     render_ci_hold_marker,
     render_merge_self_line,
     render_relay_heading,
+    render_verdict_base_marker,
 )
 from .conductor.handoff import (
     HUMAN_TOKEN,
@@ -651,9 +652,24 @@ class PrReviewOrchestrator:
             # human either. The verdict stands on GitHub; the thread settles.
             route = RelayRoute.HUMAN
             tail = [RECEIVING_TERMINAL]
+        # R6 keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1, and
+        # Einstein msg-11965 Obj-1-1): the marker names ONLY the base the review itself read,
+        # together with the head it reviewed (``outcome.base_ref``, from the same
+        # ``fetch_pr_base_and_head`` call). A base read here, after the review, could name a base
+        # the PR moved to in between and so record a main review as a develop one; the routing
+        # read above is never used for the marker, and nothing here reads the base again. A
+        # review that did not capture its base writes no marker, and an unmarked verdict is never
+        # reused by admission (tests/test_verdict_base_key.py::
+        # test_relay_marks_the_reviewed_base_not_the_moved_one,
+        # test_a_review_without_its_base_writes_no_marker).
+        verdict_base_ref = outcome.base_ref if outcome.head_sha else None
+        base_line = (
+            f"{render_verdict_base_marker(verdict_base_ref)}\n\n" if verdict_base_ref else ""
+        )
         body = (
             f"{render_relay_heading(pr_ref, outcome.head_sha)}\n\n"
             f"VERDICT: {outcome.verdict.value} (ci={outcome.ci_state.value})\n\n"
+            f"{base_line}"
             f"{outcome.body}\n\n" + "\n\n".join(tail)
         )
         # T-pr-event-advances-thread R2: a CI-PENDING hold names its head in a ci-hold marker so

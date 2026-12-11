@@ -548,6 +548,7 @@ def test_ok_row_printed_only_when_preflight_passed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(loop_runner, "preflight_gate", lambda _p: [f"{OWNER}/{REPO}"])
+    monkeypatch.setattr(loop_runner, "preflight_develop_flow", lambda _p: None)
     loop_runner._preflight(_cfg(tmp_path))
     out = capsys.readouterr().out
     rows = [ln for ln in out.splitlines() if ln.startswith(PREFLIGHT_OK_PREFIX)]

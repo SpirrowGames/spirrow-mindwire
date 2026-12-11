@@ -174,8 +174,9 @@ def test_p2_names_its_check(tmp_path: Path) -> None:
 def test_every_raise_site_in_preflight_names_a_check() -> None:
     src = (_REPO_ROOT / "src" / "spirrow_mindwire" / "preflight.py").read_text(encoding="utf-8")
     sites = len(re.findall(r"raise PreflightError\(", src))
-    named = len(re.findall(r'check="P[0-3]"', src))
-    assert sites == named == 15
+    named = len(re.findall(r'check="P[0-4]"', src))
+    # 15 for P0-P3, 3 for P4 (T-enforce-develop-branch-flow-all-repos D2).
+    assert sites == named == 18
 
 
 def test_unexpected_exception_is_wrapped_as_unexpected(

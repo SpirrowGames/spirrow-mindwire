@@ -40,9 +40,10 @@ later.
 - **A `develop` branch exists.** The implementer's system prompt
   (`adapters/implementer.py`, `_BASE_IMPLEMENTER_SYSTEM_PROMPT`) tells it to open its PRs against
   `develop`, and to merge feature branches only into `develop`. Merging or pushing to `main` is
-  Tier C. A repository without `develop` leaves the implementer nowhere to open a PR. How `develop`
-  is kept after a release is the ephemeral-develop procedure (see *Target-repo branch flow* in
-  [`deploy.md`](deploy.md)).
+  Tier C. A repository without `develop` leaves the implementer nowhere to open a PR, and the gh
+  guard then denies `gh pr create` (`gh_develop_missing`) instead of letting it fall back to
+  `main`. Create `develop` from the tip of `main`. The whole branch rule, including how `develop`
+  is kept after a release, is [`branch-flow.md`](branch-flow.md).
 - **The default branch is `main`, not `develop`.** The two items above pull in opposite
   directions when `develop` is the default branch: the P1 ruleset (`pull_request`,
   `non_fast_forward`) then lands on `develop` and the loop cannot merge there, and lifting it
