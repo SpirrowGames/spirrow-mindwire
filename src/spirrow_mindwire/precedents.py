@@ -44,7 +44,7 @@ import logging
 import os
 import re
 import unicodedata
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -411,6 +411,134 @@ def parse_precedents_marker(body: str) -> PrecedentsMarker | None:
 
 
 # --------------------------------------------------------------------------- #
+# Citations: ``DECIDED: <what> — <reason> PRECEDENT: <id>@v<n>`` (PR-2, rev.1/rev.2 D-3)
+# --------------------------------------------------------------------------- #
+
+#: The citation is read only from the END of a decision line's reason (rev.1 D-3): the last
+#: whitespace-separated token, behind ``PRECEDENT:``. A ``PRECEDENT:`` in the middle of the reason
+#: is prose, not a citation. The token may be empty or ill-formed; it is still a citation, kept as
+#: ``malformed`` rather than dropped.
+_CITATION_RE = re.compile(r"(?:\A|\s)PRECEDENT:[ \t]*(?P<token>\S*)[ \t]*\Z")
+_CITATION_TOKEN_RE = re.compile(r"\A(?P<id>[A-Za-z0-9][A-Za-z0-9._-]*)(?:@v(?P<version>[0-9]+))?\Z")
+
+
+@dataclass(frozen=True)
+class PrecedentCitation:
+    """One ``PRECEDENT:`` citation. ``precedent_id`` is ``None`` when the token is ill-formed;
+    ``version`` is ``None`` when the token has no ``@v<n>`` (rev.2 Obj-1-3: then it never
+    matches)."""
+
+    token: str
+    precedent_id: str | None
+    version: int | None
+
+
+def parse_precedent_citation(reason: str) -> PrecedentCitation | None:
+    """The citation at the end of ``reason``, or ``None`` when the reason does not end in one."""
+    match = _CITATION_RE.search(reason)
+    if match is None:
+        return None
+    token = match.group("token")
+    parts = _CITATION_TOKEN_RE.match(token)
+    if parts is None:
+        return PrecedentCitation(token=token, precedent_id=None, version=None)
+    version = parts.group("version")
+    return PrecedentCitation(
+        token=token,
+        precedent_id=parts.group("id"),
+        version=int(version) if version is not None else None,
+    )
+
+
+class CitationStatus(StrEnum):
+    """How a citation compared with what its turn was shown (rev.2 D-3 / Obj-1-3, msg-11771).
+
+    Only ``resolved`` is a match. Every other value is kept on the row as ``precedent_unresolved``
+    with this value as the cause; the citation is never dropped
+    (``tests/test_precedent_citations.py::test_every_unmatched_citation_is_kept_with_its_cause``).
+    """
+
+    RESOLVED = "resolved"
+    #: The token after ``PRECEDENT:`` is not ``<id>`` or ``<id>@v<n>``.
+    MALFORMED = "malformed"
+    #: ``<id>`` without ``@v<n>``; rev.2 Obj-1-3 refuses to match on the id alone.
+    NO_VERSION = "no_version"
+    #: The post carries no ``<!-- precedents: … -->`` line, so nothing says what was injected.
+    NO_MARKER = "no_marker"
+    #: The post's marker state is not ``ok``: the turn was shown no precedents at all (with
+    #: ``NoPrecedentSource`` in production, every citation lands here).
+    NOT_INJECTED = "not_injected"
+    #: The reader has no snapshot store to look the injected rows up in.
+    NO_SNAPSHOT_STORE = "no_snapshot_store"
+    #: The snapshot named by the marker's injected hash could not be read.
+    SNAPSHOT_UNREADABLE = "snapshot_unreadable"
+    #: The turn was shown precedents, but not this ``(id, version)`` pair.
+    NOT_IN_SNAPSHOT = "not_in_snapshot"
+
+
+SnapshotLoader = Callable[[str], Sequence[Mapping[str, Any]]]
+"""``injected_hash -> rows``; raises when the snapshot cannot be read (:func:`read_snapshot`)."""
+
+
+def resolve_citation(
+    citation: PrecedentCitation,
+    marker: PrecedentsMarker | None,
+    load_snapshot: SnapshotLoader | None,
+) -> CitationStatus:
+    """Match ``citation`` against the rows its post's marker says were injected (rev.2 D-3).
+
+    The lookup goes through the marker's ``injected`` hash to the saved snapshot, by the
+    ``(precedent_id, version)`` pair; an id alone never matches
+    (``tests/test_precedent_citations.py::test_other_version_and_missing_version_stay_unresolved``).
+    A snapshot that cannot be read is a recorded cause, not an exception
+    (``tests/test_precedent_citations.py::test_every_unmatched_citation_is_kept_with_its_cause``).
+    """
+    if citation.precedent_id is None:
+        return CitationStatus.MALFORMED
+    if citation.version is None:
+        return CitationStatus.NO_VERSION
+    if marker is None:
+        return CitationStatus.NO_MARKER
+    if marker.state is not FetchState.OK or marker.injected_hash is None:
+        return CitationStatus.NOT_INJECTED
+    if load_snapshot is None:
+        return CitationStatus.NO_SNAPSHOT_STORE
+    try:
+        rows = load_snapshot(marker.injected_hash)
+        pairs = {(str(r["precedent_id"]), int(r["version"])) for r in rows}
+    except Exception:  # an unreadable snapshot is a recorded cause, never a stopped extraction
+        logger.warning("precedents: snapshot %s unreadable", marker.injected_hash, exc_info=True)
+        return CitationStatus.SNAPSHOT_UNREADABLE
+    if (citation.precedent_id, citation.version) in pairs:
+        return CitationStatus.RESOLVED
+    return CitationStatus.NOT_IN_SNAPSHOT
+
+
+def marker_fields(marker: PrecedentsMarker | None) -> dict[str, Any]:
+    """The decision-log columns copied from a post's marker (rev.2 D-3).
+
+    No marker, no keys (a post from an author the dispatcher does not stamp). Hashes only for
+    ``ok``, as on the marker itself.
+    """
+    if marker is None:
+        return {}
+    fields: dict[str, Any] = {"precedents_state": marker.state.value}
+    if marker.state is FetchState.OK:
+        fields["precedents_hash"] = marker.set_hash
+        fields["precedents_injected_hash"] = marker.injected_hash
+    return fields
+
+
+def citation_fields(citation: PrecedentCitation) -> dict[str, Any]:
+    """The columns every row with a citation carries, whether or not it resolved."""
+    return {
+        "precedent_citation": citation.token,
+        "precedent_id": citation.precedent_id,
+        "precedent_version": citation.version,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Per-turn preparation, log and snapshots
 # --------------------------------------------------------------------------- #
 
@@ -475,6 +603,11 @@ class PrecedentsInjector:
     def __init__(self, source: PrecedentSource, state_dir: Path) -> None:
         self._source = source
         self._state_dir = state_dir
+
+    @property
+    def state_dir(self) -> Path:
+        """Where the fetch log and the snapshots live (PR-2 reads snapshots from here)."""
+        return self._state_dir
 
     @property
     def fetch_log_path(self) -> Path:
