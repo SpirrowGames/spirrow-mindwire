@@ -128,7 +128,10 @@ def validate_magickit_payload(payload: Any, *, docs_path: str) -> tuple[TierCRul
         return f"path {path!r} != {docs_path!r}"
     if not isinstance(content, str):
         return "content is not a string"
-    data = content.encode("utf-8")
+    try:
+        data = content.encode("utf-8")
+    except UnicodeEncodeError as exc:  # 対になっていないサロゲート等。拒否して clone へ
+        return f"content is not encodable as UTF-8: {exc}"
     actual = hashlib.sha256(data).hexdigest()
     if not isinstance(sha, str) or sha != actual:
         return f"sha256 {sha!r} does not match content ({actual})"

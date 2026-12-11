@@ -258,6 +258,18 @@ class TestMagickitValidation:
         assert got.via == "clone"
         assert src.last_magickit_error
 
+    def test_unpaired_surrogate_content_falls_back_to_clone(self, docs: Docs) -> None:
+        """JSON から来うる対になっていないサロゲートで load() が落ちず clone に進む。"""
+        commit = _git(docs.work, "rev-parse", "HEAD")
+        bad = _payload(RULES_V1, commit)
+        bad["content"] = "\ud800"
+        reason = validate_magickit_payload(bad, docs_path=DEFAULT_DOCS_PATH)
+        assert isinstance(reason, str) and "UTF-8" in reason
+        src = TierCRulesSource(clone=docs.clone, magickit=lambda: bad)
+        got = src.load()
+        assert got.via == "clone"
+        assert src.last_magickit_error and "UTF-8" in src.last_magickit_error
+
     def test_missing_commit_key_rejected(self) -> None:
         p = _payload(RULES_V1, "a" * 40)
         del p["commit_sha"]
