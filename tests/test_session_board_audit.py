@@ -181,3 +181,71 @@ def test_run_reports_failure_as_exit_1(
     ns = argparse.Namespace(project=["p"], state_dir=None, config=tmp_path / "x")
     assert audit_mod.run(ns) == 1
     assert AUDIT_PREFIX not in capsys.readouterr().out
+
+
+def test_unnormalisable_started_at_is_kept_not_raised() -> None:
+    # Parses, but overflows when normalised to UTC (PR #691 gate round 1 Obj-2).
+    items = [_row("overflow", 0, started_at="0001-01-01T00:00:00+01:00"), _row("ok", 9999)]
+    kept = select_stale_rows(items, now=_NOW, threshold_s=_THRESHOLD)
+    assert [r["cc_session_uuid"] for r in kept] == ["overflow", "ok"]
+    mcp = _Mcp({"p": {"status": "listed", "items": items}, "q": {"status": "listed", "items": []}})
+    out = _audit(mcp, ["p", "q"], {})
+    assert [r["uuid"] for r in out["rows"]] == ["overflow", "ok"]
+    assert out["unreadable"] == []
+
+
+class _StallingMcp(_Mcp):
+    def __init__(self, by_project: dict[str, Any], stall: set[str]) -> None:
+        super().__init__(by_project)
+        self.stall = stall
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if arguments["project"] in self.stall:
+            await asyncio.Event().wait()
+        return await super().call_tool(name, arguments)
+
+
+def _bounded_audit(mcp: _Mcp, projects: list[str], **kw: Any) -> dict[str, Any]:
+    return asyncio.run(
+        audit(
+            mcp,
+            projects,
+            now=_NOW,
+            threshold_s=_THRESHOLD,
+            load_record=lambda uuid: None,
+            here="host-a",
+            alive=lambda pid, ct: False,
+            **kw,
+        )
+    )
+
+
+def test_stalled_project_times_out_and_others_continue() -> None:
+    # PR #691 gate round 1 Obj-1: one stalled read must not swallow the other projects' rows.
+    mcp = _StallingMcp(
+        {
+            "a": {"status": "listed", "items": [_row("ua", 9999)]},
+            "b": None,
+            "c": {"status": "listed", "items": [_row("uc", 9999)]},
+        },
+        stall={"b"},
+    )
+    out = _bounded_audit(mcp, ["a", "b", "c"], per_project_timeout_s=0.05, deadline_s=10.0)
+    assert out["unreadable"] == [{"project": "b", "detail": "list timed out"}]
+    assert [(r["project"], r["uuid"]) for r in out["rows"]] == [("a", "ua"), ("c", "uc")]
+
+
+def test_projects_after_the_deadline_are_skipped_not_lost() -> None:
+    # A fake clock: each read advances it by 30 s against a 50 s deadline.
+    now = [0.0]
+
+    class _SlowMcp(_Mcp):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            now[0] += 30.0
+            return await super().call_tool(name, arguments)
+
+    mcp = _SlowMcp({p: {"status": "listed", "items": [_row(f"u{p}", 9999)]} for p in "abc"})
+    out = _bounded_audit(mcp, ["a", "b", "c"], deadline_s=50.0, clock=lambda: now[0])
+    assert [r["uuid"] for r in out["rows"]] == ["ua", "ub"]
+    assert out["unreadable"] == [{"project": "c", "detail": "skipped: audit deadline"}]
+    assert [c["project"] for c in mcp.calls] == ["a", "b"]

@@ -27,6 +27,7 @@ import asyncio
 import json
 import socket
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -43,6 +44,12 @@ from .conductor.session_claim_store import ClaimRecord, ClaimStore, process_matc
 from .magickit.client import McpToolCaller
 
 AUDIT_PREFIX = "MINDWIRE_SESSION_BOARD_AUDIT "
+#: One project's ``session_list`` read may take at most this long (PR #691 gate round 1 Obj-1).
+PER_PROJECT_TIMEOUT_S = 20.0
+#: All reads together may take at most this long, so the report is printed well inside the sweep's
+#: 120 s bounded probe (deploy/run-conductor-scheduled.ps1 ``$SessionBoardAuditTimeoutSeconds``),
+#: which also pays the uv start-up.
+AUDIT_DEADLINE_S = 60.0
 #: Added to ``[conductor].run_hard_budget_s``: a row older than both is past any run's life.
 GRACE_S = 1800.0
 
@@ -70,13 +77,17 @@ class OpenRow:
 def _parse_utc(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
+    # Parsing and UTC normalisation are one protected step: ``0001-01-01T00:00:00+01:00`` parses
+    # but overflows on ``astimezone`` (PR #691 gate round 1 Obj-2). Either failure is an unreadable
+    # time, which :func:`select_stale_rows` keeps. Pinned by
+    # tests/test_session_board_audit.py::test_unnormalisable_started_at_is_kept_not_raised.
     try:
         parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def select_stale_rows(
@@ -108,12 +119,32 @@ async def audit(
     load_record: Callable[[str], ClaimRecord | None],
     here: str,
     alive: Callable[[int, float | None], bool],
+    per_project_timeout_s: float = PER_PROJECT_TIMEOUT_S,
+    deadline_s: float = AUDIT_DEADLINE_S,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """The audit row for ``projects``. Never raises for a board fault or an unreadable record."""
+    """The audit row for ``projects``. Never raises for a board fault or an unreadable record.
+
+    Each project's read is bounded by ``per_project_timeout_s`` and by what is left of
+    ``deadline_s``; a read that runs out is ``unreadable`` (``list timed out``) and the next
+    project is still read, and a project reached after the deadline is ``unreadable`` (``skipped:
+    audit deadline``) without a read, so the rows already collected are always returned. Pinned by
+    tests/test_session_board_audit.py::test_stalled_project_times_out_and_others_continue and
+    ::test_projects_after_the_deadline_are_skipped_not_lost.
+    """
     rows: list[OpenRow] = []
     unreadable: list[dict[str, str]] = []
+    started = clock()
     for project in projects:
-        items, detail = await list_board_rows(mcp, project)
+        remaining = deadline_s - (clock() - started)
+        if remaining <= 0:
+            unreadable.append({"project": project, "detail": "skipped: audit deadline"})
+            continue
+        try:
+            async with asyncio.timeout(min(per_project_timeout_s, remaining)):
+                items, detail = await list_board_rows(mcp, project)
+        except TimeoutError:
+            items, detail = None, "list timed out"
         if items is None:
             unreadable.append({"project": project, "detail": detail})
             continue
@@ -185,4 +216,14 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
-__all__ = ["AUDIT_PREFIX", "GRACE_S", "OpenRow", "add_parser", "audit", "run", "select_stale_rows"]
+__all__ = [
+    "AUDIT_DEADLINE_S",
+    "AUDIT_PREFIX",
+    "GRACE_S",
+    "PER_PROJECT_TIMEOUT_S",
+    "OpenRow",
+    "add_parser",
+    "audit",
+    "run",
+    "select_stale_rows",
+]
