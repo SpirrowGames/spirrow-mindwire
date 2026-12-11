@@ -296,6 +296,42 @@ def _status(payload: Any) -> str | None:
     return None
 
 
+async def list_board_rows(
+    mcp: McpToolCaller, project: str, identity: str | None = None
+) -> tuple[list[Mapping[str, Any]] | None, str]:
+    """One ``session_list`` read of ``project`` (optionally one ``identity``). Never raises.
+
+    Returns the rows, or ``None`` when the answer is not usable, with a short detail that never
+    carries the exception's message (a caller echoing the request would leak nothing today, but
+    the rule is the same as :meth:`SessionBoard._call_status`). The one reader of the board shared
+    by :meth:`SessionBoard.claim` and ``mindwire session-board-audit``
+    (T-session-board-rows-leak-without-host-crash v2 Obj-1-4). One call, no paging: the claim has
+    always read the board in one answer.
+    """
+    args: dict[str, Any] = {"project": project}
+    if identity is not None:
+        args["identity"] = identity
+    try:
+        payload = await mcp.call_tool(TOOL_LIST, args)
+    except Exception as exc:
+        return None, f"list raised {type(exc).__name__}"
+    return SessionBoard._items(payload), f"list status={_status(payload)}"
+
+
+def classify_holder_record(
+    record: ClaimRecord | None,
+    *,
+    here: str,
+    alive: Callable[[int, float | None], bool],
+) -> str:
+    """``local_alive`` / ``local_dead`` / ``unknown`` for a row, from this host's claim record."""
+    if record is None or record.hostname != here or record.conductor_pid is None:
+        return HOLDER_UNKNOWN
+    if alive(record.conductor_pid, record.conductor_create_time):
+        return HOLDER_LOCAL_ALIVE
+    return HOLDER_LOCAL_DEAD
+
+
 class SessionBoard:
     """Declares and compares implementer sessions for one project (design v8)."""
 
@@ -397,17 +433,7 @@ class SessionBoard:
             self._log_claim(claim)
             return claim
 
-        try:
-            payload = await self._mcp.call_tool(
-                TOOL_LIST, {"project": self._project, "identity": identity}
-            )
-        except Exception as exc:
-            payload = None
-            # Type only, never the message: see _call_status.
-            list_detail = f"list raised {type(exc).__name__}"
-        else:
-            list_detail = f"list status={_status(payload)}"
-        items = self._items(payload)
+        items, list_detail = await list_board_rows(self._mcp, self._project, identity)
         if items is None:
             claim = made(ClaimVerdict.UNREADABLE, detail=list_detail)
         else:
@@ -520,12 +546,7 @@ class SessionBoard:
             else:
                 if here is None:
                     here = self._facts().hostname
-                if record.hostname != here or record.conductor_pid is None:
-                    classes.append(HOLDER_UNKNOWN)
-                elif self._alive(record.conductor_pid, record.conductor_create_time):
-                    classes.append(HOLDER_LOCAL_ALIVE)
-                else:
-                    classes.append(HOLDER_LOCAL_DEAD)
+                classes.append(classify_holder_record(record, here=here, alive=self._alive))
             if classes[-1] != HOLDER_LOCAL_ALIVE and self._holder_sink is not None:
                 notice = HolderNotice(
                     holder=holder,
@@ -622,5 +643,7 @@ __all__ = [
     "SessionBoard",
     "SessionClaim",
     "classify_end",
+    "classify_holder_record",
     "declare_end",
+    "list_board_rows",
 ]

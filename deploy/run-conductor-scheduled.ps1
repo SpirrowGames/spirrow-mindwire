@@ -259,6 +259,9 @@ $PrecedentsHealthTimeoutSeconds = 60
 # (wip_gc.RUN_DEADLINE_S; every git / gh call is bounded by the time left); this outer bound also
 # covers the uv start-up. Once per day, post-loop.
 $WipGcTimeoutSeconds = 60
+# session-board-audit (T-session-board-rows-leak-without-host-crash D-3): one session_list read per
+# configured project, at most once an hour.
+$SessionBoardAuditTimeoutSeconds = 120
 $SlotLeaseTimeoutSeconds = 60
 
 # --- paths -------------------------------------------------------------------------------------
@@ -280,6 +283,9 @@ $headSkipStatePath = Join-Path $dataDir "state\head_skip.json"
 $dirtyClonesStatePath = Join-Path $dataDir "state\dirty-clones.json"
 # wip_gc's once-per-day gate (`last_run_at`). Single writer: Invoke-WipGcDaily (deploy/lib/WipGc.ps1).
 $wipGcStatePath = Join-Path $dataDir "state\wip-gc.json"
+# session-board-audit's once-per-hour gate (`last_run_at`). Single writer: Invoke-SessionBoardAuditHourly
+# (deploy/lib/SessionBoardAudit.ps1). The notices themselves keep no state of their own.
+$sessionBoardAuditStatePath = Join-Path $dataDir "state\session-board-audit.json"
 # Preflight-deferral episodes per GitHub repo (T-preflight-transient-gh-failure-quarantines-threads
 # design v2 D-5b): { repo_key: { first_at, last_at, count, escalated, repo_dir } }. Sweep-only writer.
 $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
@@ -394,6 +400,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # Session board duplicate holders (T-session-board-row-orphaned-by-host-crash-blocks-thread-forever
 # D-4): the conductor's MINDWIRE_SESSION_BOARD_HOLDER lines become one operator notice per holder.
 . (Join-Path $PSScriptRoot 'lib/SessionBoardHolder.ps1')
+. (Join-Path $PSScriptRoot 'lib/SessionBoardAudit.ps1')
 # In-flight launch ledger + the sweep's own hold acknowledgement when nothing launches (T-role-exit-
 # leaves-clone-off-default-branch PR-B, generalised by T-hold-observed-freshness-and-unlaunched-tick-
 # ack F1): Read-/Update-InflightLedger, Add-/Remove-InflightMark, Invoke-HoldAckViaPark. Calls
@@ -9595,6 +9602,21 @@ try {
         -Invoke { param($t) Invoke-BoundedUvProbe -Label 'wip-gc' -TimeoutSeconds $t `
                     -Arguments @($wipGcScript, '--sweep-config', $sweepConfigPath, '--state-dir', $wipGcStateDir) } `
         -Send { param($m) Send-Notification -Message $m }
+
+    # session-board-audit (T-session-board-rows-leak-without-host-crash D-3): loop rows still open
+    # past any run's budget, at most once an hour, after the candidate loop for the same reason as
+    # wip_gc. One notice attempt per row per UTC day through Send-NotificationIfChanged. Read only,
+    # never throws; see deploy/lib/SessionBoardAudit.ps1.
+    $auditProjectArgs = @(@((Get-SweepDeclaredProjects -Path $sweepConfigPath).projects) |
+        Where-Object { $_ } | Sort-Object -Unique | ForEach-Object { '--project'; [string]$_ })
+    if ($auditProjectArgs.Count -gt 0) {
+        $null = Invoke-SessionBoardAuditHourly -StatePath $sessionBoardAuditStatePath `
+            -NowUtc ((Get-Date).ToUniversalTime()) -TimeoutSeconds $SessionBoardAuditTimeoutSeconds `
+            -Invoke { param($t) Invoke-BoundedUvProbe -Label 'session-board-audit' -TimeoutSeconds $t `
+                        -Arguments (@('-m', 'spirrow_mindwire.cli', 'session-board-audit', '--state-dir', $wipGcStateDir) + $auditProjectArgs) } `
+            -Send { param($k, $sig, $m) Send-NotificationIfChanged -State $notifyState -Key $k -Signature $sig -Message $m }
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+    }
 
     # T-decision-request-composer S4 (D-32). Poll for threads currently parked on a human
     # decision, once per distinct project, and aggregate. Same order as the sweep candidate list

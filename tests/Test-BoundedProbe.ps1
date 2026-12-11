@@ -450,7 +450,10 @@ exit 3
     # Invoke-WipGcDaily, once per day after the candidate loop; no -UvOptions.
     # +1 for Invoke-PrecedentsHealth (T-discretion-precedents-inject-into-role-turns, PR #679 ruling):
     # -m spirrow_mindwire.cli precedents-health once per tick; no -UvOptions.
-    Check 'thirty-four helper call sites in the sweep script' 34 $helperCalls.Count
+    # +1 for session-board-audit (T-session-board-rows-leak-without-host-crash D-3): the -Invoke
+    # scriptblock handed to Invoke-SessionBoardAuditHourly, at most once an hour after the candidate
+    # loop; -m spirrow_mindwire.cli session-board-audit; no -UvOptions.
+    Check 'thirty-five helper call sites in the sweep script' 35 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count
