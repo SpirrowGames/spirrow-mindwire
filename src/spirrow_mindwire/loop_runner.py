@@ -1522,12 +1522,15 @@ def build_session_board(
     ``tests/test_session_board_loop_wiring.py::test_store_only_when_isolation_checked``.
     """
     env = os.environ if environ is None else environ
-    store = ClaimStore(settings.paths.data_dir / "state") if isolation_checked else None
+    state_root = settings.paths.data_dir / "state"
+    store = ClaimStore(state_root) if isolation_checked else None
     repo_dir = settings.loop.repo_dir
     return SessionBoard(
         mcp,
         project=project,
         claim_store=store,
+        # Logged on every claim line, store or not (v3 Obj-2-2): the run's own lease store.
+        state_root=str(state_root),
         turn_id=(env.get(ENV_SLOT_TURN_ID) or "").strip() or None,
         repo_dir=str(repo_dir) if repo_dir is not None else None,
         holder_sink=print_holder_notice,
