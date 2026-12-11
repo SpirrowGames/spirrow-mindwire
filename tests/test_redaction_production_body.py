@@ -119,3 +119,58 @@ def test_p4_bundled_cli_is_the_measured_version() -> None:
     from claude_agent_sdk._cli_version import __cli_version__
 
     assert __cli_version__ == "2.1.133"
+
+
+# --------------------------------------------------------------------------- P6 per tool
+# Shapes captured by the P1 session (harness .m9e/p1_shapes.json, SDK 0.1.77 / CLI 2.1.133),
+# re-made with synthetic values (msg-11907 §3 P6). Each checks (a) rule hits replaced and
+# (b) other values, keys and structure kept.
+_SHA = "0123456789abcdef0123456789abcdef01234567"
+_REL = "src/spirrow_mindwire/redaction/body.py"
+
+
+def _p6(response: dict[str, Any], raw: tuple[str, ...], kept: tuple[str, ...]) -> None:
+    updated = _updated(body.decide(_input(response)))
+    assert same_shape(response, updated)
+    text = json.dumps(updated)
+    for v in raw:
+        assert v not in text
+    for v in kept:
+        assert v in text
+
+
+def test_p6_read_shape() -> None:
+    tok = _token()
+    response = {
+        "type": "text",
+        "file": {
+            "filePath": "/home/m9fhost/work/m9f_data.txt",
+            "content": f"addr 192.0.2.10 key {tok} host build.m9f-example.com\n{_REL} {_SHA}",
+            "numLines": 2,
+            "startLine": 1,
+            "totalLines": 2,
+        },
+    }
+    _p6(response, ("192.0.2.10", tok, "build.m9f-example.com", "/home/m9fhost"), (_REL, _SHA))
+
+
+def test_p6_grep_shape() -> None:
+    tok = _token()
+    response = {
+        "mode": "content",
+        "content": f"/home/m9fhost/work/a.txt:1:addr 192.0.2.10 key {tok}\n{_REL}:2:{_SHA}",
+        "filenames": [],
+        "numFiles": 2,
+        "numLines": 2,
+    }
+    _p6(response, ("192.0.2.10", tok, "/home/m9fhost"), (_REL, _SHA))
+
+
+def test_p6_glob_shape() -> None:
+    response = {
+        "durationMs": 3,
+        "filenames": ["/home/m9fhost/work/m9f_data.txt", _REL],
+        "numFiles": 2,
+        "truncated": False,
+    }
+    _p6(response, ("/home/m9fhost",), (_REL,))
