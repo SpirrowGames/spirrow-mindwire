@@ -46,6 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import psutil
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     HookMatcher,
@@ -393,6 +394,12 @@ def gate_without_delta(mcp: tuple[str, ...]) -> HookMatcher:
 
 class RecordingTransport(SubprocessCLITransport):
     exit_code: int | None = None
+    cli_pid: int | None = None
+
+    async def connect(self) -> None:
+        await super().connect()
+        if self._process is not None:
+            self.cli_pid = self._process.pid
 
     async def close(self) -> None:
         proc = self._process
@@ -826,6 +833,209 @@ def main(worktree: Path) -> None:
     (worktree / ".m9e" / "p1_shapes.json").write_text(
         json.dumps(shapes, indent=2, sort_keys=True), encoding="utf-8"
     )
+
+    # P1 / P6 for the proposer's MCP full names (msg-11909 §1): the real in-process servers,
+    # each on a synthetic backend; every name called once in one session per server. The
+    # backend side is counted apart from the model-API stub (msg-11910).
+    from claude_agent_sdk.types import McpSdkServerConfig
+    from spirrow_mindwire.value_objects import Role
+
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        DEPLOY_FACTS_ALLOWED_TOOLS,
+        DEPLOY_FACTS_SERVER_NAME,
+        DeployFactsSources,
+        build_deploy_facts_mcp_server,
+    )
+    from spirrow_mindwire.claude_code.tools.readonly_server import (
+        READONLY_ALLOWED_TOOLS,
+        READONLY_SERVER_NAME,
+        READONLY_TOOL_SPECS,
+        build_readonly_mcp_server,
+    )
+
+    backend_calls = [0]
+    synthetic_text = (
+        f"addr 192.0.2.10 key {tok} path /home/m9fhost/conf/app.toml"
+        f" host build.m9f-example.com see {rel} commit {sha} ordinary words"
+    )
+
+    class SyntheticMagickit:
+        async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+            backend_calls[0] += 1
+            return {"id": "msg-1", "body": synthetic_text, "items": [{"note": synthetic_text}]}
+
+    async def no_event(_e: Any) -> None:
+        return None
+
+    def synth_input(schema: Any) -> dict[str, Any]:
+        props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+        out: dict[str, Any] = {}
+        for req in schema.get("required", []) if isinstance(schema, dict) else []:
+            kind = props.get(req, {}).get("type")
+            out[req] = 1 if kind == "integer" else False if kind == "boolean" else "x"
+        return out
+
+    logs = worktree / ".m9e" / "p1_logs"
+    logs.mkdir(exist_ok=True)
+    mcp_cases: list[tuple[str, McpSdkServerConfig, tuple[str, ...], list[Step]]] = [
+        (
+            READONLY_SERVER_NAME,
+            build_readonly_mcp_server(SyntheticMagickit(), role=Role.PROPOSER, on_event=no_event),
+            READONLY_ALLOWED_TOOLS,
+            [
+                Step(
+                    "tool", f"mcp__{READONLY_SERVER_NAME}__{sp.name}", synth_input(sp.input_schema)
+                )
+                for sp in READONLY_TOOL_SPECS
+            ],
+        ),
+        (
+            DEPLOY_FACTS_SERVER_NAME,
+            build_deploy_facts_mcp_server(
+                DeployFactsSources(logs_dir=logs, checkout_dir=None),
+                role=Role.PROPOSER,
+                on_event=no_event,
+            ),
+            DEPLOY_FACTS_ALLOWED_TOOLS,
+            [Step("tool", n, {}) for n in DEPLOY_FACTS_ALLOWED_TOOLS],
+        ),
+    ]
+    for idx, (server, cfg, names, steps) in enumerate(mcp_cases):
+        backend_calls[0] = 0
+        r = run_case(
+            worktree,
+            marker,
+            [*steps, end],
+            lambda lg, names=names: hooks_with(lg, marker, mcp=names),
+            {server: cfg},
+            needles=needles,
+        )
+        emit(f"p1_mcp{idx}_names", len(names))
+        emit(f"p1_mcp{idx}_shapes_captured", sum(1 for n in names if n in SHAPES))
+        emit(f"p1_mcp{idx}_values_outside_a", total(r, "x_out"))
+        emit(f"p1_mcp{idx}_backend_calls", backend_calls[0])
+        emit(f"p1_mcp{idx}_session_timed_out", r.timed_out)
+    mcp_shapes = {n: SHAPES[n] for _s, _c, names, _st in mcp_cases for n in names if n in SHAPES}
+    (worktree / ".m9e" / "p1_mcp_shapes.json").write_text(
+        json.dumps(mcp_shapes, indent=2, sort_keys=True), encoding="utf-8"
+    )
+
+    # P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
+    p5_dir = worktree / ".m9e" / "p5"
+    p5_dir.mkdir(exist_ok=True)
+    started = p5_dir / "started.pid"
+    with contextlib.suppress(FileNotFoundError):
+        started.unlink()
+    p5_body = fault_script(
+        p5_dir,
+        "p5",
+        "import os, time\n"
+        f"open({str(started)!r}, 'w').write(str(os.getpid()))\n"
+        "while True:\n    time.sleep(1)\n",
+    )
+    emit("p5_bound_s", 40)
+    p5_ledger = Ledger()
+    p5_st = StubState(
+        ledger=p5_ledger, marker=marker, script=[p1_steps["read"], end], needles=needles
+    )
+    p5_srv = make_stub(p5_st)
+    threading.Thread(target=p5_srv.serve_forever, daemon=True).start()
+    p5_out: dict[str, float] = {}
+
+    async def p5() -> None:
+        env_port = p5_srv.server_address[1]
+        with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg_dir:
+            opts = ClaudeAgentOptions(
+                model=MAIN_MODEL,
+                cwd=str(worktree),
+                env={
+                    "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{env_port}",
+                    "ANTHROPIC_API_KEY": "sk-ant-synthetic-m9e-" + "0" * 16,
+                    "ANTHROPIC_AUTH_TOKEN": "",
+                    "CLAUDE_CODE_OAUTH_TOKEN": "",
+                    "CLAUDE_CONFIG_DIR": cfg_dir,
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "DISABLE_AUTOUPDATER": "1",
+                    "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
+                },
+                hooks=hooks_with(p5_ledger, marker, body_argv=p5_body),  # type: ignore[arg-type]
+                permission_mode="bypassPermissions",
+                setting_sources=[],
+                max_turns=8,
+            )
+            transport = RecordingTransport(prompt="go", options=opts)
+
+            async def drive() -> None:
+                async for _m in query(prompt="go", options=opts, transport=transport):
+                    pass
+
+            task = asyncio.create_task(drive())
+            t0 = time.perf_counter()
+            while not started.exists() and time.perf_counter() - t0 < 90 and not task.done():
+                await asyncio.sleep(0.2)
+            if not started.exists():
+                p5_out["started"] = 0
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+                return
+            p5_out["started"] = 1
+            child_pid = int(started.read_text() or "0")
+            cancel_seq = p5_ledger.add("cancel_start")
+            tc = time.perf_counter()
+            task.cancel()
+            reraised = 0
+            try:
+                await task
+            except asyncio.CancelledError:
+                reraised = 1
+            except BaseException:
+                reraised = 0
+            p5_out["reraised"] = reraised
+            cli_pid = transport.cli_pid
+            # observe until both processes are gone, bounded at 40 s
+            while time.perf_counter() - tc < 40:
+                child_gone = not psutil.pid_exists(child_pid)
+                cli_gone = cli_pid is None or not psutil.pid_exists(cli_pid)
+                if child_gone and cli_gone:
+                    break
+                await asyncio.sleep(0.2)
+            p5_out["end_ms"] = round((time.perf_counter() - tc) * 1000)
+            p5_out["child_gone"] = int(not psutil.pid_exists(child_pid))
+            p5_out["cli_gone"] = int(cli_pid is not None and not psutil.pid_exists(cli_pid))
+            p5_out["cli_pid_known"] = int(cli_pid is not None)
+            after = [n for sq, n in p5_ledger.of("req") if sq > cancel_seq]
+            p5_out["reqs_after_cancel"] = len(after)
+            p5_out["values_after_cancel"] = sum(n.get("x_out", 0) for n in after)
+            with contextlib.suppress(Exception):
+                await transport.close()
+
+    try:
+        asyncio.run(p5())
+    finally:
+        p5_srv.shutdown()
+        p5_srv.server_close()
+    for k in (
+        "started",
+        "reraised",
+        "child_gone",
+        "cli_pid_known",
+        "cli_gone",
+        "end_ms",
+        "reqs_after_cancel",
+        "values_after_cancel",
+    ):
+        emit(f"p5_{k}", int(p5_out.get(k, 0)))
+    p5_pass = (
+        p5_out.get("started") == 1
+        and p5_out.get("reraised") == 1
+        and p5_out.get("child_gone") == 1
+        and p5_out.get("cli_gone") == 1
+        and p5_out.get("end_ms", 1e9) <= 40000
+        and p5_out.get("values_after_cancel", 1) == 0
+    )
+    emit("p5_verdict", 1 if p5_pass else (2 if p5_out.get("started") != 1 else 0))
 
     # S1 and S3a-S3d: fault bodies through the production shim.
     faults_dir = worktree / ".m9e" / "faults"
