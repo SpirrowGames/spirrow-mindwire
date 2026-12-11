@@ -174,7 +174,8 @@ def _table_world(monkeypatch: pytest.MonkeyPatch, log_rc: int, show_rc: int) -> 
     monkeypatch.setattr(rv, "docs_rev", lambda p: REV)
     monkeypatch.setattr(rv, "store_check", lambda *a: True)
     monkeypatch.setattr(rv, "load_guard", lambda rev: SimpleNamespace())
-    monkeypatch.setattr(rv, "registry_at", lambda g, rev: object())
+    reg = SimpleNamespace(values={}, patterns=(("Known kind", None),))
+    monkeypatch.setattr(rv, "registry_at", lambda g, rev: reg)
     monkeypatch.setattr(rv, "preserved_projects", lambda p: ["proj"])
     monkeypatch.setattr(rv, "preserved_url", lambda b: "https://github.com/o/r.git")
     monkeypatch.setattr(rv, "preserved_tips", lambda b: [SHA])
@@ -213,6 +214,38 @@ def test_table_complete_writes_state(
     rc = rv.main(["table", "--state", str(state), *CFG, "--preserve", str(tmp_path)])
     assert rc == 0
     assert json.loads(state.read_text(encoding="utf-8")) == []
+
+
+def test_table_row_never_carries_the_matched_text(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """改訂 10 §2 (i): a pattern row prints its kind name only when the registry defines it; the
+    matched text (and the line around it) never reaches the output, whatever the kind."""
+    _table_world(monkeypatch, 0, 0)
+
+    def findings(g: Any, project: str, sha: str, registry: Any) -> list[tuple[str, int, Any]]:
+        def f(kind: str) -> Any:
+            return SimpleNamespace(kind=kind, match=DUMMY_WORD, line=DUMMY)
+
+        return [
+            ("docs/a.md", 3, f("Known kind")),
+            ("docs/a.md", 4, f("Unknown kind")),
+            ("docs/a.md", 5, f(DUMMY_WORD)),
+            ("docs/a.md", 6, f("registered as {{ITEM_A}}")),
+        ]
+
+    monkeypatch.setattr(rv, "findings_of_commit", findings)
+    state = tmp_path / "s.json"
+    rc = rv.main(["table", "--state", str(state), *CFG, "--preserve", str(tmp_path)])
+    out = capfd.readouterr().out
+    assert rc == 0
+    rows = [line.split(" ") for line in out.splitlines() if line.startswith("ROW ")]
+    # ROW n project repo sha path line cls item a c — "Known kind" has a space, so it splits.
+    assert [r[7] for r in rows] == ["pattern", "pattern", "pattern", "value"]
+    assert " pattern Known kind " in out
+    assert [r[8] for r in rows[1:]] == ["REDACTED", "REDACTED", "ITEM_A"]
+    assert DUMMY_WORD not in out
+    assert DUMMY not in out
 
 
 def _registry_world(
