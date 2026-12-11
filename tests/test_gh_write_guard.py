@@ -654,7 +654,7 @@ _PRC = "gh pr create " + R + " "
     "cmd",
     [
         _PRC + "--base develop --head feature/x --title t --body-file - " + H,
-        _PRC + "-B main -H fix/y --title t --body-file - " + H,
+        _PRC + "-B develop -H fix/y --title t --body-file - " + H,
         _PRC + "--head feature/x --base=develop --title t --body-file - " + H,
         _PRC + "--base develop --head fix/y --title t --body x",
     ],
