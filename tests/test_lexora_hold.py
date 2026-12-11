@@ -124,3 +124,30 @@ def test_failure_line_shape() -> None:
     assert marker == LEXORA_FAILURE_MARKER
     assert json.loads(body) == {"status": 502, "lexora_reason": "codex_failed", "hold_until": None}
     assert "\n" not in line
+
+
+def test_display_walks_the_chain_but_is_bounded() -> None:
+    from spirrow_mindwire.lexora.hold import lexora_failure_for_display
+
+    inner = _err(_detail("codex_failed"))
+    try:
+        try:
+            raise inner
+        except LexoraHTTPError as e1:
+            raise RuntimeError("wrapped") from e1
+    except RuntimeError as outer:
+        found = lexora_failure_for_display(outer)
+    assert found is not None and found.reason == "codex_failed"
+    held = NaysayerBackendHeld(LexoraFailure(status=502, reason="failure_hold"), "naysayer")
+    assert lexora_failure_for_display(held) == held.failure
+    # A cycle or an over-long chain ends with None, never a hang.
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__cause__, b.__cause__ = b, a
+    assert lexora_failure_for_display(a) is None
+    head: BaseException = inner
+    for i in range(20):
+        nxt = RuntimeError(str(i))
+        nxt.__cause__ = head
+        head = nxt
+    assert lexora_failure_for_display(head) is None
+    assert lexora_failure_for_display(RuntimeError("unrelated")) is None

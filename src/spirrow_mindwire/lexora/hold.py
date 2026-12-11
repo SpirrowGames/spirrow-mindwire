@@ -64,6 +64,17 @@ _DETAIL_GRAMMAR = re.compile(
 #: ``failure_class`` extractor matches this prefix and nothing else.
 LEXORA_FAILURE_MARKER = "MINDWIRE_LEXORA_FAILURE"
 
+#: Exit code of a run ended by :class:`NaysayerBackendHeld` itself (D-2). The sweep wrapper
+#: (``deploy/run-conductor-scheduled.ps1``, ``$NaysayerBackendHeldExitCode``) reverts the launch
+#: and waits instead of retrying/quarantining (D-3), up to the episode cap (D-4).
+NAYSAYER_BACKEND_HELD_EXIT_CODE = 16
+
+#: Prefix of the payload row an exit-16 run prints; the wrapper reads ``lexora_reason`` from it.
+NAYSAYER_HELD_PAYLOAD_MARKER = "MINDWIRE_NAYSAYER_HELD_PAYLOAD"
+
+#: How many links of ``__cause__`` / ``__context__`` :func:`lexora_failure_for_display` follows.
+_DISPLAY_CHAIN_LIMIT = 16
+
 
 @dataclass(frozen=True)
 class LexoraFailure:
@@ -126,6 +137,41 @@ class NaysayerBackendHeld(Exception):  # noqa: N818 — name fixed by design v2.
         )
 
 
+def lexora_failure_for_display(exc: BaseException) -> LexoraFailure | None:
+    """The first recognised Lexora failure on ``exc``'s chain, for the D-5 reason line ONLY.
+
+    Display, never control: this walks ``__cause__`` / ``__context__`` (bounded, cycle-safe) so a
+    wrapped ``codex_failed`` is still named in the quarantine record, but no exit code is decided
+    from it — exit 16 is decided by object identity in ``loop_runner.main`` (D-2 v2.1).
+    Pinned by ``tests/test_lexora_hold.py::test_display_walks_the_chain_but_is_bounded``.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(_DISPLAY_CHAIN_LIMIT):
+        if current is None or id(current) in seen:
+            return None
+        seen.add(id(current))
+        if isinstance(current, NaysayerBackendHeld):
+            return current.failure
+        found = classify_lexora_failure(current)
+        if found is not None:
+            return found
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def naysayer_held_payload_line(held: NaysayerBackendHeld) -> str:
+    """The one ``MINDWIRE_NAYSAYER_HELD_PAYLOAD {...}`` row of an exit-16 run (D-2)."""
+    failure = held.failure
+    payload = {
+        "role": held.role,
+        "lexora_reason": failure.reason,
+        "hold_until": None if failure.hold_until is None else failure.hold_until.isoformat(),
+        "detail": str(held),
+    }
+    return f"{NAYSAYER_HELD_PAYLOAD_MARKER} {json.dumps(payload, sort_keys=True)}"
+
+
 def lexora_failure_line(failure: LexoraFailure) -> str:
     """The one ``MINDWIRE_LEXORA_FAILURE {...}`` stdout line for ``failure`` (D-5)."""
     payload = {
@@ -139,11 +185,15 @@ def lexora_failure_line(failure: LexoraFailure) -> str:
 __all__ = [
     "KNOWN_REASONS",
     "LEXORA_FAILURE_MARKER",
+    "NAYSAYER_BACKEND_HELD_EXIT_CODE",
+    "NAYSAYER_HELD_PAYLOAD_MARKER",
     "TRANSIENT_REASONS",
     "LexoraFailure",
     "LexoraReason",
     "NaysayerBackendHeld",
     "classify_lexora_failure",
     "is_transient_hold",
+    "lexora_failure_for_display",
     "lexora_failure_line",
+    "naysayer_held_payload_line",
 ]

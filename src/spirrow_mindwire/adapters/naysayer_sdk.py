@@ -94,6 +94,7 @@ from ..exceptions import (
     AdapterSpawnRefusedError,
 )
 from ..lexora.client import LexoraClient
+from ..lexora.hold import NaysayerBackendHeld
 from ..naysayer.adr_index import adr_manifest_path, build_adr_index_block
 from ..naysayer.n3_design_time import (
     PromptFiles,
@@ -810,6 +811,11 @@ class NaysayerSdkAdapter:
         # quarantine + Discord notice until 2026-12-02 and is now the watchdog's).
         try:
             await self._run_preflight()  # dry-run: result deliberately discarded
+        except NaysayerBackendHeld:
+            # T-transient-naysayer-502-should-not-quarantine D-2: a transient Lexora hold passes
+            # up unchanged so the run exits 16 (wait for the hold) instead of 15. Nothing exists
+            # yet, nothing is posted.
+            raise
         except Exception as exc:
             raise NaysayerSdkSpawnRefusedError(
                 f"preflight attestation failed for role {role.value} on thread "
@@ -974,6 +980,17 @@ class NaysayerSdkAdapter:
             probe_record = await self._run_preflight(
                 decision.tier if decision is not None else None
             )
+        except NaysayerBackendHeld:
+            # D-2: same refusal as below (no attestation, nothing posted), but passed up
+            # unchanged so ``loop_runner.main`` can exit 16 on this very object.
+            if session.state not in _SHUTDOWN_STATES:
+                session.state = SessionState.FAILED
+                session.error = ErrorInfo(
+                    code="adapter.backend_held",
+                    message="naysayer backend held by Lexora",
+                    raised_at=datetime.now(UTC),
+                )
+            raise
         except Exception as exc:
             # Yield to halt: the preflight is awaited with no client published,
             # so a halt landing here is a pure state transition that may already

@@ -115,6 +115,7 @@ from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
+from ..lexora.hold import NaysayerBackendHeld
 from ..magickit.client import McpToolCaller, ThreadResolvedError
 from ..naysayer.review_rounds import render_review_round_line
 from ..precedents import PrecedentsInjector, PreparedPrecedents
@@ -661,6 +662,11 @@ class ConductorStopSlot:
     # :mod:`.spawn_refused`); never written together with ``snapshot`` (a snapshot needs a
     # dispatch, a dispatch needs a spawned role).
     spawn_refused: SpawnRefusedRecord | None = None
+    # T-transient-naysayer-502-should-not-quarantine D-2 (v2.1): the ``NaysayerBackendHeld`` object
+    # a naysayer spawn, dispatch or PR-gate raised, recorded before it propagates unchanged.
+    # ``loop_runner.main`` exits 16 only when the exception ending the run IS this object
+    # (identity, no ``__cause__`` / ``__context__`` walk); anything else stays exit 1.
+    naysayer_held: NaysayerBackendHeld | None = None
 
 
 def adapter_error_code(exc: BaseException) -> str:
@@ -3716,12 +3722,18 @@ class Conductor:
             else None
         )
         with enter_phase(self._run_phase, PHASE_PR_GATE):
-            _thread_ref, _outcome, relay_msg = await self._orchestrator.fire_pr_review(
-                project=self._thread_ref.project_id,
-                pr_ref=pr_ref,
-                design_thread=self._thread_ref.thread_id,
-                implementer=self._implementer_identity,
-            )
+            try:
+                _thread_ref, _outcome, relay_msg = await self._orchestrator.fire_pr_review(
+                    project=self._thread_ref.project_id,
+                    pr_ref=pr_ref,
+                    design_thread=self._thread_ref.thread_id,
+                    implementer=self._implementer_identity,
+                )
+            except NaysayerBackendHeld as held:
+                # D-2: the gate's pass 1 met a transient Lexora hold before any post/submit.
+                if self._stop_slot is not None:
+                    self._stop_slot.naysayer_held = held
+                raise
         if turn is not None and self._run_phase is not None:
             self._run_phase.end_turn(turn)
         # The route the relay writer decided (U3'). A relay dict without one — a caller that
@@ -4815,6 +4827,10 @@ class Conductor:
                     )
                 self._any_role_spawned = True
                 return handle
+            except NaysayerBackendHeld as held:
+                if self._stop_slot is not None:
+                    self._stop_slot.naysayer_held = held
+                raise
             except SpawnRefusedBeforeStart as refused:
                 if (
                     not self._any_role_spawned
@@ -5031,6 +5047,12 @@ class Conductor:
             raise
         except GitSyncParkError as park:
             return await self._post_git_sync_park(park)
+        except NaysayerBackendHeld as held:
+            # D-2: recorded for the exit-16 identity check; no adapter-error snapshot, so the
+            # run does not print an ``adapter_error`` stop line for a hold.
+            if self._stop_slot is not None:
+                self._stop_slot.naysayer_held = held
+            raise
         except BaseException as exc:
             if self._stop_slot is not None:
                 self._stop_slot.snapshot = ConductorStopSnapshot(

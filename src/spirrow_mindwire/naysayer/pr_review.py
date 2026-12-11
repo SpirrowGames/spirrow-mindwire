@@ -91,6 +91,7 @@ from ..lexora.client import (
     LexoraHTTPError,
     LexoraTimeoutError,
 )
+from ..lexora.hold import NaysayerBackendHeld, classify_lexora_failure, is_transient_hold
 from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
@@ -3158,6 +3159,14 @@ class NaysayerPrReviewDriver:
             widened_text=widened_text,
         )
 
+        if isinstance(pass1_result, BaseException):
+            # T-transient-naysayer-502-should-not-quarantine D-2: a transient Lexora hold on pass 1
+            # is decided BEFORE R-3, so it neither becomes a COMMENT hold to the human nor a
+            # crash: it leaves as ``NaysayerBackendHeld`` (exit 16, the wrapper waits and retries).
+            # Nothing has been posted or submitted yet. Pass 2 is fail-open and is not consulted.
+            held = classify_lexora_failure(pass1_result)
+            if held is not None and is_transient_hold(held):
+                raise NaysayerBackendHeld(held, "naysayer") from pass1_result
         if (
             widened_text is not None
             and isinstance(pass1_result, LexoraHTTPError)
