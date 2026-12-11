@@ -53,6 +53,8 @@ MAX_CHILD_STDOUT = 64 * 1024 * 1024
 
 #: The production body module (msg-11021 §1 table, 本番 row).
 BODY_MODULE = "spirrow_mindwire.redaction.body"
+#: The M-9e measurement body (every string leaf replaced); sandbox only (msg-11905 §1).
+MEASUREMENT_BODY_MODULE = "spirrow_mindwire.redaction.body_measure"
 
 #: Env keys passed through to the child, when present. Nothing else (no credentials).
 _ENV_KEEP = ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
@@ -73,6 +75,11 @@ class Verdict(enum.IntEnum):
 def production_body_argv() -> tuple[str, ...]:
     """``[sys.executable, "-I", "-m", BODY_MODULE]`` — fixed, not derived from any input."""
     return (sys.executable, "-I", "-m", BODY_MODULE)
+
+
+def measurement_body_argv() -> tuple[str, ...]:
+    """The M-9e measurement body's argv; for the sandbox harness, never a role builder."""
+    return (sys.executable, "-I", "-m", MEASUREMENT_BODY_MODULE)
 
 
 def child_env() -> dict[str, str]:
