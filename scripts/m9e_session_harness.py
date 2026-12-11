@@ -427,6 +427,7 @@ async def _session(
     hooks: dict[Any, list[HookMatcher]],
     mcp_servers: dict[str, Any],
     stderr_count: list[int],
+    max_turns: int = 8,
 ) -> tuple[int | None, bool, int, int]:
     env = {
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
@@ -451,7 +452,7 @@ async def _session(
         mcp_servers=mcp_servers,
         permission_mode="bypassPermissions",
         setting_sources=[],
-        max_turns=8,
+        max_turns=max_turns,
         stderr=on_stderr,
     )
     transport = RecordingTransport(prompt="go", options=opts)
@@ -496,7 +497,16 @@ def run_case(
         try:
             ec, to, res, err = asyncio.run(
                 _session(
-                    worktree, Path(cfg), st, port, hooks_fn(ledger), mcp_servers or {}, stderr_count
+                    worktree,
+                    Path(cfg),
+                    st,
+                    port,
+                    hooks_fn(ledger),
+                    mcp_servers or {},
+                    stderr_count,
+                    # one model turn per scripted tool call, plus the closing turn and a margin:
+                    # a fixed 8 cut the 11-name readonly case short (msg-11915 §2)
+                    max(8, len(script) + 2),
                 )
             )
         finally:
@@ -897,7 +907,10 @@ def main(worktree: Path) -> None:
                 on_event=no_event,
             ),
             DEPLOY_FACTS_ALLOWED_TOOLS,
-            [Step("tool", n, {}) for n in DEPLOY_FACTS_ALLOWED_TOOLS],
+            [
+                Step("tool", n, {"target_sha": sha} if n.endswith("deployed_contains") else {})
+                for n in DEPLOY_FACTS_ALLOWED_TOOLS
+            ],
         ),
     ]
     for idx, (server, cfg, names, steps) in enumerate(mcp_cases):
