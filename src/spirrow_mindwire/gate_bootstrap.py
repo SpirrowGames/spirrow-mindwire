@@ -46,7 +46,12 @@ code. If it does, the close will fail with a permission-shaped envelope; this
 module raises :class:`GateBootstrapCloseError` with the payload so the caller
 can log it, and the follow-up work (a carve-out on the server for
 ``system-alert`` + owner-close, per msg-1968) surfaces loudly rather than being
-swallowed. Under no circumstance does this module attribute a role to the
+swallowed. That carve-out was never built server-side (measured: no gate-
+bootstrap alert was ever closed by the sweeper itself — Bohr msg-11935 §0);
+T-sweeper-cannot-close-its-own-system-alerts (msg-11937) designs it. This
+module's half is the evidence trailer the carve-out requires
+(:func:`format_self_close_trailer`): the close is admitted by owner, tags and
+trailer, never by a role. Under no circumstance does this module attribute a role to the
 sweeper to "get around" the check — that is exactly the ADR-10 hack the design
 rejects (msg-1965 N-4).
 """
@@ -59,6 +64,7 @@ import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePath
 from typing import Any
@@ -99,6 +105,38 @@ ALERT_TAGS = ("system-alert", "gate-bootstrap")
 # NEW_REPO instead of falling closed (which would silently exclude the exact
 # repos most needing the alert).
 _UPSTREAM_REF_FALLBACKS: tuple[str, ...] = ("origin/HEAD", "origin/main", "origin/develop")
+
+# --- system-alert self-close (T-sweeper-cannot-close-its-own-system-alerts) ---
+#
+# Design: Bohr msg-11937 (v0.2), endorsed by the naysayer (Einstein) with no
+# objections; the human-approved scope is Fermi msg-11860 (Takahito,
+# 2026-12-11). Magickit's ``chatroom_close_thread`` admits the sweeper's
+# close of its OWN ``system-alert`` thread only when the ``summary_content``
+# ends in exactly one trailer line of the fixed form below, whose fields
+# match the caller and the thread. Magickit checks the FORM and the
+# author / owner / tag agreement only; it cannot check that ``.mindwire-gate``
+# is really at that ref and sha. That the verdict is true is guaranteed here,
+# by :func:`inspect_gate` and the refusal to close without a full sha.
+SELF_CLOSE_MARKER = "[system-alert-self-close]"
+
+# The one kind this mechanism self-closes. It is the alert-specific tag of
+# :data:`ALERT_TAGS`; widening the set is outside the approved scope.
+SELF_CLOSE_KIND = "gate-bootstrap"
+
+# The ref the trailer names for a DECLARED verdict (the gate is in the
+# working tree, so the evidence is the worktree's HEAD).
+SELF_CLOSE_WORKTREE_REF = "worktree"
+
+# Every ref value the trailer may carry: the worktree marker plus the
+# upstream fallbacks :func:`inspect_gate` consults.
+SELF_CLOSE_REFS: tuple[str, ...] = (SELF_CLOSE_WORKTREE_REF, *_UPSTREAM_REF_FALLBACKS)
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+# An author value the trailer can carry unambiguously: one token, no
+# whitespace, no ``=``. Magickit compares it to the caller's author byte for
+# byte, so anything that would split the field is refused before any call.
+_TRAILER_AUTHOR_RE = re.compile(r"[^\s=]+")
 
 # The template the sweeper posts as the thread's ``propose_content``. It is a
 # **fixed string** — no LLM call, no repo-specific interpolation beyond the
@@ -236,6 +274,14 @@ class GateStatus(StrEnum):
     """
 
 
+# The verdicts the self-close trailer may declare (system-alert self-close,
+# msg-11937 §1-4): exactly the two non-alerting, usable verdicts. Every other
+# verdict is refused by :func:`close_alert` before any MCP call.
+SELF_CLOSE_VERDICTS: frozenset[GateStatus] = frozenset(
+    {GateStatus.DECLARED, GateStatus.STALE_WORKTREE}
+)
+
+
 def should_alert(status: GateStatus) -> bool:
     """Whether ``status`` means "open the T-gate-bootstrap-<project> thread"."""
     return status in (GateStatus.MISSING, GateStatus.NEW_REPO)
@@ -256,6 +302,22 @@ class RepoInspection:
     status: GateStatus
     upstream_ref: str | None
     reason: str
+    upstream_sha: str | None = None
+    """The commit sha the verdict was judged against, or ``None``.
+
+    T-sweeper-cannot-close-its-own-system-alerts (Bohr msg-11937 §2): the
+    self-close trailer records the evidence the verdict rests on, so the
+    inspection carries it. ``DECLARED`` records ``HEAD`` of the working tree
+    (trailer ``ref=worktree``); ``STALE_WORKTREE`` records the sha of
+    :attr:`upstream_ref`, the ref the gate was found at. ``None`` when the
+    sha could not be resolved, or for verdicts that never close. A ``None``
+    (or anything other than 40 lowercase hex digits) means the close is not
+    issued at all — see :func:`self_close_evidence_or_none`.
+    """
+    inspected_at: datetime | None = None
+    """When :func:`inspect_gate` judged the verdict (UTC). Written into the
+    self-close decide body as the judgement time; ``None`` only for an
+    inspection built by hand without one."""
 
 
 class _GitRunner:
@@ -297,6 +359,21 @@ class _GitRunner:
         the blob exist at that path in that tree?
         """
         return self._run(repo_dir, ["cat-file", "-e", f"{ref}:.mindwire-gate"]).returncode == 0
+
+    def resolve_sha(self, repo_dir: Path, ref: str) -> str | None:
+        """The full commit sha ``ref`` names, or ``None`` if it does not resolve.
+
+        ``rev-parse -q --verify <ref>^{commit}`` answers with the full
+        40-hex sha of the commit (peeling tags) or fails. Any failure, or an
+        answer that is not 40 lowercase hex digits, yields ``None``: the
+        caller treats an unresolved sha as "cannot record the evidence", and
+        the self-close is then not issued (fail-closed).
+        """
+        result = self._run(repo_dir, ["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"])
+        if result.returncode != 0:
+            return None
+        sha = result.stdout.strip()
+        return sha if _FULL_SHA_RE.fullmatch(sha) else None
 
     def _run(self, repo_dir: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -341,6 +418,7 @@ def inspect_gate(
     (msg-1964 N-1 / msg-1965 correction).
     """
     git = git or _GitRunner()
+    inspected_at = datetime.now(UTC)
 
     # Reject any non-absolute ``repo_dir`` up front. This is the load-bearing
     # defence identified by the PR-gate review of PR #192. Without it, an
@@ -364,6 +442,7 @@ def inspect_gate(
     if not repo_dir.is_absolute():
         return RepoInspection(
             project=project,
+            inspected_at=inspected_at,
             repo_dir=repo_dir,
             status=GateStatus.UNUSABLE,
             upstream_ref=None,
@@ -376,17 +455,24 @@ def inspect_gate(
 
     gate_path = repo_dir / ".mindwire-gate"
     if gate_path.is_file():
+        # The verdict needs no git; the sha is the evidence the self-close
+        # trailer records (``ref=worktree``, ``sha=<HEAD>``). A worktree that
+        # is not a git repo leaves it ``None`` and the close is then not
+        # issued (T-sweeper-cannot-close-its-own-system-alerts msg-11937 §2).
         return RepoInspection(
             project=project,
+            inspected_at=inspected_at,
             repo_dir=repo_dir,
             status=GateStatus.DECLARED,
             upstream_ref=None,
             reason=f".mindwire-gate present in worktree ({gate_path})",
+            upstream_sha=git.resolve_sha(repo_dir, "HEAD"),
         )
 
     if not repo_dir.is_dir() or not git.is_git_repo(repo_dir):
         return RepoInspection(
             project=project,
+            inspected_at=inspected_at,
             repo_dir=repo_dir,
             status=GateStatus.UNUSABLE,
             upstream_ref=None,
@@ -400,6 +486,7 @@ def inspect_gate(
     if ref is None:
         return RepoInspection(
             project=project,
+            inspected_at=inspected_at,
             repo_dir=repo_dir,
             status=GateStatus.NEW_REPO,
             upstream_ref=None,
@@ -412,9 +499,11 @@ def inspect_gate(
     if git.ref_carries_gate(repo_dir, ref):
         return RepoInspection(
             project=project,
+            inspected_at=inspected_at,
             repo_dir=repo_dir,
             status=GateStatus.STALE_WORKTREE,
             upstream_ref=ref,
+            upstream_sha=git.resolve_sha(repo_dir, ref),
             reason=(
                 f".mindwire-gate present at {ref}:.mindwire-gate but not in worktree — "
                 "checkout is on an older branch; alert suppressed"
@@ -423,6 +512,7 @@ def inspect_gate(
 
     return RepoInspection(
         project=project,
+        inspected_at=inspected_at,
         repo_dir=repo_dir,
         status=GateStatus.MISSING,
         upstream_ref=ref,
@@ -1028,7 +1118,7 @@ async def close_alert(
     *,
     project: str,
     repo_dir: Any,
-    merge_commit_sha: str | None = None,
+    inspection: RepoInspection,
     owner: str = DEFAULT_SWEEPER_OWNER,
 ) -> CloseResult:
     """Close the ``(project, repo_dir)`` bootstrap alert — take the sweeper's own alert down.
@@ -1039,13 +1129,26 @@ async def close_alert(
     Called when the predicate has become false: ``.mindwire-gate`` is now
     declared, so the system alert no longer describes reality. This is a
     **fact-sync**, not a judgement (msg-1967 N-5-B): the sweeper opened the
-    thread and the sweeper takes it down; no ``closeable_role`` is claimed
-    because the sweeper does not have one and has no business inventing one.
+    thread and the sweeper takes it down. The payload carries no ``role``;
+    Magickit's system-alert self-close carve-out admits it by owner, tags and
+    the evidence trailer instead (T-sweeper-cannot-close-its-own-system-alerts
+    msg-11937 §1). Until that carve-out is deployed and enabled, Magickit
+    refuses the close exactly as before and the refusal path below runs.
 
-    ``merge_commit_sha``, if known, is written into ``summary_content`` as
-    the concrete evidence the predicate flipped ("gate is now declared, sha
-    ``<...>``"). Not required — the mechanism works without it — but including
-    it makes the close self-explanatory in the ledger.
+    ``inspection`` is the verdict this close rests on, and it is the ONLY
+    source of the evidence written into ``summary_content`` (verdict, ref,
+    sha, judgement time, and the trailer — :func:`format_self_close_trailer`).
+    It is checked **before any MCP call**, and :class:`ValueError` is raised
+    (nothing is read or written) when:
+
+      * ``inspection.status`` is not ``declared`` / ``stale_worktree``;
+      * ``inspection.project`` / ``inspection.repo_dir`` are not this call's
+        ``project`` / ``repo_dir``;
+      * the inspection carries no full 40-hex sha, or names a ref outside
+        :data:`SELF_CLOSE_REFS` (:func:`self_close_evidence_or_none`);
+      * ``owner`` cannot be written as the trailer's ``author`` field.
+
+    Pinned by ``tests/test_gate_bootstrap.py::test_close_alert_refuses_before_any_mcp_call``.
 
     **Structure** (T-gate-bootstrap-close-retried-on-resolved-thread S-2-prime +
     S-3, Bohr msg-2460 §6):
@@ -1138,6 +1241,8 @@ async def close_alert(
     The operator sees one exception class for "the close contract could not
     be discharged".
     """
+    _check_close_inspection(project=project, repo_dir=repo_dir, author=owner, inspection=inspection)
+    summary = _format_close_decide(author=owner, inspection=inspection)
     thread_id = thread_id_for(project, repo_dir)
     try:
         reading = await _alert_thread_state(mcp, project=project, thread_id=thread_id)
@@ -1163,15 +1268,9 @@ async def close_alert(
             resolved_by_msg=reading.resolved_by_msg,
         )
 
-    summary = _format_close_decide(project=project, merge_commit_sha=merge_commit_sha)
-    payload: dict[str, Any] = {
-        "project": project,
-        "thread_id": thread_id,
-        "author": owner,
-        "summary_content": summary,
-        "embodiment": _SWEEPER_EMBODIMENT,
-        "tags": list(ALERT_TAGS),
-    }
+    payload = _close_payload(
+        project=project, thread_id=thread_id, author=owner, summary_content=summary
+    )
     try:
         await mcp.call_tool("chatroom_close_thread", payload)
     except MagickitMcpError as exc:
@@ -1202,35 +1301,149 @@ async def close_alert(
     return CloseResult(thread_id=thread_id, was_open=True)
 
 
-def _format_close_decide(*, project: str, merge_commit_sha: str | None) -> str:
+def _check_close_inspection(
+    *, project: str, repo_dir: Any, author: str, inspection: RepoInspection
+) -> None:
+    """Refuse (``ValueError``) an inspection that cannot justify this close.
+
+    The fail-closed front of :func:`close_alert`: it runs before any MCP
+    call, so a wrong verdict or a verdict for another repo never reaches
+    Magickit.
+    """
+    if inspection.status not in SELF_CLOSE_VERDICTS:
+        raise ValueError(
+            f"close_alert needs a declared / stale_worktree verdict, got "
+            f"{inspection.status.value!r} — the alert is not resolved"
+        )
+    if inspection.project != project:
+        raise ValueError(f"inspection is for project {inspection.project!r}, not {project!r}")
+    if Path(repo_dir) != inspection.repo_dir:
+        raise ValueError(
+            f"inspection is for repo_dir {str(inspection.repo_dir)!r}, not {str(repo_dir)!r}"
+        )
+    # Builds and therefore validates the trailer (sha, ref, author).
+    format_self_close_trailer(author=author, inspection=inspection)
+
+
+def self_close_evidence_or_none(inspection: RepoInspection) -> tuple[str, str] | None:
+    """The ``(ref, sha)`` the self-close trailer records, or ``None``.
+
+    ``DECLARED`` → ``("worktree", <HEAD sha>)``; ``STALE_WORKTREE`` →
+    ``(<upstream ref the gate was found at>, <its sha>)``. ``None`` when the
+    verdict is any other one, the sha is not exactly 40 lowercase hex digits
+    (unresolved, short, or ``none``), or the ref is not in
+    :data:`SELF_CLOSE_REFS`. ``None`` means the close is not issued: the
+    tick records ``no_action`` with the reason (msg-11937 §2).
+    """
+    if inspection.status == GateStatus.DECLARED:
+        ref: str | None = SELF_CLOSE_WORKTREE_REF
+    elif inspection.status == GateStatus.STALE_WORKTREE:
+        ref = inspection.upstream_ref
+    else:
+        return None
+    sha = inspection.upstream_sha
+    if ref not in SELF_CLOSE_REFS or sha is None or not _FULL_SHA_RE.fullmatch(sha):
+        return None
+    return ref, sha
+
+
+def format_self_close_trailer(*, author: str, inspection: RepoInspection) -> str:
+    """The ONE builder of the system-alert self-close trailer line.
+
+    Form (fixed; Bohr msg-11937 §1-4, mirrored by Magickit's carve-out)::
+
+        [system-alert-self-close] author=<A> kind=gate-bootstrap verdict=<V> ref=<R> sha=<S>
+
+    Every field comes from ``author`` (the caller's author, which Magickit
+    requires to equal the thread owner) and ``inspection``; there is no
+    free-text input. Raises :class:`ValueError` when the evidence is not
+    recordable (:func:`self_close_evidence_or_none` is ``None``) or ``author``
+    is not a single whitespace-free, ``=``-free token.
+    Pinned by ``tests/test_gate_bootstrap.py::test_self_close_trailer_matches_magickit_form``
+    and ``tests/test_gate_bootstrap.py::test_self_close_trailer_refuses_unrecordable_evidence``.
+    """
+    if not _TRAILER_AUTHOR_RE.fullmatch(author):
+        raise ValueError(f"author {author!r} cannot be written as the trailer's author field")
+    evidence = self_close_evidence_or_none(inspection)
+    if evidence is None:
+        raise ValueError(
+            f"no recordable evidence for a self-close: verdict={inspection.status.value!r} "
+            f"ref={inspection.upstream_ref!r} sha={inspection.upstream_sha!r}"
+        )
+    ref, sha = evidence
+    return (
+        f"{SELF_CLOSE_MARKER} author={author} kind={SELF_CLOSE_KIND} "
+        f"verdict={inspection.status.value} ref={ref} sha={sha}"
+    )
+
+
+def _close_payload(
+    *, project: str, thread_id: str, author: str, summary_content: str
+) -> dict[str, Any]:
+    """The ``chatroom_close_thread`` arguments. No ``role`` key: the carve-out
+    admits the close by owner, tags and trailer, not by role (msg-11937 §2)."""
+    return {
+        "project": project,
+        "thread_id": thread_id,
+        "author": author,
+        "summary_content": summary_content,
+        "embodiment": _SWEEPER_EMBODIMENT,
+        "tags": list(ALERT_TAGS),
+    }
+
+
+def _format_close_decide(*, author: str, inspection: RepoInspection) -> str:
     """The decide body written when the sweeper takes its own alert down.
 
-    Kept short and machine-friendly (no LLM call, no interpretation): says
-    what happened, cites the sha if we have it, and points the reader at
-    the design thread's justification for closing without claiming a role
-    (msg-1967 N-5-B).
+    No LLM call, no interpretation: the verdict, the ref and sha it was judged
+    at, the repository's display name and the judgement time, then the
+    trailer as the last line. The trailer marker appears on that line only;
+    a body that would carry it anywhere else raises :class:`ValueError`
+    (Magickit refuses a second marker line). Pinned by
+    ``tests/test_gate_bootstrap.py::test_close_decide_trailer_is_the_only_marker_line``.
     """
-    lines = [
-        f"System alert resolved: `.mindwire-gate` is now declared for project {project!r}.",
+    trailer = format_self_close_trailer(author=author, inspection=inspection)
+    evidence = self_close_evidence_or_none(inspection)
+    assert evidence is not None  # format_self_close_trailer raised otherwise
+    ref, sha = evidence
+    judged_at = (
+        inspection.inspected_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if inspection.inspected_at is not None
+        else "not recorded"
+    )
+    project = inspection.project
+    body = [
+        f"System alert resolved: `.mindwire-gate` is declared for project {project!r} "
+        f"@ {_repo_label(inspection.repo_dir)}.",
+        "",
+        f"- verdict: `{inspection.status.value}`",
+        f"- ref: `{ref}`",
+        f"- sha: `{sha}`",
+        f"- judged at: {judged_at}",
         "",
         f"This close is a fact-sync (the predicate `gate_missing({project})` has become "
-        "false), not a judgement.",
-        "The sweeper opened this thread and the sweeper takes it down; no "
-        "`closeable_role` is claimed. Design ref: T-new-project-gate-bootstrap "
-        "msg-1967 N-5-B (system-alert / owner-close semantics). ADR refs: "
-        "2026-05-29-10 (role registry, `close_reason` enum), "
-        "2026-06-03-16 (naysayer CI-gate — the PR-gate carries the review "
-        "of the gate's contents; no separate design loop is opened here).",
+        "false), not a judgement. The sweeper opened this thread and the sweeper takes "
+        "it down. The close carries no role: Magickit's system-alert self-close "
+        "carve-out admits it by owner, tags and the trailer on the last line. "
+        "Magickit checks the trailer's form and that it agrees with the caller and "
+        "the thread; whether `.mindwire-gate` is really at that ref and sha is "
+        "checked by the sweeper's own code (spirrow_mindwire.gate_bootstrap), not by "
+        "Magickit. Design ref: T-sweeper-cannot-close-its-own-system-alerts msg-11937; "
+        "T-new-project-gate-bootstrap msg-1967 N-5-B.",
     ]
-    if merge_commit_sha:
-        lines.append("")
-        lines.append(f"Evidence: merge commit `{merge_commit_sha}`.")
-    return "\n".join(lines)
+    if any(SELF_CLOSE_MARKER in line for line in body):
+        raise ValueError("the decide body would carry the self-close marker outside the trailer")
+    return "\n".join([*body, "", trailer])
 
 
 __all__ = [
     "ALERT_TAGS",
     "DEFAULT_SWEEPER_OWNER",
+    "SELF_CLOSE_KIND",
+    "SELF_CLOSE_MARKER",
+    "SELF_CLOSE_REFS",
+    "SELF_CLOSE_VERDICTS",
+    "SELF_CLOSE_WORKTREE_REF",
     "THREAD_ID_PREFIX",
     "CloseResult",
     "GateBootstrapCloseError",
@@ -1238,8 +1451,10 @@ __all__ = [
     "OpenResult",
     "RepoInspection",
     "close_alert",
+    "format_self_close_trailer",
     "inspect_gate",
     "open_alert",
+    "self_close_evidence_or_none",
     "should_alert",
     "thread_id_for",
 ]
