@@ -589,6 +589,21 @@ class DeciderThresholdsConfig(_StrictModel):
         return self
 
 
+class DeciderTierCSourceConfig(_StrictModel):
+    """``[decider.tierc.source]`` — where the live Decider reads the six articles from
+    (T-tierc-rules-source-in-spirrow-docs, Fermi msg-11806 D-4, Bohr msg-11809 §3).
+
+    The canonical text is spirrow-docs ``main`` (D-1). It is read through Magickit first and,
+    when Magickit does not answer with a valid version, from a dedicated ``--no-checkout`` clone
+    of spirrow-docs at :attr:`docs_clone` (default ``<data_dir>/spirrow-docs-ro`` —
+    :func:`resolve_tierc_docs_clone`). The ref read is ``origin/main`` and is not configurable.
+    """
+
+    docs_clone: Path | None = None
+    docs_path: str = "spirrow-mindwire/spec/tierc_rules.toml"
+    fetch_min_interval_s: float = Field(default=300.0, ge=0.0)
+
+
 class DeciderTierCConfig(_StrictModel):
     """``[decider.tierc]`` — Tier-C フック (§3.3.b) の運用モード。
 
@@ -641,6 +656,7 @@ class DeciderTierCConfig(_StrictModel):
     questions: Literal["tierc-v1", "tierc-v2"] = "tierc-v2"
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
+    source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
 
 
 class DeciderConfig(_StrictModel):
@@ -1101,6 +1117,15 @@ def resolve_tierc_rules_path(settings: MindwireSettings) -> Path:
     return settings.paths.config_dir / TIERC_RULES_FILENAME
 
 
+def resolve_tierc_docs_clone(settings: MindwireSettings) -> Path:
+    """``[decider.tierc.source].docs_clone`` when set (``expanduser`` applied), else
+    ``<data_dir>/spirrow-docs-ro`` — the read-only spirrow-docs clone (Bohr msg-11809 §3)."""
+    configured = settings.decider.tierc.source.docs_clone
+    if configured is not None:
+        return configured.expanduser()
+    return settings.paths.data_dir / "spirrow-docs-ro"
+
+
 def resolve_tierc_rules_snapshot_dir(settings: MindwireSettings) -> Path:
     """``[decider.tierc].rules_snapshot_dir`` when set (``expanduser`` applied), else
     ``<data_dir>/decider/rules`` — where the live Decider saves the rules bytes it loaded, keyed
@@ -1198,6 +1223,7 @@ __all__ = [
     "load_settings",
     "resolve_tier_c_decisions_log_path",
     "resolve_tierc_annotations_path",
+    "resolve_tierc_docs_clone",
     "resolve_tierc_rules_path",
     "resolve_tierc_rules_snapshot_dir",
 ]
