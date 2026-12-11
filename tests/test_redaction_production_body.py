@@ -1,0 +1,121 @@
+"""M-9f production redaction body and per-role gate.
+
+Thread T-agent-context-redaction-and-post-chokepoint.
+
+Case names follow the thread: P2 / P4 / P6(c) (msg-11905 §4, msg-11907 §3, msg-11909 §3).
+Every value here is synthetic (TEST-NET address, fake token shape); none is real (C-42).
+The per-tool P6 fixtures come from the P1 session capture and are added with it.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from typing import Any
+
+import anyio
+
+from spirrow_mindwire.redaction import body
+from spirrow_mindwire.redaction.shape import same_shape
+from spirrow_mindwire.redaction.tool_gate import DENY_UNLISTED, make_tool_gate
+
+SHAPE_MISMATCH = {"continue": False, "stopReason": "shape_mismatch"}
+INTERNAL = {"continue": False, "stopReason": "internal_error"}
+
+
+def _token() -> str:
+    return "ghp_" + secrets.token_hex(16)
+
+
+def _input(response: Any) -> dict[str, Any]:
+    return {"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_response": response}
+
+
+def _updated(out: dict[str, Any]) -> Any:
+    return out["hookSpecificOutput"]["updatedToolOutput"]
+
+
+def test_rule_hits_are_replaced_and_other_values_and_keys_kept() -> None:
+    tok = _token()
+    sha = secrets.token_hex(20)
+    response = {
+        "file": {"filePath": "src/spirrow_mindwire/x.py", "numLines": 2},
+        "content": f"addr 192.0.2.10 key {tok} commit {sha} plain words",
+    }
+    out = body.decide(_input(response))
+    updated = _updated(out)
+    assert same_shape(response, updated)
+    text = updated["content"]
+    assert "192.0.2.10" not in text and tok not in text
+    assert sha in text and "plain words" in text
+    assert updated["file"] == response["file"]
+
+
+def test_nothing_to_redact_still_returns_the_replacement_form() -> None:
+    response = {"content": "hello", "n": 1}
+    assert _updated(body.decide(_input(response))) == response
+
+
+def test_p2_key_hitting_a_rule_is_shape_mismatch() -> None:
+    response = {"files": {"192.0.2.10": "x"}}
+    assert body.decide(_input(response)) == SHAPE_MISMATCH
+
+
+def test_redaction_error_is_internal_error() -> None:
+    deep: Any = "x"
+    for _ in range(500):
+        deep = [deep]
+    assert body.decide(_input({"content": deep})) == INTERNAL
+
+
+def test_p6c_placeholder_only_input_is_unchanged() -> None:
+    response = {"content": "<HOST_1> <IP_1> <PATH_2> <ENDPOINT_1> <REDACTED>"}
+    assert _updated(body.decide(_input(response))) == response
+
+
+def test_p6c_mixed_input_keeps_placeholders_and_replaces_raw_values() -> None:
+    tok = _token()
+    response = {"content": f"<HOST_1> at 192.0.2.10, <REDACTED> then {tok}"}
+    text = _updated(body.decide(_input(response)))["content"]
+    assert text.startswith("<HOST_1> at ")
+    assert "<REDACTED> then " in text
+    assert "192.0.2.10" not in text and tok not in text
+
+
+def test_body_stdout_is_one_json_object() -> None:
+    import io
+
+    raw = json.dumps(_input({"content": "192.0.2.10"})).encode()
+    out = io.BytesIO()
+    assert body.run(io.BytesIO(raw), out) == 0
+    assert (
+        "192.0.2.10"
+        not in json.loads(out.getvalue())["hookSpecificOutput"]["updatedToolOutput"]["content"]
+    )
+
+
+def _gate(builtins: frozenset[str], name: str, tool_input: Any = None) -> dict[str, Any]:
+    gate = make_tool_gate((), builtins)
+
+    async def go() -> dict[str, Any]:
+        return await gate({"tool_name": name, "tool_input": tool_input or {}}, None, None)
+
+    return anyio.run(go)
+
+
+def test_gate_without_bash_denies_bash_as_unlisted() -> None:
+    out = _gate(frozenset({"Read", "Grep", "Glob"}), "Bash", {"command": "ls"})
+    assert out["hookSpecificOutput"]["permissionDecisionReason"] == DENY_UNLISTED
+    assert _gate(frozenset({"Read", "Grep", "Glob"}), "Read") == {}
+
+
+def test_gate_builtins_can_only_narrow() -> None:
+    out = _gate(frozenset({"Read", "Write"}), "Write")
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_p4_bundled_cli_is_the_measured_version() -> None:
+    """M-9e/M-9f results hold for this CLI only; a bump must fail here and force a re-measure."""
+    from claude_agent_sdk._cli_version import __cli_version__
+
+    assert __cli_version__ == "2.1.133"

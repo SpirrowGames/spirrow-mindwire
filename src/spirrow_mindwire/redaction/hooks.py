@@ -18,19 +18,22 @@ from spirrow_mindwire.redaction.shim import (
     SHIM_TIMEOUT_S,
     make_redaction_shim,
 )
-from spirrow_mindwire.redaction.tool_gate import make_tool_gate
+from spirrow_mindwire.redaction.tool_gate import REDACTABLE_BUILTINS, make_tool_gate
 
 
 def redaction_hooks(
     mcp_full_names: Iterable[str] = (),
     *,
+    builtins: Iterable[str] = REDACTABLE_BUILTINS,
     body_argv: Sequence[str] | None = None,
     shim_timeout_s: float = SHIM_TIMEOUT_S,
 ) -> dict[Any, list[HookMatcher]]:
     """PreToolUse gate on every tool, PostToolUse shim on every tool that the gate lets run."""
     return {
         "PreToolUse": [
-            HookMatcher(matcher=None, hooks=[cast(HookCallback, make_tool_gate(mcp_full_names))])
+            HookMatcher(
+                matcher=None, hooks=[cast(HookCallback, make_tool_gate(mcp_full_names, builtins))]
+            )
         ],
         "PostToolUse": [
             HookMatcher(
