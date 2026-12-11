@@ -804,6 +804,7 @@ def main(worktree: Path) -> None:
         " host build.m9f-example.com\n"
         f"m9fneedle see {rel} commit {sha} ordinary words\n",
         encoding="utf-8",
+        newline="\n",
     )
     needles = (
         "192.0.2.10",
@@ -841,7 +842,7 @@ def main(worktree: Path) -> None:
     shapes = {k: SHAPES[k] for k in ("Read", "Grep", "Glob") if k in SHAPES}
     emit("p1_shapes_captured", len(shapes))
     (worktree / ".m9e" / "p1_shapes.json").write_text(
-        json.dumps(shapes, indent=2, sort_keys=True), encoding="utf-8"
+        json.dumps(shapes, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
     )
 
     # P1 / P6 for the proposer's MCP full names (msg-11909 §1): the real in-process servers,
@@ -930,7 +931,7 @@ def main(worktree: Path) -> None:
         emit(f"p1_mcp{idx}_session_timed_out", r.timed_out)
     mcp_shapes = {n: SHAPES[n] for _s, _c, names, _st in mcp_cases for n in names if n in SHAPES}
     (worktree / ".m9e" / "p1_mcp_shapes.json").write_text(
-        json.dumps(mcp_shapes, indent=2, sort_keys=True), encoding="utf-8"
+        json.dumps(mcp_shapes, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
     )
 
     # P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
