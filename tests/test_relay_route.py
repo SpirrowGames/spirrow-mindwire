@@ -463,12 +463,14 @@ def test_d1_advisory_approve_with_unread_history_on_main_goes_to_human() -> None
 
 @pytest.mark.anyio
 async def test_d3_develop_approve_relay_wakes_the_implementer_to_merge() -> None:
-    driver = _BaseDriver(AssertionError("base already known; must not be read"))
+    driver = _BaseDriver("develop")
     outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref="develop")
     relay = await _relay_with(_ThreadMcp(), outcome, driver)
     body: str = relay["content"]
     assert relay["route"] is RelayRoute.MERGE
-    assert driver.base_reads == []  # the content path already carried the base (D2)
+    # The content path carried the base (D2); the one read is PR #693 gate round 2 Obj-1's check
+    # that the reviewed base is still the PR's base, never the route's input.
+    assert len(driver.base_reads) == 1
     assert body.endswith(
         f"{render_merge_self_line(_PR, _HEAD)}\n\n{MERGE_SELF_INSTRUCTION}\n\nNEXT: {_IMPL}"
     )
@@ -511,7 +513,7 @@ async def test_d3_develop_without_green_ci_keeps_the_merge_wait(ci: CiState) -> 
 @pytest.mark.anyio
 async def test_d3_advisory_chain_on_develop_triages_once_then_merges() -> None:
     mcp = _ThreadMcp()
-    driver = _BaseDriver(AssertionError("must not be read"))
+    driver = _BaseDriver("develop")  # read only to confirm the reviewed base on the MERGE route
     first_outcome = _outcome(_APPROVE, _ADVISORY, "aaaaaaa1", base_ref="develop")
     first = await _relay_with(mcp, first_outcome, driver)
     assert first["route"] is RelayRoute.IMPLEMENTER
@@ -633,12 +635,13 @@ def test_merge_self_instruction_snapshot() -> None:
     instr = MERGE_SELF_INSTRUCTION
     for needle in (
         # steps
-        "1. `gh pr view <n> --repo <owner/repo> --json state,headRefOid,mergeCommit`",
+        "1. `gh pr view <n> --repo <owner/repo> --json state,headRefOid,baseRefName,mergeCommit`",
         "`gh pr view` が失敗した、または結果を読めなかった場合は merge を実行せず、"
         "手順 4 の「結果不明」",
         "2. 1〜3 行目のどれにも当たらない",
         "a. `git status --porcelain` に何か出たら、何も始めずに手順 3 に進む",
-        'b. `git fetch origin develop "refs/pull/<n>/head"`',
+        'b. `git fetch origin "+refs/heads/develop:refs/remotes/origin/develop" '
+        '"refs/pull/<n>/head"`',
         "`git cat-file -e <レビューした sha>` で sha が取れたかを確かめる",
         "取れていなければ手順 3 に進む",
         "c. `git switch --detach origin/develop`",
@@ -648,13 +651,13 @@ def test_merge_self_instruction_snapshot() -> None:
         "手元の develop ブランチには触らない",
         # v0.6-v0.8: query before concluding anything about the push
         "push の失敗は remote が更新されなかったことを意味しない",
-        "a. `git fetch origin develop`",
+        'a. `git fetch origin "+refs/heads/develop:refs/remotes/origin/develop"`',
         "c. `git cat-file -e <レビューした sha>^{commit}`",
         "d. `git merge-base --is-ancestor <レビューした sha> origin/develop` の終了コード",
         "(0 = 含む、1 = 含まない、それ以外 = 判定できない)",
         "結果を表 B で上から順に評価し、最初に当たった行で分類を決める",
         # table B (msg-11672), verbatim order
-        "| 1 | `git fetch origin develop` が失敗した | 結果不明 |",
+        "| 1 | 手順 3 a の fetch が失敗した | 結果不明 |",
         "| 2 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |",
         "| 3 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |",
         "| 4 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |",
@@ -677,7 +680,7 @@ def test_merge_self_instruction_snapshot() -> None:
         "| 1. merge 済み | 既存の merge commit を報告し、proposer に `NEXT:` で渡す |",
         "| 2. merge されずに close 済み |",
         "このスレッドの作業はこの PR では landing していない",
-        "| 3. open で、head がレビューした sha と違う |",
+        "| 3. open で、head がレビューした sha と違う、または baseRefName が develop でない",
         "報告し、`NEXT: pr-review <PR>` で gate に戻す |",
         "| 4. merge に成功 | merge commit を報告し、proposer に `NEXT:` で渡す |",
         # never Tier C, never gh pr merge
@@ -689,7 +692,7 @@ def test_merge_self_instruction_snapshot() -> None:
     assert "merge の再試行はしない" not in instr
     assert "どの行でも `TIER-C:` 行や `NEXT: human` は書かないこと" not in instr
     digest = hashlib.sha256(instr.encode("utf-8")).hexdigest()
-    assert digest == "537bf675fe54a7bf69f35bb1b1417d1a0090027702336317e6d392fcc9b77da6"
+    assert digest == "628fb28707200fe7fbfaf852e0e285bd363dc8b19822e55153ace1945216acf9"
 
 
 # ---- msg-7591 "実装時の要件": every command the instruction tells the implementer to run ------ #
@@ -711,10 +714,10 @@ _EXPECTED_COMMANDS = [
     "gh pr merge",  # named only to forbid it ("`gh pr merge` は使わない")
     "git merge",  # prose: "merge は detached HEAD 上の `git merge` と `git push` で行い"
     "git push",
-    "gh pr view <n> --repo <owner/repo> --json state,headRefOid,mergeCommit",
+    "gh pr view <n> --repo <owner/repo> --json state,headRefOid,baseRefName,mergeCommit",
     "gh pr view",
     "git status --porcelain",
-    'git fetch origin develop "refs/pull/<n>/head"',
+    'git fetch origin "+refs/heads/develop:refs/remotes/origin/develop" "refs/pull/<n>/head"',
     "git cat-file -e <レビューした sha>",
     "git switch --detach origin/develop",
     'git merge --no-ff <レビューした sha> -m "Merge PR #<n> into develop"',
@@ -722,12 +725,12 @@ _EXPECTED_COMMANDS = [
     "git rev-parse -q --verify MERGE_HEAD",
     "git merge --abort",
     "git switch",
-    # v0.8 step 3: the read-only query (msg-11672), then table B names the fetch again
-    "git fetch origin develop",
+    # v0.8 step 3: the read-only query (msg-11672). The develop fetch names its tracking
+    # destination so a single-branch clone refreshes origin/develop (PR #693 gate round 2 Obj-2).
+    'git fetch origin "+refs/heads/develop:refs/remotes/origin/develop"',
     "gh pr view",
     "git cat-file -e <レビューした sha>^{commit}",
     "git merge-base --is-ancestor <レビューした sha> origin/develop",
-    "git fetch origin develop",
     "gh pr view",
 ]
 

@@ -1297,9 +1297,12 @@ def _ruleset_actively_enforces(
 #   ever obtaining develop, and a tracking-ref check would then ask a human to create a branch
 #   that exists (PR #693 gate round 1 Obj-2). When the remote has develop, the tracking ref is
 #   fetched explicitly (``+refs/heads/develop:refs/remotes/origin/develop``), whatever the
-#   refspec, because that clone ref is what gh guard D1 reads (``gh_develop_missing``). The
-#   ``git fetch --prune origin`` that runs first keeps a develop deleted on the remote from
-#   lingering in an ordinary clone (Obj-1-7). A fetch or probe that FAILED is not evidence that
+#   refspec, because that clone ref is what gh guard D1 reads (``gh_develop_missing``). A develop
+#   deleted on the remote is caught by the remote probe itself (Obj-1-7), so P4 no longer runs a
+#   broad ``git fetch --prune origin`` first (PR #693 gate round 2 Obj-3: it only spent the
+#   shared deadline). The probe and the explicit fetch are each capped by what remains of ONE
+#   deadline fixed at entry, the same one P4b/P4c's API calls share, so together they cannot run
+#   past it; an exhausted budget defers. A fetch or probe that FAILED is not evidence that
 #   develop is missing (Obj-1-4): it defers the run as ``develop_check_unavailable`` (exit 11, no
 #   "create develop" task, the next tick checks again). Only the remote answering "no such
 #   branch" (ls-remote exit 2) refuses the run as ``develop_branch_missing`` (exit 13), with the
@@ -1318,7 +1321,13 @@ DEVELOP_BRANCH = "develop"
 REQUIRED_DEFAULT_BRANCH = "main"
 DEVELOP_BRANCH_MISSING = "develop_branch_missing"
 DEVELOP_CHECK_UNAVAILABLE = "develop_check_unavailable"
-# Under the shared P1 deadline (150s), so a hung fetch cannot hold the run past it.
+# The explicit fetch that refreshes ``origin/develop`` whatever the clone's configured refspec.
+# MERGE-SELF's procedure (conductor.gate_records.MERGE_SELF_INSTRUCTION) fetches with the same
+# refspec, so a single-branch clone P4 admits never merges against a stale develop
+# (tests/test_preflight_p4_develop.py::
+# test_real_git_single_branch_clone_refreshes_develop_after_preflight).
+DEVELOP_TRACKING_REFSPEC = "+refs/heads/develop:refs/remotes/origin/develop"
+# The cap for ONE git operation; each is further capped by what remains of the shared deadline.
 P4_FETCH_TIMEOUT_S = 120.0
 
 GitRunner = Callable[[Path, list[str], float], None]
@@ -1367,7 +1376,8 @@ def preflight_develop_flow(
     has_ref = ref_reader or _default_ref_reader
     remote_has = remote_branch_probe or _default_remote_branch_probe
     now = clock or time.monotonic
-    fetcher = _P1Fetcher(api, deadline=now() + deadline_s, clock=now, sleep=sleep or time.sleep)
+    deadline = now() + deadline_s
+    fetcher = _P1Fetcher(api, deadline=deadline, clock=now, sleep=sleep or time.sleep)
 
     repos: dict[tuple[str, str], None] = {}
     for _name, url in remotes_of(repo_dir):
@@ -1391,25 +1401,32 @@ def preflight_develop_flow(
             unchecked=["refs/remotes/origin/develop"],
         )
 
+    def _git_timeout(endpoint: str) -> float:
+        # PR #693 gate round 2 Obj-3: every git operation is capped by what is left of the ONE
+        # shared deadline fixed at entry, so the operations together cannot run past it; an
+        # exhausted budget defers like a failed fetch (never "develop is missing")
+        # (tests/test_preflight_p4_develop.py::test_git_operations_share_the_deadline,
+        # tests/test_preflight_p4_develop.py::test_exhausted_deadline_defers_before_the_fetch).
+        remaining = deadline - now()
+        if remaining <= 0:
+            raise _unavailable(endpoint, TimeoutError("preflight shared deadline reached"))
+        return min(P4_FETCH_TIMEOUT_S, remaining)
+
+    probe_endpoint = "git ls-remote --heads origin refs/heads/develop"
+    probe_timeout = _git_timeout(probe_endpoint)
     try:
-        run_git(repo_dir, ["fetch", "--prune", "origin"], P4_FETCH_TIMEOUT_S)
+        on_remote = remote_has(repo_dir, DEVELOP_BRANCH, probe_timeout)
     except Exception as exc:
-        raise _unavailable("git fetch --prune origin", exc) from exc
-    try:
-        on_remote = remote_has(repo_dir, DEVELOP_BRANCH, P4_FETCH_TIMEOUT_S)
-    except Exception as exc:
-        raise _unavailable("git ls-remote --heads origin refs/heads/develop", exc) from exc
+        raise _unavailable(probe_endpoint, exc) from exc
     if not on_remote:
         raise PreflightError(_develop_missing_text(slug), check="P4")
     tracking = f"refs/remotes/origin/{DEVELOP_BRANCH}"
+    fetch_endpoint = f"git fetch origin {DEVELOP_TRACKING_REFSPEC}"
+    fetch_timeout = _git_timeout(fetch_endpoint)
     try:
-        run_git(
-            repo_dir,
-            ["fetch", "origin", f"+refs/heads/{DEVELOP_BRANCH}:{tracking}"],
-            P4_FETCH_TIMEOUT_S,
-        )
+        run_git(repo_dir, ["fetch", "origin", DEVELOP_TRACKING_REFSPEC], fetch_timeout)
     except Exception as exc:
-        raise _unavailable(f"git fetch origin +refs/heads/develop:{tracking}", exc) from exc
+        raise _unavailable(fetch_endpoint, exc) from exc
     try:
         present = has_ref(repo_dir, tracking)
     except Exception as exc:

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.conductor.gate_records import (
+    MERGE_SELF_INSTRUCTION,
     MERGE_SELF_MARK,
     RelayRoute,
     advisory_promotion_route,
@@ -167,11 +168,45 @@ async def _relay_dict(outcome: PrReviewOutcome, driver: _BaseDriver) -> dict[str
 
 @pytest.mark.anyio
 async def test_approve_on_the_reviewed_develop_base_merges() -> None:
-    driver = _BaseDriver(AssertionError("not read again"))
+    # The current base is read once, as a check that the reviewed base still stands.
+    driver = _BaseDriver("develop")
     relay = await _relay_dict(_approve("develop"), driver)
     assert relay["route"] is RelayRoute.MERGE
     assert MERGE_SELF_MARK in str(relay["content"])
-    assert driver.reads == []
+    assert len(driver.reads) == 1
+
+
+@pytest.mark.anyio
+async def test_approve_retargeted_to_main_never_merges() -> None:
+    # PR #693 gate round 2 Obj-1: a green APPROVE reviewed against develop, the PR then
+    # retargeted to main before the relay. The current-base check drops MERGE to the merge wait;
+    # the marker still names develop, so admission on main does not reuse the verdict.
+    driver = _BaseDriver("main")
+    relay = await _relay_dict(_approve("develop"), driver)
+    body = str(relay["content"])
+    assert relay["route"] is RelayRoute.HUMAN
+    assert MERGE_SELF_MARK not in body
+    assert "MERGE-WAIT" in body
+    assert verdict_base(body) == "develop"
+    assert verdict_heads_on_base([body], "main") == frozenset()
+
+
+@pytest.mark.anyio
+async def test_unreadable_current_base_never_merges() -> None:
+    # A current base that cannot be read is not evidence the reviewed base still stands.
+    driver = _BaseDriver(RuntimeError("github down"))
+    relay = await _relay_dict(_approve("develop"), driver)
+    assert relay["route"] is RelayRoute.HUMAN
+    assert MERGE_SELF_MARK not in str(relay["content"])
+
+
+def test_merge_self_procedure_rechecks_the_base_before_merging() -> None:
+    # PR #693 gate round 2 Obj-1, the last window: between the relay and the merge the PR can
+    # still be retargeted, so the implementer's step 1 reads baseRefName and returns a moved
+    # base to the gate, and the re-query in step 3 reads it again before any retry.
+    assert "--json state,headRefOid,baseRefName,mergeCommit" in MERGE_SELF_INSTRUCTION
+    assert "baseRefName が develop でない (base が" in MERGE_SELF_INSTRUCTION
+    assert "state、headRefOid、baseRefName を読む" in MERGE_SELF_INSTRUCTION
 
 
 @pytest.mark.anyio

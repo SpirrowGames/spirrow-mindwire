@@ -621,6 +621,26 @@ class PrReviewOrchestrator:
         route = decide_relay_route(
             outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
         )
+        if route is RelayRoute.MERGE:
+            # PR #693 gate round 2 Obj-1: the reviewed base authorizes MERGE only while it is still
+            # the PR's base. A PR retargeted between review and relay (reviewed on develop, now on
+            # main) would otherwise get MERGE-SELF for a base no review examined. The current base
+            # is read here as a CHECK, never as the route's input or the marker's value: a
+            # mismatch or an unreadable base drops MERGE to the merge wait, and the marker still
+            # names the reviewed base, so admission reviews the moved PR afresh
+            # (tests/test_verdict_base_key.py::test_approve_retargeted_to_main_never_merges,
+            # tests/test_verdict_base_key.py::test_unreadable_current_base_never_merges).
+            # MERGE-SELF's own step 1 re-checks ``baseRefName`` just before the merge.
+            current_base = await self._read_base_ref(pr_ref)
+            if current_base != base_ref:
+                logger.warning(
+                    "pr-gate relay: %s was reviewed on base %r but its base is now %r; "
+                    "routing the APPROVE to the merge wait",
+                    pr_ref,
+                    base_ref,
+                    current_base,
+                )
+                route = RelayRoute.HUMAN
         tail: list[str] = []
         if route is RelayRoute.IMPLEMENTER:
             assert implementer  # decide_relay_route never picks IMPLEMENTER without one
