@@ -491,6 +491,17 @@ class StopReason(StrEnum):
     SETTLED = "none"  # NEXT: none — thread settled
     NO_HANDOFF = "no_handoff_to_human"  # Obj3: missing / unparseable NEXT → human fallback
     NO_PROGRESS = "no_progress_to_human"  # dispatched role posted nothing new → human fallback
+    # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741 and
+    # approved by Einstein's review of v3): the session board claim did not clear (duplicate, stale
+    # read or a board fault), so no role was spawned. Until then these stops were NO_PROGRESS, which
+    # is terminal: the thread stayed parked after the blocking row was closed, because a terminal
+    # stop is only lifted when the head moves. Whether a claim clears is decided by the board, not
+    # by the head, so this reason is not in head_skip's TERMINAL_STOP_REASONS (pinned by
+    # tests/test_claim_refused_stop.py::test_claim_refused_is_not_terminal) and its launch is not
+    # counted by the stall watchdog (pinned by
+    # tests/test_claim_refused_stop.py::test_claim_refused_launch_is_not_counted_toward_stall). The
+    # stop line carries ``claim_verdict=`` and, on a duplicate, ``claim_holder=``.
+    CLAIM_REFUSED = "claim_refused"
     # The head's handoff names its own author (``author == next``). Design §6.1: this used to be
     # discovered one layer down, in the adapter's ``deliver_event`` self-filter, which returned in
     # silence — the session was spawned, ``query()`` never ran, no reply was posted, and the round
@@ -1570,9 +1581,9 @@ class Conductor:
                     if handle is None:
                         spawned = await self._spawn(author_role, author_identity)
                         if isinstance(spawned, SpawnClaimRefused):
-                            return self._stop(
+                            return self._claim_refused_stop(
                                 round_index,
-                                StopReason.NO_PROGRESS,
+                                spawned,
                                 latest_msg_id,
                                 forced,
                                 forced_saveable,
@@ -1697,9 +1708,9 @@ class Conductor:
             if handle is None:
                 spawned = await self._spawn(target_role, target_identity)
                 if isinstance(spawned, SpawnClaimRefused):
-                    return self._stop(
+                    return self._claim_refused_stop(
                         round_index,
-                        StopReason.NO_PROGRESS,
+                        spawned,
                         latest_msg_id,
                         forced,
                         forced_saveable,
@@ -4799,8 +4810,10 @@ class Conductor:
         Session board first (design v6/v8): when a board is wired and ``role``'s adapter reports
         exit evidence, the session is declared and compared before any process exists. A claim
         that does not clear returns :class:`SpawnClaimRefused` and spawns nothing; the caller
-        stops on ``StopReason.NO_PROGRESS`` and posts nothing to the thread (design v2 §2-2,
-        v5 §2-1). A clear claim's uuid is the one the CLI session starts on.
+        stops on ``StopReason.CLAIM_REFUSED`` through :meth:`_claim_refused_stop` and posts
+        nothing to the thread (design v2 §2-2, v5 §2-1; the reason was ``NO_PROGRESS`` until
+        T-session-board-recover-without-claim-store D-1). A clear claim's uuid is the one the CLI
+        session starts on.
 
         Returns the handle, or :class:`~.spawn_timeout.SpawnGaveUp` when every attempt timed out
         and the notice saying so landed in the thread; the caller then stops on
@@ -5277,9 +5290,9 @@ class Conductor:
         if handle is None:
             spawned = await self._spawn(self._implementer_role, implementer_identity)
             if isinstance(spawned, SpawnClaimRefused):
-                return self._stop(
+                return self._claim_refused_stop(
                     round_index,
-                    StopReason.NO_PROGRESS,
+                    spawned,
                     _msg_id(trigger),
                     forced,
                     forced_saveable,
@@ -5332,6 +5345,34 @@ class Conductor:
             forced_saveable=forced_saveable,
         )
 
+    def _claim_refused_stop(
+        self,
+        rounds: int,
+        refused: SpawnClaimRefused,
+        last_msg_id: str | None,
+        forced: int,
+        forced_saveable: int,
+    ) -> ConductorOutcome:
+        """Stop on :attr:`StopReason.CLAIM_REFUSED` for a claim that did not clear (msg-11737 D-1).
+
+        The stop line names the board's verdict (``claim_verdict=``) so the sweep's notice says
+        why the claim failed, and on a duplicate the first holder's uuid (``claim_holder=``), the
+        row an operator would look at. Both are closed-vocabulary tokens: an enum value and a
+        uuid4 string. The private token is never on the line (pinned by
+        tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
+        """
+        claim = refused.claim
+        holder = claim.holders[0] if claim.holders else None
+        return self._stop(
+            rounds,
+            StopReason.CLAIM_REFUSED,
+            last_msg_id,
+            forced,
+            forced_saveable,
+            claim_verdict=claim.verdict.value,
+            claim_holder=holder,
+        )
+
     def _stop(
         self,
         rounds: int,
@@ -5343,7 +5384,11 @@ class Conductor:
         stop_class: StopClass | None = None,
         yield_to: str | None = None,
         blocked_target: str | None = None,
+        claim_verdict: str | None = None,
+        claim_holder: str | None = None,
     ) -> ConductorOutcome:
+        # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
+        # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
         # after ``last_msg=``: the wrapper reads each ``key=`` with its own match
         # (Get-ConductorVerdict), so a field it does not know is ignored. Summon (v1.5 / v1.6):
@@ -5354,13 +5399,15 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
             forced_saveable,
             last_msg_id,
             f" blocked_target={blocked_target}" if blocked_target else "",
+            f" claim_verdict={claim_verdict}" if claim_verdict else "",
+            f" claim_holder={claim_holder}" if claim_holder else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",

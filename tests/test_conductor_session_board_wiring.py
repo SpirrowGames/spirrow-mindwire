@@ -1,11 +1,13 @@
 """Conductor ↔ SessionBoard wiring (design v8, PR-B part 2).
 
 Claim before an exit-confirming role's spawn; a refused claim spawns nothing, posts nothing and
-stops on NO_PROGRESS; ``run_ended`` only when the run returned and ``exit_confirmed is True``.
+stops on CLAIM_REFUSED (NO_PROGRESS until T-session-board-recover-without-claim-store D-1);
+``run_ended`` only when the run returned and ``exit_confirmed is True``.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -13,6 +15,14 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.conductor.core import Conductor, StopReason
+from spirrow_mindwire.conductor.head_skip import (
+    TERMINAL_STOP_REASONS,
+    Decision,
+    Record,
+    commit_launch,
+    commit_terminal,
+    decide,
+)
 from spirrow_mindwire.conductor.session_board import (
     END_REASON_DUPLICATE,
     END_REASON_RUN_ENDED,
@@ -229,7 +239,7 @@ def test_no_exit_evidence_leaves_row_open(evidence: bool | None) -> None:
     assert board.ends() == []
 
 
-def test_duplicate_spawns_nothing_posts_nothing_and_stops_no_progress() -> None:
+def test_duplicate_spawns_nothing_posts_nothing_and_stops_claim_refused() -> None:
     chat = _human_to_implementer()
     disp = _Dispatcher(chat, _REPLIES)
     other = {
@@ -241,7 +251,7 @@ def test_duplicate_spawns_nothing_posts_nothing_and_stops_no_progress() -> None:
     }
     board = _BoardMcp(others=[other])
     outcome = _run(chat, disp, board)
-    assert outcome.stop_reason is StopReason.NO_PROGRESS
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
     assert outcome.last_msg_id == "m1"
     assert disp.spawns == []
     assert chat.posts == []
@@ -323,3 +333,138 @@ def test_implementer_sdk_adapter_declares_exit_confirmation() -> None:
     from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
 
     assert ImplementerSdkAdapter.confirms_exit is True
+
+
+# --------------------------------------------------------------------------- #
+# T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, msg-11739 Obj-1-5 / Obj-1-6)
+# --------------------------------------------------------------------------- #
+
+_OPEN_LOOP_ROW = {
+    "cc_session_uuid": _OTHER,
+    "thread_id": _THREAD,
+    "identity": "Heisenberg",
+    "ended_at": None,
+    "source": "loop",
+}
+
+
+class _StaleBoardMcp(_BoardMcp):
+    """The list never shows the row just declared: the claim reads ``stale_read``."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == TOOL_LIST:
+            self.calls.append((name, dict(arguments)))
+            return {"status": "listed", "items": list(self.others)}
+        return await super().call_tool(name, arguments)
+
+
+def _run_on_head(
+    chat: _Chatroom, disp: Any, board_mcp: _BoardMcp, *, launches_same_head: int, head: str
+) -> Any:
+    import asyncio
+
+    conductor = Conductor(
+        mcp=chat,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        session_board=SessionBoard(
+            board_mcp, project="spirrow-mindwire", uuid_factory=lambda: _UUID
+        ),
+        launches_same_head=launches_same_head,
+        launch_head_msg_id=head,
+    )
+    return asyncio.run(conductor.run())
+
+
+def test_stop_line_names_verdict_and_holder_not_token(caplog: pytest.LogCaptureFixture) -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    board = _BoardMcp(others=[dict(_OPEN_LOOP_ROW)])
+    with caplog.at_level(logging.INFO):
+        outcome = _run(chat, disp, board)
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+    (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    assert line.startswith("conductor stopped: reason=claim_refused rounds=0 ")
+    assert f" last_msg=m1 claim_verdict=duplicate claim_holder={_OTHER}" in line
+    # The private token goes to the board with the declare, and to nowhere else.
+    (start,) = board.starts()
+    token = start["mindwire_session_id"]
+    assert token and token not in line
+    assert all(token not in r.getMessage() for r in caplog.records)
+
+
+def test_stale_read_stops_claim_refused_with_its_verdict_and_no_holder(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    with caplog.at_level(logging.INFO):
+        outcome = _run(chat, disp, _StaleBoardMcp())
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+    assert disp.spawns == [] and chat.posts == []
+    (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    assert line.endswith(" claim_verdict=stale_read")
+    assert "claim_holder=" not in line
+
+
+def test_refused_claim_retries_on_backoff_and_resumes_on_the_same_head_once_the_row_ends() -> None:
+    """msg-11739 Obj-1-5: duplicate → claim_refused, not terminal, not counted → the same head
+    is LAUNCHed again on the backoff → the row has ended → the claim clears and the role runs.
+
+    Five refused launches in a row: more than the stall threshold, so a counted launch would have
+    stood the thread down with a STALLED notice before the row ended.
+    """
+    chat = _human_to_implementer()
+    head = "m1"
+    head_body = chat.messages[0]["content"]
+    now = _TS
+    record: Record | None = None
+    board = _BoardMcp(others=[dict(_OPEN_LOOP_ROW)])
+    for _ in range(5):
+        verdict = decide(
+            now=now, head_msg_id=head, head_body=head_body, control_state="run", record=record
+        )
+        assert verdict.decision is Decision.LAUNCH, verdict.reason
+        record = commit_launch(
+            now=now, head_msg_id=head, verdict=verdict, control_state="run", prior_record=record
+        )
+        disp = _Dispatcher(chat, _REPLIES)
+        outcome = _run_on_head(
+            chat, disp, board, launches_same_head=record.launches_same_head, head=head
+        )
+        assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+        assert outcome.last_msg_id == head
+        assert disp.spawns == [] and chat.posts == []
+        record = commit_terminal(reason=outcome.stop_reason.value, head_msg_id=head, record=record)
+        assert outcome.stop_reason.value not in TERMINAL_STOP_REASONS
+        assert record.terminal_stop_reason == "" and record.terminal_head_msg_id == ""
+        assert record.launches_same_head == 0
+        # Backoff, not a park: the next launch waits for the delay and nothing else.
+        early = decide(
+            now=now, head_msg_id=head, head_body=head_body, control_state="run", record=record
+        )
+        assert early.decision is Decision.DEFER
+        assert early.eligible_at is not None
+        now = early.eligible_at
+    assert record is not None and record.launch_attempts == 5
+
+    # The blocking row has ended. Same head, next backoff launch: the claim clears.
+    board.others = []
+    verdict = decide(
+        now=now, head_msg_id=head, head_body=head_body, control_state="run", record=record
+    )
+    assert verdict.decision is Decision.LAUNCH
+    record = commit_launch(
+        now=now, head_msg_id=head, verdict=verdict, control_state="run", prior_record=record
+    )
+    assert record.launches_same_head == 1
+    disp = _Dispatcher(chat, _REPLIES)
+    outcome = _run_on_head(
+        chat, disp, board, launches_same_head=record.launches_same_head, head=head
+    )
+    assert outcome.stop_reason is not StopReason.CLAIM_REFUSED
+    assert (Role.IMPLEMENTER, "Heisenberg", _UUID) in disp.spawns
+    # The implementer's turn landed on the thread: the head finally moved.
+    assert [m["author"] for m in chat.messages][:2] == ["human", "Heisenberg"]
