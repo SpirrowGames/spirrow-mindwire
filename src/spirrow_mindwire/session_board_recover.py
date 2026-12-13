@@ -285,8 +285,35 @@ def add_parser(sub: Any) -> None:
         "process of the turn is left)",
     )
     p.add_argument("--state-dir", required=True, type=Path)
-    p.add_argument("--uuid", required=True, help="the row's cc_session_uuid")
-    p.add_argument("--project", default=None, help="refuse unless the record is this project's")
+    p.add_argument("--uuid", default=None, help="the row's cc_session_uuid")
+    p.add_argument(
+        "--project",
+        action="append",
+        default=None,
+        help="refuse unless the record is this project's; with --list-open, a project to read "
+        "(repeat); required by --without-claim-record",
+    )
+    p.add_argument(
+        "--list-open",
+        action="store_true",
+        help="list the open loop rows this host claimed, at any age (read only)",
+    )
+    p.add_argument(
+        "--without-claim-record",
+        action="store_true",
+        help="check the end evidence of a row with no claim record here (needs --dry-run)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with --without-claim-record: report each piece of evidence, write nothing",
+    )
+    p.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help="where this host's conductor-*.log are (default: <state-dir>/../logs)",
+    )
     p.add_argument(
         "--confirm-no-process",
         action="store_true",
@@ -296,6 +323,17 @@ def add_parser(sub: Any) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
+    projects: list[str] = list(args.project or [])
+    if args.list_open or args.without_claim_record:
+        from .session_board_without_record import run_read_only
+
+        return run_read_only(args, projects)
+    if args.dry_run:
+        print("session-board-recover: --dry-run needs --without-claim-record", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.uuid is None or len(projects) > 1:
+        print("session-board-recover: --uuid is required, --project at most once", file=sys.stderr)
+        return EXIT_REFUSED
     res = asyncio.run(
         recover_row(
             store=ClaimStore(args.state_dir),
@@ -303,7 +341,7 @@ def run(args: argparse.Namespace) -> int:
             confirm_no_process=args.confirm_no_process,
             mcp_factory=_production_mcp,
             checks=default_checks(args.state_dir),
-            project=args.project,
+            project=projects[0] if projects else None,
         )
     )
     print(RECOVER_PREFIX + json.dumps(res.to_json(), ensure_ascii=False, sort_keys=True))
