@@ -142,6 +142,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .session_board_recover import add_parser as add_board_recover_parser
 
     add_board_recover_parser(sub)
+    from .session_board_audit import add_parser as add_board_audit_parser
+
+    add_board_audit_parser(sub)
     from .hooks.install import add_parser as add_hooks_parser
 
     add_hooks_parser(sub)
@@ -301,6 +304,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             raise SystemExit(1) from exc
         print("MINDWIRE_PRECEDENTS_HEALTH " + json.dumps(report, sort_keys=True))
         raise SystemExit(0)
+    if args.command == "session-board-audit":
+        from .session_board_audit import run as run_board_audit
+
+        raise SystemExit(run_board_audit(args))
     if args.command == "session-board-recover":
         from .session_board_recover import run as run_board_recover
 
