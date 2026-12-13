@@ -115,7 +115,7 @@ from .conductor.run_budget import (
     run_with_budget,
     validate_budgets,
 )
-from .conductor.session_board import HolderNotice, SessionBoard
+from .conductor.session_board import HolderNotice, RowOpenNotice, SessionBoard
 from .conductor.session_claim_store import ENV_SLOT_TURN_ID, ClaimStore
 from .conductor.spawn_refused import (
     SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
@@ -179,6 +179,7 @@ from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
+from .precedents import NoPrecedentSource, PrecedentsInjector
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -1391,6 +1392,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
+            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
+            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            precedents_injector=PrecedentsInjector(
+                NoPrecedentSource(), settings.paths.data_dir / "state"
+            ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
             # (absent, ``verify_only``, unknown) offers nothing (msg-7960 Obj-5-1).
@@ -1497,6 +1504,20 @@ def print_holder_notice(notice: HolderNotice) -> None:
     print(SESSION_BOARD_HOLDER_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
 
 
+#: The stdout prefix of one claimed row a run could not end (T-session-board-rows-leak-without-
+#: host-crash D-2). The sweep turns each line into an operator notification whatever the exit
+#: code of the run (deploy/run-conductor-scheduled.ps1, Get-SessionBoardRowOpenNotices).
+SESSION_BOARD_ROW_OPEN_PREFIX = "MINDWIRE_SESSION_BOARD_ROW_OPEN "
+
+
+def print_row_open_notice(notice: RowOpenNotice) -> None:
+    """Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to a
+    chatroom thread. The reader is the operator; the surface is the sweep's Discord notice built
+    from this stdout line (fallback surface (1), the tick's own output). No token is in it
+    (tests/test_conductor_session_board_wiring.py::test_row_open_notice_has_no_token)."""
+    print(SESSION_BOARD_ROW_OPEN_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
+
+
 def build_session_board(
     settings: MindwireSettings,
     mcp: McpToolCaller,
@@ -1524,6 +1545,7 @@ def build_session_board(
         turn_id=(env.get(ENV_SLOT_TURN_ID) or "").strip() or None,
         repo_dir=str(repo_dir) if repo_dir is not None else None,
         holder_sink=print_holder_notice,
+        row_open_sink=print_row_open_notice,
     )
 
 

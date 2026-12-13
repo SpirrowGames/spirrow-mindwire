@@ -150,6 +150,32 @@ Check "rounds parsed" 17 $v.rounds
 Check "no error_code on an ordinary stop line" $null $v.error_code
 
 Write-Host ""
+Write-Host "Get-ConductorVerdict / claim_refused line (T-session-board-recover-without-claim-store D-1)"
+# The Python side of this line is pinned by tests/test_conductor_session_board_wiring.py::
+# test_stop_line_names_verdict_and_holder_not_token.
+foreach ($name in 'Get-StopPhraseDetail', 'Get-StopNotificationSignature') {
+    $fn = Get-FunctionAst -Name $name
+    if (-not $fn) { throw "function not found in sweep script: $name" }
+    Invoke-Expression $fn.Extent.Text
+}
+$claimLine = 'conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 forced_naysayer_saveable=0 last_msg=msg-7 claim_verdict=duplicate claim_holder=22222222-2222-4222-8222-222222222222'
+$v = Get-ConductorVerdict -Output @($claimLine)
+Check "claim_refused reason parsed" 'claim_refused' $v.reason
+Check "claim_verdict parsed" 'duplicate' $v.claim_verdict
+Check "claim_holder parsed" '22222222-2222-4222-8222-222222222222' $v.claim_holder
+Check "claim detail names verdict and holder" 'verdict: duplicate, holder: 22222222-2222-4222-8222-222222222222' (Get-StopPhraseDetail -Verdict $v)
+Check "claim signature keys on the verdict" 'claim_refused:duplicate:msg-7' (Get-StopNotificationSignature -Verdict $v)
+$v2 = Get-ConductorVerdict -Output @('conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 forced_naysayer_saveable=0 last_msg=msg-7 claim_verdict=unreadable')
+Check "fault: detail has no holder" 'verdict: unreadable' (Get-StopPhraseDetail -Verdict $v2)
+Check "same head, other verdict: signature differs" $true ((Get-StopNotificationSignature -Verdict $v2) -ne (Get-StopNotificationSignature -Verdict $v))
+$v3 = Get-ConductorVerdict -Output @('conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 last_msg=msg-7')
+Check "no claim_verdict field: empty detail (reads 不明)" '' (Get-StopPhraseDetail -Verdict $v3)
+$vu = Get-ConductorVerdict -Output @('conductor stopped: reason=unspawnable_target_to_human rounds=0 forced_naysayer=0 last_msg=msg-8 blocked_target=fermi')
+Check "other reasons keep their blocked_target" 'fermi' (Get-StopPhraseDetail -Verdict $vu)
+Check "other reasons keep reason:last_msg" 'unspawnable_target_to_human:msg-8' (Get-StopNotificationSignature -Verdict $vu)
+Check "an ordinary line has no claim_verdict" $null (Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9')).claim_verdict
+
+Write-Host ""
 Write-Host "Get-ConductorVerdict / quarantine wording — adapter_error line (msg-4440 D-3)"
 # T-successful-turn-quarantined-on-sdk-lifecycle-failure: loop_runner.main prints this line (and
 # only this one) when an adapter's deliver_event raised. The shape is pinned on the Python side by

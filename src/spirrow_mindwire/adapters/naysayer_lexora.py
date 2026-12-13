@@ -164,6 +164,8 @@ def _build_messages(event: ChatroomEvent, own_role: Role, system_prompt: str) ->
         + (f"{event.roster_notice}\n\n" if event.roster_notice else "")
         + (f"{event.review_round_notice}\n\n" if event.review_round_notice else "")
         + (f"{event.conditional_proceed_notice}\n\n" if event.conditional_proceed_notice else "")
+        # T-discretion-precedents-inject-into-role-turns D-2: same block as build_turn_prompt.
+        + (f"{event.precedents_notice}\n\n" if event.precedents_notice else "")
         + (f"{history}\n\n" if history else "")
         + f"The {payload.author} posted the following message. Critique it, "
         f"quoting the specific passages you object to:\n\n"
