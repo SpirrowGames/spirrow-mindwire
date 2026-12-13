@@ -2178,6 +2178,16 @@ _TIER_C_LABEL_GUIDANCE = (
     # line, so the ``TIER-C:`` line format (and the label gate parsing it) is untouched.
     f" When you hand to `{HUMAN_TOKEN}`, write `ASK: <what you need the human to decide, in one "
     "line>` on the line directly above the `TIER-C:` line."
+    # T-tierc-declaration-structured-field PR-A (Bohr msg-12096 Obj-2-6, worded per Einstein A6):
+    # the placement rule the gateway's control-block parser relies on, taught before observation
+    # starts (msg-12094 Obj-1-11). It adds no line and changes no existing order or exclusion.
+    # The check line is not named: this text reaches the proposer too, whose guidance must never
+    # teach the naysayer's proceed declaration (tests/test_d4_guardrails.py::
+    # test_naysayer_guidance_teaches_the_check_line); the naysayer's own text already places it.
+    " Put only the control lines that apply to your reply (`SECURITY-BASIS:`, `ASK:`, "
+    "`TIER-C:`, `HUMAN-TASK:` and the like), keeping their existing order and exclusions "
+    "(for example `HUMAN-TASK:` never stands with a `TIER-C:` line), directly above the final "
+    "`NEXT:` with no blank line between them."
 )
 
 # T-implementer-self-continuation (Bohr msg-7879 / msg-7881): the bounded self-continuation the
