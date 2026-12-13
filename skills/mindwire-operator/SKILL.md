@@ -8,7 +8,7 @@ description: mindwire 三者ループを operator として回す。chatroom の
 三者ループ（Bohr=proposer / Heisenberg=implementer / Einstein=naysayer）を**外から回す**役。
 呼び出し: `/mindwire-operator <project>`（例 `spirrow-playproof`）。
 
-**operator は役を演じない。** 自分のコンテキストで `resume(author=...)` を切り替えて role を回すのは禁止（前 role の推論が残ったまま次を演じると独立レビューが self-review に劣化する）。**各ターンは subagent を立て、その中で `/mindwire-turn <project> <role>` を実行させる。**
+**operator は役を演じない。** 自分のコンテキストで `resume(author=...)` を切り替えて role を回すのは禁止（前 role の推論が残ったまま次を演じると独立レビューが self-review に劣化する）。**各ターンは subagent を立て、その中で `/mindwire-turn <project> <persona> <thread_id>` を実行させる。** operator は委任する時点で thread を必ず知っているので、**thread_id は常に第 3 引数で渡す**（`<persona>` は canonical な persona 名 `Bohr` / `Heisenberg` / `Einstein`。role 名は渡さない）。turn 判定は mindwire-turn 側が `mindwire turn-eligible` で行い、`eligible == true` でなければ session tool を呼ばずに終わる。
 
 ## 起動時にやること
 
@@ -35,7 +35,7 @@ $env:MINDWIRE_NAYSAYER_GITHUB_TOKEN = [Environment]::GetEnvironmentVariable('MIN
 $env:MINDWIRE_MAGICKIT_MCP_URL = [Environment]::GetEnvironmentVariable('MINDWIRE_MAGICKIT_MCP_URL','User')
 $env:MINDWIRE_LEXORA_URL = [Environment]::GetEnvironmentVariable('MINDWIRE_LEXORA_URL','User')
 Set-Location C:\workspace\spirrow\spirrow-mindwire
-uv run python scripts/naysayer_review.py --help   # 引数はここから取る
+# 起動コマンドは repo 版 .claude/skills/naysayer-review/SKILL.md の手順どおり（driver の --help から引数を取る）
 ```
 
 **コマンド行の引数はこのファイルに書かない。** 正本は driver の `--help` と repo 版 `.claude/skills/naysayer-review/SKILL.md`（`main`）。repo 版は `~/.claude/**` に flag を綴ることを禁じている — ここに書いた flag は誰も検査できず黙って古くなる（2026-09-09、この行が `main` で必須化済みの引数を欠いていて exit 2 を出した）。

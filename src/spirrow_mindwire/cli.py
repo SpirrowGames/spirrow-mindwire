@@ -50,6 +50,11 @@ by the sweep only when ``[loop].slots_root`` is set.
 D-3) prints the weekly view of implementer self-continuations, read from the continuation ledger
 (``<data_dir>/state/continuation_ledger.jsonl``) and nothing else: per thread, the admitted
 continuations, the highest ``n``, the cap hits and the clone refusals. Exit 0.
+
+``mindwire turn-eligible --project P --thread T --persona X`` (T-conductor-passes-thread-to-
+session-tools) prints whether it is ``X``'s turn on ``T``, judged by the conductor's own head
+resolution and roster; see :mod:`spirrow_mindwire.turn_eligible`. Exit 0 with the verdict JSON
+(read ``eligible``, not the exit code), exit 1 when the thread could not be read.
 """
 
 from __future__ import annotations
@@ -189,6 +194,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="mindwire.toml to read [turn.isolation] from (default: the standard location)",
     )
+    te = sub.add_parser(
+        "turn-eligible",
+        help="is it <persona>'s turn on a thread, as the conductor judges? JSON; exit 1 = no read",
+    )
+    from .turn_eligible import add_arguments as add_turn_eligible_arguments
+
+    add_turn_eligible_arguments(te)
     xt = sub.add_parser(
         "executor-tick",
         help="ADR-23 unit 4b: one executor tick (report-only in this build); no-op if unconfigured",
@@ -324,6 +336,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         user = load_settings(args.config).turn.isolation.user
         raise SystemExit(run_isolation_check(user, args.clone))
+    if args.command == "turn-eligible":
+        from .turn_eligible import run as run_turn_eligible
+
+        raise SystemExit(run_turn_eligible(args))
     if args.command == "executor-tick":
         from .executor_pool.executor_tick_cli import run as run_executor_tick
 
