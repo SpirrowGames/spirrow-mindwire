@@ -84,6 +84,12 @@ $needed = @(
     # 2e-2b-2: lifted so its output parsing is tested below; then replaced by a stub (the seam).
     'Get-JevMaterial',
     'Push-DecisionMaterial',
+    # T-discretion-precedents-inject-into-role-turns PR-3: the switch, the precedents_hash carrier
+    # and the operator-work PUT (its lookup is lifted, kept, then replaced by a stub like jev's).
+    'Test-MaterialPutOperatorWork',
+    'Get-PrecedentsHashField',
+    'Get-OperatorWorkMaterial',
+    'Push-OperatorWorkMaterial',
     'Test-NotificationSuppressed',
     'Send-NotificationIfChanged',
     # T-unified-stop-watchdog PR-2b: a machine-caused park goes through the stall-ledger switch.
@@ -106,6 +112,18 @@ foreach ($name in $needed) {
 }
 # The real Get-JevMaterial, kept before the stub below replaces it (2e-2b-2 tests at the end).
 $script:realGetJevMaterial = ${function:Get-JevMaterial}
+# PR-3: same for the operator-work lookup. The stub counts its calls, so the switch-off tests can
+# pin that the lookup is never made.
+$script:realGetOperatorWorkMaterial = ${function:Get-OperatorWorkMaterial}
+$script:opLookupCalls = 0
+$script:opLookupReturn = @{ fields = $null; skip = 'stub: not set'; error = $null }
+function Get-OperatorWorkMaterial {
+    param([string]$Project, [string]$ThreadId)
+    $script:opLookupCalls++
+    return $script:opLookupReturn
+}
+# Every test below runs with the PR-3 switch OFF unless it turns it on itself.
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
 
 # The wrapper's Invoke-ComposerCli is what we override for A-2 / A-3 without ever running uv.
 # The counter records how many times the composer was actually shelled out to.
@@ -955,6 +973,7 @@ Check 'operator work: composer was NOT called' 0 $script:composerCallCount
 Check 'operator work: PUT was NOT called' 0 $script:materialCallCount
 Check 'operator work: notification fired once' 1 $script:notificationCallCount
 Check 'operator work: notification body is the raw fallback' 'raw ping for T-op' $script:notificationLastMessage
+Check 'operator work (PR-3 switch off): no operator-material lookup' 0 $script:opLookupCalls
 CheckTrue 'operator work: no pending decision was cached' ($pending.Count -eq 0)
 # Same signature again: the notify dedupe still applies on this path.
 Send-HumanParkAlert -PendingDecisionsState $pending -NotifyState $notified `
@@ -1789,6 +1808,219 @@ Check 'rules retry 400 again with spawn_blocked: outcome missing' 'missing' $r.o
 Check 'rules retry 400 again with spawn_blocked: reason put_http_400' 'put_http_400' $r.reason
 CheckTrue 'rules retry 400 again with spawn_blocked: FAILED line carries retry=http_400' `
     ($script:logLines[1] -match '^material push FAILED \(non-fatal\): p/T-rl .*rules=dropped \(first_put=http_400/InvalidMaterialPayload\) retry=http_400 spawn_blocked=sent\(n=1\) — HTTP 400') ($script:logLines -join "`n")
+function Write-Log { param([string]$Message) }
+
+# ===============================================================================================
+# T-discretion-precedents-inject-into-role-turns PR-3 (design rev.1 D-6 / rev.3 Obj-2-2, Bohr
+# msg-11551 / msg-11555; magickit A-6 / B-6; Einstein go msg-11983). Switch
+# MINDWIRE_MATERIAL_PUT_OPERATOR_WORK: off (default) sends nothing new; on sends the operator-work
+# PUT and precedents_hash. A refusal is logged as magickit's only when magickit answered.
+# ===============================================================================================
+Write-Host ''
+Write-Host '--- PR-3: operator-work material PUT and precedents_hash ---'
+$script:logLines = New-Object System.Collections.Generic.List[string]
+function Write-Log { param([string]$Message) $script:logLines.Add($Message) }
+function Get-Logged { return ($script:logLines -join "`n") }
+$script:jevReturn = @{ jev = $null; error = $null }
+# The rules-list section replaced the PUT spy with a queued one; put the plain spy back.
+function Invoke-MaterialPut {
+    param([string]$Url, [string]$BodyJson, [int]$TimeoutSec = 10)
+    $script:materialCallCount++
+    $script:materialLastCall = @{ Url = $Url; BodyJson = $BodyJson; TimeoutSec = $TimeoutSec }
+    $script:callOrder.Add('material')
+    if ($script:materialThrow) { throw $script:materialThrow }
+    return $script:materialReturn
+}
+$script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
+$pv1 = 'pv1:' + ('b' * 64)
+$bare = 'c' * 64
+$opFields = [PSCustomObject]@{
+    head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = 'staging の DB を再起動する'
+    precedents_state = 'no_source'
+}
+function Invoke-OpAlert {
+    param([hashtable]$Notified = @{}, [string]$Signature = 'operator_work_to_human:msg-9')
+    Reset-MaterialSpy
+    $script:logLines.Clear()
+    $script:opLookupCalls = 0
+    Send-HumanParkAlert -PendingDecisionsState @{} -NotifyState $Notified `
+        -Key 'p/T-op' -Project 'p' -ThreadId 'T-op' `
+        -Signature $Signature -LastMsgId 'msg-9' `
+        -StopReason 'operator_work_to_human' -Rounds 0 -RawFallback 'raw ping for T-op'
+}
+
+Write-Host '(f) operator work — switch off: nothing new is sent'
+foreach ($v in @($null, '', 'off', 'yes', 'true', '1')) {
+    $env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $v
+    $script:opLookupReturn = @{ fields = $opFields; skip = $null; error = $null }
+    Invoke-OpAlert
+    Check "switch off [$v]: no lookup" 0 $script:opLookupCalls
+    Check "switch off [$v]: no PUT" 0 $script:materialCallCount
+    Check "switch off [$v]: ping is the raw fallback" 'raw ping for T-op' $script:notificationLastMessage
+    Check "switch off [$v]: no log line" 0 $script:logLines.Count
+}
+
+Write-Host '(f2) operator work — switch on'
+foreach ($v in @('on', ' ON ')) {
+    $env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $v
+    $script:opLookupReturn = @{ fields = $opFields; skip = $null; error = $null }
+    Invoke-OpAlert
+    Check "switch on [$v]: looked up once" 1 $script:opLookupCalls
+    Check "switch on [$v]: one PUT" 1 $script:materialCallCount
+}
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = 'on'
+Check 'on: PUT before the ping' 'material,notification' ($script:callOrder -join ',')
+Check 'on: PUT target is the material URL' 'https://example.invalid/v1/decisions/p/T-op/material' $script:materialLastCall.Url
+$b = $script:materialLastCall.BodyJson | ConvertFrom-Json
+Check 'on: body keys are exactly head_msg_id, parked_lane, operator_task' 'head_msg_id,parked_lane,operator_task' (@($b.PSObject.Properties.Name) -join ',')
+Check 'on: head_msg_id is the head the lookup read' 'msg-9' $b.head_msg_id
+Check 'on: parked_lane' 'operator_work' $b.parked_lane
+Check 'on: operator_task verbatim' 'staging の DB を再起動する' $b.operator_task
+Check 'on: ping is still the raw fallback (no task text)' 'raw ping for T-op' $script:notificationLastMessage
+CheckTrue 'on: pushed line' ((Get-Logged) -match '^operator material push: p/T-op head=msg-9 operator_task_chars=19 precedents_hash=absent \(state=no_source\) \(42 ms\)') (Get-Logged)
+
+# Dedup: the same signature pushes nothing and pings nothing the second time.
+$notified = @{}
+Invoke-OpAlert -Notified $notified
+Invoke-OpAlert -Notified $notified
+Check 'on, same signature again: no lookup' 0 $script:opLookupCalls
+Check 'on, same signature again: no PUT' 0 $script:materialCallCount
+Check 'on, same signature again: no ping' 0 $script:notificationCallCount
+
+# A task over A-6's 500 characters is sent whole; magickit's 400 is what the log records.
+$long = ('あ' * 499) + '。本番には実行しない'
+$script:opLookupReturn = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = $long }; skip = $null; error = $null }
+$script:materialReturn = @{ ok = $false; status = 400; body = '{"error":"InvalidMaterialPayload","detail":"operator_task too long"}'; elapsed_ms = 5; error = 'HTTP 400' }
+Invoke-OpAlert
+$b = $script:materialLastCall.BodyJson | ConvertFrom-Json
+Check 'over 500: sent whole, not cut' $long $b.operator_task
+Check 'over 500: one PUT, no retry' 1 $script:materialCallCount
+CheckTrue 'over 500: the line says magickit rejected it, with the HTTP status and the length' `
+    ((Get-Logged) -match '^operator material push REJECTED by magickit \(HTTP 400\): p/T-op head=msg-9 operator_task_chars=509 .*InvalidMaterialPayload') (Get-Logged)
+Check 'over 500: the ping still fires' 1 $script:notificationCallCount
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+Check 'over 500: outcome rejected' 'rejected' $r.outcome
+Check 'over 500: reason names the magickit status' 'magickit_http_400' $r.reason
+
+# 5xx: magickit answered, but did not refuse the material.
+$script:materialReturn = @{ ok = $false; status = 503; body = 'busy'; elapsed_ms = 5; error = 'HTTP 503' }
+$script:logLines.Clear()
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+Check '5xx: outcome server_error' 'server_error' $r.outcome
+CheckTrue '5xx: the line says magickit answered 5xx, not rejected' ((Get-Logged) -match '^operator material push FAILED \(magickit answered HTTP 503\)') (Get-Logged)
+CheckTrue '5xx: never called a rejection' (-not ((Get-Logged) -match 'REJECTED')) (Get-Logged)
+
+# Transport failure: no response at all, so never reported as magickit's refusal.
+$script:materialReturn = @{ ok = $false; status = $null; body = $null; elapsed_ms = 10000; error = 'HttpRequestException: No such host is known.' }
+$script:logLines.Clear()
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+Check 'transport: outcome put_error' 'put_error' $r.outcome
+CheckTrue 'transport: the line says no magickit response' ((Get-Logged) -match '^operator material push FAILED \(transport, no magickit response\): .* — HttpRequestException: No such host is known\.') (Get-Logged)
+CheckTrue 'transport: never called a rejection' (-not ((Get-Logged) -match 'REJECTED')) (Get-Logged)
+$script:materialThrow = 'seam exploded'
+$script:logLines.Clear()
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+$script:materialThrow = $null
+Check 'throwing PUT seam: outcome put_error' 'put_error' $r.outcome
+$script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
+
+# Local stops: no PUT, the line says local.
+foreach ($case in @(
+        @{ name = 'head is not operator work'; ret = @{ fields = $null; skip = 'head msg-10 is lane=decision, not operator_work'; error = $null }; why = 'head msg-10 is lane=decision, not operator_work' },
+        @{ name = 'head unreadable'; ret = @{ fields = $null; skip = $null; error = 'timed out' }; why = 'head unreadable: timed out' },
+        @{ name = 'no task in fields'; ret = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; operator_task = '' }; skip = $null; error = $null }; why = 'fields carry no operator_task' },
+        @{ name = 'no head in fields'; ret = @{ fields = [PSCustomObject]@{ operator_task = 'x' }; skip = $null; error = $null }; why = 'fields carry no head_msg_id' }
+    )) {
+    $script:opLookupReturn = $case.ret
+    Invoke-OpAlert
+    Check "local [$($case.name)]: no PUT" 0 $script:materialCallCount
+    Check "local [$($case.name)]: the ping still fires" 1 $script:notificationCallCount
+    CheckTrue "local [$($case.name)]: the line says local and why" `
+        ((Get-Logged) -match ('^operator material push skipped \(local\): p/T-op — ' + [regex]::Escape($case.why))) (Get-Logged)
+}
+function Get-OperatorWorkMaterial { param([string]$Project, [string]$ThreadId) throw 'boom' }
+Invoke-OpAlert
+Check 'throwing lookup: no PUT' 0 $script:materialCallCount
+Check 'throwing lookup: the ping still fires' 1 $script:notificationCallCount
+CheckTrue 'throwing lookup: logged as local' ((Get-Logged) -match '^operator material push skipped \(local\): p/T-op — head unreadable: unhandled from Get-OperatorWorkMaterial: boom') (Get-Logged)
+function Get-OperatorWorkMaterial {
+    param([string]$Project, [string]$ThreadId)
+    $script:opLookupCalls++
+    return $script:opLookupReturn
+}
+
+# precedents_hash on the operator-work PUT: only the pv1 form is sent.
+$script:opLookupReturn = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = 't'; precedents_state = 'ok'; precedents_hash = $pv1; precedents_injected_hash = $pv1 }; skip = $null; error = $null }
+Invoke-OpAlert
+$b = $script:materialLastCall.BodyJson | ConvertFrom-Json
+Check 'op pv1: precedents_hash sent' $pv1 $b.precedents_hash
+Check 'op pv1: no state / injected keys on the wire' 'head_msg_id,parked_lane,operator_task,precedents_hash' (@($b.PSObject.Properties.Name) -join ',')
+$script:opLookupReturn = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = 't'; precedents_state = 'ok'; precedents_hash = $bare; precedents_injected_hash = $bare }; skip = $null; error = $null }
+Invoke-OpAlert
+$b = $script:materialLastCall.BodyJson | ConvertFrom-Json
+CheckTrue 'op bare hex: precedents_hash withheld' (-not ($b.PSObject.Properties.Name -contains 'precedents_hash')) $script:materialLastCall.BodyJson
+CheckTrue 'op bare hex: logged as a local withhold' ((Get-Logged) -match 'precedents_hash=withheld \(local: ') (Get-Logged)
+
+Write-Host '(p) Get-PrecedentsHashField'
+Check '(p) no marker' 'precedents_hash=absent (state=no_marker)' (Get-PrecedentsHashField -Fields @{}).note
+Check '(p) null fields' 'precedents_hash=absent (state=no_marker)' (Get-PrecedentsHashField -Fields $null).note
+Check '(p) state without hash' 'precedents_hash=absent (state=no_source)' (Get-PrecedentsHashField -Fields @{ precedents_state = 'no_source' }).note
+Check '(p) pv1 sent' $pv1 (Get-PrecedentsHashField -Fields @{ precedents_state = 'ok'; precedents_hash = $pv1 }).hash
+CheckTrue '(p) bare hex withheld' ($null -eq (Get-PrecedentsHashField -Fields @{ precedents_hash = $bare }).hash)
+CheckTrue '(p) uppercase pv1 withheld' ($null -eq (Get-PrecedentsHashField -Fields @{ precedents_hash = 'pv1:' + ('B' * 64) }).hash)
+CheckTrue '(p) trailing newline withheld' ($null -eq (Get-PrecedentsHashField -Fields @{ precedents_hash = "$pv1`n" }).hash)
+
+Write-Host '(p) decision PUT — precedents_hash only while the switch is on'
+function Invoke-PrecPush {
+    param([hashtable]$Extras)
+    Reset-MaterialSpy
+    $script:logLines.Clear()
+    return Push-DecisionMaterial -NotifyState @{} -Key 'p/T-prec' -Signature 'human:msg-1' `
+        -Project 'p' -ThreadId 'T-prec' -StopReason 'human' -Envelope (New-ParkedEnvelope 'hashtable' $Extras)
+}
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
+$null = Invoke-PrecPush @{}
+$offBaseline = $script:materialLastCall.BodyJson
+$offBaselineLog = Get-Logged
+$null = Invoke-PrecPush @{ precedents_state = 'ok'; precedents_hash = $pv1; precedents_injected_hash = $pv1 }
+Check '(p) switch off: body is byte-identical with or without precedents extras' $offBaseline $script:materialLastCall.BodyJson
+Check '(p) switch off: log line identical too' $offBaselineLog (Get-Logged)
+CheckTrue '(p) switch off: log line has no precedents token' (-not ((Get-Logged) -match 'precedents_hash')) (Get-Logged)
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = 'on'
+$null = Invoke-PrecPush @{ precedents_state = 'ok'; precedents_hash = $pv1; precedents_injected_hash = $pv1 }
+$b = $script:materialLastCall.BodyJson | ConvertFrom-Json
+Check '(p) switch on: pv1 hash sent' $pv1 $b.precedents_hash
+CheckTrue '(p) switch on: state / injected never on the wire' (-not ($script:materialLastCall.BodyJson -match 'precedents_state|precedents_injected_hash')) $script:materialLastCall.BodyJson
+CheckTrue '(p) switch on: log says sent' ((Get-Logged) -match 'material push: p/T-prec .*spawn_blocked=absent precedents_hash=sent \(42 ms\)') (Get-Logged)
+$null = Invoke-PrecPush @{}
+Check '(p) switch on, no marker: body same as switch off' $offBaseline $script:materialLastCall.BodyJson
+CheckTrue '(p) switch on, no marker: log says absent (state=no_marker)' ((Get-Logged) -match 'precedents_hash=absent \(state=no_marker\)') (Get-Logged)
+$null = Invoke-PrecPush @{ precedents_state = 'ok'; precedents_hash = $bare; precedents_injected_hash = $bare }
+Check '(p) switch on, bare hex: body same as switch off' $offBaseline $script:materialLastCall.BodyJson
+$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK = $null
+
+Write-Host 'Get-OperatorWorkMaterial (real) — argv and output parsing'
+$OperatorMaterialProbeTimeoutSeconds = 5
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": {"head_msg_id": "msg-9", "parked_lane": "operator_work", "operator_task": "\u518d\u8d77\u52d5"}}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: argv runs the module' '-m spirrow_mindwire.decision_request.operator_material --project p --thread-id T-a' ($script:probeArgs -join ' ')
+Check 'real op: task decoded' '再起動' $g.fields.operator_task
+CheckTrue 'real op: no error, no skip' (($null -eq $g.error) -and ($null -eq $g.skip))
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"skip": "head msg-10 is lane=decision, not operator_work"}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: skip carried' 'head msg-10 is lane=decision, not operator_work' $g.skip
+$script:probeReturn = @{ ok = $false; timedOut = $true; code = $null; stdout = ''; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: timeout -> error' 'timed out' $g.error
+$script:probeReturn = @{ ok = $false; timedOut = $false; code = 1; stdout = ''; stderr = 'operator_material: thread unreadable: X'; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+CheckTrue 'real op: exit 1 -> error with stderr' ("$($g.error)" -match '^exit 1 — operator_material: thread unreadable') "$($g.error)"
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = 'nope'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: unparseable -> error' 'output unparseable' $g.error
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"other": 1}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: neither key -> error' 'output has neither fields nor skip' $g.error
 function Write-Log { param([string]$Message) }
 
 Write-Host ''
