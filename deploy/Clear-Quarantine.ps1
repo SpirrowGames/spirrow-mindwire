@@ -80,6 +80,20 @@ $state.Remove($Thread)
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($quarantineStatePath, ($state | ConvertTo-Json -Depth 5), $utf8NoBom)
 
+# Clearing the quarantine also ends the thread's naysayer-hold episode, if one is left
+# (T-transient-naysayer-502-should-not-quarantine design v2.1 D-3b), so the released thread starts a
+# fresh episode — a fresh deadline and attempt count — on its next hold. A missing file is nothing to do.
+$naysayerHoldStatePath = Join-Path $DataDir "state\naysayer-hold.json"
+if (Test-Path -LiteralPath $naysayerHoldStatePath) {
+    $nraw = Get-Content -LiteralPath $naysayerHoldStatePath -Raw -Encoding utf8
+    $nobj = if ($nraw.Trim()) { $nraw | ConvertFrom-Json } else { $null }
+    if ($null -ne $nobj -and ($nobj.PSObject.Properties.Name -contains $Thread)) {
+        $nstate = [ordered]@{}
+        foreach ($p in $nobj.PSObject.Properties) { if ($p.Name -ne $Thread) { $nstate[$p.Name] = $p.Value } }
+        [System.IO.File]::WriteAllText($naysayerHoldStatePath, ($nstate | ConvertTo-Json -Depth 5), $utf8NoBom)
+    }
+}
+
 # Append to history. Read-modify-write is fine here — the file only grows on human action, so a
 # race with anything else is not a concern.
 $history = @()

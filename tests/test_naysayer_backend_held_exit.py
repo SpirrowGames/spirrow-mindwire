@@ -427,3 +427,75 @@ async def test_resume_2_gate_hold_then_one_review_and_no_implementer() -> None:
     relays = [p for p in mcp.posts if p["author"] == "pr-gate-relay"]
     assert len(relays) == 1  # exactly one review relayed after the hold
     assert disp.dispatches == []  # the implementer was not started
+
+
+# --- the wrapper half (D-3 / D-4) -----------------------------------------------------------------
+
+
+def test_exit_16_is_free_and_pinned_to_the_wrapper() -> None:
+    """Exit 16 is not taken by any other mindwire-loop exit, and the sweep wrapper's
+    ``$NaysayerBackendHeldExitCode`` is the same number, so a held run lands on the wrapper's
+    exit-16 branch (tests/Test-NaysayerBackendHeld.ps1 pins that branch) and not on the generic
+    retry-then-quarantine path."""
+    import re
+
+    from spirrow_mindwire.clone_guard import DIRTY_CLONE_EXIT_CODE
+    from spirrow_mindwire.conductor import run_budget, stall, stand_down
+    from spirrow_mindwire.conductor.spawn_refused import SPAWN_REFUSED_BEFORE_START_EXIT_CODE
+    from spirrow_mindwire.git_sync import GIT_SYNC_DEFERRED_EXIT_CODE
+    from spirrow_mindwire.preflight import (
+        PREFLIGHT_DEFERRED_EXIT_CODE,
+        PREFLIGHT_REFUSED_EXIT_CODE,
+    )
+    from spirrow_mindwire.slot_continuation import SLOT_CONTINUE_REFUSED_EXIT_CODE
+    from spirrow_mindwire.turn_isolation.errors import SECRETS_STOP_EXIT_CODE
+    from spirrow_mindwire.turn_ref_snapshot import REF_SNAPSHOT_UNRECORDED_EXIT_CODE
+
+    taken = {
+        1,
+        2,
+        stand_down.STAND_DOWN_EXIT_CODE,
+        stall.STALLED_EXIT_CODE,
+        run_budget.RUN_TIMEOUT_EXIT_CODE,
+        run_budget.RUN_KILLED_EXIT_CODE,
+        run_budget.RUN_KILL_UNCONFIRMED_EXIT_CODE,
+        DIRTY_CLONE_EXIT_CODE,
+        GIT_SYNC_DEFERRED_EXIT_CODE,
+        SECRETS_STOP_EXIT_CODE,
+        PREFLIGHT_DEFERRED_EXIT_CODE,
+        REF_SNAPSHOT_UNRECORDED_EXIT_CODE,
+        PREFLIGHT_REFUSED_EXIT_CODE,
+        SLOT_CONTINUE_REFUSED_EXIT_CODE,
+        SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
+    }
+    assert NAYSAYER_BACKEND_HELD_EXIT_CODE not in taken
+    assert max(taken) + 1 == NAYSAYER_BACKEND_HELD_EXIT_CODE
+    repo_root = Path(__file__).resolve().parent.parent
+    sweep = (repo_root / "deploy" / "run-conductor-scheduled.ps1").read_text(encoding="utf-8")
+    m = re.search(r"^\$NaysayerBackendHeldExitCode\s*=\s*(\d+)\s*$", sweep, re.MULTILINE)
+    assert m is not None and int(m.group(1)) == NAYSAYER_BACKEND_HELD_EXIT_CODE
+    # The wrapper reads the payload row by the same marker the daemon prints.
+    assert f"^{NAYSAYER_HELD_PAYLOAD_MARKER}" in sweep
+
+
+@pytest.mark.parametrize("reason", ["quota_hold", "failure_hold", "codex_failed"])
+def test_d5_failure_class_names_the_lexora_reason(reason: str) -> None:
+    """Requirement 3: a quarantine whose tail carries the MINDWIRE_LEXORA_FAILURE line is
+    classified lexora_<reason>, not "unknown" — even when an SDK error line follows it."""
+    from spirrow_mindwire.lexora.hold import lexora_failure_line
+    from spirrow_mindwire.stall_ledger.failure_class import classify_failure
+
+    line = lexora_failure_line(LexoraFailure(status=502, reason=reason))  # type: ignore[arg-type]
+    tail = f"some log\n{line}\nClaudeCodeSdkDeliveryError: SDK is_error"
+    assert classify_failure(tail) == f"lexora_{reason}"
+
+
+def test_d5_failure_class_matches_only_the_line_head() -> None:
+    """D-5: only the fixed head of our own line is matched — not the marker in the middle of
+    another line, and not an unknown reason."""
+    from spirrow_mindwire.stall_ledger.failure_class import UNKNOWN_LABEL, classify_failure
+
+    mid = 'echo MINDWIRE_LEXORA_FAILURE {"lexora_reason": "quota_hold"}'
+    assert classify_failure(mid) == UNKNOWN_LABEL
+    odd = 'MINDWIRE_LEXORA_FAILURE {"hold_until": null, "lexora_reason": "quota", "status": 502}'
+    assert classify_failure(odd) == UNKNOWN_LABEL

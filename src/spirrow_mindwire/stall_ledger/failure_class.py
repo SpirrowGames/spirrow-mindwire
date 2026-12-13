@@ -78,6 +78,26 @@ _SIGNATURES: tuple[FailureSignature, ...] = (
         pattern=re.compile(r"ChatroomThreadResolvedError|\bThreadResolvedError\b"),
         description="Role reply was discarded: the thread was resolved before post",
     ),
+    # T-transient-naysayer-502-should-not-quarantine D-5 (design v2.1, Bohr msg-11759): the
+    # Lexora reason is NOT re-parsed from Lexora's text here. ``loop_runner`` prints one
+    # ``MINDWIRE_LEXORA_FAILURE {...}`` line built by ``lexora_failure_line`` in
+    # ``spirrow_mindwire/lexora/hold.py`` from the already-classified failure; these patterns
+    # match only that line's fixed head — the marker at the start of a line followed by the
+    # ``sort_keys`` JSON whose ``lexora_reason`` value is one of the three known reasons. The
+    # label is ``lexora_<reason>``, the same spelling the wrapper writes when an episode is
+    # given up (D-4). Placed before the SDK signatures: an exit-1 run whose chain carried a
+    # Lexora reason may also log an SDK delivery error, and the Lexora reason is the cause the
+    # operator needs (requirement 3: never "unknown" when Lexora said why).
+    *(
+        FailureSignature(
+            label=f"lexora_{_reason}",
+            pattern=re.compile(
+                r"(?m)^MINDWIRE_LEXORA_FAILURE \{[^\n]*\"lexora_reason\": \"" + _reason + r"\""
+            ),
+            description=f"Naysayer backend (Lexora) returned 502 reason={_reason}",
+        )
+        for _reason in ("quota_hold", "failure_hold", "codex_failed")
+    ),
     FailureSignature(
         label="sdk-error-during-execution",
         # M-2 top signature: msg-2354 §1 records this as 25/20/5/0 occurrences on

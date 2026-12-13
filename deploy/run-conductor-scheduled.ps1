@@ -230,6 +230,27 @@ $SpawnRefusedBeforeStartExitCode = 15
 # tick: 5 min, 10 min, then every 15 min (Takahito 2026-12-02: "上限は 15 分程度").
 $SpawnRefusedRetryBase = [TimeSpan]::FromMinutes(5)
 $SpawnRefusedRetryCap = [TimeSpan]::FromMinutes(15)
+# T-transient-naysayer-502-should-not-quarantine (design v2.1: Bohr msg-11759 with D-2 replaced by
+# msg-11761; go Einstein msg-11762): the naysayer backend (Lexora) answered a 502 that classifies as a
+# transient hold (quota_hold / failure_hold) before anything was posted, and the run ended on that
+# very NaysayerBackendHeld object. Mirrors NAYSAYER_BACKEND_HELD_EXIT_CODE in
+# src/spirrow_mindwire/lexora/hold.py (tests/test_naysayer_backend_held_exit.py pins the two). Like
+# exit $SpawnRefusedBeforeStartExitCode: the LAUNCH is reverted (not counted toward launches_same_head),
+# retry-pending is untouched, NO quarantine. One episode per candidate lives in
+# state\naysayer-hold.json; the candidate is retried every $NaysayerHoldRetryInterval (or at the
+# hold's end, if Lexora named one), and the episode is given up — quarantined with
+# failure_class=lexora_<last reason> — once it reaches its persisted deadline (first_at +
+# $NaysayerHoldWindow) or $NaysayerHoldMaxAttempts attempts (D-4). If the LAUNCH cannot be reverted
+# the run keeps the generic exit-1 path (retry, then quarantine).
+$NaysayerBackendHeldExitCode = 16
+# A held attempt ends at Lexora's first hold answer, and a hold answer does not start codex (D-0,
+# read from spirrow-lexora origin/main 642e8cd: codex_availability returns before _check_version), so
+# the interval stays at 15 min (D-3d).
+$NaysayerHoldRetryInterval = [TimeSpan]::FromMinutes(15)
+$NaysayerHoldWindow = [TimeSpan]::FromHours(6)
+$NaysayerHoldMaxAttempts = 30
+# One host-wide notice (key 'naysayer-hold') once the oldest open episode is this old (D-4).
+$NaysayerHoldNotifyAfter = [TimeSpan]::FromHours(1)
 # A preflight-deferral episode alerts again, once, when it has lasted this long (design v2 D-5b):
 # a permanent failure misclassified as transient must not stay silent.
 $PreflightDeferredEscalateAfter = [TimeSpan]::FromHours(2)
@@ -287,6 +308,9 @@ $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
 # its backoff. Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py),
 # which notifies once per cause after an hour.
 $spawnRefusedStatePath = Join-Path $dataDir "state\spawn-refused.json"
+# Candidates in a naysayer-hold episode (exit $NaysayerBackendHeldExitCode), one record each (D-3b).
+# Written by this sweep and cleared by deploy/Clear-Quarantine.ps1; the stall-ledger does not read it.
+$naysayerHoldStatePath = Join-Path $dataDir "state\naysayer-hold.json"
 # Launches the sweep holds back, by thread and for the whole sweep (Update-LaunchDeferredThreads).
 # Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py).
 $launchDeferredStatePath = Join-Path $dataDir "state\launch-deferred.json"
@@ -3557,7 +3581,8 @@ function Get-LaunchDeferredCause {
         'slot-waiting'               { return 'slot_wait' }
     }
     $keep = @('not-reached', 'held', 'head-deferred', 'quarantined-skipped', 'dirty-clone-skip',
-              'dirty-clone-parked', 'spawn-refused', 'spawn-refused-wait')
+              'dirty-clone-parked', 'spawn-refused', 'spawn-refused-wait', 'naysayer-held',
+              'naysayer-held-wait')
     if ($keep -contains $Disposition) { return $null }
     return ''
 }
@@ -4167,6 +4192,167 @@ function Remove-SpawnRefusedNotCandidates {
         if (@($CandidateKeys) -notcontains $k) { [void]$State.Remove($k); $removed += $k }
     }
     return ,$removed
+}
+
+# --- naysayer-hold episodes (T-transient-naysayer-502-should-not-quarantine, design v2.1) ---------
+
+# The MINDWIRE_NAYSAYER_HELD_PAYLOAD row of an exit-$NaysayerBackendHeldExitCode run, as
+# @{ role; lexora_reason; hold_until; detail } (written by naysayer_held_payload_line in
+# src/spirrow_mindwire/lexora/hold.py). A missing or unreadable row yields lexora_reason 'unknown'
+# and no hold_until — the exit code alone already says the run ended on a classified hold.
+function Get-NaysayerHeldPayload {
+    param($Output)
+    $out = @{ role = ''; lexora_reason = 'unknown'; hold_until = ''; detail = '' }
+    foreach ($line in @($Output)) {
+        if ("$line" -match '^MINDWIRE_NAYSAYER_HELD_PAYLOAD\s+(.*)$') {
+            try {
+                $p = $Matches[1] | ConvertFrom-Json -ErrorAction Stop
+                if ($p.role) { $out.role = "$($p.role)" }
+                if ($p.lexora_reason) { $out.lexora_reason = "$($p.lexora_reason)" }
+                if ($p.hold_until) { $out.hold_until = ConvertTo-RetryIso $p.hold_until }
+                if ($p.detail) { $out.detail = "$($p.detail)" }
+            } catch { }
+            break
+        }
+    }
+    return $out
+}
+
+# The episode state (state\naysayer-hold.json), one record per candidate key (D-3b):
+# @{ first_at; deadline; last_at; next_at; attempts; last_reason; role; detail; project; thread_id }.
+function ConvertTo-NaysayerHoldState {
+    param($State)
+    $out = @{}
+    if ($null -eq $State) { return $out }
+    $pairs = if ($State -is [hashtable]) { $State.GetEnumerator() | ForEach-Object { @{ k = $_.Key; v = $_.Value } } }
+             else { $State.PSObject.Properties | ForEach-Object { @{ k = $_.Name; v = $_.Value } } }
+    foreach ($pair in $pairs) {
+        $v = $pair.v
+        if ($null -eq $v) { continue }
+        $get = { param($n) if ($v -is [hashtable]) { $v[$n] } else { $v.$n } }
+        $out[$pair.k] = @{
+            first_at    = ConvertTo-RetryIso (& $get 'first_at')
+            deadline    = ConvertTo-RetryIso (& $get 'deadline')
+            last_at     = ConvertTo-RetryIso (& $get 'last_at')
+            next_at     = ConvertTo-RetryIso (& $get 'next_at')
+            attempts    = [int](& $get 'attempts')
+            last_reason = "$(& $get 'last_reason')"
+            role        = "$(& $get 'role')"
+            detail      = "$(& $get 'detail')"
+            project     = "$(& $get 'project')"
+            thread_id   = "$(& $get 'thread_id')"
+        }
+    }
+    return $out
+}
+
+# Record one more held attempt of $Key (D-3b, Obj-1-1/Obj-1-2). first_at and deadline are set by
+# the first attempt of the episode and carried over unchanged, whatever the reason of later attempts
+# (a quota_hold → failure_hold change does not restart the clock). The next attempt is
+# min(max(now + $Interval, hold_until), deadline): a hold end Lexora named is worth waiting for, but
+# never past the deadline. Pure apart from mutating $State; the clock is a parameter.
+function Update-NaysayerHoldEpisode {
+    param([hashtable]$State, [string]$Key, [string]$Project, [string]$ThreadId, [hashtable]$Payload,
+          [datetime]$NowUtc, [TimeSpan]$Interval = $NaysayerHoldRetryInterval,
+          [TimeSpan]$Window = $NaysayerHoldWindow)
+    $now = $NowUtc.ToUniversalTime()
+    $prev = $State[$Key]
+    $attempts = if ($null -ne $prev) { [int]$prev.attempts + 1 } else { 1 }
+    $first = $null
+    if ($null -ne $prev -and $prev.first_at) { try { $first = ConvertTo-UtcInstant $prev.first_at } catch { $first = $null } }
+    if ($null -eq $first) { $first = $now }
+    $deadline = $null
+    if ($null -ne $prev -and $prev.deadline) { try { $deadline = ConvertTo-UtcInstant $prev.deadline } catch { $deadline = $null } }
+    if ($null -eq $deadline) { $deadline = $first.Add($Window) }
+    $next = $now.Add($Interval)
+    if ($Payload -and $Payload.hold_until) {
+        try { $hu = ConvertTo-UtcInstant $Payload.hold_until; if ($hu -gt $next) { $next = $hu } } catch { }
+    }
+    if ($next -gt $deadline) { $next = $deadline }
+    $rec = @{
+        first_at    = $first.ToString('o')
+        deadline    = $deadline.ToString('o')
+        last_at     = $now.ToString('o')
+        next_at     = $next.ToString('o')
+        attempts    = $attempts
+        last_reason = if ($Payload -and $Payload.lexora_reason) { "$($Payload.lexora_reason)" } else { 'unknown' }
+        role        = if ($Payload) { "$($Payload.role)" } else { '' }
+        detail      = if ($Payload) { "$($Payload.detail)" } else { '' }
+        project     = $Project
+        thread_id   = $ThreadId
+    }
+    $State[$Key] = $rec
+    return $rec
+}
+
+# Whether $Key's episode must be given up now (D-4): its persisted deadline has come, or it has
+# used $MaxAttempts attempts. Checked when the sweep decides whether to launch the candidate, so a
+# waiting candidate is given up at its deadline without calling Lexora again (Obj-1-1). A record
+# whose deadline does not parse is given up (fail-closed: an unbounded episode is the one outcome
+# the cap exists to prevent).
+function Test-NaysayerHoldExhausted {
+    param([hashtable]$State, [string]$Key, [datetime]$NowUtc, [int]$MaxAttempts = $NaysayerHoldMaxAttempts)
+    if ($null -eq $State -or -not $State.ContainsKey($Key)) { return $false }
+    $rec = $State[$Key]
+    if ([int]$rec.attempts -ge $MaxAttempts) { return $true }
+    $deadline = $null
+    try { $deadline = ConvertTo-UtcInstant $rec.deadline } catch { $deadline = $null }
+    if ($null -eq $deadline) { return $true }
+    return $NowUtc.ToUniversalTime() -ge $deadline
+}
+
+# Whether $Key is still waiting for its next attempt (its next_at is later than $NowUtc).
+function Test-NaysayerHoldWaiting {
+    param([hashtable]$State, [string]$Key, [datetime]$NowUtc)
+    if ($null -eq $State -or -not $State.ContainsKey($Key)) { return $false }
+    $next = $null
+    try { $next = ConvertTo-UtcInstant $State[$Key].next_at } catch { $next = $null }
+    if ($null -eq $next) { return $false }
+    return $NowUtc.ToUniversalTime() -lt $next
+}
+
+# Whether a run ends the candidate's episode (D-3b): only exit 0 or 2. Every other non-zero exit
+# (1 / 11 / 13 / 15 ...) leaves it as it is, so alternating a hold with another failure cannot
+# escape the cap. Quarantine and Clear-Quarantine end it on their own paths.
+function Test-NaysayerHoldEpisodeOver {
+    param([int]$ExitCode)
+    return ($ExitCode -eq 0 -or $ExitCode -eq 2)
+}
+
+# The quarantine record of a given-up episode (D-4): failure_class=lexora_<last reason>,
+# consecutive_failures = the episode's attempts, first failure = the episode's first_at.
+function New-NaysayerHoldQuarantineRecord {
+    param([hashtable]$Episode, [datetime]$NowUtc, [string]$FailureHead, [string]$FailureControl)
+    $reason = if ($Episode.last_reason) { "$($Episode.last_reason)" } else { 'unknown' }
+    $first = if ($Episode.first_at) { "$($Episode.first_at)" } else { $NowUtc.ToUniversalTime().ToString('o') }
+    return New-QuarantineRecord -FirstFailureAt $first -ExitCode $NaysayerBackendHeldExitCode `
+        -StopReason "naysayer_backend_held:$reason" -FailureHead $FailureHead -FailureControl $FailureControl `
+        -SessionLogPath '' -SessionLogTail @() -FailureClass "lexora_$reason" `
+        -LastFailureAt $NowUtc.ToUniversalTime().ToString('o') -ConsecutiveFailures ([int]$Episode.attempts)
+}
+
+# The one host-wide notice for open episodes (D-4): $null until the OLDEST episode has lasted
+# $NotifyAfter. Key 'naysayer-hold'; the signature is that oldest first_at, so the notice fires once
+# per run of overlapping episodes and again only once a new run of them starts. The body lists every
+# waiting thread with Lexora's reason, verbatim.
+function Get-NaysayerHoldNotice {
+    param([hashtable]$State, [datetime]$NowUtc, [TimeSpan]$NotifyAfter = $NaysayerHoldNotifyAfter)
+    if ($null -eq $State -or $State.Count -eq 0) { return $null }
+    $earliest = $null
+    foreach ($k in $State.Keys) {
+        $f = $null
+        try { $f = ConvertTo-UtcInstant $State[$k].first_at } catch { $f = $null }
+        if ($null -ne $f -and ($null -eq $earliest -or $f -lt $earliest)) { $earliest = $f }
+    }
+    if ($null -eq $earliest -or ($NowUtc.ToUniversalTime() - $earliest) -lt $NotifyAfter) { return $null }
+    $lines = @()
+    foreach ($k in @($State.Keys | Sort-Object)) {
+        $r = $State[$k]
+        $lines += "- $k reason=$($r.last_reason) attempts=$($r.attempts) since $($r.first_at) next=$($r.next_at) deadline=$($r.deadline)"
+    }
+    $body = ("MindWire: naysayer の backend (Lexora) が一時的な hold を返しているため、次のスレッドの起動を待たせています（隔離はしていません）。" +
+             "期限か $NaysayerHoldMaxAttempts 回に達したスレッドは隔離します。`n" + ($lines -join "`n"))
+    return @{ key = 'naysayer-hold'; signature = $earliest.ToString('o'); message = $body }
 }
 
 function Get-PreflightRefusedNoticeKey {
@@ -8335,6 +8521,9 @@ try {
     $preflightDeferredRepoDirs = @{}
     $preflightDeferredEpisodes = ConvertTo-PreflightDeferredEpisodes -State (Get-JsonState -Path $preflightDeferredStatePath)
     $spawnRefusedState = ConvertTo-SpawnRefusedState -State (Get-JsonState -Path $spawnRefusedStatePath)
+    # naysayer-hold episodes (D-3b). Not pruned by the sweep membership: an episode ends only on exit
+    # 0 / 2, on quarantine, or on Clear-Quarantine (design v2.1 D-3b lists exactly those three).
+    $naysayerHoldState = ConvertTo-NaysayerHoldState -State (Get-JsonState -Path $naysayerHoldStatePath)
     $spawnRefusedPruned = Remove-SpawnRefusedNotCandidates -State $spawnRefusedState -CandidateKeys @($candidates | ForEach-Object { $_.key })
     if ($spawnRefusedPruned.Count -gt 0) {
         Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
@@ -8499,6 +8688,39 @@ try {
         if (Test-DirtyCloneSkip -RepoDir $cand.repo_dir -DirtyRepoDirs $preflightDeferredRepoDirs) {
             $dispositions[$cand.key] = 'preflight-deferred-skipped'
             Write-Log "preflight-deferred-skipped $($cand.key): repo_dir=$($cand.repo_dir) had its preflight deferred earlier this tick, not launching"
+            continue
+        }
+        # naysayer-hold episode (design v2.1 D-4, Obj-1-1): the deadline and the attempt cap are judged
+        # HERE, when the sweep decides whether to launch, so a waiting candidate is given up at its
+        # deadline without another Lexora call. Given up = quarantined with failure_class
+        # lexora_<last reason> and consecutive_failures = attempts; the episode ends with it.
+        if (Test-NaysayerHoldExhausted -State $naysayerHoldState -Key $cand.key -NowUtc $nowUtc) {
+            $nhRec = $naysayerHoldState[$cand.key]
+            $nhHeads = $headsByProject[$cand.project]
+            $nhHead = if ($null -ne $nhHeads -and $nhHeads.ContainsKey($thread)) { $nhHeads[$thread] } else { $null }
+            $nhControl = if ($null -ne $control) { $control.desired_state } else { $null }
+            $rec = New-NaysayerHoldQuarantineRecord -Episode $nhRec -NowUtc $nowUtc -FailureHead $nhHead -FailureControl $nhControl
+            $quarantineState[$cand.key] = $rec
+            $newlyQuarantined++
+            [void]$naysayerHoldState.Remove($cand.key)
+            Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+            $dispositions[$cand.key] = 'quarantined-skipped'
+            Write-Log "naysayer-hold-exhausted→quarantined $($cand.key): reason=$($nhRec.last_reason) attempts=$($nhRec.attempts) since $($nhRec.first_at) deadline=$($nhRec.deadline) — not launching; sweep CONTINUES"
+            # Same key as the generic quarantine notice; built apart so that branch stays the only
+            # literal `-Key "__quarantine__/..."` in the loop body (tests locate it by that text).
+            $nhQuarantineKey = '__quarantine__/' + $cand.key
+            Send-StopNotificationIfChanged -State $notifyState -Key $nhQuarantineKey `
+                -Signature "$($nowUtc.ToString('o')):${NaysayerBackendHeldExitCode}:$($rec.stop_reason):${nhHead}" `
+                -Message ("MindWire: **$($cand.key)** は naysayer の backend (Lexora) の hold が解けないまま上限に達したため隔離しました " +
+                          "(reason=$($nhRec.last_reason), failure_class=lexora_$($nhRec.last_reason), attempts=$($nhRec.attempts), " +
+                          "since $($nhRec.first_at), deadline $($nhRec.deadline))。復帰するには " +
+                          "``pwsh deploy/Clear-Quarantine.ps1 -Thread '$($cand.key)' -Reason '...'``。")
+            continue
+        }
+        if (Test-NaysayerHoldWaiting -State $naysayerHoldState -Key $cand.key -NowUtc $nowUtc) {
+            $nhRec = $naysayerHoldState[$cand.key]
+            $dispositions[$cand.key] = 'naysayer-held-wait'
+            Write-Log "naysayer-held-wait $($cand.key): reason=$($nhRec.last_reason) attempt(s)=$($nhRec.attempts) since $($nhRec.first_at); next attempt at $($nhRec.next_at), deadline $($nhRec.deadline), not launching"
             continue
         }
         # Spawn refused before start on an earlier tick, still inside its backoff (Takahito 2026-12-02):
@@ -8840,6 +9062,13 @@ try {
             elseif ($code -ne $SpawnRefusedBeforeStartExitCode) {
                 Write-Log "spawn-refused $($cand.key): episode kept (exit=$code rounds=$srRounds) — no proof that a role was spawned"
             }
+        }
+        # A run that ended with exit 0 or 2 ends this candidate's naysayer-hold episode (D-3b); no
+        # other exit touches it.
+        if ($naysayerHoldState.ContainsKey($cand.key) -and (Test-NaysayerHoldEpisodeOver -ExitCode $code)) {
+            [void]$naysayerHoldState.Remove($cand.key)
+            Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+            Write-Log "naysayer-hold $($cand.key): episode over (exit=$code)"
         }
         # Same for the ref-snapshot episode (see Test-RefSnapshotEpisodeOver).
         if ((Test-RefSnapshotEpisodeOver -ExitCode $code) -and
@@ -9232,6 +9461,33 @@ try {
             $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $output -RevertError "$($revert.error)"
         }
 
+        # EXIT CODE $NaysayerBackendHeldExitCode — the run ended on a transient Lexora hold
+        # (quota_hold / failure_hold) raised before anything was posted (design v2.1 D-3a). MUST stay
+        # above the generic non-zero branch. The LAUNCH is reverted so the hold is not counted in
+        # launches_same_head (three holds in a row would otherwise read as STALLED); retry-pending is
+        # untouched; no quarantine. The episode records the attempt and schedules the next one; the
+        # selection above gives it up at the deadline / attempt cap. If the revert FAILED the run takes
+        # the generic path below, and the episode is left as it is (a quarantine there ends it).
+        $naysayerHeldNote = ''
+        if ($code -eq $NaysayerBackendHeldExitCode) {
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            $nhPayload = Get-NaysayerHeldPayload -Output $output
+            if ($revert.ok) {
+                $dispositions[$cand.key] = 'naysayer-held'
+                if ($retryState.pending.ContainsKey($cand.key)) {
+                    $retryLaunched--
+                    Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — retry-pending kept, retry not consumed"
+                }
+                $nhRec = Update-NaysayerHoldEpisode -State $naysayerHoldState -Key $cand.key -Project $cand.project `
+                    -ThreadId $cand.thread_id -Payload $nhPayload -NowUtc ((Get-Date).ToUniversalTime())
+                Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+                Write-Log "naysayer-backend-held $($cand.key): exit=$code role=$($nhRec.role) reason=$($nhRec.last_reason) — LAUNCH reverted (not counted), no quarantine, retry-pending untouched; attempt $($nhRec.attempts) since $($nhRec.first_at), next attempt at $($nhRec.next_at), deadline $($nhRec.deadline); sweep CONTINUES"
+                continue
+            }
+            Write-Log "WARN naysayer-backend-held $($cand.key): LAUNCH commit NOT reverted — $($revert.error); the run WAS counted, so it takes the generic exit-1 path (retry, then quarantine)"
+            $naysayerHeldNote = "naysayer の backend (Lexora) が hold を返しました（reason=$($nhPayload.lexora_reason)）。LAUNCH の取り消しに失敗したため、この run は launches_same_head に数えられています（$($revert.error)）。"
+        }
+
         # NON-ZERO EXIT — retry once, then quarantine; notify; keep going. (T-retry-once-before-
         # quarantine, msg-5424: the FIRST failure goes to retry-pending and is relaunched on a later
         # tick; only a failed retry reaches the quarantine below.) The old wrapper broke the sweep here
@@ -9293,6 +9549,12 @@ try {
                 -FirstAttempt (Get-RetryFirstAttempt -Pending $first)
             $quarantineState[$cand.key] = $rec
             $newlyQuarantined++
+            # A quarantine ends the candidate's naysayer-hold episode (D-3b).
+            if ($naysayerHoldState.ContainsKey($cand.key)) {
+                [void]$naysayerHoldState.Remove($cand.key)
+                Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+                Write-Log "naysayer-hold $($cand.key): episode over (quarantined, exit=$code)"
+            }
             $firstCode = if ($first.error_code) { "$($first.error_code)" } else { "exit=$($first.exit_code)" }
             Write-Log "retry-failed→quarantined $($cand.key): exit=$code reason=$quarantineReason error_code=$errorCode rounds=$($verdict.rounds) last_msg=$($verdict.last_msg) (first failure: $firstCode at $firstIso) — sweep CONTINUES (signal is the notification, not the stop)"
 
@@ -9314,6 +9576,7 @@ try {
                                      "失敗したターンの reply は失われています。session_log を確認してください。"
             }
             if ($spawnRefusedNote) { $notificationBody += "`n$spawnRefusedNote" }
+            if ($naysayerHeldNote) { $notificationBody += "`n$naysayerHeldNote" }
             if ($reproHint) { $notificationBody += "`n$reproHint" }
             Send-StopNotificationIfChanged -State $notifyState -Key "__quarantine__/$($cand.key)" `
                 -Signature "${nowIso}:${code}:${quarantineReason}:${probeHead}" `
@@ -9495,6 +9758,14 @@ try {
         Write-Log "WARN gate admission invariant violated: $invariantViolation"
     }
     Write-Log ("dispositions: " + (($dispositions.Keys | Sort-Object | ForEach-Object { "$($_)=$($dispositions[$_])" }) -join ', '))
+
+    # naysayer-hold: one host-wide notice once the oldest open episode has lasted an hour (D-4).
+    # Sent by the wrapper itself (the stall-ledger is not changed by this design).
+    $nhNotice = Get-NaysayerHoldNotice -State $naysayerHoldState -NowUtc ((Get-Date).ToUniversalTime())
+    if ($null -ne $nhNotice) {
+        Send-NotificationIfChanged -State $notifyState -Key $nhNotice.key -Signature $nhNotice.signature -Message $nhNotice.message
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+    }
 
     # Merge-on-write for quarantine.json — the one state file an operator may edit concurrently
     # with the sweep (via Clear-Quarantine). The merge re-reads disk right before writing, so a
