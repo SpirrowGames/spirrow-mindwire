@@ -13,6 +13,9 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.conductor.gate_records import (
+    MERGE_SELF_MARK,
+    RelayRoute,
+    advisory_promotion_route,
     render_relay_heading,
     render_verdict_base_marker,
     verdict_base,
@@ -144,21 +147,88 @@ async def test_a_review_without_its_base_writes_no_marker() -> None:
     assert verdict_heads_on_base([body], "main") == frozenset()
 
 
-@pytest.mark.anyio
-async def test_the_routing_base_read_is_not_used_for_the_marker() -> None:
-    # An APPROVE with green CI and an implementer reads the base at relay time to route it.
-    # That read decides the route only; the marker still names no base.
-    driver = _BaseDriver("develop")
-    outcome = PrReviewOutcome(
+def _approve(base_ref: str | None) -> PrReviewOutcome:
+    return PrReviewOutcome(
         verdict=ReviewEvent.APPROVE,
         body="ok",
         ci_state=CiState.SUCCESS,
         head_sha=_HEAD,
-        base_ref=None,
+        base_ref=base_ref,
     )
-    body = await _post(outcome, driver)
-    assert len(driver.reads) == 1
+
+
+async def _relay_dict(outcome: PrReviewOutcome, driver: _BaseDriver) -> dict[str, Any]:
+    mcp = _ThreadMcp()
+    orch = PrReviewOrchestrator(mcp, driver=driver)  # type: ignore[arg-type]
+    return await orch._post_design_relay(
+        project="p", design_thread="T-x", pr_ref=_PR, outcome=outcome, implementer="H"
+    )
+
+
+@pytest.mark.anyio
+async def test_approve_on_the_reviewed_develop_base_merges() -> None:
+    driver = _BaseDriver(AssertionError("not read again"))
+    relay = await _relay_dict(_approve("develop"), driver)
+    assert relay["route"] is RelayRoute.MERGE
+    assert MERGE_SELF_MARK in str(relay["content"])
+    assert driver.reads == []
+
+
+@pytest.mark.anyio
+async def test_retargeted_approve_never_reaches_merge_self() -> None:
+    # PR #693 gate round 1 Obj-1: a green APPROVE reviewed against main, the PR then retargeted
+    # to develop before the relay. The route follows the reviewed base (main), so no MERGE-SELF
+    # is written and nothing reads the base again; the marker names main, so admission does not
+    # reuse the verdict on develop.
+    driver = _BaseDriver("develop")
+    relay = await _relay_dict(_approve("main"), driver)
+    body = str(relay["content"])
+    assert relay["route"] is RelayRoute.HUMAN
+    assert MERGE_SELF_MARK not in body
+    assert driver.reads == []
+    assert verdict_base(body) == "main"
+    assert verdict_heads_on_base([body], "develop") == frozenset()
+
+
+@pytest.mark.anyio
+async def test_approve_without_captured_base_never_merges() -> None:
+    # An APPROVE whose review did not capture its base (replay, head-unchanged skip) is routed
+    # as an unread base: the merge wait, never MERGE, even when the PR is on develop now. It
+    # carries no marker, so the next nomination is reviewed afresh.
+    driver = _BaseDriver("develop")
+    relay = await _relay_dict(_approve(None), driver)
+    body = str(relay["content"])
+    assert relay["route"] is RelayRoute.HUMAN
+    assert MERGE_SELF_MARK not in body
+    assert driver.reads == []
     assert verdict_base(body) is None
+    assert verdict_heads_on_base([body], "develop") == frozenset()
+
+
+def _advisory_relay(base: str | None) -> str:
+    marker = f"{render_verdict_base_marker(base)}\n\n" if base else ""
+    objections = '<!-- mindwire:objections v1 -->\n[{"class":"docs","where":"a","evidence":"b"}]'
+    return (
+        f"{render_relay_heading(_PR, _HEAD)}\n\nVERDICT: APPROVE (ci=success)\n\n"
+        f"{marker}{objections}\n\nNEXT: H"
+    )
+
+
+def test_promotion_merges_only_on_the_reviewed_base() -> None:
+    # PR #693 gate round 1 Obj-1, the R6 promotion path: the current base authorizes MERGE only
+    # when it equals the base the promoted verdict was reviewed against.
+    assert (
+        advisory_promotion_route(_advisory_relay("develop"), "H", "develop", CiState.SUCCESS)
+        is RelayRoute.MERGE
+    )
+    assert (
+        advisory_promotion_route(_advisory_relay("main"), "H", "develop", CiState.SUCCESS)
+        is RelayRoute.HUMAN
+    )
+    assert (
+        advisory_promotion_route(_advisory_relay(None), "H", "develop", CiState.SUCCESS)
+        is RelayRoute.HUMAN
+    )
 
 
 @pytest.mark.anyio

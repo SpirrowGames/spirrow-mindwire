@@ -1290,13 +1290,20 @@ def _ruleset_actively_enforces(
 # Design: Bohr msg-11656 §D2 (v0.1), Obj-1-4 / Obj-1-7 answered in msg-11658 (v0.2), unchanged
 # through v0.8 (msg-11662 / 11664), S2 scope msg-11711, Einstein go msg-11870 / msg-11965.
 #
-# * P4a — the clone has ``refs/remotes/origin/develop`` after ``git fetch --prune origin``. The
-#   same clone ref is what gh guard D1 reads (``gh_develop_missing``), so the two never disagree,
-#   and ``--prune`` makes a develop deleted on the remote disappear here too (Obj-1-7). A fetch
-#   that FAILED is not evidence that develop is missing (Obj-1-4): it defers the run as
-#   ``develop_check_unavailable`` (exit 11, no "create develop" task, the next tick checks again).
-#   A fetch that succeeded with no ref refuses the run as ``develop_branch_missing`` (exit 13),
-#   with the same "create develop" HUMAN-TASK text as D1.
+# * P4a — develop exists on the remote, and the clone has ``refs/remotes/origin/develop``.
+#   Whether develop exists is asked of the REMOTE (``git ls-remote --exit-code --heads origin
+#   refs/heads/develop``), not read off the clone's tracking refs: a clone whose configured fetch
+#   refspec names only ``main`` (``git clone --single-branch``) fetches successfully without
+#   ever obtaining develop, and a tracking-ref check would then ask a human to create a branch
+#   that exists (PR #693 gate round 1 Obj-2). When the remote has develop, the tracking ref is
+#   fetched explicitly (``+refs/heads/develop:refs/remotes/origin/develop``), whatever the
+#   refspec, because that clone ref is what gh guard D1 reads (``gh_develop_missing``). The
+#   ``git fetch --prune origin`` that runs first keeps a develop deleted on the remote from
+#   lingering in an ordinary clone (Obj-1-7). A fetch or probe that FAILED is not evidence that
+#   develop is missing (Obj-1-4): it defers the run as ``develop_check_unavailable`` (exit 11, no
+#   "create develop" task, the next tick checks again). Only the remote answering "no such
+#   branch" (ls-remote exit 2) refuses the run as ``develop_branch_missing`` (exit 13), with the
+#   same "create develop" HUMAN-TASK text as D1.
 # * P4b — the repository's default branch is ``main``.
 # * P4c — no ruleset applies to ``develop`` (``rules/branches/develop`` is empty): a ruleset on
 #   develop stops the loop merging there (docs/onboarding-a-project.md).
@@ -1317,6 +1324,10 @@ P4_FETCH_TIMEOUT_S = 120.0
 GitRunner = Callable[[Path, list[str], float], None]
 """Run ``git -C repo_dir <args>`` with a timeout; raise on a non-zero exit or a timeout."""
 
+RemoteBranchProbe = Callable[[Path, str, float], bool]
+"""Does ``origin`` of ``repo_dir`` have the branch? ``False`` only when the remote answered that it
+has no such branch; any other failure (unreachable, auth, timeout) raises."""
+
 RefReader = Callable[[Path, str], bool]
 """Does ``repo_dir`` hold the fully-qualified ref? ``False`` only when git says it is absent;
 any other failure raises."""
@@ -1325,7 +1336,7 @@ any other failure raises."""
 def _develop_missing_text(owner_repo: str) -> str:
     return (
         f"{DEVELOP_BRANCH_MISSING}: preflight P4a failed: {owner_repo} has no `develop` branch "
-        f"(`git fetch --prune origin` succeeded and `refs/remotes/origin/develop` is absent). "
+        f"(`git ls-remote --heads origin refs/heads/develop` answered: no such branch). "
         f"The role is NOT started; do not fall back to main. "
         f"HUMAN-TASK: {owner_repo} に main の先端から develop を作る "
         f"(default branch は main のまま、develop を名指しする ruleset は作らない; "
@@ -1340,6 +1351,7 @@ def preflight_develop_flow(
     remote_reader: RemoteReader | None = None,
     git_runner: GitRunner | None = None,
     ref_reader: RefReader | None = None,
+    remote_branch_probe: RemoteBranchProbe | None = None,
     clock: Clock | None = None,
     sleep: Sleep | None = None,
     deadline_s: float = PREFLIGHT_DEADLINE_S,
@@ -1353,6 +1365,7 @@ def preflight_develop_flow(
     remotes_of = remote_reader or _default_remote_reader
     run_git = git_runner or _default_git_runner
     has_ref = ref_reader or _default_ref_reader
+    remote_has = remote_branch_probe or _default_remote_branch_probe
     now = clock or time.monotonic
     fetcher = _P1Fetcher(api, deadline=now() + deadline_s, clock=now, sleep=sleep or time.sleep)
 
@@ -1364,31 +1377,54 @@ def preflight_develop_flow(
     slug = ", ".join(f"{o}/{r}" for o, r in repos) or str(repo_dir)
     first_owner, first_repo = next(iter(repos), ("", str(repo_dir)))
 
-    # P4a. Fetch first: the ref read is only evidence once the fetch has succeeded.
-    try:
-        run_git(repo_dir, ["fetch", "--prune", "origin"], P4_FETCH_TIMEOUT_S)
-    except Exception as exc:
-        detail = _cap(str(exc) or type(exc).__name__)
-        raise PreflightDeferredError(
+    # P4a. The remote is the authority on whether develop exists; the clone's tracking ref is
+    # then fetched explicitly, so a narrow fetch refspec cannot hide it.
+    def _unavailable(endpoint: str, exc: BaseException) -> PreflightDeferredError:
+        return PreflightDeferredError(
             owner=first_owner,
             repo=first_repo,
-            endpoint="git fetch --prune origin",
+            endpoint=endpoint,
             attempts=1,
-            last_stderr=detail,
+            last_stderr=_cap(str(exc) or type(exc).__name__),
             reason=DEVELOP_CHECK_UNAVAILABLE,
             checked=[],
             unchecked=["refs/remotes/origin/develop"],
-        ) from exc
+        )
+
     try:
-        present = has_ref(repo_dir, f"refs/remotes/origin/{DEVELOP_BRANCH}")
+        run_git(repo_dir, ["fetch", "--prune", "origin"], P4_FETCH_TIMEOUT_S)
+    except Exception as exc:
+        raise _unavailable("git fetch --prune origin", exc) from exc
+    try:
+        on_remote = remote_has(repo_dir, DEVELOP_BRANCH, P4_FETCH_TIMEOUT_S)
+    except Exception as exc:
+        raise _unavailable("git ls-remote --heads origin refs/heads/develop", exc) from exc
+    if not on_remote:
+        raise PreflightError(_develop_missing_text(slug), check="P4")
+    tracking = f"refs/remotes/origin/{DEVELOP_BRANCH}"
+    try:
+        run_git(
+            repo_dir,
+            ["fetch", "origin", f"+refs/heads/{DEVELOP_BRANCH}:{tracking}"],
+            P4_FETCH_TIMEOUT_S,
+        )
+    except Exception as exc:
+        raise _unavailable(f"git fetch origin +refs/heads/develop:{tracking}", exc) from exc
+    try:
+        present = has_ref(repo_dir, tracking)
     except Exception as exc:
         raise PreflightError(
-            f"preflight P4a failed: could not read refs/remotes/origin/develop in {repo_dir}: "
+            f"preflight P4a failed: could not read {tracking} in {repo_dir}: "
             f"{_cap(str(exc))}. Fail-closed.",
             check="P4",
         ) from exc
     if not present:
-        raise PreflightError(_develop_missing_text(slug), check="P4")
+        # The remote has develop and the explicit fetch succeeded, yet the ref is absent: an
+        # unexplained clone state, not a missing branch. Defer; never ask for develop to be made.
+        raise _unavailable(
+            f"git show-ref {tracking}",
+            RuntimeError(f"{tracking} absent after an explicit fetch of an existing develop"),
+        )
 
     # P4b / P4c, per repo the remotes name.
     undetermined: list[_Undetermined] = []
@@ -1508,6 +1544,35 @@ def _default_git_runner(repo_dir: Path, args: list[str], timeout_s: float) -> No
         errors="replace",
         check=True,
         timeout=timeout_s,
+    )
+
+
+def _default_remote_branch_probe(repo_dir: Path, branch: str, timeout_s: float) -> bool:
+    """``git ls-remote --exit-code --heads origin refs/heads/<branch>``: exit 0 present, exit 2
+    (no matching ref) absent, anything else — including a timeout — raises."""
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "ls-remote",
+            "--exit-code",
+            "--heads",
+            "origin",
+            f"refs/heads/{branch}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 2:
+        return False
+    raise subprocess.CalledProcessError(
+        proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
     )
 
 

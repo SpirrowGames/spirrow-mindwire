@@ -4669,9 +4669,9 @@ class NaysayerPrReviewDriver:
     async def fetch_pr_base_ref(self, pr: PrRef) -> str:
         """The PR's current ``base.ref``, fail-loud (one GitHub read).
 
-        For the verdict relay's router only (T-gate-relay-routes-develop-approvals-to-human D2):
-        the outcome of a path that never fetched the diff carries ``base_ref=None``, and an
-        APPROVE there may still be bound for an auto-merge base. Raises like
+        For the conductor's base reads (R6 admission and advisory promotion, through
+        ``PrReviewOrchestrator.read_base_ref``). The verdict relay's router no longer calls it:
+        only the base a review captured may route MERGE (PR #693 gate round 1 Obj-1). Raises like
         :meth:`GitHubClient.fetch_pr_base_and_head`; the caller turns any failure into "unknown".
         """
         base_ref, _head = await self._github.fetch_pr_base_and_head(pr)

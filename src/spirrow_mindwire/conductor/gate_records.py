@@ -970,13 +970,20 @@ def advisory_promotion_route(
     APPROVE: the row the second advisory APPROVE on the PR takes when the gate is fired again,
     here without firing it. So MERGE needs a base on :data:`AUTO_MERGE_BASES` and CI SUCCESS, and
     everything else, an unread base or CI included, is HUMAN (the merge wait).
+
+    The current ``base_ref`` counts only when it equals the base the promoted verdict was given
+    against (its verdict-base marker, :func:`verdict_base`): a verdict reviewed against ``main``
+    on a PR since retargeted to ``develop``, or one with no marker, is treated as an unread base
+    and goes to the merge wait, never MERGE (PR #693 gate round 1 Obj-1;
+    tests/test_verdict_base_key.py::test_promotion_merges_only_on_the_reviewed_base).
     """
+    reviewed_base = verdict_base(relay_body)
     return decide_relay_route(
         ReviewEvent.APPROVE,
         parse_objections(relay_body).status,
         1,
         implementer,
-        base_ref,
+        base_ref if base_ref is not None and base_ref == reviewed_base else None,
         ci_state,
     )
 

@@ -607,27 +607,20 @@ class PrReviewOrchestrator:
                 project=project, design_thread=design_thread, pr_ref=pr_ref
             )
         # D1/D2 (T-gate-relay-routes-develop-approvals-to-human msg-7582): the base decides whether
-        # an APPROVE is merged by the loop (MERGE) or waits for the human. The content-review path
-        # already read it; a path that did not (replay, head-unchanged skip) leaves it ``None``,
-        # and it is read here ONCE — only when it can change the answer: an APPROVE with an
-        # implementer, green CI and a known head that would otherwise stop at the human. Without
-        # a reviewed head there is nothing to bind the merge to, so the base counts as unknown.
+        # an APPROVE is merged by the loop (MERGE) or waits for the human. Only the base the review
+        # itself read, together with the head it reviewed, can authorize MERGE (PR #693 gate round
+        # 1 Obj-1): a base read here, after the review, could be a base the PR was retargeted to
+        # in between (reviewed against main, now on develop), and MERGE-SELF would then merge a
+        # diff no review examined. So nothing here reads the base again. An outcome that did not
+        # capture its base (replay, head-unchanged skip) routes as an unread base — the merge wait,
+        # never MERGE — and, carrying no verdict-base marker, is never reused by admission, so the
+        # next nomination is reviewed afresh
+        # (tests/test_verdict_base_key.py::test_retargeted_approve_never_reaches_merge_self,
+        # tests/test_verdict_base_key.py::test_approve_without_captured_base_never_merges).
         base_ref = outcome.base_ref if outcome.head_sha else None
         route = decide_relay_route(
             outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
         )
-        if (
-            route is RelayRoute.HUMAN
-            and base_ref is None
-            and implementer
-            and outcome.verdict is ReviewEvent.APPROVE
-            and outcome.ci_state is CiState.SUCCESS
-            and outcome.head_sha
-        ):
-            base_ref = await self._read_base_ref(pr_ref)
-            route = decide_relay_route(
-                outcome.verdict, objections, prior, implementer, base_ref, outcome.ci_state
-            )
         tail: list[str] = []
         if route is RelayRoute.IMPLEMENTER:
             assert implementer  # decide_relay_route never picks IMPLEMENTER without one
@@ -656,16 +649,14 @@ class PrReviewOrchestrator:
         # Einstein msg-11965 Obj-1-1): the marker names ONLY the base the review itself read,
         # together with the head it reviewed (``outcome.base_ref``, from the same
         # ``fetch_pr_base_and_head`` call). A base read here, after the review, could name a base
-        # the PR moved to in between and so record a main review as a develop one; the routing
-        # read above is never used for the marker, and nothing here reads the base again. A
+        # the PR moved to in between and so record a main review as a develop one; nothing here
+        # reads the base again. A
         # review that did not capture its base writes no marker, and an unmarked verdict is never
         # reused by admission (tests/test_verdict_base_key.py::
         # test_relay_marks_the_reviewed_base_not_the_moved_one,
-        # test_a_review_without_its_base_writes_no_marker).
-        verdict_base_ref = outcome.base_ref if outcome.head_sha else None
-        base_line = (
-            f"{render_verdict_base_marker(verdict_base_ref)}\n\n" if verdict_base_ref else ""
-        )
+        # test_a_review_without_its_base_writes_no_marker). The marker and the route read the
+        # same value (``base_ref`` above), so they cannot disagree.
+        base_line = f"{render_verdict_base_marker(base_ref)}\n\n" if base_ref else ""
         body = (
             f"{render_relay_heading(pr_ref, outcome.head_sha)}\n\n"
             f"VERDICT: {outcome.verdict.value} (ci={outcome.ci_state.value})\n\n"

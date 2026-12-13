@@ -346,7 +346,7 @@ _HEAD = "abcdef1"
 
 
 class _BaseDriver:
-    """The one driver method the relay router may call: ``fetch_pr_base_ref`` (D2)."""
+    """``fetch_pr_base_ref``, which the relay router must never call (PR #693 gate Obj-1)."""
 
     def __init__(self, base: str | Exception) -> None:
         self._base = base
@@ -526,39 +526,29 @@ async def test_d3_advisory_chain_on_develop_triages_once_then_merges() -> None:
     assert prior_advisory_approvals(pairs, _PR) == 2
 
 
-# ---- D2: the replay paths carry no base; the relay reads it once, only when it matters ------- #
-
-
-@pytest.mark.anyio
-async def test_d2_replay_approve_reads_the_base_once_and_merges_on_develop() -> None:
-    driver = _BaseDriver("develop")
-    outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
-    relay = await _relay_with(_ThreadMcp(), outcome, driver)
-    assert relay["route"] is RelayRoute.MERGE
-    assert driver.base_reads == [PrRef("o", "r", 7)]
-
-
-@pytest.mark.anyio
-async def test_d2_replay_approve_on_main_reads_once_and_waits() -> None:
-    driver = _BaseDriver("main")
-    outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
-    relay = await _relay_with(_ThreadMcp(), outcome, driver)
-    assert relay["route"] is RelayRoute.HUMAN
-    assert is_merge_wait_relay(relay["content"])
-    assert len(driver.base_reads) == 1
+# ---- D2: the replay paths carry no reviewed base, so they never merge ----------------------- #
+#
+# PR #693 gate round 1 Obj-1 (T-enforce-develop-branch-flow-all-repos S2): before, the relay read
+# the base once here for an APPROVE whose review captured none, and could route MERGE on it. That
+# read can see a base the PR was retargeted to after the review, so it authorized merging a diff
+# no review examined against that base. Only the reviewed base may authorize MERGE now.
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "exc", [MagickitMcpError("x"), RuntimeError("github down"), KeyError("base")]
+    "now_base",
+    ["develop", "main", MagickitMcpError("x"), RuntimeError("github down"), KeyError("base")],
 )
-async def test_d2_base_read_failure_fails_to_the_human(exc: Exception) -> None:
-    driver = _BaseDriver(exc)
+async def test_d2_replay_approve_never_reads_the_base_and_waits(
+    now_base: str | Exception,
+) -> None:
+    driver = _BaseDriver(now_base)
     outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
     relay = await _relay_with(_ThreadMcp(), outcome, driver)
     assert relay["route"] is RelayRoute.HUMAN
     assert is_merge_wait_relay(relay["content"])
-    assert len(driver.base_reads) == 1
+    assert not is_merge_self_relay(relay["content"])
+    assert driver.base_reads == []
 
 
 @pytest.mark.anyio

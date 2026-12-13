@@ -1,10 +1,11 @@
 """Preflight P4 — the develop branch flow (T-enforce-develop-branch-flow-all-repos D2).
 
 Design: Bohr msg-11656 §D2, Obj-1-4 / Obj-1-7 in msg-11658, unchanged through v0.8; S2 scope
-msg-11711. P4a: ``refs/remotes/origin/develop`` after ``git fetch --prune origin`` — a failed
-fetch defers (``develop_check_unavailable``, no "create develop" task), a missing ref refuses
-(``develop_branch_missing`` with the task). P4b: default branch is main. P4c: no ruleset on
-develop.
+msg-11711. P4a: the remote is asked whether develop exists (``git ls-remote``), then the tracking
+ref is fetched explicitly — a failed fetch or probe defers (``develop_check_unavailable``, no
+"create develop" task), only the remote answering "no such branch" refuses
+(``develop_branch_missing`` with the task; PR #693 gate round 1 Obj-2). P4b: default branch is
+main. P4c: no ruleset on develop.
 """
 
 from __future__ import annotations
@@ -46,11 +47,29 @@ def _healthy() -> dict[str, Any]:
 
 
 class _Git:
-    def __init__(self, *, fetch_error: Exception | None = None, has_develop: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        fetch_error: Exception | None = None,
+        has_develop: bool = True,
+        probe_error: Exception | None = None,
+        tracking_after_fetch: bool | None = None,
+    ) -> None:
         self.fetch_error = fetch_error
         self.has_develop = has_develop
+        self.probe_error = probe_error
+        self.tracking_after_fetch = (
+            has_develop if tracking_after_fetch is None else (tracking_after_fetch)
+        )
         self.calls: list[list[str]] = []
         self.reads: list[str] = []
+        self.probes: list[str] = []
+
+    def probe(self, _repo: Path, branch: str, _timeout: float) -> bool:
+        self.probes.append(branch)
+        if self.probe_error is not None:
+            raise self.probe_error
+        return self.has_develop
 
     def run(self, _repo: Path, args: list[str], _timeout: float) -> None:
         self.calls.append(args)
@@ -59,7 +78,7 @@ class _Git:
 
     def has_ref(self, _repo: Path, ref: str) -> bool:
         self.reads.append(ref)
-        return self.has_develop
+        return self.tracking_after_fetch
 
 
 def _p4(tmp_path: Path, git: _Git, responses: dict[str, Any] | None = None) -> None:
@@ -69,6 +88,7 @@ def _p4(tmp_path: Path, git: _Git, responses: dict[str, Any] | None = None) -> N
         remote_reader=lambda _p: [("origin", _URL)],
         git_runner=git.run,
         ref_reader=git.has_ref,
+        remote_branch_probe=git.probe,
         sleep=lambda _s: None,
     )
 
@@ -76,8 +96,13 @@ def _p4(tmp_path: Path, git: _Git, responses: dict[str, Any] | None = None) -> N
 def test_passes_when_develop_exists_default_is_main_and_no_ruleset(tmp_path: Path) -> None:
     git = _Git()
     _p4(tmp_path, git)
-    # The fetch prunes, and the ref is read only after it (Obj-1-7).
-    assert git.calls == [["fetch", "--prune", "origin"]]
+    # The fetch prunes (Obj-1-7), the remote is asked, and the tracking ref is fetched explicitly
+    # before it is read (PR #693 gate round 1 Obj-2).
+    assert git.calls == [
+        ["fetch", "--prune", "origin"],
+        ["fetch", "origin", "+refs/heads/develop:refs/remotes/origin/develop"],
+    ]
+    assert git.probes == ["develop"]
     assert git.reads == ["refs/remotes/origin/develop"]
 
 
@@ -105,6 +130,27 @@ def test_failed_fetch_defers_without_the_create_task(tmp_path: Path, error: Exce
     assert ei.value.reason == DEVELOP_CHECK_UNAVAILABLE
     assert "develop を作る" not in str(ei.value)
     assert git.reads == []  # a stale ref is never read as evidence
+    assert git.probes == []
+
+
+def test_failed_remote_probe_defers_without_the_create_task(tmp_path: Path) -> None:
+    # An ls-remote that could not answer (exit 128, timeout) is not "no such branch".
+    error = subprocess.CalledProcessError(128, ["git", "ls-remote"], stderr="fatal: unreachable")
+    git = _Git(probe_error=error, has_develop=False)
+    with pytest.raises(PreflightDeferredError) as ei:
+        _p4(tmp_path, git)
+    assert ei.value.reason == DEVELOP_CHECK_UNAVAILABLE
+    assert "develop を作る" not in str(ei.value)
+    assert git.reads == []
+
+
+def test_tracking_ref_absent_after_explicit_fetch_defers(tmp_path: Path) -> None:
+    # The remote has develop, so its absence from the clone is never read as a missing branch.
+    git = _Git(has_develop=True, tracking_after_fetch=False)
+    with pytest.raises(PreflightDeferredError) as ei:
+        _p4(tmp_path, git)
+    assert ei.value.reason == DEVELOP_CHECK_UNAVAILABLE
+    assert "develop を作る" not in str(ei.value)
 
 
 def test_default_branch_not_main_refuses(tmp_path: Path) -> None:
@@ -177,6 +223,44 @@ def test_real_git_reads_a_pruned_clone(tmp_path: Path) -> None:
     with pytest.raises(PreflightError) as ei:
         run(clone)
     assert ei.value.detail.startswith(DEVELOP_BRANCH_MISSING)
+
+
+def test_real_git_single_branch_clone_with_develop_passes(tmp_path: Path) -> None:
+    # PR #693 gate round 1 Obj-2: a clone whose fetch refspec names only main fetches without
+    # obtaining develop. P4a asks the remote, so it passes, and it leaves the tracking ref in the
+    # clone for gh guard D1 to read.
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    clone = tmp_path / "clone"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(tmp_path, "init", "-q", "-b", "main", str(seed))
+    git(
+        seed,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+    )
+    git(seed, "push", "-q", str(remote), "main", "main:develop")
+    git(tmp_path, "clone", "-q", "--single-branch", "--branch", "main", str(remote), str(clone))
+    tracking = ["git", "-C", str(clone), "show-ref", "--verify", "--quiet"]
+    assert subprocess.run([*tracking, "refs/remotes/origin/develop"]).returncode == 1
+
+    preflight_develop_flow(
+        clone,
+        api_caller=_api(_healthy()),
+        remote_reader=lambda _p: [("origin", _URL)],
+        sleep=lambda _s: None,
+    )
+    assert subprocess.run([*tracking, "refs/remotes/origin/develop"]).returncode == 0
 
 
 def test_loop_runner_preflight_runs_p4_after_p0_to_p3(
