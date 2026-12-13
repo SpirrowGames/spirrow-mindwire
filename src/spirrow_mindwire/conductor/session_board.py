@@ -206,11 +206,14 @@ class HolderNotice:
 #: Why a claimed row was left open at the end of a run (T-session-board-rows-leak-without-host-
 #: crash D-2). ``exit_unconfirmed``: the session was halted but the adapter did not report
 #: ``exit_confirmed is True``. ``end_unconfirmed``: the end was sent but the board did not confirm
-#: it. ``not_spawned``: the spawn raised and its process may exist. ``cleanup_incomplete``: the
-#: end attempt itself timed out, raised or was cancelled before it reached this claim.
+#: it. ``spawn_unconfirmed``: the spawn raised with no handle and no proof that no process started
+#: (a timeout, any other error, or a pre-start refusal after an earlier attempt timed out), so a
+#: process may exist under the row (PR #691 gate round 2 Obj-2-3: this cause was ``not_spawned``,
+#: which asserted an absence the conductor cannot establish). ``cleanup_incomplete``: the end
+#: attempt itself timed out, raised or was cancelled before it reached this claim.
 ROW_OPEN_EXIT_UNCONFIRMED = "exit_unconfirmed"
 ROW_OPEN_END_UNCONFIRMED = "end_unconfirmed"
-ROW_OPEN_NOT_SPAWNED = "not_spawned"
+ROW_OPEN_SPAWN_UNCONFIRMED = "spawn_unconfirmed"
 ROW_OPEN_CLEANUP_INCOMPLETE = "cleanup_incomplete"
 
 
@@ -631,7 +634,7 @@ __all__ = [
     "ROW_OPEN_CLEANUP_INCOMPLETE",
     "ROW_OPEN_END_UNCONFIRMED",
     "ROW_OPEN_EXIT_UNCONFIRMED",
-    "ROW_OPEN_NOT_SPAWNED",
+    "ROW_OPEN_SPAWN_UNCONFIRMED",
     "SOURCE_LOOP",
     "START_ATTEMPTS",
     "TOOL_DECLARE",

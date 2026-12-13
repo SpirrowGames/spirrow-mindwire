@@ -31,7 +31,7 @@ from spirrow_mindwire.conductor.session_board import (
     ROW_OPEN_CLEANUP_INCOMPLETE,
     ROW_OPEN_END_UNCONFIRMED,
     ROW_OPEN_EXIT_UNCONFIRMED,
-    ROW_OPEN_NOT_SPAWNED,
+    ROW_OPEN_SPAWN_UNCONFIRMED,
     TOOL_DECLARE,
     TOOL_LIST,
     RowOpenNotice,
@@ -470,7 +470,36 @@ def test_spawn_of_unknown_start_state_leaves_row_open_and_reports() -> None:
     with pytest.raises(RuntimeError, match="process may exist"):
         _run(chat, disp, board, sink)
     assert board.ends() == []
-    assert [(n.cause, n.exit_confirmed) for n in sink] == [(ROW_OPEN_NOT_SPAWNED, None)]
+    assert [(n.cause, n.exit_confirmed) for n in sink] == [(ROW_OPEN_SPAWN_UNCONFIRMED, None)]
+
+
+def test_spawn_timeout_then_refused_on_retry_leaves_row_open_and_reports() -> None:
+    """PR #691 gate round 2 Obj-2-4: attempt 1 timed out (its process may exist), attempt 2 was
+    refused before start. The refusal proves nothing about attempt 1's process, so the row is NOT
+    ended: no end declaration, exactly one ``spawn_unconfirmed`` notice. This pins the
+    ``attempt == 1`` guard in ``Conductor._spawn`` (dropping it ends the row and fails here)."""
+    from spirrow_mindwire.exceptions import AdapterSpawnTimeoutError
+
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    attempts: list[int] = []
+
+    async def _timeout_then_refuse(*a: Any, **k: Any) -> SessionHandle:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise AdapterSpawnTimeoutError(
+                "adapter.spawn_timeout: test", adapter_id="fault-injection", timeout_s=60.0
+            )
+        raise SpawnRefusedBeforeStart("pre-start check refused")
+
+    disp.spawn_instance = _timeout_then_refuse  # type: ignore[method-assign]
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    with pytest.raises(SpawnRefusedBeforeStart):
+        _run(chat, disp, board, sink)
+    assert len(attempts) == 2
+    assert board.ends() == []
+    assert [(n.cause, n.exit_confirmed) for n in sink] == [(ROW_OPEN_SPAWN_UNCONFIRMED, None)]
 
 
 def test_end_outcome_unknown_twice_reports_end_unconfirmed() -> None:

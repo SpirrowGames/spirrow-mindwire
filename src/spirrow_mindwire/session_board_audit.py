@@ -35,7 +35,6 @@ from pathlib import Path
 from typing import Any
 
 from .conductor.session_board import (
-    HOLDER_UNKNOWN,
     SOURCE_LOOP,
     classify_holder_record,
     list_board_rows,
@@ -154,11 +153,9 @@ async def audit(
                 record = load_record(uuid) if uuid else None
             except Exception:
                 record = None
-            classification = (
-                classify_holder_record(record, here=here, alive=alive)
-                if record is not None
-                else HOLDER_UNKNOWN
-            )
+            # classify_holder_record maps a missing record to HOLDER_UNKNOWN itself (PR #691 gate
+            # round 2 Obj-2-5: one place for that rule).
+            classification = classify_holder_record(record, here=here, alive=alive)
             rows.append(
                 OpenRow(
                     uuid=uuid,

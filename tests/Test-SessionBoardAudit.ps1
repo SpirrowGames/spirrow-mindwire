@@ -2,7 +2,7 @@
 #
 # What this file pins:
 #   * Test-SessionBoardAuditDue: no / garbage / future stamp is due; under 1h is not; 1h is due
-#   * Get-SessionBoardAuditNotices: one notice per row (key per uuid, signature <class>/<UTC day>),
+#   * Get-SessionBoardAuditNotices: one notice per row (key per uuid, signature = UTC day alone),
 #     one per unreadable project; nothing for an empty row
 #   * Invoke-SessionBoardAuditHourly: one probe per hour (a second tick in the hour runs nothing);
 #     the stamp is written before the run, so a failed run still counts; a failure never throws
@@ -77,9 +77,10 @@ try {
     $n = Get-SessionBoardAuditNotices -Row (Get-SessionBoardAuditRow -Stdout $stdout) -NowUtc $now
     Check 'one notice per row and per unreadable project' ($n.Count -eq 3) "count=$($n.Count)"
     Check 'row key is per uuid' ($n[0].key -eq '__session_board_open__/u-1')
-    Check 'row signature is class/UTC day' ($n[0].signature -eq 'unknown/2026-12-11' -and $n[1].signature -eq 'local_dead/2026-12-11')
+    Check 'row signature is the UTC day alone' ($n[0].signature -eq '2026-12-11' -and $n[1].signature -eq '2026-12-11')
+    Check 'row class is in the message' ($n[0].message -match 'class=unknown' -and $n[1].message -match 'class=local_dead')
     Check 'local_dead names the recover command' ($n[1].message -match 'session-board-recover --uuid u-2')
-    Check 'unreadable project notice' ($n[2].key -eq '__session_board_audit_unreadable__/q' -and $n[2].signature -eq 'audit_unreadable/2026-12-11')
+    Check 'unreadable project notice' ($n[2].key -eq '__session_board_audit_unreadable__/q' -and $n[2].signature -eq '2026-12-11')
     $empty = Get-SessionBoardAuditNotices -Row (Get-SessionBoardAuditRow -Stdout 'MINDWIRE_SESSION_BOARD_AUDIT {"rows": [], "unreadable": []}') -NowUtc $now
     Check 'empty audit, no notice' ($empty.Count -eq 0)
     Check 'no prefixed line, no row' ($null -eq (Get-SessionBoardAuditRow -Stdout 'nothing here'))
@@ -111,6 +112,23 @@ try {
     Check 'next UTC day: tried again' ($script:deliveries.Count -eq 6) "deliveries=$($script:deliveries.Count)"
     $null = Invoke-SessionBoardAuditHourly -StatePath $statePath -NowUtc $now.AddDays(1).AddHours(1) -Invoke $invoke -Send $send
     Check 'same day after a delivered send: suppressed' ($script:deliveries.Count -eq 6)
+
+    # PR #691 gate round 2 Obj-2-2: a row whose class changes within the UTC day (the conductor
+    # died while its row stayed open) gets no second attempt that day, whether the first send
+    # failed or was delivered; the next day it is tried again and the notice names the new class.
+    foreach ($firstOk in @($false, $true)) {
+        $script:sendOk = $firstOk
+        $script:deliveries = @()
+        $script:notify = @{}
+        $sp = Join-Path $tmp ("transition-$firstOk.json")
+        $alive = 'MINDWIRE_SESSION_BOARD_AUDIT {"rows": [{"uuid": "u-9", "project": "p", "thread": "T-9", "identity": "Heisenberg", "started_at": "2026-12-11T00:00:00+00:00", "class": "local_alive"}], "unreadable": []}'
+        $deadRow = $alive.Replace('local_alive', 'local_dead')
+        $null = Invoke-SessionBoardAuditHourly -StatePath $sp -NowUtc $now -Send $send -Invoke { param($t) @{ ok = $true; code = 0; stdout = $alive } }
+        $null = Invoke-SessionBoardAuditHourly -StatePath $sp -NowUtc $now.AddHours(1) -Send $send -Invoke { param($t) @{ ok = $true; code = 0; stdout = $deadRow } }
+        Check "same-day class change: no second attempt (first send ok=$firstOk)" ($script:deliveries.Count -eq 1 -and $script:deliveries[0] -match 'class=local_alive') "deliveries=$($script:deliveries.Count)"
+        $null = Invoke-SessionBoardAuditHourly -StatePath $sp -NowUtc $now.AddDays(1) -Send $send -Invoke { param($t) @{ ok = $true; code = 0; stdout = $deadRow } }
+        Check "class change: next UTC day names the new class (first send ok=$firstOk)" ($script:deliveries.Count -eq 2 -and $script:deliveries[1] -match 'class=local_dead') "deliveries=$($script:deliveries.Count)"
+    }
 
     # A failed run still counts as the hour's run and never throws.
     $statePath2 = Join-Path $tmp 'session-board-audit-2.json'

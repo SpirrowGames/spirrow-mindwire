@@ -10,11 +10,14 @@
 #   counts: a broken audit costs one attempt an hour, never one per tick.
 # * Notices go through the sweep's Send-NotificationIfChanged, with no state of their own (v2
 #   Obj-1-3 cut). Key = `__session_board_open__/<uuid>` (or `__session_board_audit_unreadable__/
-#   <project>`), signature = `<class>/<UTC date>`. So a row that stays open gets one notice ATTEMPT
-#   per UTC day: Send-NotificationIfChanged records the signature even when the send fails, so a
-#   failed send is not retried the same day, and is tried again the next day (go msg-11949: the
-#   guarantee is one attempt a day, not one delivery a day). Pinned by
-#   tests/Test-SessionBoardAudit.ps1.
+#   <project>`), signature = the UTC date alone (`yyyy-MM-dd`). So a row that stays open gets one
+#   notice ATTEMPT per UTC day: Send-NotificationIfChanged records the signature even when the send
+#   fails, so a failed send is not retried the same day, and is tried again the next day (go
+#   msg-11949: the guarantee is one attempt a day, not one delivery a day). The row's class is in
+#   the message, not the signature (PR #691 gate round 2 Obj-2-2): a row that turns local_alive ->
+#   local_dead within the day does not earn a second attempt that day; the next day's notice
+#   carries the new class. Pinned by tests/Test-SessionBoardAudit.ps1 ('same-day class change:
+#   no second attempt').
 # * Fail-open on the sweep: every failure is one log line, never a throw.
 #
 # Notice reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to a
@@ -65,14 +68,14 @@ function Get-SessionBoardAuditNotices {
         }
         $message = "⚠ session board に閉じられていない loop の行があります: $where`nuuid=$uuid class=$class started_at=$($r.started_at)`n" +
             "この行が残る間、同じスレッド・同じ identity の次の起動は重複で止まります。$hint"
-        $notices += @{ key = "__session_board_open__/$uuid"; signature = "$class/$day"; message = $message }
+        $notices += @{ key = "__session_board_open__/$uuid"; signature = $day; message = $message }
     }
     foreach ($u in @($Row.unreadable)) {
         if ($null -eq $u) { continue }
         $project = "$($u.project)"
         if (-not $project) { continue }
         $message = "⚠ session board の監査で $project の一覧を読めませんでした（$($u.detail)）。このプロジェクトの開いたままの行は確認できていません。"
-        $notices += @{ key = "__session_board_audit_unreadable__/$project"; signature = "audit_unreadable/$day"; message = $message }
+        $notices += @{ key = "__session_board_audit_unreadable__/$project"; signature = $day; message = $message }
     }
     return ,$notices
 }

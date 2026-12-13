@@ -8824,15 +8824,12 @@ try {
         $output = (& $inner @stallArgs @laneArgs @summonArgs *>&1) | ForEach-Object { "$_" }
         $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
         Remove-Item Env:MINDWIRE_SLOT_TURN_ID -ErrorAction SilentlyContinue
-        foreach ($holderNotice in @(Get-SessionBoardHolderNotices -Output $output)) {
-            Send-NotificationIfChanged -State $notifyState -Key $holderNotice.key `
-                -Signature $holderNotice.signature -Message $holderNotice.message
-        }
-        # D-2 (T-session-board-rows-leak-without-host-crash): rows the run left open. Read here,
-        # before anything branches on the exit code, so a raised run (exit 1) still notifies.
-        foreach ($rowOpenNotice in @(Get-SessionBoardRowOpenNotices -Output $output)) {
-            Send-NotificationIfChanged -State $notifyState -Key $rowOpenNotice.key `
-                -Signature $rowOpenNotice.signature -Message $rowOpenNotice.message
+        # Duplicate holders, and (D-2, T-session-board-rows-leak-without-host-crash) rows the run left
+        # open. Sent here, before anything branches on the exit code, so a raised run (exit 1) still
+        # notifies. One notice per send (deploy/lib/SessionBoardHolder.ps1 Send-SessionBoardRunNotices).
+        $null = Send-SessionBoardRunNotices -Output $output -Send {
+            param([string]$Key, [string]$Signature, [string]$Message)
+            Send-NotificationIfChanged -State $notifyState -Key $Key -Signature $Signature -Message $Message
         }
         # A3 (msg-8047 D-4, msg-9400 §1-§2, msg-9402 Obj-36-4): once the run's end is confirmed —
         # including the hard budget's confirmed kill (exit 6) — the slot is checked, recorded, and

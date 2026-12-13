@@ -48,24 +48,53 @@ try {
     $inner = $stub
     $output = (& $inner *>&1) | ForEach-Object { "$_" }
     $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
-    $sent = @()
-    foreach ($nt in @(Get-SessionBoardRowOpenNotices -Output $output)) { $sent += $nt.key }
+    $script:sent = @()
+    $null = Send-SessionBoardRunNotices -Output $output -Send {
+        param([string]$Key, [string]$Signature, [string]$Message)
+        $script:sent += , @($Key, $Signature)
+    }
     Assert-True ($code -eq 1) 'stub run exited 1'
-    Assert-True ($sent.Count -eq 1 -and $sent[0] -eq '__session_board_row_open__/u-1') 'row-open notice survives a non-zero exit'
+    Assert-True ($script:sent.Count -eq 1 -and $script:sent[0][0] -eq '__session_board_row_open__/u-1') 'row-open notice survives a non-zero exit'
 }
 finally { Remove-Item -LiteralPath $stubDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+# --- PR #691 gate round 2 Obj-2-1: the sweep's send loop, through a sender typed like
+# Send-NotificationIfChanged ([string] params). Each call is recorded as its own entry, so a nested
+# array arriving as one call shows up as one call with a joined key, not as N flattened keys.
+$script:calls = New-Object System.Collections.Generic.List[object]
+$typedSend = {
+    param([string]$Key, [string]$Signature, [string]$Message)
+    $script:calls.Add([pscustomobject]@{ key = $Key; signature = $Signature; message = $Message })
+}
+$script:calls.Clear()
+$sends = Send-SessionBoardRunNotices -Output @('conductor stopped: reason=adapter_error rounds=0') -Send $typedSend
+Assert-True ($sends -eq 0 -and $script:calls.Count -eq 0) 'run notices: zero lines, zero sends'
+$script:calls.Clear()
+$sends = Send-SessionBoardRunNotices -Output @() -Send $typedSend
+Assert-True ($sends -eq 0 -and $script:calls.Count -eq 0) 'run notices: empty output, zero sends'
+$script:calls.Clear()
+$sends = Send-SessionBoardRunNotices -Output @('noise', $open1, $open2) -Send $typedSend
+Assert-True ($sends -eq 2 -and $script:calls.Count -eq 2) 'run notices: two rows, two independent sends'
+Assert-True ($script:calls[0].key -eq '__session_board_row_open__/u-1' -and $script:calls[0].signature -eq 'exit_unconfirmed') 'run notices: first send carries only the first row'
+Assert-True ($script:calls[1].key -eq '__session_board_row_open__/u-2' -and $script:calls[1].signature -eq 'cleanup_incomplete') 'run notices: second send carries only the second row'
+Assert-True ($script:calls[0].message -match 'u-1' -and $script:calls[0].message -notmatch 'u-2') 'run notices: messages are not merged'
+$script:calls.Clear()
+$sends = Send-SessionBoardRunNotices -Output @($dead, $unknown, $open1) -Send $typedSend
+Assert-True ($sends -eq 3 -and $script:calls.Count -eq 3) 'run notices: two holders and one row, three sends'
+Assert-True ($script:calls[0].key -eq '__session_board_holder__/h-1' -and $script:calls[1].key -eq '__session_board_holder__/h-2' -and $script:calls[2].key -eq '__session_board_row_open__/u-1') 'run notices: holders then rows, one key each'
 
 # Source order in the sweep: the row-open notices are sent after the run's output is captured and
 # before any branch on $code, so no exit code can skip them.
 $src = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1') -Raw
 $iInner = $src.IndexOf('$output = (& $inner')
-$iRowOpen = $src.IndexOf('Get-SessionBoardRowOpenNotices -Output $output')
+$iRowOpen = $src.IndexOf('Send-SessionBoardRunNotices -Output $output')
 $iCodeAssign = $src.IndexOf('$code = ', $iInner)
 $afterAssign = $src.IndexOf("`n", $iCodeAssign)
 $firstCodeUse = [regex]::Match($src.Substring($afterAssign), '\$code\b')
 Assert-True ($iInner -gt 0 -and $iRowOpen -gt $iInner) 'sweep: row-open notices read from the captured output'
 Assert-True ($firstCodeUse.Success -and $iRowOpen -lt ($afterAssign + $firstCodeUse.Index)) 'sweep: row-open notices sent before any use of $code'
 Assert-True ($src.Substring($iRowOpen, 300) -match 'Send-NotificationIfChanged') 'sweep: row-open notices go through Send-NotificationIfChanged'
+Assert-True (-not ($src -match '@\(Get-SessionBoard(Holder|RowOpen)Notices')) 'sweep: no @(...) around a notice reader (nested-array send)'
 
 if ($failed -gt 0) { Write-Host "$failed failed"; exit 1 }
 Write-Host 'all passed'

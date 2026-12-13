@@ -240,7 +240,7 @@ from .session_board import (
     ROW_OPEN_CLEANUP_INCOMPLETE,
     ROW_OPEN_END_UNCONFIRMED,
     ROW_OPEN_EXIT_UNCONFIRMED,
-    ROW_OPEN_NOT_SPAWNED,
+    ROW_OPEN_SPAWN_UNCONFIRMED,
     SessionBoard,
     SessionClaim,
 )
@@ -4965,7 +4965,7 @@ class Conductor:
             confirmed: bool | None = None
             if handle is None:
                 if identity not in self._board_refused:
-                    board.report_row_open(claim, ROW_OPEN_NOT_SPAWNED)
+                    board.report_row_open(claim, ROW_OPEN_SPAWN_UNCONFIRMED)
                     self._board_claims.pop(identity, None)
                     continue
                 confirmed = True

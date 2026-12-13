@@ -73,3 +73,22 @@ function Get-SessionBoardRowOpenNotices {
     }
     return ,$notices
 }
+
+# Both notice kinds above, sent from one run's captured output (PR #691 gate round 2 Obj-2-1).
+# The readers return their list with `return ,$notices` (one pipeline object); the caller must take
+# it by assignment and iterate the variable. Wrapping the CALL in `@(...)` instead keeps that list as
+# ONE nested element, so the loop ran once with array-valued .key/.signature/.message — two notices
+# collapsed into one malformed send, and zero notices still made one empty send. The sweep calls
+# this function, so the iteration shape it runs is the one tests/Test-SessionBoardHolder.ps1 pins
+# ('run notices: zero lines, zero sends' and 'run notices: two rows, two independent sends').
+# -Send is param([string]$Key, [string]$Signature, [string]$Message) (Send-NotificationIfChanged
+# in the sweep). Returns the number of sends.
+function Send-SessionBoardRunNotices {
+    param([string[]]$Output, [Parameter(Mandatory)][scriptblock]$Send)
+    $holderNotices = Get-SessionBoardHolderNotices -Output $Output
+    $rowOpenNotices = Get-SessionBoardRowOpenNotices -Output $Output
+    $sends = 0
+    foreach ($n in $holderNotices) { $null = & $Send $n.key $n.signature $n.message; $sends++ }
+    foreach ($n in $rowOpenNotices) { $null = & $Send $n.key $n.signature $n.message; $sends++ }
+    return $sends
+}
