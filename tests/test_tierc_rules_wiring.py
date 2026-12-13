@@ -135,6 +135,53 @@ class TestPerJudgementRules:
         errors = [r for r in caplog.records if "tierc rules unavailable" in r.getMessage()]
         assert len(errors) == 2
 
+    def test_proceed_first_on_a_source_only_adapter_is_judged(self, docs: Docs) -> None:
+        """#695 round 1 Obj-1-1: an adapter built with only ``rules_source`` (no ``rules`` /
+        ``initial``) acquires rules for a proceed handoff that comes before any escalation, judges
+        it, and stamps the version it used."""
+        clients: list[FakeClient] = []
+
+        def factory() -> FakeClient:
+            c = FakeClient(_decide_payload())
+            clients.append(c)
+            return c
+
+        adapter = DeciderLexoraAdapter(
+            tierc_mode="shadow", client_factory=factory, rules_source=_source(docs)
+        )
+        assert adapter.rules is None
+        dr = asyncio.run(adapter.clear_proceed(_state()))
+        assert dr is not None and len(clients) == 1 and len(clients[0].bodies) == 1
+        assert dr.rules_commit == _git(docs.clone, "rev-parse", "refs/remotes/origin/main")
+        assert dr.rules_via == "clone" and dr.rules_fetched_at is not None
+        assert dr.rules_sha256 == parse_tierc_rules(RULES_V1, source="x").sha256
+
+    def test_proceed_picks_up_a_new_commit(self, docs: Docs) -> None:
+        """D-6 on the proceed path: the next proceed judgement uses the new commit."""
+        adapter = _build(_source(docs))
+        new_commit = docs.publish(RULES_V2, "v2")
+        dr = asyncio.run(adapter.clear_proceed(_state()))
+        assert dr is not None and dr.rules_commit == new_commit
+        assert dr.rules_sha256 == parse_tierc_rules(RULES_V2, source="x").sha256
+
+    def test_proceed_off_mode_does_not_acquire(self, docs: Docs) -> None:
+        calls: list[int] = []
+
+        class _Src:
+            last_magickit_error = None
+
+            def load(self) -> Any:
+                calls.append(1)
+                raise AssertionError("must not be read in mode off")
+
+        adapter = DeciderLexoraAdapter(
+            tierc_mode="off",
+            client_factory=lambda: FakeClient(_decide_payload()),
+            rules_source=_Src(),  # type: ignore[arg-type]
+        )
+        assert asyncio.run(adapter.clear_proceed(_state())) is None
+        assert calls == []
+
     def test_stale_read_carries_the_note(self, docs: Docs) -> None:
         source = _source(docs)
         adapter = _build(source)
