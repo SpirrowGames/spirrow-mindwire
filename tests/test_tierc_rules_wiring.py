@@ -164,7 +164,7 @@ class TestPerJudgementRules:
         assert dr is not None and dr.rules_commit == new_commit
         assert dr.rules_sha256 == parse_tierc_rules(RULES_V2, source="x").sha256
 
-    def test_proceed_off_mode_does_not_acquire(self, docs: Docs) -> None:
+    def test_proceed_off_mode_does_not_acquire(self) -> None:
         calls: list[int] = []
 
         class _Src:
