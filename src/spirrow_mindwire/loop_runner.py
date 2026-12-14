@@ -1858,8 +1858,9 @@ def _preflight(cfg: Stage3LoopConfig) -> None:
         return
     try:
         repos = preflight_gate(Path(cfg.repo_dir))
-        # P4 (T-enforce-develop-branch-flow-all-repos D2): develop exists after a pruning fetch,
-        # the default branch is main, and no ruleset names develop. Same exits as P0-P3.
+        # P4 (T-enforce-develop-branch-flow-all-repos D2): develop exists on the remote (an
+        # ls-remote probe, then an explicit tracking fetch), the default branch is main, and no
+        # ruleset names develop. Same exits as P0-P3.
         preflight_develop_flow(Path(cfg.repo_dir))
     except (PreflightError, PreflightDeferredError):
         # PreflightDeferredError: transiently unconfirmed, not a failure of the thread —

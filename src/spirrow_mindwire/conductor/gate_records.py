@@ -719,6 +719,13 @@ def is_merge_self_relay(body: str) -> bool:
 #: not contained, and otherwise hands a manual develop merge to the human. The hand-off lines are
 #: quoted inline (in backticks, never at column zero) so the relay body never parses as one —
 #: tests/test_relay_route.py::test_merge_self_instruction_is_inert_to_every_relay_reader.
+#:
+#: PR #693 gate round 3 Obj-1: table B's first row is a PR the query positively saw move (OPEN,
+#: with another head or another base). It wins over every unknown row, so a retargeted PR goes
+#: back to the gate instead of to a manual develop merge; and both manual-merge HUMAN-TASKs make
+#: the human re-check OPEN / reviewed head / develop base before merging
+#: (tests/test_relay_route.py::test_merge_self_recovery_moved_pr_precedes_every_unknown_row,
+#: tests/test_relay_route.py::test_merge_self_manual_merge_requires_pr_identity_check).
 MERGE_SELF_INSTRUCTION = (
     "base が自動 merge の許可リスト (develop) にある PR の APPROVE で、CI は緑。human に merge を"
     "頼まず、自分で merge すること。PR とレビューした sha は、上の `MERGE-SELF:` 行の `pr=` と "
@@ -754,21 +761,27 @@ MERGE_SELF_INSTRUCTION = (
     "(0 = 含む、1 = 含まない、それ以外 = 判定できない)\n"
     "   結果を表 B で上から順に評価し、最初に当たった行で分類を決める。\n"
     "4. 分類ごとにすること:\n"
+    "   - 対象変更: PR は OPEN のままだが、merge しようとした PR ではなくなっている。merge せず、"
+    "人への作業も出さずに、表 A の 3 行目に従う (develop の包含が判定できなくても、この分類が"
+    "先に決まる)。\n"
     "   - 更新済み: push は失敗に終わったが develop には入っていた、と書き、表 A の 1 行目と同じ"
     "く merge commit を報告して proposer に `NEXT:` で渡す。人への作業は出さない。\n"
-    "   - 照会時点で未包含: headRefOid がレビューした sha と違う、または baseRefName が develop で"
-    "なければ表 A の 3 行目に従う。どちらも変わっていなくて、失敗が push の non-fast-forward "
+    "   - 照会時点で未包含: 失敗が push の non-fast-forward "
     "による拒否で、まだ再試行していなければ、手順 2 の b "
     "から 1 回だけやり直す (再試行はこの場合の 1 回だけ)。それ以外は、「照会時点 (<時刻>) で "
     "origin/develop <sha> は head <sha> を含まず、PR は OPEN」と書き (push が届かなかったとは"
     "書かない)、返信の最後を `HUMAN-TASK: <owner/repo#n> を develop へ手で merge する (merge の"
-    "前に、develop に head <sha> が入っていないことをもう一度確かめる。head <sha> は gate "
+    "前に、PR が OPEN で head が <sha>・base が develop のままであること、develop に head <sha> "
+    "が入っていないことをもう一度確かめ、PR が変わっていれば merge せずこのスレッドで gate に"
+    "戻す。head <sha> は gate "
     "APPROVE・CI success 済み。loop の <コマンド> は <分類> で失敗)`、`TIER-C-CHECK: none`、"
     "`NEXT: human` の 3 行にする。\n"
     "   - 結果不明: 「push の結果は不明」と書き、push したかどうかは断定しない。返信の最後を "
-    "`HUMAN-TASK: <owner/repo#n> について remote の develop を確かめ、head <sha> が入っていな"
-    "ければ develop へ手で merge する (loop の <コマンド> は <分類> で失敗し、状態の照会もでき"
-    "なかった)`、`TIER-C-CHECK: none`、`NEXT: human` の 3 行にする。\n"
+    "`HUMAN-TASK: <owner/repo#n> について PR と remote の develop を確かめ、PR が OPEN で head が"
+    " <sha>・base が develop のままで、develop に head <sha> が入っていないときに限り develop へ"
+    "手で merge する。PR が変わっていれば merge せずこのスレッドで gate に戻す (loop の <コマンド>"
+    " は <分類> で失敗し、状態の照会もできなかった)`、`TIER-C-CHECK: none`、`NEXT: human` の "
+    "3 行にする。\n"
     "   人に渡すときの本文には、対象の PR と merge しようとした head の sha、失敗したコマンドと"
     "エラーの分類 (認証・権限・ruleset や hook の拒否・conflict・non-fast-forward・不明) を書く。"
     "値や秘密は書かない。\n"
@@ -786,16 +799,18 @@ MERGE_SELF_INSTRUCTION = (
     "表 B (手順 3 の照会。上から順に評価する):\n"
     "| 順 | 条件 | 分類 |\n"
     "|---|---|---|\n"
-    "| 1 | 手順 3 a の fetch が失敗した | 結果不明 |\n"
-    "| 2 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |\n"
-    "| 3 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |\n"
-    "| 4 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |\n"
-    "| 5 | 祖先判定が 0、かつ PR が MERGED | 更新済み |\n"
-    "| 6 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |\n"
-    "| 7 | 上のどれにも当たらない組み合わせ (0 と OPEN、1 と MERGED、CLOSED など) | 結果不明 |\n"
+    "| 1 | `gh pr view` が成功し、PR が OPEN で、headRefOid がレビューした sha と違う、または "
+    "baseRefName が develop でない (fetch や祖先判定の成否によらない) | 対象変更 |\n"
+    "| 2 | 手順 3 a の fetch が失敗した | 結果不明 |\n"
+    "| 3 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |\n"
+    "| 4 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |\n"
+    "| 5 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |\n"
+    "| 6 | 祖先判定が 0、かつ PR が MERGED | 更新済み |\n"
+    "| 7 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |\n"
+    "| 8 | 上のどれにも当たらない組み合わせ (0 と OPEN、1 と MERGED、CLOSED など) | 結果不明 |\n"
     "\n"
     "`TIER-C:` 行は書かないこと (develop への merge は Tier A)。人に渡すのは手順 4 の 2 つの"
-    "場合だけ。"
+    "場合 (照会時点で未包含・結果不明) だけ。"
 )
 
 #: Objection-parse statuses that mean "no advisory to triage". ``MISSING`` is here on purpose:

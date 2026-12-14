@@ -346,7 +346,9 @@ _HEAD = "abcdef1"
 
 
 class _BaseDriver:
-    """``fetch_pr_base_ref``, which the relay router must never call (PR #693 gate Obj-1)."""
+    """``fetch_pr_base_ref``. The router never uses it as its input (PR #693 gate round 1 Obj-1);
+    the relay calls it only on the MERGE route, as a check that the reviewed base is still the
+    PR's base (round 2 Obj-1). Tests that must not reach that check pass an exception."""
 
     def __init__(self, base: str | Exception) -> None:
         self._base = base
@@ -657,23 +659,20 @@ def test_merge_self_instruction_snapshot() -> None:
         "(0 = 含む、1 = 含まない、それ以外 = 判定できない)",
         "結果を表 B で上から順に評価し、最初に当たった行で分類を決める",
         # table B (msg-11672), verbatim order
-        "| 1 | 手順 3 a の fetch が失敗した | 結果不明 |",
-        "| 2 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |",
-        "| 3 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |",
-        "| 4 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |",
-        "| 5 | 祖先判定が 0、かつ PR が MERGED | 更新済み |",
-        "| 6 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |",
-        "| 7 | 上のどれにも当たらない組み合わせ",
+        "| 2 | 手順 3 a の fetch が失敗した | 結果不明 |",
+        "| 3 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |",
+        "| 4 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |",
+        "| 5 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |",
+        "| 6 | 祖先判定が 0、かつ PR が MERGED | 更新済み |",
+        "| 7 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |",
+        "| 8 | 上のどれにも当たらない組み合わせ",
         # per-class handling
         "- 更新済み: push は失敗に終わったが develop には入っていた",
         "人への作業は出さない",
         "失敗が push の non-fast-forward による拒否で、まだ再試行していなければ",
         "1 回だけやり直す (再試行はこの場合の 1 回だけ)",
         "PR は OPEN」と書き (push が届かなかったとは書かない)",
-        "develop へ手で merge する (merge の前に、develop に head <sha> が入っていないことを"
-        "もう一度確かめる。",
         "「push の結果は不明」と書き、push したかどうかは断定しない",
-        "head <sha> が入っていなければ develop へ手で merge する",
         "`TIER-C-CHECK: none`、`NEXT: human` の 3 行にする",
         "値や秘密は書かない",
         # table A
@@ -692,7 +691,63 @@ def test_merge_self_instruction_snapshot() -> None:
     assert "merge の再試行はしない" not in instr
     assert "どの行でも `TIER-C:` 行や `NEXT: human` は書かないこと" not in instr
     digest = hashlib.sha256(instr.encode("utf-8")).hexdigest()
-    assert digest == "628fb28707200fe7fbfaf852e0e285bd363dc8b19822e55153ace1945216acf9"
+    assert digest == "16d1818382fa3ff05ee1c26f390ab14cc168b953e695727eb7e3669501b39c5f"
+
+
+def _table_b_rows(instr: str) -> list[tuple[int, str, str]]:
+    rows: list[tuple[int, str, str]] = []
+    after = instr.split("表 B", 1)[1]
+    for line in after.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and cells[0].isdigit():
+            rows.append((int(cells[0]), cells[1], cells[2]))
+    return rows
+
+
+def test_merge_self_recovery_moved_pr_precedes_every_unknown_row() -> None:
+    """PR #693 gate round 3 Obj-1: a PR the recovery query saw OPEN with another head or another
+    base is classified 対象変更 (back to the gate) BEFORE any 結果不明 row, so a failed fetch,
+    cat-file or ancestry check never turns a retargeted PR into a manual develop merge."""
+    instr = MERGE_SELF_INSTRUCTION
+    rows = _table_b_rows(instr)
+    assert [n for n, _c, _k in rows] == list(range(1, 9))
+    first_n, first_cond, first_class = rows[0]
+    assert first_class == "対象変更"
+    for needle in (
+        "`gh pr view` が成功し",
+        "OPEN",
+        "headRefOid がレビューした sha と違う",
+        "baseRefName が develop でない",
+        "fetch や祖先判定の成否によらない",
+    ):
+        assert needle in first_cond, needle
+    # every row that can end in a manual merge comes after it
+    for n, _cond, klass in rows[1:]:
+        assert klass != "対象変更"
+        if klass in ("結果不明", "照会時点で未包含"):
+            assert n > first_n
+    # and the class's handling is "gate, no human task"
+    handling = instr.split("   - 対象変更:", 1)[1].split("\n   - ", 1)[0]
+    assert "表 A の 3 行目に従う" in handling
+    assert "人への作業も出さず" in handling
+    assert "HUMAN-TASK" not in handling
+    row3 = "| 3. open で、head がレビューした sha と違う、または baseRefName が develop でない"
+    assert row3 in instr and "`NEXT: pr-review <PR>` で gate に戻す" in instr
+
+
+def test_merge_self_manual_merge_requires_pr_identity_check() -> None:
+    """PR #693 gate round 3 Obj-1: both manual-merge hand-offs (照会時点で未包含 and 結果不明)
+    make the human confirm OPEN, the reviewed head and the develop base before merging, and say
+    to send a changed PR back to the gate instead of merging it."""
+    instr = MERGE_SELF_INSTRUCTION
+    tasks = [part.split("`", 1)[0] for part in instr.split("`HUMAN-TASK: ")[1:]]
+    assert len(tasks) == 2
+    for task in tasks:
+        assert "PR が OPEN で head が" in task, task
+        assert "base が develop のまま" in task, task
+        assert "merge せずこのスレッドで gate に戻す" in task, task
+    unknown = tasks[1]
+    assert "ときに限り develop へ手で merge する" in unknown
 
 
 # ---- msg-7591 "実装時の要件": every command the instruction tells the implementer to run ------ #
@@ -731,7 +786,8 @@ _EXPECTED_COMMANDS = [
     "gh pr view",
     "git cat-file -e <レビューした sha>^{commit}",
     "git merge-base --is-ancestor <レビューした sha> origin/develop",
-    "gh pr view",
+    "gh pr view",  # table B row 1 (PR #693 gate round 3 Obj-1): a moved PR, read by step 3 b
+    "gh pr view",  # table B row 3: the same read failed
 ]
 
 #: Tier C as the implementer system prompt states it (merge/push to main, force-push, history

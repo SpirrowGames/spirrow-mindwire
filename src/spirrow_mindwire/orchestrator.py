@@ -611,8 +611,10 @@ class PrReviewOrchestrator:
         # itself read, together with the head it reviewed, can authorize MERGE (PR #693 gate round
         # 1 Obj-1): a base read here, after the review, could be a base the PR was retargeted to
         # in between (reviewed against main, now on develop), and MERGE-SELF would then merge a
-        # diff no review examined. So nothing here reads the base again. An outcome that did not
-        # capture its base (replay, head-unchanged skip) routes as an unread base — the merge wait,
+        # diff no review examined. So the route's input is never a base read here: it is the
+        # captured base only (a current-base read on the MERGE route below can only narrow it to
+        # the merge wait, never widen it). An outcome that did not capture its base (replay,
+        # head-unchanged skip) routes as an unread base — the merge wait,
         # never MERGE — and, carrying no verdict-base marker, is never reused by admission, so the
         # next nomination is reviewed afresh
         # (tests/test_verdict_base_key.py::test_retargeted_approve_never_reaches_merge_self,
@@ -669,8 +671,8 @@ class PrReviewOrchestrator:
         # Einstein msg-11965 Obj-1-1): the marker names ONLY the base the review itself read,
         # together with the head it reviewed (``outcome.base_ref``, from the same
         # ``fetch_pr_base_and_head`` call). A base read here, after the review, could name a base
-        # the PR moved to in between and so record a main review as a develop one; nothing here
-        # reads the base again. A
+        # the PR moved to in between and so record a main review as a develop one, so the
+        # current-base check on the MERGE route above never feeds the marker. A
         # review that did not capture its base writes no marker, and an unmarked verdict is never
         # reused by admission (tests/test_verdict_base_key.py::
         # test_relay_marks_the_reviewed_base_not_the_moved_one,
