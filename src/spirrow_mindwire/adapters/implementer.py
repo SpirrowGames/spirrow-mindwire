@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import sys
 import time
@@ -87,7 +88,12 @@ from ..claude_code.tools.readonly_server import (
     READONLY_SERVER_NAME,
     build_readonly_mcp_server,
 )
-from ..conductor.handoff import build_handoff_protocol_block
+from ..conductor.handoff import (
+    StopLine,
+    build_handoff_protocol_block,
+    parse_next_token,
+    terminal_form_roster_free,
+)
 from ..conductor.run_budget import RUN_KILL_UNCONFIRMED_EXIT_CODE
 from ..dispatcher.event_log import spawn_ready_event
 from ..exceptions import (
@@ -134,6 +140,7 @@ from ._sdk_job_hook import (
     JobState,
 )
 from ._session_isolation import session_isolation_kwargs
+from ._stall_observer import StallObserver, job_activity_fields, spawn_env_has_api_key
 from ._turn_telemetry import (
     TurnTelemetryState,
     log_context_usage,
@@ -232,6 +239,59 @@ async def _drain_reply_bounded(
     with contextlib.suppress(BaseException):
         task.result()
     raise SdkTurnTimeoutError(f"SDK turn did not finish inside {turn_timeout_seconds}s")
+
+
+logger = logging.getLogger(__name__)
+
+
+class _ObservedClient:
+    """The session client as the turn drain sees it: every streamed message also goes to the
+    stall watch (observation only — the message itself is passed on unchanged)."""
+
+    def __init__(self, inner: _SdkClient, observer: StallObserver) -> None:
+        self._inner = inner
+        self._observer = observer
+
+    async def receive_response(self) -> Any:
+        async for msg in self._inner.receive_response():
+            self._observer.observe(msg)
+            yield msg
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def turn_deadline_block(deadline: datetime) -> str:
+    """D3 (v3 §3 / v6): the turn's ceiling as an absolute UTC time, and the rules that follow."""
+    stamp = deadline.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (
+        f"TURN DEADLINE: this turn is cut off at {stamp} (UTC); nothing unpushed survives the "
+        "cut. Check the clock (`date -u`) before anything long.\n"
+        "- Before a long gate or build, commit and push what you have to your feature branch, "
+        "so a cut-off turn still leaves it on the remote.\n"
+        "- Do not start a step that cannot finish before the deadline; stop at a clean point and "
+        "use CONTINUE instead.\n"
+        "- Do not end the turn relying on a background job's result: nothing reads it after the "
+        "turn ends. Wait for it in the turn, or do not start it.\n"
+        "- A job that needs hours does not fit one turn: hand it back to the proposer to re-cut "
+        "the scope instead of starting it."
+    )
+
+
+def has_control_line(body: str) -> bool:
+    """Does ``body`` end in a control line the conductor reads (a ``NEXT:`` or ``STOP: done``)?"""
+    if parse_next_token(body) is not None:
+        return True
+    return isinstance(terminal_form_roster_free(body), StopLine)
+
+
+#: D4's dedicated prompt (v2): asks only for the missing control line, not a new reply.
+CONTROL_LINE_REPAIR_PROMPT = (
+    "Your reply above did not end with a control line, so the conductor cannot route it. "
+    "Reply with ONLY the control line(s) it should have ended with (for example `NEXT: <name>`, "
+    "or `STOP: done`, with any `BLOCKED-ON:` / `CONTINUE:` line it needs directly above). "
+    "Do not repeat or change the reply, and do not run any tool."
+)
 
 
 def _read_float_env(name: str, default: float) -> float:
@@ -624,6 +684,7 @@ class ImplementerSdkAdapter:
         turn_timeout_seconds: float | None = None,
         on_shutdown_unconfirmed: ShutdownUnconfirmedHook | None = None,
         exit_on_unconfirmed_job: bool = False,
+        control_line_repair: bool = False,
         sdk_executable_path: str | None = None,
         job_module: Any = None,
         ledger_mcp: McpToolCaller | None = None,
@@ -703,6 +764,9 @@ class ImplementerSdkAdapter:
         # v6 §2 second entry: opt-in, set by the production wiring (loop_runner.build_implementer)
         # so a test's fake job module that cannot confirm an exit never ends the test process.
         self._exit_on_unconfirmed_job = exit_on_unconfirmed_job
+        # D4 (v6 §5): off until the auth route is confirmed as subscription (v4 §5). Nothing in the
+        # loop's composition root turns it on.
+        self._control_line_repair = control_line_repair
         self._turn_timeout_seconds = (
             turn_timeout_seconds
             if turn_timeout_seconds is not None
@@ -813,6 +877,11 @@ class ImplementerSdkAdapter:
             # agent now — see the module docstring.
             "permission_mode": "bypassPermissions",
             "env": env,
+            # v5 §2 (observation only): partial stream events let the stall watch count a block
+            # that keeps growing as activity. The reply body is still built from complete
+            # ``AssistantMessage``s only (``_drain_reply`` ignores ``StreamEvent``), pinned by
+            # tests/test_implementer_stall_observer.py::test_partial_events_keep_reply_body.
+            "include_partial_messages": True,
             # Model / CLI binary, omitted entirely when neither was chosen
             # (see ``_cli_selection``).
             **cli_selection_kwargs(model=self._model, cli_path=self._cli_path),
@@ -827,6 +896,13 @@ class ImplementerSdkAdapter:
             # D-1' Point-4: observe auto-compaction of this reused session (primary path only).
             hooks.update(precompact_hooks(telemetry))
         kwargs["hooks"] = hooks
+        # v4 §5: the auth route check — log whether the spawn env carries an API key (never the
+        # value). ``apiKeySource`` from the CLI's init message is logged by the stall watch.
+        logger.info(
+            "implementer.auth spawn_env_anthropic_api_key=%s base_url_set=%s",
+            "present" if spawn_env_has_api_key({**os.environ, **env}) else "absent",
+            "true" if env.get("ANTHROPIC_BASE_URL") else "false",
+        )
         if cc_session_uuid is not None:
             # Design v6 (T-duplicate-dispatch-onto-one-thread-has-no-detector): the CLI starts on
             # the caller's UUID (``--session-id``), so the value declared before spawn is the
@@ -1077,16 +1153,39 @@ class ImplementerSdkAdapter:
         # ``adapter.turn_timeout``.
         observed_uuid: list[str] = []
         try:
-            prompt = _build_prompt(event, session.own_role)
+            started = time.monotonic()
+            deadline = datetime.now(UTC) + timedelta(seconds=self._turn_timeout_seconds)
+            prompt = _build_prompt(event, session.own_role) + "\n\n" + turn_deadline_block(deadline)
             log_prompt(event, prompt, session.telemetry)
             await session.client.query(prompt)
             job_state = session.job_state
-            body = await _drain_reply_bounded(
-                session.client,
-                turn_timeout_seconds=self._turn_timeout_seconds,
-                on_init=observed_uuid.append,
-                on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
-            )
+            observer = StallObserver(session=handle.session_id)
+            observer.start()
+            try:
+                body = await _drain_reply_bounded(
+                    _ObservedClient(session.client, observer),
+                    turn_timeout_seconds=self._turn_timeout_seconds,
+                    on_init=observed_uuid.append,
+                    on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
+                )
+                completed = True
+            except BaseException:
+                completed = False
+                raise
+            finally:
+                observer.close(completed=completed)
+                activity = job_activity_fields(getattr(job_state, "handle", None))
+                if activity is not None:
+                    # Reference only (v4 §1): never a progress signal.
+                    logger.info(
+                        "implementer.job_activity session=%s %s",
+                        handle.session_id,
+                        " ".join(f"{k}={v}" for k, v in activity.items()),
+                    )
+            if self._control_line_repair and not has_control_line(body):
+                remaining = self._turn_timeout_seconds - (time.monotonic() - started)
+                if remaining > 0:
+                    body = await self._repair_control_line(session, body, remaining, job_state)
             await log_context_usage(session.client, session.telemetry)
             await session.ctx.on_reply(
                 ReplyDraft(
@@ -1122,6 +1221,34 @@ class ImplementerSdkAdapter:
 
         session.last_active_at = datetime.now(UTC)
         session.state = SessionState.IDLE
+
+    async def _repair_control_line(
+        self, session: _Session, body: str, remaining_s: float, job_state: JobState | None
+    ) -> str:
+        """D4: one short follow-up query on a live session whose reply had no control line.
+
+        Runs after a normal ``ResultMessage`` and before the session is halted (Einstein msg-11887:
+        D4 before shutdown). One attempt only; the answer is appended to the original body, which
+        is kept whole. A failed repair returns the original body unchanged. Off by default
+        (``control_line_repair``), pinned by
+        tests/test_implementer_stall_observer.py::test_control_line_repair_off_by_default.
+        """
+        try:
+            await session.client.query(CONTROL_LINE_REPAIR_PROMPT)
+            addition = await _drain_reply_bounded(
+                session.client,
+                turn_timeout_seconds=remaining_s,
+                on_init=lambda _uuid: None,
+                on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
+            )
+        except SdkTurnTimeoutError:
+            raise
+        except Exception:
+            logger.warning("implementer.control_line_repair failed", exc_info=True)
+            return body
+        if not addition.strip():
+            return body
+        return f"{body.rstrip()}\n\n{addition.strip()}"
 
     async def halt(
         self,
