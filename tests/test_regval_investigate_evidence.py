@@ -240,10 +240,12 @@ def test_table_row_never_carries_the_matched_text(
     out = capfd.readouterr().out
     assert rc == 0
     rows = [line.split(" ") for line in out.splitlines() if line.startswith("ROW ")]
-    # ROW n project repo sha path line cls item a c — "Known kind" has a space, so it splits.
+    # ROW n project repo sha path line cls item a c — every row has exactly 11 fields (改訂 16).
+    assert len(rows) == 4
+    assert all(len(r) == 11 for r in rows)
     assert [r[7] for r in rows] == ["pattern", "pattern", "pattern", "value"]
-    assert " pattern Known kind " in out
-    assert [r[8] for r in rows[1:]] == ["REDACTED", "REDACTED", "ITEM_A"]
+    assert [r[8] for r in rows] == ["Known%20kind", "REDACTED", "REDACTED", "ITEM_A"]
+    assert all(r[9] == r[10] == "2026-10-03T00:00:00+00:00" for r in rows)
     assert DUMMY_WORD not in out
     assert DUMMY not in out
 
