@@ -334,9 +334,165 @@ entries:
     incidents: []
     maps_to: null
 
-  # ---- still to inventory (next turn) ---------------------------------------------------------
-  # TODO(S0): TIER_C_CONFLICT, loop_resource weekly cap, settled_close, sweep wake (park_wake),
-  # pr_event_advance/decide.py (1b lifecycle), pr_event_advance/auto_gate, head_skip.py stages,
-  # gate_records.py R6 records, MERGE_WAIT / PR_SETTLED / UNSPAWNABLE_TARGET / SUMMON_YIELD /
-  # CLAIM_REFUSED / BUDGET_* stop reasons, operator-board §5.2 R-* rows (as reference only:
-  # §F freezes it, and board_events does not exist — msg-12137 §6).
+  # ---- operator / HUMAN-TASK faults ------------------------------------------------------------
+  - id: OLD-TIER-C-CONFLICT
+    source: src/spirrow_mindwire/conductor/handoff.py::OperatorFault.TIER_C_CONFLICT
+    input_kind: [body_text]
+    condition: >-
+      An operator / HUMAN-TASK hand-off whose message also carries a `TIER-C: <type>` line
+      anywhere. Checked first, before NO_TASK and NO_TIER_C_CHECK.
+    outcome: >-
+      Refused; stand-down reason operator_tier_c_conflict (parked_lane files it), human.
+    needs_human: "yes"
+    incidents: []
+    maps_to: null
+
+  # ---- 1b / 1c / park-wake / settled-close (tick-side writers, not the conductor) -------------
+  - id: OLD-1B-PR-LIFECYCLE
+    source: src/spirrow_mindwire/pr_event_advance/decide.py::decide (table rows 1-6+)
+    input_kind: [author, structured, gh_fact]
+    condition: >-
+      The thread tail is a pr-gate-relay post (author RELAY_AUTHOR, heading parsed from line 1)
+      and GitHub says the PR is merged (row 3: post done / proposer), closed unmerged (row 4:
+      post, proposer) or open (rows 5-6: noop / ci-wait). Row 2b: a MERGE-SELF relay on a merged
+      or closed PR is a noop.
+    outcome: >-
+      A pr-event-relay fact post whose NEXT is the proposer (or STOP: done with Closes-thread).
+    needs_human: "no"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-1C-AUTO-GATE
+    source: src/spirrow_mindwire/pr_event_advance/auto_gate/decide.py
+    input_kind: [gh_fact, body_text]
+    condition: >-
+      An open, non-draft, non-bot PR on a gate base, without a `Gate: hold` line, whose body
+      links a design thread (`Thread:` line), and whose gate has not already fired.
+    outcome: >-
+      Writes `NEXT: pr-review <ref>` into the design thread; the conductor does the rest.
+    needs_human: "no"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-PARK-WAKE
+    source: src/spirrow_mindwire/park_wake/runner.py, park_wake/decide.py::select_wakes
+    input_kind: [body_text, gh_fact, author]
+    condition: >-
+      Every `NEXT: none` / BLOCKED-ON head is classified (done / blocked_on / unclassified /
+      human_close); a fired arm (thread resolved, PR merged or closed, deploy finished, queue
+      empty) wakes the park with one post. A terminal form the roster refuses gets the MALFORMED
+      notice.
+    outcome: >-
+      Wake post ending NEXT: <wake>; or the MALFORMED notice ending NEXT: human.
+    needs_human: on MALFORMED
+    incidents: []
+    maps_to: null
+
+  - id: OLD-SETTLED-CLOSE
+    source: src/spirrow_mindwire/settled_close/classify.py (prediction of magickit settled_disposition)
+    input_kind: [structured, body_text, author]
+    condition: >-
+      Head stores disposition.kind == done, the body resolves to DONE, next_participant is null,
+      not a gate:naysayer thread, verified role proposer, older than grace, owner registered.
+    outcome: >-
+      Thread closed under carve-out (4); magickit is the authority and may refuse.
+    needs_human: "no"
+    incidents: []
+    maps_to: null
+
+  # ---- remaining conductor stop reasons (core.py StopReason) ----------------------------------
+  - id: OLD-MERGE-WAIT
+    source: src/spirrow_mindwire/conductor/core.py::StopReason.MERGE_WAIT, gate_records.MERGE_WAIT_MARK
+    input_kind: [structured, gh_fact]
+    condition: >-
+      An APPROVE whose merge is the human's (base not in AUTO_MERGE_BASES, or base / CI unread).
+    outcome: >-
+      Relay ends with the MERGE-WAIT line and NEXT: human; silent park; 1b resumes on merge or
+      close.
+    needs_human: "the merge itself (not a decision; msg-4361)"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-PR-SETTLED
+    source: src/spirrow_mindwire/conductor/core.py::StopReason.PR_SETTLED
+    input_kind: [next_line, gh_fact]
+    condition: >-
+      Head is a pr-review nomination but the PR is already merged or closed; also a MERGE resume
+      whose PR is ALREADY_MERGED at the reviewed head.
+    outcome: >-
+      Lifecycle fact posted under pr-event-relay; its NEXT (proposer / none) is the hand-off.
+    needs_human: "no"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-RESOURCE-STOPS
+    source: >-
+      src/spirrow_mindwire/conductor/core.py StopReason HOLD, SUMMON_YIELD, CLAIM_REFUSED,
+      BUDGET_YIELD, BUDGET_CUT, SLICE_END, RESUME_RETRY, CI_WAIT, PREFLIGHT_REFUSED, ROUND_CAP
+    input_kind: [local_state, control_state, gh_fact]
+    condition: >-
+      Resource or processing reasons: project hold, an active Summon elsewhere, session-board
+      claim refused, wall-clock budget, gate-only slice end, GitHub unreadable on resume, CI
+      pending, preflight refusal, runaway round cap.
+    outcome: >-
+      No dispatch, nothing posted; the same head is retried next tick (bounded by OLD-STALL).
+    needs_human: "no"
+    incidents: []
+    maps_to: null
+    inventory_status: partial  # one entry per reason when transitions.yaml is written
+
+  - id: OLD-UNSPAWNABLE-TARGET
+    source: src/spirrow_mindwire/conductor/core.py::StopReason.UNSPAWNABLE_TARGET
+    input_kind: [next_line]
+    condition: >-
+      NEXT names an identity whose embodiment no adapter here can run (Fermi).
+    outcome: notice ending NEXT human
+    needs_human: "yes (delivery failure, not a ruling)"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-NO-PROGRESS
+    source: src/spirrow_mindwire/conductor/core.py::StopReason.NO_PROGRESS
+    input_kind: [local_state]
+    condition: The dispatched role posted nothing new.
+    outcome: human fallback (terminal in head_skip)
+    needs_human: "yes"
+    incidents: []
+    maps_to: null
+
+  # ---- the merge side effect itself --------------------------------------------------------------
+  - id: OLD-MERGE-SELF-EXECUTION
+    source: src/spirrow_mindwire/conductor/gate_records.py::MERGE_SELF_INSTRUCTION
+    input_kind: [structured, gh_fact]
+    condition: >-
+      On a MERGE route the conductor does not merge. It dispatches the implementer with a
+      MERGE-SELF line (pr, reviewed head) and an instruction: read the PR state once, and if it
+      is open at the reviewed sha, merge LOCALLY on a detached HEAD and push to develop (no
+      force, never the gh merge subcommand, and no merge retry inside the turn). Merging the
+      reviewed sha stands in for a match-head-commit condition.
+    outcome: >-
+      Merged (reported by the implementer, or seen by 1b / gate_resume ALREADY_MERGED), or the
+      implementer reports the failure row of the instruction's table.
+    needs_human: "no (develop base)"
+    incidents:
+      - "#690: the merge push failed on a transient TLS error (msg-11992); the re-nomination
+        then hit R6 (OLD-ADMISSION)."
+    maps_to: null
+    s0_findings:
+      - >-
+        No durable, restart-surviving record of a merge ATTEMPT exists on the conductor side.
+        The attempt is an agent turn; its only traces are the implementer's chatroom post and the
+        session log. gate_records holds verdict and ci-route records, not attempts. This is the
+        case v4 §3 / v5 names: a tracking thread for a durable attempt record is needed before
+        S2.
+      - >-
+        The side effect is a git push, not an API merge. Its failure classes map onto v4 §2 as:
+        connection refused / TLS handshake / DNS before connect -> not sent; push rejected
+        (non-fast-forward, protected ref) -> refused by the remote; timeout or cut after the
+        pack was sent -> result unknown. Which of these msg-11992 shows is still to be read
+        (S0 open item).
+
+  # ---- still to inventory -------------------------------------------------------------------
+  # TODO(S0): head_skip.py stages beyond TERMINAL_STOP_REASONS; split OLD-ADMISSION into one
+  # entry per R-row; operator-board §5.2 R-* rows (reference only: §F freezes it, and
+  # board_events does not exist — msg-12137 §6).

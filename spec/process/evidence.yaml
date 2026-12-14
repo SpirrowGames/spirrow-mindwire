@@ -1,0 +1,169 @@
+# Evidence catalogue: every input the new transition table may read, and what makes it valid.
+#
+# Thread: T-conductor-owns-thread-state-machine, S0 (documents only).
+# Agreed design: Bohr msg-12137 §1 (B10), msg-12141 §1-§4, msg-12143 §1-§3, msg-12145; go by
+# Einstein after msg-12145.
+#
+# Status: DRAFT, first pass. `verification` names the existing code that checks the evidence today
+# where one exists; `open` lists what S0 still has to establish for that kind.
+#
+# Per kind (msg-12137 §1):
+#   issuer        — the canonical issuing path (who / what writes it, through which channel).
+#   verification  — how the evidence is checked (existing validator, where it exists).
+#   target        — what it is evidence about: design_version | pr | head | base.
+#   expiry        — when it stops counting.
+#   on_missing    — where the thread goes when it is absent or invalid.
+#   class         — decision_fact (the fold reads it) | audit_only (the fold never reads it).
+#                   msg-12141 §4 (B16).
+#
+# D-3 (msg-12037): free text of a body is never an input. A kind whose only source today is body
+# text is listed with `status: not_structured` and its transitions are not automatic until it is
+# (msg-12141 §1: such transitions go to the human under D-5).
+
+schema_version: 1
+kinds:
+
+  - id: EV-NAYSAYER-DESIGN-VERDICT
+    description: >-
+      The naysayer's final design-review verdict (msg-12143 §1): objections | go |
+      go_with_unresolved_record | needs_human_ruling.
+    issuer: >-
+      The naysayer persona's post, carrying the `mindwire:objections v1` JSON block and the
+      attest footer (`<!-- attest: tier=naysayer ... -->`).
+    verification: >-
+      Attest stamp and author = the thread's naysayer (routing.carve_out_iii_admissible,
+      message_is_attested); objections parsed by naysayer/pr_review.py::parse_objections.
+    target: design_version
+    expiry: >-
+      A later proposer revision of the design (a new design_version) voids it.
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    status: partially_structured
+    open:
+      - >-
+        `objections` vs `go` can be read from the JSON block (an empty array = no objection).
+        `go_with_unresolved_record` and `needs_human_ruling` are not a structured field today:
+        the first is prose ("Unresolved objection"), the second is a TIER-C line in the body.
+        Per msg-12141 §1 these need a structured field from the naysayer output (request to be
+        cut as an S0 result); until then they route to the human.
+      - >-
+        G2 (`TIER-C-CHECK: none` above the final NEXT) is a line of the body, not a field. It is
+        to be replaced by the T-tierc-declaration-structured-field field (msg-12037 D-3).
+
+  - id: EV-PR-GATE-VERDICT
+    description: The PR gate's verdict on one PR head (APPROVE / REQUEST_CHANGES / COMMENT) and its objections.
+    issuer: >-
+      A GitHub review by the gate login ([naysayer_gating].review_login) whose body carries one
+      verdict footer for the head, relayed into the thread by pr-gate-relay.
+    verification: >-
+      github/reviews.py::parse_verdict_footer on the review body read from GitHub (never the
+      relay's body alone; gate_resume.py reads it back the same way).
+    target: [pr, head]
+    expiry: >-
+      A new head on the PR voids it; a later review by the gate login on the same head replaces
+      it.
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    status: structured
+
+  - id: EV-ADVISORY-DISPOSITION
+    description: >-
+      Per advisory of one gate verdict: pending | addressed | waived (msg-12137 §5, B7).
+    issuer: TBD
+    verification: TBD
+    target: [pr, head, gate_verdict, advisory_index]
+    expiry: A new head voids every disposition of the previous head's verdict.
+    on_missing: >-
+      advisory_triage stays put; unreadable -> awaiting_human(unknown_evidence).
+    class: decision_fact
+    status: not_structured
+    open:
+      - >-
+        Today a waiver is prose in the thread (e.g. msg-11838 for #683), and the triage hand-back
+        is recognised by author == implementer + a pr-review nomination
+        (core.py::_advisory_triaged_by). A structured field is needed (msg-12137 §8 names it as the
+        likely Magickit / Conclair request).
+
+  - id: EV-TIER-C-DECLARATION
+    description: A Tier-C declaration on a message.
+    issuer: The structured field defined in T-tierc-declaration-structured-field.
+    verification: As defined there; this catalogue does not define a second shape (msg-12135 §6).
+    target: [design_version, pr]
+    expiry: Resolved by a human ruling (EV-HUMAN-RULING) on the same target.
+    on_missing: >-
+      The field's absence is "no declaration" only once that thread's field exists; before that,
+      the old G1 body scan (OLD-G1) is the input and is listed as not_structured.
+    class: decision_fact
+    status: pending_other_thread
+
+  - id: EV-HUMAN-RULING
+    description: A human ruling that resolves an awaiting_human state.
+    issuer: >-
+      A post by the configured human identity through the form (author=human). Fermi
+      (embodiment=duet_app) is NOT a human ruling (msg-12135 §0; widening it would be security).
+    verification: conductor/human_identity.py::is_human_identity (author string; the chatroom does
+      not authenticate authors — routing.py trust model).
+    target: >-
+      The stage, target and head the awaiting_human state was waiting on (msg-12137 §3).
+    expiry: A head change while waiting voids it; the question is asked again.
+    on_missing: stay awaiting_human
+    class: decision_fact
+    status: structured_by_author_only
+    open:
+      - Whether the ruling form carries the target / head it answers is to be checked.
+
+  - id: EV-GH-PR-FACTS
+    description: open / merged / closed, head sha, base ref, mergeable, check rollup.
+    issuer: GitHub, read by the conductor (REST pulls, GraphQL rollup).
+    verification: Read at decision time; recorded with the record id the decision used (msg-12141 §2).
+    target: [pr, head, base]
+    expiry: >-
+      Valid only for the decision that read it. For replay of history before the switch, a gh
+      fact whose availability to that decision cannot be shown is `unknown` (msg-12141 §2).
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    status: structured
+    open:
+      - >-
+        The per-decision record id does not exist yet (it is written after the switch, into the
+        existing conductor log; msg-12141 §2).
+
+  - id: EV-MERGE-ATTEMPT
+    description: >-
+      One attempt to merge an APPROVEd head: attempt number, outcome (not_sent | refused |
+      unknown | merged), backoff origin (msg-12141 §3-§4, msg-12143 §2).
+    issuer: none today
+    verification: none today
+    target: [pr, head, basis_event_id, attempt_no]
+    expiry: A new head starts a new attempt series.
+    on_missing: >-
+      Automatic retry is not available; #690-type failures go to awaiting_human (msg-12141 §4).
+    class: decision_fact
+    status: missing
+    open:
+      - >-
+        S0 finding (rules-inventory OLD-MERGE-SELF-EXECUTION): the merge is an implementer
+        agent's local merge + git push; the conductor records no attempt. A durable record is
+        needed and is an S2 start condition (msg-12145).
+
+  - id: EV-CONTROL-STATE
+    description: Per-project loop control run / supervised / hold.
+    issuer: Magickit loop_control (conductor/control.py reads it).
+    verification: conductor/control.py::parse_control_payload; unreadable -> hold.
+    target: project
+    expiry: Latches until set again.
+    on_missing: hold
+    class: decision_fact
+    status: structured
+
+  - id: EV-AUDIT-ROW
+    description: >-
+      The row id and evidence ids the new table used for a decision, and NEXT-line mismatch logs
+      (msg-12137 §4, §6).
+    issuer: The conductor, into its existing log / stall ledger.
+    verification: n/a
+    target: decision
+    expiry: n/a
+    on_missing: n/a
+    class: audit_only
+    status: to_be_written_in_S1
