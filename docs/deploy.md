@@ -1527,13 +1527,25 @@ uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_ski
 - A pending file is judged by the same rule `request-release` applies (`validate_release_request`:
   `request_id` equal to the file name, ISO `requested_at`, non-empty string `thread_id` /
   `project` / `expect_head_msg_id` / `actor` / `reason`, `reason` already one line). One that
-  fails, or that is not a UTF-8 JSON object, goes to `rejected/`. One that cannot be opened or
-  read (a lock, a permission error) stays in `pending/` and is read again on the next tick.
+  fails, or that is not a UTF-8 JSON object the decoder can read (this includes JSON past the
+  decoder's limits: very deep nesting, an integer with thousands of digits), goes to `rejected/`.
+  One that cannot be opened or read (a lock, a permission error) stays in `pending/` and is read
+  again on the next tick.
+- A bad file never stops the sweep. If reading or judging one request file raises anything else,
+  that file stays in `pending/`, one stderr line names it and the exception type, its thread is
+  not released this tick, and every other file and thread is handled as usual.
 - A release counts as audited only when `applied/<request_id>.json` is a JSON object matching
   the record's journal. An empty, broken or foreign file there does not count: `decide` rewrites
   it from the journal (exit 1 if it cannot), and `commit-launch` keeps refusing until it does.
+- A pending file whose id already has an outcome file is removed only when that file is a
+  complete disposition of the same request: it repeats `request_id`, `thread_id`, `project`,
+  `actor`, `reason`, `requested_at` and `expect_head_msg_id` exactly, and, under `applied/`, has
+  ISO `applied_at` / `audit_written_at` and an object `prior_record`; under `rejected/`, ISO
+  `rejected_at` and a non-blank `rejection_reason`. Anything less (a matching id alone, a
+  `raw`-only rejection, a conflicting `actor`) leaves the pending file and the thread alone, with
+  a stderr line; resolve it by hand.
 - `--mode list-releases` prints pending / applied / rejected, read-only; an unreadable or
-  malformed file is listed as such instead of failing the command.
+  malformed file is listed as such instead of failing the command, and it always exits 0.
 
 ### Spawn-unavailable targets stop at the human (ADR-2026-09-14-21)
 

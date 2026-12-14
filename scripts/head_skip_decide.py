@@ -637,20 +637,38 @@ def _read_request_file(path: Path) -> _RequestFile:
         return _RequestFile(path, _REQ_MALFORMED, why=f"not UTF-8: {exc}", raw=raw)
     except json.JSONDecodeError as exc:
         return _RequestFile(path, _REQ_MALFORMED, why=f"not JSON: {exc}", raw=raw)
+    except (ValueError, RecursionError) as exc:
+        # The decoder's own limits: an integer past ``sys.get_int_max_str_digits`` raises
+        # ValueError, nesting past the recursion limit raises RecursionError (gate #701 r2 #2).
+        return _RequestFile(
+            path, _REQ_MALFORMED, why=f"not decodable JSON: {type(exc).__name__}: {exc}", raw=raw
+        )
     if not isinstance(data, dict):
         return _RequestFile(path, _REQ_MALFORMED, why="not a JSON object", raw=raw)
     return _RequestFile(path, _REQ_OK, data=data)
 
 
 def _read_request_dir(root: Path, sub: str) -> list[_RequestFile]:
-    """Every ``*.json`` in ``root/sub``, sorted by file name. Never raises."""
+    """Every ``*.json`` in ``root/sub``, sorted by file name. Never raises.
+
+    A file whose reading raises anything else is reported as :data:`_REQ_UNREADABLE` with the
+    exception type: it stays where it is, and the other files are still read (gate #701 r2 #2).
+    """
     d = root / sub
     try:
         paths = sorted(d.glob("*.json")) if d.is_dir() else []
     except OSError as exc:
         print(f"head_skip: release: could not list {d}: {exc}", file=sys.stderr)
         return []
-    return [_read_request_file(p) for p in paths]
+    out: list[_RequestFile] = []
+    for p in paths:
+        try:
+            out.append(_read_request_file(p))
+        except Exception as exc:  # one bad file must not stop the others
+            why = f"{type(exc).__name__}: {exc}"
+            print(f"head_skip: release: {p} not read: {why}", file=sys.stderr)
+            out.append(_RequestFile(p, _REQ_UNREADABLE, why=why))
+    return out
 
 
 def validate_release_request(req: dict[str, Any], stem: str) -> str | None:
@@ -720,7 +738,11 @@ def _write_applied(root: Path, journal: dict[str, Any], now: datetime) -> None:
 def _read_outcome(path: Path) -> dict[str, Any] | None:
     """An ``applied`` / ``rejected`` file as an object, or ``None`` if it is not a regular file
     holding a UTF-8 JSON object."""
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        # Not provably a regular file, so not an outcome (gate #701 r2 #2).
         return None
     f = _read_request_file(path)
     return f.data if f.kind == _REQ_OK else None
@@ -741,25 +763,70 @@ def _audit_complete(root: Path, journal: dict[str, Any]) -> bool:
     return audit is not None and all(k in audit and audit[k] == v for k, v in journal.items())
 
 
+#: The request fields a recorded outcome must repeat, each a ``str`` equal to the request's own
+#: value, before it counts as that request's disposition (gate #701 r2 #1).
+_DISPOSITION_KEYS = (
+    "request_id",
+    "thread_id",
+    "project",
+    "actor",
+    "reason",
+    "requested_at",
+    "expect_head_msg_id",
+)
+
+
+def _is_iso_str(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_complete_disposition(out: dict[str, Any] | None, req: dict[str, Any], sub: str) -> bool:
+    """Whether ``out`` (read from ``sub/<request_id>.json``) records the outcome of ``req``.
+
+    Every :data:`_DISPOSITION_KEYS` value is a ``str`` equal to ``req``'s, and:
+
+    - ``applied``: ``applied_at`` and ``audit_written_at`` are ISO strings and ``prior_record``
+      is an object -- what :func:`_write_applied` writes;
+    - ``rejected``: ``rejected_at`` is an ISO string and ``rejection_reason`` is a non-blank
+      string -- what :func:`_reject` writes with ``request=req``.
+
+    A matching id alone is correspondence, not a disposition. A ``rejected`` file that holds only
+    ``raw`` (a request that was never parsed) does not repeat the fields, so it is not one either.
+    """
+    if not isinstance(out, dict):
+        return False
+    for key in _DISPOSITION_KEYS:
+        value = out.get(key)
+        if not isinstance(value, str) or value != req.get(key):
+            return False
+    if sub == _APPLIED:
+        return (
+            _is_iso_str(out.get("applied_at"))
+            and _is_iso_str(out.get("audit_written_at"))
+            and isinstance(out.get("prior_record"), dict)
+        )
+    why = out.get("rejection_reason")
+    return _is_iso_str(out.get("rejected_at")) and isinstance(why, str) and bool(why.strip())
+
+
 def _outcome_settles(root: Path, rid: str, req: dict[str, Any]) -> bool | None:
     """Whether a pending request already has its outcome on disk.
 
-    ``True``: a valid ``applied`` audit for this request (same ``request_id`` / ``thread_id`` /
-    ``project``) or a ``rejected`` object with its ``request_id`` -- the pending file is a
-    leftover. ``False``: neither path exists. ``None``: a path exists but does not hold such an
-    outcome; the caller leaves the pending file and the thread alone this tick.
+    ``True``: ``applied/<rid>.json`` or ``rejected/<rid>.json`` holds a complete disposition of
+    this request (:func:`_is_complete_disposition`) -- the pending file is a leftover. ``False``:
+    neither path exists. ``None``: a path exists but does not hold one; the caller leaves the
+    pending file and the thread alone this tick, for the operator to resolve (gate #701 r2 #1).
     """
-    applied = root / _APPLIED / f"{rid}.json"
-    rejected = root / _REJECTED / f"{rid}.json"
-    if applied.exists():
-        audit = _read_outcome(applied)
-        ok = audit is not None and all(
-            audit.get(k) == req.get(k) for k in ("request_id", "thread_id", "project")
-        )
-        return True if ok else None
-    if rejected.exists():
-        out = _read_outcome(rejected)
-        return True if out is not None and out.get("request_id") == rid else None
+    for sub in (_APPLIED, _REJECTED):
+        path = root / sub / f"{rid}.json"
+        if path.exists():
+            return True if _is_complete_disposition(_read_outcome(path), req, sub) else None
     return False
 
 
@@ -791,27 +858,42 @@ def _apply_releases(
     new_state = dict(state)
     applied_now: list[str] = []
     mine_by_thread: dict[str, list[tuple[str, str, Path, dict[str, Any]]]] = {}
+    #: Threads with a request whose judging raised: none of their requests is applied this tick.
+    held_threads: set[str] = set()
     for f in _read_request_dir(root, _PENDING):
-        if f.kind == _REQ_UNREADABLE:
-            # Possibly a passing lock: keep it and read it again next tick (gate #701 r1 #2).
-            print(
-                f"head_skip: release: {f.path} left pending, unreadable: {f.why}", file=sys.stderr
+        # One file's failure never stops the others (gate #701 r2 #2, Bohr msg-12249 F3). The
+        # guard covers only reading and judging a request file, not step 1 or the release itself.
+        try:
+            if f.kind == _REQ_UNREADABLE:
+                # Possibly a passing lock: keep it and read it again next tick (gate #701 r1 #2).
+                print(
+                    f"head_skip: release: {f.path} left pending, unreadable: {f.why}",
+                    file=sys.stderr,
+                )
+                continue
+            if f.kind == _REQ_MALFORMED or f.data is None:
+                _reject(root, f.path, f.why, now, raw=f.raw)
+                continue
+            req = f.data
+            owner = req.get("project")
+            if isinstance(owner, str) and owner.strip() and owner != project:
+                continue  # another project's decide judges it
+            why = validate_release_request(req, f.path.stem)
+            if why is not None:
+                _reject(root, f.path, why, now, request=req)
+                continue
+            mine_by_thread.setdefault(req["thread_id"], []).append(
+                (req["requested_at"], f.path.stem, f.path, req)
             )
-            continue
-        if f.kind == _REQ_MALFORMED or f.data is None:
-            _reject(root, f.path, f.why, now, raw=f.raw)
-            continue
-        req = f.data
-        owner = req.get("project")
-        if isinstance(owner, str) and owner.strip() and owner != project:
-            continue  # another project's decide judges it
-        why = validate_release_request(req, f.path.stem)
-        if why is not None:
-            _reject(root, f.path, why, now, request=req)
-            continue
-        mine_by_thread.setdefault(req["thread_id"], []).append(
-            (req["requested_at"], f.path.stem, f.path, req)
-        )
+        except Exception as exc:  # see the comment above the try
+            tid = f.data.get("thread_id") if isinstance(f.data, dict) else None
+            if isinstance(tid, str):
+                held_threads.add(tid)
+            print(
+                f"head_skip: release: {f.path} left pending, judging it raised "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
     for thread_id in dict.fromkeys(thread_ids):
         rec = state.get(thread_id)
         # 1. An earlier release saved in state but not yet audited: audit it from its journal.
@@ -831,10 +913,25 @@ def _apply_releases(
             _remove_quietly(root / _PENDING / f"{rid}.json")
         # 2. At most one new request per thread per state write (msg-11801 D2), and only once
         #    the previous journal is audited (step 1 returned, so it is).
+        if thread_id in held_threads:
+            print(
+                f"head_skip: release: {thread_id} not released this tick, one of its requests "
+                "could not be judged",
+                file=sys.stderr,
+            )
+            continue
         for _at, rid, path, req in sorted(mine_by_thread.get(thread_id, []), key=lambda t: t[:2]):
-            if not path.exists():
-                continue
-            settled = _outcome_settles(root, rid, req)
+            try:
+                if not path.exists():
+                    continue
+                settled = _outcome_settles(root, rid, req)
+            except Exception as exc:  # one request file, as in the intake loop
+                print(
+                    f"head_skip: release {rid}: left pending, checking its outcome raised "
+                    f"{type(exc).__name__}: {exc}; {thread_id} not released this tick",
+                    file=sys.stderr,
+                )
+                break
             if settled is None:
                 print(
                     f"head_skip: release {rid}: an outcome file exists but does not match the "
@@ -1143,12 +1240,17 @@ def _main_list_releases(args: argparse.Namespace) -> int:
     for sub in (_PENDING, _APPLIED, _REJECTED):
         entries: list[dict[str, Any]] = []
         for f in _read_request_dir(root, sub):
-            if f.kind == _REQ_OK and f.data is not None:
-                entries.append(f.data)
-            elif f.kind == _REQ_UNREADABLE:
-                entries.append({"file": f.path.name, "unreadable": True, "error": f.why})
-            else:
-                entries.append({"file": f.path.name, "malformed": f.why})
+            try:
+                if f.kind == _REQ_OK and f.data is not None:
+                    # Checked here, so one entry the encoder refuses cannot fail the whole print.
+                    json.dumps(f.data, ensure_ascii=True)
+                    entries.append(f.data)
+                elif f.kind == _REQ_UNREADABLE:
+                    entries.append({"file": f.path.name, "unreadable": True, "error": f.why})
+                else:
+                    entries.append({"file": f.path.name, "malformed": f.why})
+            except Exception as exc:  # one bad file never fails the listing
+                entries.append({"file": f.path.name, "error": f"{type(exc).__name__}: {exc}"})
         out[sub] = entries
     print(json.dumps(out, ensure_ascii=True))
     return 0
