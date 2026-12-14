@@ -130,9 +130,10 @@ TIERC_QUESTIONS_V1: tuple[TierCQuestion, ...] = (
 #   ``[{name, description}]`` の配列で送っていたが、Jev はこれを 422 (``dict_type``) で拒否し、
 #   2026-09-30 以降の v2 / v3 の decide は全件 NullProvider (``NO_VERDICT_NULL``) に落ちていた。
 #
-# **何がどこにあるか (msg-4382 / msg-4384).** ルールの文言は Takahito が編集する 1 ファイル
-# (``<data_dir>/config/tierc_rules.toml``、雛形は同梱の ``tierc_rules.default.toml``) にあり、その
-# sha256 が ``rules_sha256`` として記録される。問いの枠の文はここ (コード) にあり、
+# **何がどこにあるか (T-tierc-rules-source-in-spirrow-docs).** ルールの文言の正本は spirrow-docs
+# の ``main`` (``spirrow-mindwire/spec/tierc_rules.toml``、変更は PR と Takahito の merge) にあり、
+# その blob の sha256 が ``rules_sha256``、コミットが ``rules_commit`` として記録される。
+# 問いの枠の文はここ (コード) にあり、
 # ``TIERC_ESCALATION_QUESTIONS_VERSION`` に含まれる。枠の文を変えたら version を上げる。
 
 # ``tierc-v3`` (T-fix-now-vs-followup-is-mechanical, Bohr msg-5234 §3 / msg-5241): 下の
@@ -224,10 +225,6 @@ _V2_PROCEED_MATCHED_RULE_INSTRUCTIONS = (
 
 _RULE_ID_RE = re.compile(r"^rule_[1-9][0-9]*$")
 
-TIERC_RULES_TEMPLATE_NAME = "tierc_rules.default.toml"
-"""同梱の雛形 (パッケージデータ)。実行時のフォールバックには使わない
-(正本の二重化を防ぐ、msg-4382)。"""
-
 
 class TierCRulesError(ValueError):
     """ルールファイルが無い / パースできない / 形が不正。
@@ -307,21 +304,14 @@ def load_tierc_rules(path: Path) -> TierCRules:
     """``path`` を 1 回読んで :class:`TierCRules` に。
     無い / 読めない / 不正は :class:`TierCRulesError`。
 
-    起動時に 1 回だけ呼ぶ (msg-4384: hot-reload はしない)。文言を直したら conductor を再起動する。
+    オフラインの評価・replay 用 (``--rules <path>`` やスナップショット)。live の Decider は
+    spirrow-docs から読む (:mod:`spirrow_mindwire.decider.rules_source`)。
     """
     try:
         data = path.read_bytes()
     except OSError as exc:
-        raise TierCRulesError(
-            f"tierc rules file {path} is not readable ({exc}); "
-            "place it with `mindwire init-config tierc-rules`"
-        ) from exc
+        raise TierCRulesError(f"tierc rules file {path} is not readable ({exc})") from exc
     return parse_tierc_rules(data, source=str(path))
-
-
-def tierc_rules_template_path() -> Path:
-    """同梱の雛形のパス (``init-config`` がコピー元に使う)。"""
-    return Path(__file__).with_name(TIERC_RULES_TEMPLATE_NAME)
 
 
 RULES_CATALOG_MAX_ITEMS = 50
@@ -510,7 +500,6 @@ __all__ = [
     "TIERC_HOLD_QUESTIONS_VERSION",
     "TIERC_QUESTIONS_V1",
     "TIERC_QUESTIONS_VERSION",
-    "TIERC_RULES_TEMPLATE_NAME",
     "TIERC_V2_PROCEED_QUESTIONS_VERSION",
     "TIERC_V2_SHOULD_ASK_CRITERIA",
     "UNHELD_NO",
@@ -527,6 +516,5 @@ __all__ = [
     "load_tierc_rules",
     "parse_tierc_rules",
     "render_rules_bullets",
-    "tierc_rules_template_path",
     "tierc_v2_questions",
 ]

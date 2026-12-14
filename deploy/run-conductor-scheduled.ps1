@@ -397,6 +397,9 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # ledger_drift (T-ledger-writeback-on-merge-and-thread-close-on-task-done): read-only ledger drift
 # report per project. Off unless sweep.json sets ledger_drift.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/LedgerDrift.ps1')
+# Scheduled PR-review sweep (T-pr-review-threads-outlive-their-prs): off unless sweep.json sets
+# pr_review_sweep_scheduled.enabled; runs once just before the digest and adds its section.
+. (Join-Path $PSScriptRoot 'lib/PrReviewSweep.ps1')
 # Session board duplicate holders (T-session-board-row-orphaned-by-host-crash-blocks-thread-forever
 # D-4): the conductor's MINDWIRE_SESSION_BOARD_HOLDER lines become one operator notice per holder.
 . (Join-Path $PSScriptRoot 'lib/SessionBoardHolder.ps1')
@@ -5624,6 +5627,14 @@ function Get-RulesHashField {
     }
     if (-not [string]::IsNullOrEmpty($err)) { $out.note += " (rules_hash_error: $err)" }
     if (-not [string]::IsNullOrEmpty($snap)) { $out.note += " rules_snapshot=$snap" }
+    # T-tierc-rules-source-in-spirrow-docs (Bohr msg-11809 §2 / Obj-1-2): the spirrow-docs commit
+    # of the version on the PUT, and whether it is the version Jev judged with (`judged`) or one
+    # read at PUT time because no judgement exists (`fetched`). Log line only — the PUT body is
+    # unchanged. Read by deploy_facts_server._push_fields.
+    $commit = Get-EnvelopeField -Object $extras -Name 'rules_commit'
+    $origin = Get-EnvelopeField -Object $extras -Name 'rules_origin'
+    if (-not [string]::IsNullOrEmpty($commit)) { $out.note += " rules_commit=$commit" }
+    if (-not [string]::IsNullOrEmpty($origin)) { $out.note += " rules_origin=$origin" }
 
     $listJson = Get-EnvelopeField -Object $extras -Name 'rules_json'
     $listErr = Get-EnvelopeField -Object $extras -Name 'rules_list_error'
@@ -9785,6 +9796,17 @@ try {
             # <= $DigestBudget chars by New-DailyDigestParts. A split that breaks its own bounds
             # throws; that is routed to the degraded fallback below as a deterministic-payload
             # failure, without a POST.
+            # Scheduled PR-review sweep: one run just before the digest (msg-11654 §4). Off by default.
+            # The settings are read once for both calls, and this run's outcome is passed to the
+            # digest lines so a run that left no record is a row of its own (msg-12171 #7 / adv. 10).
+            $prReviewSweepSettings = Get-PrReviewSweepScheduledSettings -SweepConfigPath $sweepConfigPath
+            $prReviewSweepOutcome = Invoke-PrReviewSweepScheduledRun -Settings $prReviewSweepSettings `
+                -PrReviewSweepConfigPath (Join-Path $dataDir 'config\pr_review_sweep.json') `
+                -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }
+            $prReviewSweepDigestLines = @(Get-PrReviewSweepDigestLines -Settings $prReviewSweepSettings `
+                -RunOutcome $prReviewSweepOutcome `
+                -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
+                -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } | ForEach-Object { $_ })
             $digestArgs = @{
                 QuarantineState       = $quarantineState
                 EvaluatedState        = $evaluatedState
@@ -9801,7 +9823,7 @@ try {
                 LaunchWaitThreshold   = $LaunchWaitStarvedThreshold
                 StaleHumanThreshold   = $StaleHumanThreshold
                 ParkedCloneLines      = (Get-DirtyCloneDigestLines -Parked $dirtyClonesParked)
-                StopClassLines        = (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines +
+                StopClassLines        = (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines + $prReviewSweepDigestLines +
                     @(Get-PreLoopBudgetDigestLines -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch))
                 N3UnresolvedLines     = (Get-N3UnresolvedDigestLines -Counts (Get-JsonState -Path $n3UnresolvedStatePath))
                 LedgerDriftLines      = (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `

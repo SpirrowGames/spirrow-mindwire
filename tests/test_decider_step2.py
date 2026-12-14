@@ -25,6 +25,7 @@ from typing import Any
 
 import httpx
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE, StaticRulesSource
 from test_conductor_core import _ROSTER as ROSTER
 from test_conductor_core import _attested, _FakeChatroomMcp, _ScriptedDispatcher, _thread_ref
 
@@ -50,7 +51,6 @@ from spirrow_mindwire.decider.hook import (
     run_tierc_hook,
     turn_from_messages,
 )
-from spirrow_mindwire.decider.questions import tierc_rules_template_path
 from spirrow_mindwire.decider.result import DecisionOutcome, DecisionResult
 from spirrow_mindwire.decider.state import (
     AdmissionGateResult,
@@ -453,9 +453,7 @@ def test_build_decider_unknown_tierc_mode_names_every_accepted_mode(
 def test_build_decider_env_backend_overrides_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDWIRE_DECIDER_BACKEND", "lexora")
     monkeypatch.setenv("MINDWIRE_LEXORA_URL", "http://lexora.test")
-    d = build_decider(
-        config_backend="off", tierc_mode="shadow", rules_path=tierc_rules_template_path()
-    )
+    d = build_decider(config_backend="off", tierc_mode="shadow", rules_source=StaticRulesSource())
     assert isinstance(d, DeciderLexoraAdapter)
     assert d.rules is not None  # tierc-v2 is the default question set
     v1 = build_decider(config_backend="off", tierc_mode="shadow", questions="tierc-v1")
@@ -482,7 +480,7 @@ def test_build_decider_accepts_bounce(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MINDWIRE_DECIDER_BACKEND", raising=False)
     monkeypatch.setenv("MINDWIRE_LEXORA_URL", "http://lexora.test")
     built = build_decider(
-        config_backend="lexora", tierc_mode="bounce", rules_path=tierc_rules_template_path()
+        config_backend="lexora", tierc_mode="bounce", rules_source=StaticRulesSource()
     )
     assert isinstance(built, DeciderLexoraAdapter) and built.tierc_mode == "bounce"
 
@@ -810,9 +808,9 @@ async def test_hook_proposer_human_builds_gate_result_and_calls_once(
 
 
 def _v2_rules() -> Any:
-    from spirrow_mindwire.decider.questions import load_tierc_rules, tierc_rules_template_path
+    from spirrow_mindwire.decider.questions import load_tierc_rules
 
-    return load_tierc_rules(tierc_rules_template_path())
+    return load_tierc_rules(TIERC_RULES_FIXTURE)
 
 
 _V2_PAYLOAD: dict[str, Any] = {

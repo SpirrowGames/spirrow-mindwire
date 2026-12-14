@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE, StaticRulesSource
 
 from spirrow_mindwire.adapters import decider_lexora
 from spirrow_mindwire.adapters.decider_lexora import build_decider, snapshot_tierc_rules
 from spirrow_mindwire.config import MindwireSettings, resolve_tierc_rules_snapshot_dir
-from spirrow_mindwire.decider.questions import load_tierc_rules, tierc_rules_template_path
+from spirrow_mindwire.decider.questions import load_tierc_rules
 
-TEMPLATE_BYTES = tierc_rules_template_path().read_bytes()
+TEMPLATE_BYTES = TIERC_RULES_FIXTURE.read_bytes()
 SHA = hashlib.sha256(TEMPLATE_BYTES).hexdigest()
 FIXED_NOW = datetime(2026, 10, 1, 12, 34, 56, tzinfo=UTC)
 
@@ -46,7 +47,7 @@ def _build(rules_path: Path, snapshot_dir: Path, monkeypatch: pytest.MonkeyPatch
     return build_decider(
         config_backend="lexora",
         tierc_mode="shadow",
-        rules_path=rules_path,
+        rules_source=StaticRulesSource(rules_path),
         snapshot_dir=snapshot_dir,
     )
 
@@ -105,11 +106,24 @@ def test_unwritable_snapshot_dir_logs_error_and_still_builds(
     assert "snapshot failed" in errors[0] and SHA in errors[0]
 
 
-def test_missing_rules_file_still_refuses_startup(
+def test_no_valid_rules_version_still_refuses_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with pytest.raises(ValueError, match="not readable"):
-        _build(tmp_path / "missing.toml", tmp_path / "snap", monkeypatch)
+    from spirrow_mindwire.decider.rules_source import TierCRulesSourceError
+
+    class _Broken(StaticRulesSource):
+        def load(self) -> Any:
+            raise TierCRulesSourceError("no valid version")
+
+    monkeypatch.delenv("MINDWIRE_DECIDER_BACKEND", raising=False)
+    monkeypatch.setenv("MINDWIRE_LEXORA_URL", "http://lexora.test")
+    with pytest.raises(ValueError, match="no valid version"):
+        build_decider(
+            config_backend="lexora",
+            tierc_mode="shadow",
+            rules_source=_Broken(_rules_file(tmp_path)),
+            snapshot_dir=tmp_path / "snap",
+        )
 
 
 # --------------------------------------------------------------------------- corrupt snapshot

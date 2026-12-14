@@ -67,13 +67,17 @@ from __future__ import annotations
 
 import enum
 import logging
+import os
 import secrets
+import stat
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
+from urllib.parse import quote, unquote
 
 from ..magickit.client import McpToolCaller
+from .boot_id import BOOT_ID_UNKNOWN, read_boot_id
 from .session_claim_store import (
     ClaimRecord,
     ClaimStore,
@@ -103,6 +107,70 @@ END_ATTEMPTS = 2
 HOLDER_LOCAL_ALIVE = "local_alive"
 HOLDER_LOCAL_DEAD = "local_dead"
 HOLDER_UNKNOWN = "unknown"
+
+
+#: Characters of a claim-line value (state root, host) written as-is; everything else (a space in
+#: a Windows path, ``=``, ``%``) is percent-encoded so the line stays ``key=value`` separable.
+_STATE_ROOT_SAFE = "/\\:._-~"
+
+#: The claim line's format version. Only a ``v=2`` line carries ``host=`` / ``boot_id=`` /
+#: ``state_root=``, and all of them come before the free-text ``detail=`` (gate round 1 Obj-2,
+#: ruling msg-12153 item 2a), so no earlier line and no ``detail`` can supply them.
+CLAIM_LINE_VERSION = "2"
+
+
+def encode_state_root(state_root: str | None) -> str:
+    """A claim-line value (the state root, the host): percent-encoded, ``-`` when there is none.
+
+    Never raises: a value that cannot be encoded (a POSIX path holding a ``surrogateescape``
+    byte) is ``-``, the missing-value sentinel, so logging can never abort a claim (gate round 1
+    Obj-7, ruling msg-12153 item 7). :func:`decode_state_root` inverts it. Pinned by
+    ``tests/test_session_board_claim_log_fields.py::test_state_root_round_trips`` and
+    ``::test_unencodable_state_root_is_logged_missing_and_claim_unaffected``.
+    """
+    if state_root is None or not state_root.strip():
+        return "-"
+    try:
+        return quote(state_root, safe=_STATE_ROOT_SAFE)
+    except Exception:
+        return "-"
+
+
+def decode_state_root(value: str) -> str | None:
+    """Inverse of :func:`encode_state_root`; ``None`` for ``-``."""
+    if value == "-" or not value:
+        return None
+    return unquote(value)
+
+
+def resolve_existing_dir(path: str | os.PathLike[str] | None) -> str | None:
+    """``path`` as a resolved directory that counts as evidence, or ``None``.
+
+    The rule: the kernel's walk of the original spelling is the evidence. The resolved string is
+    accepted only when the kernel agrees it names the same directory: ``os.stat(path)`` must
+    succeed and be a directory, ``os.path.realpath(path, strict=True)`` must succeed, and
+    ``os.stat`` of the result must be that same directory (``os.path.samestat``). Any exception
+    or failed check gives ``None``; there is no lexical or non-strict fallback. The claim side
+    (``state_root=`` on the claim line) and the recovery dry-run (``no_lease``) both use this one
+    helper, so they cannot drift apart. History: gate rounds 2-4 of #696 were each one spelling
+    where string resolution and the kernel disagreed (symlink, missing component, file before
+    ``..``; rulings msg-12178 / msg-12192 / msg-12217)."""
+    if path is None:
+        return None
+    try:
+        spelled = os.fspath(path)
+        if not spelled.strip():
+            return None
+        walked = os.stat(spelled)
+        if not stat.S_ISDIR(walked.st_mode):
+            return None
+        resolved = os.path.realpath(spelled, strict=True)
+        named = os.stat(resolved)
+        if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(walked, named):
+            return None
+        return resolved
+    except Exception:
+        return None
 
 
 class EndOutcome(enum.Enum):
@@ -352,9 +420,16 @@ class SessionBoard:
         holder_sink: Callable[[HolderNotice], None] | None = None,
         row_open_sink: Callable[[RowOpenNotice], None] | None = None,
         process_alive: Callable[[int, float | None], bool] | None = None,
+        state_root: str | None = None,
+        boot_id: Callable[[], str] | None = None,
     ) -> None:
         """``claim_store`` ``None`` keeps the token in memory only (a host without turn
-        isolation, v2 Obj-1-1); every holder then classifies as ``unknown``."""
+        isolation, v2 Obj-1-1); every holder then classifies as ``unknown``.
+
+        ``state_root`` (the conductor's state dir, where its slot leases live) and ``boot_id``
+        (default :func:`~.boot_id.read_boot_id`) go on every claim log line, so a later
+        ``session-board-recover`` can tie a row to the run's own lease store and boot
+        (T-session-board-recover-without-claim-store v3 Obj-2-1 / Obj-2-2)."""
         if not project.strip():
             raise ValueError("SessionBoard requires a non-blank project")
         self._mcp = mcp
@@ -368,6 +443,8 @@ class SessionBoard:
         self._holder_sink = holder_sink
         self._row_open_sink = row_open_sink
         self._alive = process_alive or process_matches
+        self._state_root = state_root
+        self._boot_id = boot_id or read_boot_id
 
     @property
     def project(self) -> str:
@@ -607,16 +684,46 @@ class SessionBoard:
             return made(ClaimVerdict.DUPLICATE, holders=holders)
         return probe
 
+    def _current_boot_id(self) -> str:
+        """Never raises; an injected reader that fails or returns junk is ``unknown``."""
+        try:
+            value = self._boot_id()
+        except Exception:
+            return BOOT_ID_UNKNOWN
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or any(c.isspace() for c in value.strip())
+        ):
+            return BOOT_ID_UNKNOWN
+        return value.strip()
+
+    def _current_host(self) -> str | None:
+        """This host's name as :class:`ClaimRecord` records it; ``None`` when it cannot be read."""
+        try:
+            host = self._facts().hostname
+        except Exception:
+            return None
+        return host if isinstance(host, str) and host.strip() else None
+
     def _log_claim(self, claim: SessionClaim) -> None:
+        """One ``v=2`` line per claim. Every evidence field (``host`` / ``boot_id`` /
+        ``state_root``) comes before the free-text ``detail``, which closes the line. Never
+        raises for a field it cannot read: that field is ``-`` / ``unknown``. Pinned by
+        ``tests/test_session_board_claim_log_fields.py``."""
         log = logger.info if claim.may_spawn else logger.warning
         log(
-            "session_board.claim verdict=%s uuid=%s project=%s thread=%s identity=%s "
-            "holders=%s holder_classes=%s detail=%s",
+            "session_board.claim v=%s verdict=%s uuid=%s project=%s thread=%s identity=%s "
+            "host=%s boot_id=%s state_root=%s holders=%s holder_classes=%s detail=%s",
+            CLAIM_LINE_VERSION,
             claim.verdict.value,
             claim.cc_session_uuid,
             self._project,
             claim.thread_id,
             claim.identity,
+            encode_state_root(self._current_host()),
+            self._current_boot_id(),
+            encode_state_root(resolve_existing_dir(self._state_root)),
             ",".join(claim.holders) or "-",
             ",".join(claim.holder_classes) or "-",
             claim.detail or "-",
@@ -624,6 +731,7 @@ class SessionBoard:
 
 
 __all__ = [
+    "CLAIM_LINE_VERSION",
     "END_ATTEMPTS",
     "END_REASON_DUPLICATE",
     "END_REASON_OPERATOR_RECOVERED",
@@ -648,5 +756,7 @@ __all__ = [
     "classify_end",
     "classify_holder_record",
     "declare_end",
+    "decode_state_root",
+    "encode_state_root",
     "list_board_rows",
 ]

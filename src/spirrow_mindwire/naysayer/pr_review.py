@@ -723,8 +723,10 @@ class PrReviewOutcome:
     adr_pointer_selection: AdrPointerSelection | None = None
     # The PR's ``base.ref`` as read by the content-review path, which already reads it to build
     # the three-dot diff (T-gate-relay-routes-develop-approvals-to-human D2). ``None`` on every
-    # path that does not fetch the diff (CI-gate, debounce, replay, head-unchanged skip): the
-    # relay then reads it once itself, and only for an APPROVE that could route to MERGE.
+    # path that does not fetch the diff (CI-gate, debounce, replay, head-unchanged skip). Only
+    # this captured value routes MERGE and fills the verdict-base marker (PR #693 gate round 1
+    # Obj-1); a ``None`` routes an APPROVE to the merge wait. The relay reads the CURRENT base
+    # only as a check on the MERGE route, where a mismatch narrows it to the merge wait.
     base_ref: str | None = None
 
 
@@ -4669,9 +4671,10 @@ class NaysayerPrReviewDriver:
     async def fetch_pr_base_ref(self, pr: PrRef) -> str:
         """The PR's current ``base.ref``, fail-loud (one GitHub read).
 
-        For the verdict relay's router only (T-gate-relay-routes-develop-approvals-to-human D2):
-        the outcome of a path that never fetched the diff carries ``base_ref=None``, and an
-        APPROVE there may still be bound for an auto-merge base. Raises like
+        For the conductor's base reads (R6 admission and advisory promotion, through
+        ``PrReviewOrchestrator.read_base_ref``), and for the verdict relay's check on the MERGE
+        route (PR #693 gate round 2 Obj-1), where it can only drop MERGE to the merge wait: the
+        route's input and the marker stay the base the review captured (round 1 Obj-1). Raises like
         :meth:`GitHubClient.fetch_pr_base_and_head`; the caller turns any failure into "unknown".
         """
         base_ref, _head = await self._github.fetch_pr_base_and_head(pr)
