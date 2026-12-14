@@ -492,6 +492,82 @@ def test_resolver_is_not_believed_over_the_kernel(
     assert rep["would_close"] is False
 
 
+def _two_cased_dirs(parent: Path) -> tuple[Path, Path]:
+    """``State`` with a valid empty store and ``state`` with a lease on the thread held: two
+    directories whose names differ only in case (ruling msg-12226 item b)."""
+    upper, lower = parent / "State", parent / "state"
+    upper.mkdir()
+    try:
+        lower.mkdir()
+    except FileExistsError:
+        pytest.skip("this filesystem cannot hold State and state side by side")
+    if os.path.samefile(upper, lower):
+        pytest.skip("this filesystem folds case")
+    _store(upper, {"version": 1, "repos": {}})
+    _store(lower, {"version": 1, "repos": {"r": {"slots": {"0": _lease(THREAD)}}}})
+    return upper, lower
+
+
+def _assert_other_dir_refused(upper: Path, lower: Path) -> None:
+    assert not os.path.samefile(upper, lower)
+    line = parse_claim_line(_line_text(state_root=str(upper)))
+    assert line is not None
+    checks = dataclasses.replace(_checks(lower, lines=[line]), lease_threads=lease_threads_at)
+    rep = _dry(SpyBoard([_row()]), lower, checks)
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == "--state-dir is not the run's state root"
+    assert rep["would_close"] is False
+
+
+def test_case_folded_names_of_two_directories_are_not_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate round 5 of #696 (msg-12224), portable: ``normcase`` folding case as it does on
+    Windows must not make two distinct directories compare equal."""
+    upper, lower = _two_cased_dirs(tmp_path)
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    _assert_other_dir_refused(upper, lower)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="per-directory case sensitivity is a Windows feature")
+def test_case_sensitive_windows_directory_pair_is_not_one(tmp_path: Path) -> None:
+    """The same case on a Windows directory made case-sensitive (msg-12226 item b)."""
+    import subprocess
+
+    parent = tmp_path / "cs"
+    parent.mkdir()
+    try:
+        done = subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(parent), "enable"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("fsutil could not be run")
+    if done.returncode != 0:
+        pytest.skip("fsutil could not make the directory case-sensitive")
+    upper, lower = _two_cased_dirs(parent)
+    _assert_other_dir_refused(upper, lower)
+
+
+def test_one_directory_spelled_in_another_case_still_passes(tmp_path: Path) -> None:
+    """Dropping case folding does not refuse one directory spelled in another case, on a
+    filesystem that folds case (msg-12226 item b)."""
+    state = tmp_path / "ci_Dir"
+    state.mkdir()
+    other = tmp_path / "CI_DIR"
+    if not other.exists() or not os.path.samefile(state, other):
+        pytest.skip("this filesystem is case-sensitive")
+    _store(state, {"version": 1, "repos": {}})
+    line = parse_claim_line(_line_text(state_root=str(state)))
+    assert line is not None
+    checks = dataclasses.replace(_checks(other, lines=[line]), lease_threads=lease_threads_at)
+    rep = _dry(SpyBoard([_row()]), other, checks)
+    assert "no_lease" not in rep["failed"]
+    assert rep["evidence"]["no_lease"]["detail"] == "no lease on the thread"
+
+
 def test_current_boot_id_reader_raising_is_unproven(tmp_path: Path) -> None:
     def boom() -> str:
         raise OSError("no")

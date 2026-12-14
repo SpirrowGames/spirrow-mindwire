@@ -226,13 +226,15 @@ def run_ended_verdict(logged: str | None, current: str | None) -> tuple[str, str
 
 
 def _same_dir(a: Path | str, b: Path | str) -> bool:
-    """The platform's own path comparison; no character of a name is stripped (a trailing
-    backslash is part of a POSIX name: ruling msg-12153 item 5)."""
-
-    def norm(p: Path | str) -> str:
-        return os.path.normcase(os.path.normpath(os.fspath(p)))
-
-    return norm(a) == norm(b)
+    """Two ``resolve_existing_dir`` results name one directory only if the strings are equal
+    with nothing folded and the kernel stats them to the same file; an error is "no" (gate
+    round 5 of #696, msg-12224: case folding made two directories compare equal)."""
+    if os.fspath(a) != os.fspath(b):
+        return False
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except (OSError, ValueError):
+        return False
 
 
 def _attributes(line: ClaimLine, here: str) -> bool:
