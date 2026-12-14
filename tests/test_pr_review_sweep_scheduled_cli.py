@@ -69,8 +69,6 @@ def _row(n: int) -> LedgerRow:
 
 
 class _Tick:
-    """A fake tick: records its settings and returns a canned report."""
-
     def __init__(
         self, *, aborted: bool = False, raises: bool = False, raises_after_close: bool = False
     ) -> None:

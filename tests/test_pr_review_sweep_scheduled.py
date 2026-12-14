@@ -70,8 +70,6 @@ def _tid(repo: str, n: int) -> str:
 
 
 class _Chat:
-    """A chatroom with listings per project, full reads per thread, and closes."""
-
     def __init__(self) -> None:
         self.threads: dict[tuple[str, str], dict[str, Any]] = {}
         self.order: dict[str, list[str]] = {}
@@ -570,8 +568,6 @@ def test_scheduled_tick_refuses_an_only_setting() -> None:
 
 
 class _CloseThenCrash(_Chat):
-    """The second close raises something unexpected (not a refusal)."""
-
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         if name == "chatroom_close_thread" and len(self.closes) >= 1:
             self.calls.append((name, arguments))
