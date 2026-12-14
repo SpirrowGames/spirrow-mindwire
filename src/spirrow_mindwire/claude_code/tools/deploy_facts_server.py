@@ -155,7 +155,11 @@ _RULES_HASH_VALUE_RE = re.compile(
 # The commit is read only at that position — never by searching ``rest`` for its own anchor,
 # so a `` rules_commit=`` inside diagnostic text (a lone one included) is never taken for the
 # field (#694 PR-gate round 1 Obj-2). A ``(rules_hash_error: …)`` after the hash breaks the run,
-# and the CLI sends no commit with an error anyway.
+# and the CLI sends no commit with an error anyway. The once-only anchor alone is not enough: a
+# line written before the wrapper wrote `` rules_hash=`` (2e0feda4) has no structural run, so a
+# complete run inside its diagnostic would be the only anchor. Every non-skipped line the wrapper
+# writes puts its diagnostic after ` — ` (_DIAGNOSTIC_BOUNDARY) and the pushed line has none, so
+# the anchor must also sit before the first boundary (#694 PR-gate round 2 Obj-1).
 _RULES_COMMIT_RUN_RE = re.compile(
     r"(?:[0-9a-f]{8,128}|absent)"
     r"(?: rules_snapshot=[a-z]{1,16})?"
@@ -163,6 +167,7 @@ _RULES_COMMIT_RUN_RE = re.compile(
     r"(?: rules_origin=[a-z]{1,16})?"
     r" rules="
 )
+_DIAGNOSTIC_BOUNDARY = " — "
 _RULES_ANCHOR = " rules="
 _RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
 
@@ -346,12 +351,21 @@ def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | N
 def _rules_commit_field(rest: str) -> str | None:
     """``rules_commit`` inside the structured token run after the once-only `` rules_hash=``
     anchor, or ``None`` (absent from that run, the hash anchor not unique, or the run broken).
-    A `` rules_commit=`` anywhere else on the line — diagnostic text — is ignored. pin:
-    ``tests/test_deploy_facts_server.py::test_rules_commit_is_read_after_the_snapshot_token`` and
-    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field``."""
+    A `` rules_commit=`` anywhere else on the line — diagnostic text — is ignored. The anchor
+    must also sit before the first ` — ` diagnostic boundary in ``rest``; otherwise ``None``.
+    That withholds the field on a legacy line with no structural run whose diagnostic carries a
+    complete run, and fails safe (withheld, never guessed) when a ``jev=absent (lookup failed:
+    …)`` text before the anchor itself contains ` — `. pin:
+    ``tests/test_deploy_facts_server.py::test_rules_commit_is_read_after_the_snapshot_token``,
+    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field`` and
+    ``::test_a_complete_run_only_in_the_diagnostic_is_not_the_field``."""
     if rest.count(_RULES_HASH_ANCHOR) != 1:
         return None
-    at = rest.index(_RULES_HASH_ANCHOR) + len(_RULES_HASH_ANCHOR)
+    anchor = rest.index(_RULES_HASH_ANCHOR)
+    boundary = rest.find(_DIAGNOSTIC_BOUNDARY)
+    if boundary != -1 and anchor > boundary:
+        return None
+    at = anchor + len(_RULES_HASH_ANCHOR)
     m = _RULES_COMMIT_RUN_RE.match(rest, at)
     return m.group("commit") if m else None
 

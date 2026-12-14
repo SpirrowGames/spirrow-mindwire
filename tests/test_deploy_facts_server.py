@@ -648,3 +648,34 @@ def test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field() -> None:
     out = parse_material_push_records([line], None, None)
     assert out["dropped_lines"] == 0
     assert [r["rules_commit"] for r in out["records"]] == [None]
+
+
+def test_a_complete_run_only_in_the_diagnostic_is_not_the_field() -> None:
+    """#694 PR-gate round 2 Obj-1 (Bohr msg-12165): a legacy line with no structural token run,
+    whose diagnostic after ` — ` carries a complete `` rules_hash=… rules_commit=… rules=`` run,
+    reads ``rules_commit=None`` — through the helper and through the record the tool returns. A
+    ` — ` inside the jev lookup-failed text before a structural run withholds it too (fail safe)."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        _rules_commit_field,
+        parse_material_push_records,
+    )
+
+    commit = "c" * 40
+    # (a) the gate's line: the only anchor is inside the HTTP diagnostic.
+    legacy = (
+        f" head=msg-7 jev=absent — HTTP 500 rules_hash=aaaaaaaa rules_commit={commit} rules=absent"
+    )
+    assert _rules_commit_field(legacy) is None
+    line = f"[2026-11-20 10:00:00Z] [wrapper] material push FAILED (non-fatal): proj/T-x{legacy}"
+    out = parse_material_push_records([line], None, None)
+    assert out["dropped_lines"] == 0
+    assert [r["rules_commit"] for r in out["records"]] == [None]
+    # (b) a boundary inside the jev lookup-failed text, before a structural run: withheld.
+    jev = (
+        f" head=msg-7 jev=absent (lookup failed: a — b) rules_hash={RULES_SHA}"
+        f" rules_commit={commit} rules=absent"
+    )
+    assert _rules_commit_field(jev) is None
+    # A structural run before the boundary is still read.
+    ok = f" head=msg-7 rules_hash={RULES_SHA} rules_commit={commit} rules=absent — HTTP 500 x"
+    assert _rules_commit_field(ok) == commit
