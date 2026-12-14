@@ -150,16 +150,23 @@ _RULES_HASH_VALUE_RE = re.compile(
 )
 # `` rules_commit=<40 hex>`` (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §2): the
 # spirrow-docs commit of the version on the PUT. Get-RulesHashField writes it inside one
-# contiguous token run that starts at the (once-only) `` rules_hash=`` anchor:
+# contiguous token run that starts at the `` rules_hash=`` anchor:
 # ``rules_hash=<v>[ rules_snapshot=<w>][ rules_commit=<sha>][ rules_origin=<o>] rules=``.
-# The commit is read only at that position — never by searching ``rest`` for its own anchor,
-# so a `` rules_commit=`` inside diagnostic text (a lone one included) is never taken for the
-# field (#694 PR-gate round 1 Obj-2). A ``(rules_hash_error: …)`` after the hash breaks the run,
-# and the CLI sends no commit with an error anyway. The once-only anchor alone is not enough: a
-# line written before the wrapper wrote `` rules_hash=`` (2e0feda4) has no structural run, so a
-# complete run inside its diagnostic would be the only anchor. Every non-skipped line the wrapper
-# writes puts its diagnostic after ` — ` (_DIAGNOSTIC_BOUNDARY) and the pushed line has none, so
-# the anchor must also sit before the first boundary (#694 PR-gate round 2 Obj-1).
+# The commit is read only when that run sits at the one position the wrapper gives it: right
+# after a prefix of closed-vocabulary tokens (_RULES_COMMIT_PREFIX_RE). Invariant: in
+# deploy/run-conductor-scheduled.ps1 (Push-DecisionMaterial, the ``rules rejected`` /
+# pushed / two ``FAILED (non-fatal)`` Write-Log lines, ~5991 / 6018 / 6025 / 6028) only
+# ``head=$head[ replaced=$replaced] $jevNote`` comes before ``$($rulesHash.note)``, and
+# ``$jevNote`` is ``jev=present`` / ``jev=absent`` / ``jev=absent (lookup failed: <text>)``.
+# Requiring the prefix to be exactly ``head=msg-N[ replaced=<x>] jev=present|absent`` means no
+# free text can precede the run, so nothing on the line — HTTP diagnostics, a Jev lookup error,
+# or a legacy line written before the wrapper wrote `` rules_hash=`` (2e0feda4) — can supply it
+# (#694 PR-gate rounds 1-3). Everything after the run is irrelevant: the run is closed vocabulary
+# and ends at `` rules=``. Cost, accepted (Bohr msg-12188): a line with a real Jev lookup failure
+# also has its commit withheld; it stays on the judgement log and annotation (#695).
+_RULES_COMMIT_PREFIX_RE = re.compile(
+    r"\A head=msg-\d{1,12}(?: replaced=\S+)? jev=(?:present|absent)(?= rules_hash=)"
+)
 _RULES_COMMIT_RUN_RE = re.compile(
     r"(?:[0-9a-f]{8,128}|absent)"
     r"(?: rules_snapshot=[a-z]{1,16})?"
@@ -167,7 +174,6 @@ _RULES_COMMIT_RUN_RE = re.compile(
     r"(?: rules_origin=[a-z]{1,16})?"
     r" rules="
 )
-_DIAGNOSTIC_BOUNDARY = " — "
 _RULES_ANCHOR = " rules="
 _RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
 
@@ -349,24 +355,24 @@ def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | N
 
 
 def _rules_commit_field(rest: str) -> str | None:
-    """``rules_commit`` inside the structured token run after the once-only `` rules_hash=``
-    anchor, or ``None`` (absent from that run, the hash anchor not unique, or the run broken).
-    A `` rules_commit=`` anywhere else on the line — diagnostic text — is ignored. The anchor
-    must also sit before the first ` — ` diagnostic boundary in ``rest``; otherwise ``None``.
-    That withholds the field on a legacy line with no structural run whose diagnostic carries a
-    complete run, and fails safe (withheld, never guessed) when a ``jev=absent (lookup failed:
-    …)`` text before the anchor itself contains ` — `. pin:
+    """``rules_commit`` inside the structured token run, or ``None``.
+
+    The run is read only when ``rest`` starts with the closed-vocabulary prefix
+    ``head=msg-N[ replaced=<x>] jev=present|absent`` and the `` rules_hash=`` anchor follows it
+    directly (see ``_RULES_COMMIT_PREFIX_RE`` for the ps1 invariant this relies on). Any other
+    line — a Jev lookup failure, a non-``msg-N`` head, a legacy line whose only run is inside
+    diagnostic text — is withheld, never guessed. The once-only anchor count is kept; it only
+    ever withholds. pin:
     ``tests/test_deploy_facts_server.py::test_rules_commit_is_read_after_the_snapshot_token``,
-    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field`` and
-    ``::test_a_complete_run_only_in_the_diagnostic_is_not_the_field``."""
+    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field``,
+    ``::test_a_complete_run_only_in_the_diagnostic_is_not_the_field`` and
+    ``::test_rules_commit_is_read_only_after_the_closed_vocabulary_prefix``."""
     if rest.count(_RULES_HASH_ANCHOR) != 1:
         return None
-    anchor = rest.index(_RULES_HASH_ANCHOR)
-    boundary = rest.find(_DIAGNOSTIC_BOUNDARY)
-    if boundary != -1 and anchor > boundary:
+    pm = _RULES_COMMIT_PREFIX_RE.match(rest)
+    if pm is None:
         return None
-    at = anchor + len(_RULES_HASH_ANCHOR)
-    m = _RULES_COMMIT_RUN_RE.match(rest, at)
+    m = _RULES_COMMIT_RUN_RE.match(rest, pm.end() + len(_RULES_HASH_ANCHOR))
     return m.group("commit") if m else None
 
 

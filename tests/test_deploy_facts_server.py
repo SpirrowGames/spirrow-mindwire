@@ -617,7 +617,7 @@ def test_rules_commit_is_read_after_the_snapshot_token() -> None:
     )
     assert _rules_commit_field(rest) == commit
     assert _push_fields(rest) == ("msg-7", RULES_SHA, "sent", 6)
-    no_snap = f" head=msg-7 rules_hash={RULES_SHA} rules_commit={commit} rules=absent"
+    no_snap = f" head=msg-7 jev=present rules_hash={RULES_SHA} rules_commit={commit} rules=absent"
     assert _rules_commit_field(no_snap) == commit
     assert _push_fields(no_snap) == ("msg-7", RULES_SHA, "absent", None)
     assert _rules_commit_field(f" head=msg-7 rules_hash={RULES_SHA} rules=absent") is None
@@ -654,7 +654,8 @@ def test_a_complete_run_only_in_the_diagnostic_is_not_the_field() -> None:
     """#694 PR-gate round 2 Obj-1 (Bohr msg-12165): a legacy line with no structural token run,
     whose diagnostic after ` — ` carries a complete `` rules_hash=… rules_commit=… rules=`` run,
     reads ``rules_commit=None`` — through the helper and through the record the tool returns. A
-    ` — ` inside the jev lookup-failed text before a structural run withholds it too (fail safe)."""
+    ` — ` inside the jev lookup-failed text before a structural run withholds it too (fail safe;
+    since round 3 any lookup failure withholds it, see the prefix-rule test below)."""
     from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
         _rules_commit_field,
         parse_material_push_records,
@@ -677,5 +678,56 @@ def test_a_complete_run_only_in_the_diagnostic_is_not_the_field() -> None:
     )
     assert _rules_commit_field(jev) is None
     # A structural run before the boundary is still read.
-    ok = f" head=msg-7 rules_hash={RULES_SHA} rules_commit={commit} rules=absent — HTTP 500 x"
+    ok = (
+        f" head=msg-7 jev=present rules_hash={RULES_SHA} rules_commit={commit} rules=absent"
+        " — HTTP 500 x"
+    )
     assert _rules_commit_field(ok) == commit
+
+
+def test_rules_commit_is_read_only_after_the_closed_vocabulary_prefix() -> None:
+    """#694 PR-gate round 3 Obj-1 (Bohr msg-12188): the run is read only right after
+    ``head=msg-N[ replaced=<x>] jev=present|absent``. A complete run inside a Jev lookup error
+    is withheld — through the helper and through the record the tool returns."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        _rules_commit_field,
+        parse_material_push_records,
+    )
+
+    commit = "c" * 40
+    # (a) the gate's round 3 line: the only run is inside the Jev lookup error.
+    lookup = (
+        f" head=msg-7 jev=absent (lookup failed: x rules_hash=aaaaaaaa rules_commit={commit}"
+        " rules=absent) — HTTP 500"
+    )
+    assert _rules_commit_field(lookup) is None
+    line = f"[2026-12-14 10:00:00Z] [wrapper] material push FAILED (non-fatal): proj/T-x{lookup}"
+    out = parse_material_push_records([line], None, None)
+    assert out["dropped_lines"] == 0
+    assert [r["rules_commit"] for r in out["records"]] == [None]
+    # A real lookup failure before a real run is withheld too (accepted cost, fail safe).
+    real_lookup = (
+        f" head=msg-7 jev=absent (lookup failed: timeout) rules_hash={RULES_SHA}"
+        f" rules_commit={commit} rules=absent spawn_blocked=absent — HTTP 500 x"
+    )
+    assert _rules_commit_field(real_lookup) is None
+    # (b) a real-shaped FAILED (non-fatal) line with jev=present and a real run is read.
+    other = "d" * 40
+    failed = (
+        f" head=msg-7 jev=present rules_hash={RULES_SHA} rules_snapshot=saved"
+        f" rules_commit={other} rules_origin=judged rules=sent(n=6) spawn_blocked=absent"
+        " — HTTP 500 x — 通知は継続"
+    )
+    assert _rules_commit_field(failed) == other
+    line = f"[2026-12-14 10:00:00Z] [wrapper] material push FAILED (non-fatal): proj/T-x{failed}"
+    out = parse_material_push_records([line], None, None)
+    assert [r["rules_commit"] for r in out["records"]] == [other]
+    # The pushed form, with replaced=, is read.
+    pushed = (
+        f" head=msg-7 replaced=True jev=present rules_hash={RULES_SHA}"
+        f" rules_commit={other} rules=sent(n=6) spawn_blocked=absent (12 ms) url=u link=l"
+    )
+    assert _rules_commit_field(pushed) == other
+    # (c) a head that is not msg-N is withheld.
+    dash = f" head=- jev=present rules_hash={RULES_SHA} rules_commit={other} rules=absent"
+    assert _rules_commit_field(dash) is None
