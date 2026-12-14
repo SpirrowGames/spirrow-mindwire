@@ -691,7 +691,7 @@ def test_merge_self_instruction_snapshot() -> None:
     assert "merge の再試行はしない" not in instr
     assert "どの行でも `TIER-C:` 行や `NEXT: human` は書かないこと" not in instr
     digest = hashlib.sha256(instr.encode("utf-8")).hexdigest()
-    assert digest == "16d1818382fa3ff05ee1c26f390ab14cc168b953e695727eb7e3669501b39c5f"
+    assert digest == "f2fb3c0b894eb383c5b00f881b09bf1cb4ed64560b1a18119e9e5f1486f4ee41"
 
 
 def _table_b_rows(instr: str) -> list[tuple[int, str, str]]:
@@ -748,6 +748,10 @@ def test_merge_self_manual_merge_requires_pr_identity_check() -> None:
         assert "merge せずこのスレッドで gate に戻す" in task, task
     unknown = tasks[1]
     assert "ときに限り develop へ手で merge する" in unknown
+    # PR #693 gate round 4 Obj-4-1: 結果不明 is also reached by table B row 8, where every
+    # inquiry succeeded, so the task must not claim the inquiry failed.
+    assert "照会結果から push の成否を確定できなかった" in unknown
+    assert "状態の照会もできなかった" not in instr
 
 
 # ---- msg-7591 "実装時の要件": every command the instruction tells the implementer to run ------ #
