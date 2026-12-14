@@ -386,7 +386,7 @@ def test_state_root_symlink_then_parent_is_compared_resolved(tmp_path: Path) -> 
     assert lease_threads_at(lexical_state) == set()
 
     # The claim side: the line names the resolved root.
-    assert session_board_module._resolved(configured) == str(real_state)
+    assert session_board_module.resolve_existing_dir(configured) == str(real_state)
 
     line = parse_claim_line(_line_text(state_root=str(real_state)))
     assert line is not None
@@ -429,6 +429,62 @@ def test_state_dir_through_a_missing_component_is_not_resolved(tmp_path: Path) -
     assert line is not None
     checks = dataclasses.replace(_checks(state, lines=[line]), lease_threads=lease_threads_at)
     rep = _dry(SpyBoard([_row()]), via_missing, checks)
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == (
+        "the state root or --state-dir could not be resolved"
+    )
+    assert rep["would_close"] is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Win32 collapses `..` before it opens the path")
+def test_state_dir_through_a_regular_file_is_not_resolved(tmp_path: Path) -> None:
+    """Gate round 4 Obj-1 (ruling msg-12217 item b): ``<tmp>/file/../state`` with ``file`` a
+    regular file. CPython 3.11/3.12 strict ``realpath`` gives ``<tmp>/state``, but the kernel's
+    walk fails with ENOTDIR. Even with a valid empty store at the logged root, ``no_lease``
+    fails closed."""
+    state = tmp_path / "state"
+    state.mkdir()
+    _store(state, {"version": 1, "repos": {}})
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    via_file = Path(os.path.join(str(tmp_path), "file", "..", "state"))
+    assert session_board_module.resolve_existing_dir(via_file) is None
+    line = parse_claim_line(_line_text(state_root=str(state)))
+    assert line is not None
+    checks = dataclasses.replace(_checks(state, lines=[line]), lease_threads=lease_threads_at)
+    rep = _dry(SpyBoard([_row()]), via_file, checks)
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == (
+        "the state root or --state-dir could not be resolved"
+    )
+    assert rep["would_close"] is False
+
+
+def test_resolver_is_not_believed_over_the_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling msg-12217 item (b), the class test, on every platform: when ``realpath`` names
+    another existing directory than the kernel walks for the same spelling, the helper gives
+    ``None`` and ``no_lease`` fails closed, whatever the spelling that caused it."""
+    state = tmp_path / "state"
+    decoy = tmp_path / "decoy"
+    state.mkdir()
+    decoy.mkdir()
+    _store(state, {"version": 1, "repos": {}})
+    _store(decoy, {"version": 1, "repos": {}})
+    line = parse_claim_line(_line_text(state_root=str(state)))
+    assert line is not None
+    checks = dataclasses.replace(_checks(state, lines=[line]), lease_threads=lease_threads_at)
+    # Unpatched, the same inputs pass no_lease: the patch alone is what fails it below.
+    assert "no_lease" not in _dry(SpyBoard([_row()]), state, checks)["failed"]
+
+    real = os.path.realpath
+
+    def lying(p: Any, *args: Any, **kwargs: Any) -> str:
+        return str(decoy) if os.fspath(p) == str(state) else real(p, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", lying)
+    assert session_board_module.resolve_existing_dir(state) is None
+    rep = _dry(SpyBoard([_row()]), state, checks)
     assert rep["failed"] == ["no_lease"]
     assert rep["evidence"]["no_lease"]["detail"] == (
         "the state root or --state-dir could not be resolved"

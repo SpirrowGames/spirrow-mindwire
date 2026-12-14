@@ -68,6 +68,7 @@ from .conductor.session_board import (
     classify_holder_record,
     decode_state_root,
     list_board_rows,
+    resolve_existing_dir,
 )
 from .conductor.session_claim_store import ClaimRecord
 from .magickit.client import McpToolCaller
@@ -232,17 +233,6 @@ def _same_dir(a: Path | str, b: Path | str) -> bool:
         return os.path.normcase(os.path.normpath(os.fspath(p)))
 
     return norm(a) == norm(b)
-
-
-def _real(p: Path | str) -> str | None:
-    """``p`` with every symlink followed, as the filesystem walks it (ruling msg-12178 item 2);
-    ``None`` if it cannot be resolved. ``strict=True``, the same resolver as the claim side
-    (``session_board._resolved``): a missing component is not dropped lexically before ``..``
-    (gate round 3 Obj-1, ruling msg-12192 item 1a)."""
-    try:
-        return os.path.realpath(os.fspath(p), strict=True)
-    except Exception:
-        return None
 
 
 def _attributes(line: ClaimLine, here: str) -> bool:
@@ -517,7 +507,9 @@ async def dry_run(
         evidence["no_lease"] = _evidence(
             False, "the claim line's state root is not absolute", state_root=root
         )
-    elif (real_root := _real(root)) is None or (real_dir := _real(state_dir)) is None:
+    elif (real_root := resolve_existing_dir(root)) is None or (
+        real_dir := resolve_existing_dir(state_dir)
+    ) is None:
         evidence["no_lease"] = _evidence(
             False,
             "the state root or --state-dir could not be resolved",

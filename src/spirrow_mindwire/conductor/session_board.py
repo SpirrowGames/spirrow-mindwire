@@ -69,6 +69,7 @@ import enum
 import logging
 import os
 import secrets
+import stat
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -142,19 +143,32 @@ def decode_state_root(value: str) -> str | None:
     return unquote(value)
 
 
-def _resolved(path: str | None) -> str | None:
-    """``path`` resolved in the claiming process, whose working directory a later reader does
-    not know (gate round 1 Obj-5, ruling msg-12153 item 5). ``realpath``, not ``abspath``: on
-    POSIX ``abspath`` collapses ``link/..`` lexically while the kernel follows ``link`` first, so
-    the logged root could name another directory than the one the lease store uses (gate round 2
-    Obj-2, ruling msg-12178 item 2). ``strict=True``: a path the filesystem cannot resolve (a
-    missing component, which non-strict mode drops lexically before ``..`` on POSIX) is not
-    evidence, so it is ``None`` and the line says ``state_root=-`` (gate round 3 Obj-1, ruling
-    msg-12192 item 1a). ``None`` if that fails; the claim itself is never affected."""
-    if path is None or not path.strip():
+def resolve_existing_dir(path: str | os.PathLike[str] | None) -> str | None:
+    """``path`` as a resolved directory that counts as evidence, or ``None``.
+
+    The rule: the kernel's walk of the original spelling is the evidence. The resolved string is
+    accepted only when the kernel agrees it names the same directory: ``os.stat(path)`` must
+    succeed and be a directory, ``os.path.realpath(path, strict=True)`` must succeed, and
+    ``os.stat`` of the result must be that same directory (``os.path.samestat``). Any exception
+    or failed check gives ``None``; there is no lexical or non-strict fallback. The claim side
+    (``state_root=`` on the claim line) and the recovery dry-run (``no_lease``) both use this one
+    helper, so they cannot drift apart. History: gate rounds 2-4 of #696 were each one spelling
+    where string resolution and the kernel disagreed (symlink, missing component, file before
+    ``..``; rulings msg-12178 / msg-12192 / msg-12217)."""
+    if path is None:
         return None
     try:
-        return os.path.realpath(path, strict=True)
+        spelled = os.fspath(path)
+        if not spelled.strip():
+            return None
+        walked = os.stat(spelled)
+        if not stat.S_ISDIR(walked.st_mode):
+            return None
+        resolved = os.path.realpath(spelled, strict=True)
+        named = os.stat(resolved)
+        if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(walked, named):
+            return None
+        return resolved
     except Exception:
         return None
 
@@ -709,7 +723,7 @@ class SessionBoard:
             claim.identity,
             encode_state_root(self._current_host()),
             self._current_boot_id(),
-            encode_state_root(_resolved(self._state_root)),
+            encode_state_root(resolve_existing_dir(self._state_root)),
             ",".join(claim.holders) or "-",
             ",".join(claim.holder_classes) or "-",
             claim.detail or "-",

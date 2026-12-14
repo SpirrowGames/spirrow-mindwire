@@ -188,6 +188,46 @@ def test_unresolvable_state_root_is_logged_missing_and_claim_unaffected(
     assert m is not None and m.group("state_root") == "-"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Win32 collapses `..` before it opens the path")
+def test_state_root_through_a_regular_file_is_logged_missing(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """Gate round 4 Obj-1 (ruling msg-12217 item b): ``<tmp>/file/../state`` with ``file`` a
+    regular file is not walkable by the kernel, so the line says ``state_root=-`` even where
+    CPython's strict ``realpath`` would resolve it; the claim still returns its verdict."""
+    caplog.set_level(logging.INFO)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    root = os.path.join(str(tmp_path), "file", "..", "state")
+    claim = asyncio.run(_board(_clear(), state_root=root).claim("T-1", "Heisenberg"))
+    assert claim.may_spawn
+    m = FIELDS.match(_claim_lines(caplog)[0])
+    assert m is not None and m.group("state_root") == "-"
+
+
+def test_state_root_the_kernel_disagrees_with_is_logged_missing(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling msg-12217 item (b), the class test on the claim side, on every platform: when
+    ``realpath`` names another existing directory than the kernel walks, the line says
+    ``state_root=-`` and the claim still returns its verdict."""
+    caplog.set_level(logging.INFO)
+    root = tmp_path / "state"
+    decoy = tmp_path / "decoy"
+    root.mkdir()
+    decoy.mkdir()
+    real = os.path.realpath
+
+    def lying(p: Any, *args: Any, **kwargs: Any) -> str:
+        return str(decoy) if os.fspath(p) == str(root) else real(p, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", lying)
+    claim = asyncio.run(_board(_clear(), state_root=str(root)).claim("T-1", "Heisenberg"))
+    assert claim.may_spawn
+    m = FIELDS.match(_claim_lines(caplog)[0])
+    assert m is not None and m.group("state_root") == "-"
+
+
 def test_detail_cannot_supply_a_field(caplog: pytest.LogCaptureFixture) -> None:
     """Every evidence field precedes the free-text ``detail`` (ruling msg-12153 item 2a)."""
     caplog.set_level(logging.INFO)
