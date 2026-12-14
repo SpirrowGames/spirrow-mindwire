@@ -510,13 +510,17 @@ class DeciderLexoraAdapter:
     async def clear_proceed(self, state: DecisionState) -> DecisionResult | None:
         """D-4' G3: evaluate a naysayer's proceed handoff (``NEXT: <implementer>``).
 
-        ``None`` iff the Decider was not called: mode ``off``, or no tierc-v2 rules (v1 has no
-        proceed variant). G3 is a veto (msg-5219): the caller treats ``None`` — like every result
+        ``None`` iff the Decider was not called: mode ``off``, no rules version could be acquired
+        (ERROR logged, :meth:`_acquire`), or no tierc-v2 rules (v1 has no proceed variant). The
+        rules are acquired before the "no rules" check, so a source-only adapter judges its first
+        proceed handoff whatever was called before it
+        (``tests/test_tierc_rules_wiring.py::TestPerJudgementRules::test_proceed_first_on_a_source_only_adapter_is_judged``).
+        G3 is a veto (msg-5219): the caller treats ``None`` — like every result
         that is not an actionable tierc-v2 ``CONFIRMED`` — as "no veto", and G1 / G2 decide.
         Unlike :meth:`evaluate` this does NOT require ``parsed_next == human``: the proceed turn
         is exactly the one that isn't.
         """
-        if self._tierc_mode == "off" or self._rules is None:
+        if self._tierc_mode == "off":
             return None
         ok, rules, loaded = await self._acquire("proceed handoff")
         if not ok or rules is None:
