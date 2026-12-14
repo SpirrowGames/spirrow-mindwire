@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE, StaticRulesSource
 
-from spirrow_mindwire import cli
 from spirrow_mindwire.adapters.decider_lexora import (
     MATCHED_RULE_SOURCE_CHOICE,
     DeciderLexoraAdapter,
@@ -29,7 +29,6 @@ from spirrow_mindwire.adapters.decider_lexora import (
 from spirrow_mindwire.config import (
     DeciderThresholdsConfig,
     MindwireSettings,
-    resolve_tierc_rules_path,
 )
 from spirrow_mindwire.decider.hook import (
     TIERC_ENTRY_ROLES,
@@ -46,7 +45,6 @@ from spirrow_mindwire.decider.questions import (
     TierCRulesError,
     load_tierc_rules,
     parse_tierc_rules,
-    tierc_rules_template_path,
     tierc_v2_questions,
 )
 from spirrow_mindwire.decider.result import DecisionOutcome, decision_result_to_dict
@@ -69,7 +67,7 @@ from spirrow_mindwire.lexora.client import LexoraTimeoutError
 from spirrow_mindwire.tier_c_admission_gate import AdmissionVerdict, LogKind
 from spirrow_mindwire.value_objects import Role
 
-TEMPLATE = tierc_rules_template_path()
+TEMPLATE = TIERC_RULES_FIXTURE
 RULES = load_tierc_rules(TEMPLATE)
 
 # msg-4361 "人間に問うべきもの (五ヶ条)" — the rule texts, verbatim (bold markers dropped).
@@ -222,7 +220,7 @@ def test_parse_rejects_malformed_rules(text: str, match: str) -> None:
 
 
 def test_load_missing_file_is_a_value_error(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="init-config tierc-rules"):
+    with pytest.raises(ValueError, match="not readable"):
         load_tierc_rules(tmp_path / "absent.toml")
 
 
@@ -484,71 +482,29 @@ def test_v2_record_carries_matched_rule_and_rules_sha() -> None:
 # --------------------------------------------------------------------------- build_decider / config
 
 
-def test_build_decider_v2_reads_rules_once_and_refuses_missing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_build_decider_v2_requires_a_rules_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """§5 (T-tierc-rules-source-in-spirrow-docs msg-11809): no local rules file any more."""
     monkeypatch.delenv("MINDWIRE_DECIDER_BACKEND", raising=False)
     monkeypatch.setenv("MINDWIRE_LEXORA_URL", "http://lexora.test")
-    with pytest.raises(ValueError, match="not readable"):
-        build_decider(
-            config_backend="lexora", tierc_mode="shadow", rules_path=tmp_path / "missing.toml"
-        )
-    bad = tmp_path / "bad.toml"
-    bad.write_text("[[rule]]\nid = 'x'\ntext = 'y'\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="rule_<number>"):
-        build_decider(config_backend="lexora", tierc_mode="shadow", rules_path=bad)
-    good = tmp_path / "good.toml"
-    good.write_bytes(TEMPLATE.read_bytes())
-    d = build_decider(config_backend="lexora", tierc_mode="shadow", rules_path=good)
+    with pytest.raises(ValueError, match="requires a rules source"):
+        build_decider(config_backend="lexora", tierc_mode="shadow")
+    d = build_decider(
+        config_backend="lexora", tierc_mode="shadow", rules_source=StaticRulesSource(TEMPLATE)
+    )
     assert d is not None and d.rules is not None and d.rules.sha256 == RULES.sha256
-    # read once: editing the file afterwards does not change the loaded rules (msg-4384)
-    good.write_text("[[rule]]\nid = 'rule_1'\ntext = 'changed'\n", encoding="utf-8")
-    assert d.rules.sha256 == RULES.sha256
 
 
 def test_build_decider_off_does_not_need_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MINDWIRE_DECIDER_BACKEND", raising=False)
-    assert build_decider(config_backend="off", tierc_mode="shadow", rules_path=None) is None
+    assert build_decider(config_backend="off", tierc_mode="shadow") is None
 
 
-def test_config_defaults_and_rules_path(tmp_path: Path) -> None:
+def test_config_defaults(tmp_path: Path) -> None:
     s = MindwireSettings()
     assert s.decider.tierc.questions == "tierc-v2"
     assert s.decider.tierc.rules_path is None
-    assert resolve_tierc_rules_path(s) == s.paths.data_dir / "config" / "tierc_rules.toml"
-    s2 = MindwireSettings.model_validate(
-        {"decider": {"tierc": {"rules_path": str(tmp_path / "x.toml")}}}
-    )
-    assert resolve_tierc_rules_path(s2) == tmp_path / "x.toml"
-
-
-def test_template_is_not_read_as_a_runtime_fallback() -> None:
-    """msg-4382: one canonical copy; the adapter module never points at the template."""
-    root = Path(__file__).resolve().parent.parent / "src" / "spirrow_mindwire"
-    src = (root / "adapters" / "decider_lexora.py").read_text(encoding="utf-8")
-    assert "tierc_rules_template_path" not in src
-
-
-# --------------------------------------------------------------------------- CLI init-config
-
-
-def test_init_config_tierc_rules_copies_template_and_never_overwrites(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("MINDWIRE_PATHS__DATA_DIR", str(tmp_path))
-    cli.main(["init-config", "tierc-rules", "--config", str(tmp_path / "none.toml")])
-    dest = tmp_path / "config" / "tierc_rules.toml"
-    assert dest.read_bytes() == TEMPLATE.read_bytes()
-    dest.write_text("# edited by Takahito\n", encoding="utf-8")
-    cli.main(["init-config", "tierc-rules", "--config", str(tmp_path / "none.toml")])
-    assert dest.read_text(encoding="utf-8") == "# edited by Takahito\n"
-    assert "left unchanged" in capsys.readouterr().err
-
-
-def test_init_tierc_rules_helper(tmp_path: Path) -> None:
-    dest = tmp_path / "a" / "b.toml"
-    assert cli.init_tierc_rules(dest) is True
-    assert cli.init_tierc_rules(dest) is False
+    assert s.decider.tierc.source.docs_path == "spirrow-mindwire/spec/tierc_rules.toml"
+    assert s.decider.tierc.source.fetch_min_interval_s == 300.0
 
 
 # --------------------------------------------------------------------------- hook

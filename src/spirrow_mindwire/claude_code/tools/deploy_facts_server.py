@@ -146,7 +146,33 @@ _PUSH_OUTCOME = {
 _HEAD_AT_START_RE = re.compile(r"\A head=(msg-\d{1,12})(?= )")
 _RULES_HASH_ANCHOR = " rules_hash="
 _RULES_HASH_VALUE_RE = re.compile(
-    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules=)"
+    r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules_commit=| rules=)"
+)
+# `` rules_commit=<40 hex>`` (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §2): the
+# spirrow-docs commit of the version on the PUT. Get-RulesHashField writes it inside one
+# contiguous token run that starts at the `` rules_hash=`` anchor:
+# ``rules_hash=<v>[ rules_snapshot=<w>][ rules_commit=<sha>][ rules_origin=<o>] rules=``.
+# The commit is read only when that run sits at the one position the wrapper gives it: right
+# after a prefix of closed-vocabulary tokens (_RULES_COMMIT_PREFIX_RE). Invariant: in
+# deploy/run-conductor-scheduled.ps1 (Push-DecisionMaterial, the ``rules rejected`` /
+# pushed / two ``FAILED (non-fatal)`` Write-Log lines, ~5991 / 6018 / 6025 / 6028) only
+# ``head=$head[ replaced=$replaced] $jevNote`` comes before ``$($rulesHash.note)``, and
+# ``$jevNote`` is ``jev=present`` / ``jev=absent`` / ``jev=absent (lookup failed: <text>)``.
+# Requiring the prefix to be exactly ``head=msg-N[ replaced=<x>] jev=present|absent`` means no
+# free text can precede the run, so nothing on the line — HTTP diagnostics, a Jev lookup error,
+# or a legacy line written before the wrapper wrote `` rules_hash=`` (2e0feda4) — can supply it
+# (#694 PR-gate rounds 1-3). Everything after the run is irrelevant: the run is closed vocabulary
+# and ends at `` rules=``. Cost, accepted (Bohr msg-12188): a line with a real Jev lookup failure
+# also has its commit withheld; it stays on the judgement log and annotation (#695).
+_RULES_COMMIT_PREFIX_RE = re.compile(
+    r"\A head=msg-\d{1,12}(?: replaced=\S+)? jev=(?:present|absent)(?= rules_hash=)"
+)
+_RULES_COMMIT_RUN_RE = re.compile(
+    r"(?:[0-9a-f]{8,128}|absent)"
+    r"(?: rules_snapshot=[a-z]{1,16})?"
+    r"(?: rules_commit=(?P<commit>[0-9a-f]{40}))?"
+    r"(?: rules_origin=[a-z]{1,16})?"
+    r" rules="
 )
 _RULES_ANCHOR = " rules="
 _RULES_VALUE_RE = re.compile(r"(?:(sent)\(n=(\d{1,4})\)(?= |$)|(absent)(?= |$)|(dropped) \()")
@@ -254,7 +280,8 @@ def parse_material_push_records(
 ) -> dict[str, Any]:
     """Material-push records with fixed fields only.
 
-    ``{time, outcome, key, head, rules_hash, rules_state, rules_n}``. ``outcome`` is ``pushed`` /
+    ``{time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n}``
+    (``rules_commit``: T-tierc-rules-source-in-spirrow-docs). ``outcome`` is ``pushed`` /
     ``failed`` / ``rules_rejected`` / ``skipped``; ``rules_state`` is ``sent`` / ``absent`` /
     ``dropped`` or ``None`` when the line carries no ``rules=`` token or it cannot be told apart
     from diagnostic text on the line (:func:`_push_fields`). The reason text of
@@ -284,10 +311,11 @@ def parse_material_push_records(
             continue
         kind = m.group("kind")
         outcome = _PUSH_OUTCOME.get(kind, "rules_rejected")
-        head = rules_hash = rules_state = None
+        head = rules_hash = rules_state = rules_commit = None
         rules_n: int | None = None
         if outcome != "skipped":
             head, rules_hash, rules_state, rules_n = _push_fields(m.group("rest"))
+            rules_commit = _rules_commit_field(m.group("rest"))
         records.append(
             {
                 "time": when.isoformat(),
@@ -295,6 +323,7 @@ def parse_material_push_records(
                 "key": line_key,
                 "head": head,
                 "rules_hash": rules_hash,
+                "rules_commit": rules_commit,
                 "rules_state": rules_state,
                 "rules_n": rules_n,
             }
@@ -323,6 +352,28 @@ def _push_fields(rest: str) -> tuple[str | None, str | None, str | None, int | N
         elif rm:
             rules_state = rm.group(3) or rm.group(4)
     return head, rules_hash, rules_state, rules_n
+
+
+def _rules_commit_field(rest: str) -> str | None:
+    """``rules_commit`` inside the structured token run, or ``None``.
+
+    The run is read only when ``rest`` starts with the closed-vocabulary prefix
+    ``head=msg-N[ replaced=<x>] jev=present|absent`` and the `` rules_hash=`` anchor follows it
+    directly (see ``_RULES_COMMIT_PREFIX_RE`` for the ps1 invariant this relies on). Any other
+    line — a Jev lookup failure, a non-``msg-N`` head, a legacy line whose only run is inside
+    diagnostic text — is withheld, never guessed. The once-only anchor count is kept; it only
+    ever withholds. pin:
+    ``tests/test_deploy_facts_server.py::test_rules_commit_is_read_after_the_snapshot_token``,
+    ``::test_a_sole_rules_commit_in_diagnostic_text_is_not_the_field``,
+    ``::test_a_complete_run_only_in_the_diagnostic_is_not_the_field`` and
+    ``::test_rules_commit_is_read_only_after_the_closed_vocabulary_prefix``."""
+    if rest.count(_RULES_HASH_ANCHOR) != 1:
+        return None
+    pm = _RULES_COMMIT_PREFIX_RE.match(rest)
+    if pm is None:
+        return None
+    m = _RULES_COMMIT_RUN_RE.match(rest, pm.end() + len(_RULES_HASH_ANCHOR))
+    return m.group("commit") if m else None
 
 
 def _bounded(records: list[dict[str, Any]], dropped: int) -> dict[str, Any]:
@@ -529,8 +580,9 @@ class DeployFactsTools:
             tool(
                 "material_push_records",
                 "Decision-material push records from the conductor log (yesterday and today): "
-                "time, outcome, key, head, rules_hash, rules_state, rules_n. A field is null when "
-                "the line does not carry it or it cannot be told apart from error text on it. "
+                "time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n. "
+                "A field is null when the line does not carry it or it cannot be told apart "
+                "from error text on it. "
                 "Optional `since` and `key` (<project>/<thread_id>). Read-only; raw log lines are "
                 "never returned.",
                 {
