@@ -32,6 +32,7 @@ from spirrow_mindwire.conductor.gate_records import (
     prior_advisory_approvals,
     render_merge_self_line,
     render_relay_heading,
+    verdict_base,
 )
 from spirrow_mindwire.conductor.handoff import parse_next_token
 from spirrow_mindwire.github.client import CiState, PrRef, ReviewEvent
@@ -345,7 +346,9 @@ _HEAD = "abcdef1"
 
 
 class _BaseDriver:
-    """The one driver method the relay router may call: ``fetch_pr_base_ref`` (D2)."""
+    """``fetch_pr_base_ref``. The router never uses it as its input (PR #693 gate round 1 Obj-1);
+    the relay calls it only on the MERGE route, as a check that the reviewed base is still the
+    PR's base (round 2 Obj-1). Tests that must not reach that check pass an exception."""
 
     def __init__(self, base: str | Exception) -> None:
         self._base = base
@@ -462,12 +465,14 @@ def test_d1_advisory_approve_with_unread_history_on_main_goes_to_human() -> None
 
 @pytest.mark.anyio
 async def test_d3_develop_approve_relay_wakes_the_implementer_to_merge() -> None:
-    driver = _BaseDriver(AssertionError("base already known; must not be read"))
+    driver = _BaseDriver("develop")
     outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref="develop")
     relay = await _relay_with(_ThreadMcp(), outcome, driver)
     body: str = relay["content"]
     assert relay["route"] is RelayRoute.MERGE
-    assert driver.base_reads == []  # the content path already carried the base (D2)
+    # The content path carried the base (D2); the one read is PR #693 gate round 2 Obj-1's check
+    # that the reviewed base is still the PR's base, never the route's input.
+    assert len(driver.base_reads) == 1
     assert body.endswith(
         f"{render_merge_self_line(_PR, _HEAD)}\n\n{MERGE_SELF_INSTRUCTION}\n\nNEXT: {_IMPL}"
     )
@@ -510,7 +515,7 @@ async def test_d3_develop_without_green_ci_keeps_the_merge_wait(ci: CiState) -> 
 @pytest.mark.anyio
 async def test_d3_advisory_chain_on_develop_triages_once_then_merges() -> None:
     mcp = _ThreadMcp()
-    driver = _BaseDriver(AssertionError("must not be read"))
+    driver = _BaseDriver("develop")  # read only to confirm the reviewed base on the MERGE route
     first_outcome = _outcome(_APPROVE, _ADVISORY, "aaaaaaa1", base_ref="develop")
     first = await _relay_with(mcp, first_outcome, driver)
     assert first["route"] is RelayRoute.IMPLEMENTER
@@ -525,39 +530,29 @@ async def test_d3_advisory_chain_on_develop_triages_once_then_merges() -> None:
     assert prior_advisory_approvals(pairs, _PR) == 2
 
 
-# ---- D2: the replay paths carry no base; the relay reads it once, only when it matters ------- #
-
-
-@pytest.mark.anyio
-async def test_d2_replay_approve_reads_the_base_once_and_merges_on_develop() -> None:
-    driver = _BaseDriver("develop")
-    outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
-    relay = await _relay_with(_ThreadMcp(), outcome, driver)
-    assert relay["route"] is RelayRoute.MERGE
-    assert driver.base_reads == [PrRef("o", "r", 7)]
-
-
-@pytest.mark.anyio
-async def test_d2_replay_approve_on_main_reads_once_and_waits() -> None:
-    driver = _BaseDriver("main")
-    outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
-    relay = await _relay_with(_ThreadMcp(), outcome, driver)
-    assert relay["route"] is RelayRoute.HUMAN
-    assert is_merge_wait_relay(relay["content"])
-    assert len(driver.base_reads) == 1
+# ---- D2: the replay paths carry no reviewed base, so they never merge ----------------------- #
+#
+# PR #693 gate round 1 Obj-1 (T-enforce-develop-branch-flow-all-repos S2): before, the relay read
+# the base once here for an APPROVE whose review captured none, and could route MERGE on it. That
+# read can see a base the PR was retargeted to after the review, so it authorized merging a diff
+# no review examined against that base. Only the reviewed base may authorize MERGE now.
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "exc", [MagickitMcpError("x"), RuntimeError("github down"), KeyError("base")]
+    "now_base",
+    ["develop", "main", MagickitMcpError("x"), RuntimeError("github down"), KeyError("base")],
 )
-async def test_d2_base_read_failure_fails_to_the_human(exc: Exception) -> None:
-    driver = _BaseDriver(exc)
+async def test_d2_replay_approve_never_reads_the_base_and_waits(
+    now_base: str | Exception,
+) -> None:
+    driver = _BaseDriver(now_base)
     outcome = _outcome(_APPROVE, "[]", _HEAD, base_ref=None)
     relay = await _relay_with(_ThreadMcp(), outcome, driver)
     assert relay["route"] is RelayRoute.HUMAN
     assert is_merge_wait_relay(relay["content"])
-    assert len(driver.base_reads) == 1
+    assert not is_merge_self_relay(relay["content"])
+    assert driver.base_reads == []
 
 
 @pytest.mark.anyio
@@ -574,7 +569,10 @@ async def test_d2_base_is_not_read_when_it_cannot_change_the_answer() -> None:
     for outcome, impl in cases:
         driver = _BaseDriver(AssertionError("must not be read"))
         relay = await _relay_with(_ThreadMcp(), outcome, driver, implementer=impl)
+        # Nothing reads it here: the route cannot change, and the verdict-base marker names only
+        # a base the review itself captured (none here), never one read at relay time.
         assert driver.base_reads == [], outcome
+        assert verdict_base(relay["content"]) is None
         assert relay["route"] is not RelayRoute.MERGE
 
 
@@ -597,6 +595,10 @@ def test_merge_self_instruction_is_inert_to_every_relay_reader() -> None:
     assert parse_verdict_footer(instr) is None
     assert parse_objections(instr).status is ObjectionParse.MISSING
     assert not any(ln.startswith("TIER-C:") for ln in instr.splitlines())
+    # v0.8 quotes the human hand-off lines inline; none may stand at column zero, where the
+    # conductor would read it as this relay's own HUMAN-TASK / TIER-C-CHECK / NEXT line.
+    for prefix in ("HUMAN-TASK:", "TIER-C-CHECK:", "NEXT:", "STOP:", "BLOCKED-ON:", "ASK:"):
+        assert not any(ln.lstrip().startswith(prefix) for ln in instr.splitlines()), prefix
     assert _SENTINEL not in instr
     # The same holds for the reworded advisory instruction (D3).
     assert parse_next_token(ADVISORY_SELF_TRIAGE_INSTRUCTION) is None
@@ -627,17 +629,21 @@ async def test_merge_relay_parses_as_its_critique(objections: str | None) -> Non
 
 
 def test_merge_self_instruction_snapshot() -> None:
-    """D3 v0.5.1 wording (msg-7580 steps 1-4 and table rows 1-5, msg-7582 Observation 1, msg-7591
-    detached-HEAD merge, msg-7592 advisory 1 merge message). The branch is taken by the
-    implementer's model, so the text is the contract: change it on purpose, here."""
+    """D3 v0.5.1 wording (msg-7580 steps, msg-7582 Observation 1, msg-7591 detached-HEAD merge,
+    msg-7592 advisory 1 merge message) with the failure branch replaced by
+    T-enforce-develop-branch-flow-all-repos v0.8 (msg-11672 table B, msg-11666 / 11668 / 11670
+    hand-offs). The branch is taken by the implementer's model, so the text is the contract:
+    change it on purpose, here."""
     instr = MERGE_SELF_INSTRUCTION
     for needle in (
         # steps
-        "1. `gh pr view <n> --repo <owner/repo> --json state,headRefOid,mergeCommit`",
-        "`gh pr view` が失敗した、または結果を読めなかった場合は merge を実行せず、5 行目に従う",
+        "1. `gh pr view <n> --repo <owner/repo> --json state,headRefOid,baseRefName,mergeCommit`",
+        "`gh pr view` が失敗した、または結果を読めなかった場合は merge を実行せず、"
+        "手順 4 の「結果不明」",
         "2. 1〜3 行目のどれにも当たらない",
-        "a. `git status --porcelain` に何か出たら、何も始めずに 5 行目に従う",
-        'b. `git fetch origin develop "refs/pull/<n>/head"`',
+        "a. `git status --porcelain` に何か出たら、何も始めずに手順 3 に進む",
+        'b. `git fetch origin "+refs/heads/develop:refs/remotes/origin/develop" '
+        '"refs/pull/<n>/head"`',
         "`git cat-file -e <レビューした sha>` で sha が取れたかを確かめる",
         "取れていなければ手順 3 に進む",
         "c. `git switch --detach origin/develop`",
@@ -645,27 +651,107 @@ def test_merge_self_instruction_snapshot() -> None:
         "e. `git push origin HEAD:refs/heads/develop` (force は付けない)",
         "`git merge --abort`",
         "手元の develop ブランチには触らない",
-        "3. fetch・merge・push のどれかが失敗したら",
-        "もう一度だけ `gh pr view` で状態を読み直し、1〜3 行目で分類し直す",
-        "読み直しに失敗した場合も 5 行目に従う",
-        "4. 読み直しても 1〜3 行目のどれにも当たらない場合だけ、5 行目に従う",
-        "状態を読み直すのは 1 回だけ。merge の再試行はしない",
-        # table
+        # v0.6-v0.8: query before concluding anything about the push
+        "push の失敗は remote が更新されなかったことを意味しない",
+        'a. `git fetch origin "+refs/heads/develop:refs/remotes/origin/develop"`',
+        "c. `git cat-file -e <レビューした sha>^{commit}`",
+        "d. `git merge-base --is-ancestor <レビューした sha> origin/develop` の終了コード",
+        "(0 = 含む、1 = 含まない、それ以外 = 判定できない)",
+        "結果を表 B で上から順に評価し、最初に当たった行で分類を決める",
+        # table B (msg-11672), verbatim order
+        "| 2 | 手順 3 a の fetch が失敗した | 結果不明 |",
+        "| 3 | `gh pr view` が失敗した、または PR の state を読めない | 結果不明 |",
+        "| 4 | cat-file が失敗した (head のオブジェクトが無い) | 結果不明 |",
+        "| 5 | 祖先判定の終了コードが 0 でも 1 でもない | 結果不明 |",
+        "| 6 | 祖先判定が 0、かつ PR が MERGED | 更新済み |",
+        "| 7 | 祖先判定が 1、かつ PR が OPEN | 照会時点で未包含 |",
+        "| 8 | 上のどれにも当たらない組み合わせ",
+        # per-class handling
+        "- 更新済み: push は失敗に終わったが develop には入っていた",
+        "人への作業は出さない",
+        "失敗が push の non-fast-forward による拒否で、まだ再試行していなければ",
+        "1 回だけやり直す (再試行はこの場合の 1 回だけ)",
+        "PR は OPEN」と書き (push が届かなかったとは書かない)",
+        "「push の結果は不明」と書き、push したかどうかは断定しない",
+        "`TIER-C-CHECK: none`、`NEXT: human` の 3 行にする",
+        "値や秘密は書かない",
+        # table A
         "| 1. merge 済み | 既存の merge commit を報告し、proposer に `NEXT:` で渡す |",
         "| 2. merge されずに close 済み |",
         "このスレッドの作業はこの PR では landing していない",
-        "| 3. open で、head がレビューした sha と違う |",
+        "| 3. open で、head がレビューした sha と違う、または baseRefName が develop でない",
         "報告し、`NEXT: pr-review <PR>` で gate に戻す |",
         "| 4. merge に成功 | merge commit を報告し、proposer に `NEXT:` で渡す |",
-        "| 5. 読み直しても open で head が一致したまま merge が失敗した",
-        "または状態が読めない | エラーの本文をそのまま報告し、proposer に `NEXT:` で渡す |",
-        # never the human, never gh pr merge
-        "`TIER-C:` 行や `NEXT: human` は書かないこと",
+        # never Tier C, never gh pr merge
+        "`TIER-C:` 行は書かないこと (develop への merge は Tier A)",
         "`gh pr merge` は使わない",
     ):
         assert needle in instr, needle
+    # The pre-v0.8 rule this replaced must be gone: it sent every failure to the proposer.
+    assert "merge の再試行はしない" not in instr
+    assert "どの行でも `TIER-C:` 行や `NEXT: human` は書かないこと" not in instr
     digest = hashlib.sha256(instr.encode("utf-8")).hexdigest()
-    assert digest == "b9775532fc5e61fd5fc33fcd9bcb3ae745abc4c0a00db893750b147f876a8da1"
+    assert digest == "f2fb3c0b894eb383c5b00f881b09bf1cb4ed64560b1a18119e9e5f1486f4ee41"
+
+
+def _table_b_rows(instr: str) -> list[tuple[int, str, str]]:
+    rows: list[tuple[int, str, str]] = []
+    after = instr.split("表 B", 1)[1]
+    for line in after.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and cells[0].isdigit():
+            rows.append((int(cells[0]), cells[1], cells[2]))
+    return rows
+
+
+def test_merge_self_recovery_moved_pr_precedes_every_unknown_row() -> None:
+    """PR #693 gate round 3 Obj-1: a PR the recovery query saw OPEN with another head or another
+    base is classified 対象変更 (back to the gate) BEFORE any 結果不明 row, so a failed fetch,
+    cat-file or ancestry check never turns a retargeted PR into a manual develop merge."""
+    instr = MERGE_SELF_INSTRUCTION
+    rows = _table_b_rows(instr)
+    assert [n for n, _c, _k in rows] == list(range(1, 9))
+    first_n, first_cond, first_class = rows[0]
+    assert first_class == "対象変更"
+    for needle in (
+        "`gh pr view` が成功し",
+        "OPEN",
+        "headRefOid がレビューした sha と違う",
+        "baseRefName が develop でない",
+        "fetch や祖先判定の成否によらない",
+    ):
+        assert needle in first_cond, needle
+    # every row that can end in a manual merge comes after it
+    for n, _cond, klass in rows[1:]:
+        assert klass != "対象変更"
+        if klass in ("結果不明", "照会時点で未包含"):
+            assert n > first_n
+    # and the class's handling is "gate, no human task"
+    handling = instr.split("   - 対象変更:", 1)[1].split("\n   - ", 1)[0]
+    assert "表 A の 3 行目に従う" in handling
+    assert "人への作業も出さず" in handling
+    assert "HUMAN-TASK" not in handling
+    row3 = "| 3. open で、head がレビューした sha と違う、または baseRefName が develop でない"
+    assert row3 in instr and "`NEXT: pr-review <PR>` で gate に戻す" in instr
+
+
+def test_merge_self_manual_merge_requires_pr_identity_check() -> None:
+    """PR #693 gate round 3 Obj-1: both manual-merge hand-offs (照会時点で未包含 and 結果不明)
+    make the human confirm OPEN, the reviewed head and the develop base before merging, and say
+    to send a changed PR back to the gate instead of merging it."""
+    instr = MERGE_SELF_INSTRUCTION
+    tasks = [part.split("`", 1)[0] for part in instr.split("`HUMAN-TASK: ")[1:]]
+    assert len(tasks) == 2
+    for task in tasks:
+        assert "PR が OPEN で head が" in task, task
+        assert "base が develop のまま" in task, task
+        assert "merge せずこのスレッドで gate に戻す" in task, task
+    unknown = tasks[1]
+    assert "ときに限り develop へ手で merge する" in unknown
+    # PR #693 gate round 4 Obj-4-1: 結果不明 is also reached by table B row 8, where every
+    # inquiry succeeded, so the task must not claim the inquiry failed.
+    assert "照会結果から push の成否を確定できなかった" in unknown
+    assert "状態の照会もできなかった" not in instr
 
 
 # ---- msg-7591 "実装時の要件": every command the instruction tells the implementer to run ------ #
@@ -687,10 +773,10 @@ _EXPECTED_COMMANDS = [
     "gh pr merge",  # named only to forbid it ("`gh pr merge` は使わない")
     "git merge",  # prose: "merge は detached HEAD 上の `git merge` と `git push` で行い"
     "git push",
-    "gh pr view <n> --repo <owner/repo> --json state,headRefOid,mergeCommit",
+    "gh pr view <n> --repo <owner/repo> --json state,headRefOid,baseRefName,mergeCommit",
     "gh pr view",
     "git status --porcelain",
-    'git fetch origin develop "refs/pull/<n>/head"',
+    'git fetch origin "+refs/heads/develop:refs/remotes/origin/develop" "refs/pull/<n>/head"',
     "git cat-file -e <レビューした sha>",
     "git switch --detach origin/develop",
     'git merge --no-ff <レビューした sha> -m "Merge PR #<n> into develop"',
@@ -698,7 +784,14 @@ _EXPECTED_COMMANDS = [
     "git rev-parse -q --verify MERGE_HEAD",
     "git merge --abort",
     "git switch",
+    # v0.8 step 3: the read-only query (msg-11672). The develop fetch names its tracking
+    # destination so a single-branch clone refreshes origin/develop (PR #693 gate round 2 Obj-2).
+    'git fetch origin "+refs/heads/develop:refs/remotes/origin/develop"',
     "gh pr view",
+    "git cat-file -e <レビューした sha>^{commit}",
+    "git merge-base --is-ancestor <レビューした sha> origin/develop",
+    "gh pr view",  # table B row 1 (PR #693 gate round 3 Obj-1): a moved PR, read by step 3 b
+    "gh pr view",  # table B row 3: the same read failed
 ]
 
 #: Tier C as the implementer system prompt states it (merge/push to main, force-push, history
