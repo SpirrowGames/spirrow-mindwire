@@ -76,6 +76,18 @@ def _fake_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_CLI, "StreamableHttpChatroomMcp", lambda *_a, **_k: fake)
 
 
+#: The module's own value, read before any fixture patches it (gate #701 round 3, msg-12256).
+_RELEASES_SHIPPED_AS_IMPORTED: Any = _CLI.RELEASES_SHIPPED
+
+
+@pytest.fixture(autouse=True)
+def _releases_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Operator release is off in this release; the tests below exercise the code as it will run
+    once the follow-up turns it on. The ``test_off_*`` tests opt out by restoring the module's own
+    value."""
+    monkeypatch.setattr(_CLI, "RELEASES_SHIPPED", True)
+
+
 def _parked(count: int = 2, terminal_head: str = _HEAD) -> Record:
     return Record(
         last_launch_at=_T0 - timedelta(hours=1),
@@ -1161,3 +1173,52 @@ def test_f_a_raising_judgement_leaves_that_file_pending_and_the_neighbour_applie
     state = _read_state(state_path)
     assert state[_TID].launches_same_head == 2 and state[_TID].release_journal is None
     assert state["T-b"].launches_same_head == 0
+
+
+# --- gate #701 round 3 (Bohr msg-12256): operator release is off in this release ---------------
+
+
+def _releases_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_CLI, "RELEASES_SHIPPED", _RELEASES_SHIPPED_AS_IMPORTED)
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    if not root.exists():
+        return {}
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_off_i_the_module_ships_with_release_turned_off() -> None:
+    assert _RELEASES_SHIPPED_AS_IMPORTED is False
+
+
+def test_off_ii_request_release_exits_2_and_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _releases_off(monkeypatch)
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    state_before = state_path.read_bytes()
+    assert _request(monkeypatch, state_path) == 2
+    assert "not available in this release" in capsys.readouterr().err
+    assert not _release_root(state_path).exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["head_skip.json"]
+    assert state_path.read_bytes() == state_before
+
+
+def test_off_iii_decide_applies_nothing_and_touches_no_release_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    req = _pending_request(monkeypatch, state_path)
+    root = _release_root(state_path)
+    before = _tree(root)
+    assert list(before) == [str(Path("pending") / f"{req['request_id']}.json")]
+    _releases_off(monkeypatch)
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=1)) == 0
+    assert _tree(root) == before
+    assert not (root / "applied").exists() and not (root / "rejected").exists()
+    rec = _read_state(state_path)[_TID]
+    assert rec.launches_same_head == 2
+    assert rec.terminal_stop_reason == "no_progress_to_human"
+    assert rec.release_journal is None

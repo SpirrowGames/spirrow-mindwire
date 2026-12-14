@@ -10,7 +10,9 @@ phase refreshes ONLY the observation-side of the state file (``last_observed_*``
 baseline (``last_launch_at``, ``launch_attempts``, ``*_at_launch``) is NEVER touched here. The one
 exception is an operator release queued by ``request-release`` (below): before evaluating, live
 ``decide`` applies it to a candidate, which resets ``launches_same_head`` to 0 and clears the
-terminal stop in the same state write.
+terminal stop in the same state write. **Not in this release:** while :data:`RELEASES_SHIPPED` is
+``False``, ``request-release`` refuses (exit 2, nothing written) and ``decide`` applies no release
+and leaves the release directories and the records' release fields untouched.
 
 Rationale: the sweep processes at most one candidate per tick ("thread did work — sweep done").
 If ``decide`` batch-committed launch state for every LAUNCH verdict, all-but-the-first-launched
@@ -84,7 +86,10 @@ exactly ``record``; otherwise the CLI refuses (exit 1) rather than overwrite a c
 make.
 
 **Operator release (``request-release`` / ``list-releases``,
-T-terminal-stop-clear-keeps-same-head-launch-count, design v3.1 msg-11801):** an operator who has
+T-terminal-stop-clear-keeps-same-head-launch-count, design v3.1 msg-11801):** turned off in this
+release (:data:`RELEASES_SHIPPED` is ``False``; gate #701 round 3, msg-12256): ``request-release``
+exits 2 without writing anything and ``decide`` never calls :func:`_apply_releases`. The rest of
+this paragraph describes the mechanism the follow-up PR turns on. An operator who has
 removed the cause of a terminal park does NOT write ``head_skip.json`` (it has one writer, this
 CLI run by the sweep). ``request-release`` only drops a request file:
 
@@ -561,6 +566,12 @@ _ZERO_TIMEDELTA = timedelta(0)
 
 # --- Operator release (design v3.1, msg-11801) ---------------------------------------------------
 
+#: Operator release is not available in this release (gate #701 round 3, Bohr msg-12256): while
+#: ``False``, ``request-release`` exits 2 before reading its payload and creates nothing, and
+#: ``decide`` never calls :func:`_apply_releases`. The follow-up PR that lands the round-3
+#: correctness fixes sets it to ``True``.
+RELEASES_SHIPPED = False
+
 _PENDING = "pending"
 _APPLIED = "applied"
 _REJECTED = "rejected"
@@ -1023,9 +1034,11 @@ def _main_decide(args: argparse.Namespace) -> int:
     # Operator releases (design v3.1). Applied here, before evaluation, so the released record is
     # what this tick decides on and the release lands in the same single write. Report mode
     # applies nothing and writes nothing.
+    # Not in this release: while ``RELEASES_SHIPPED`` is False nothing below runs, so pending /
+    # applied / rejected and the records' release fields are left exactly as they are.
     release_root = _release_dir_of(args)
     applied_now: list[str] = []
-    if is_live:
+    if is_live and RELEASES_SHIPPED:
         thread_ids = [
             str(c.get("thread_id") or "")
             for c in candidates
@@ -1186,7 +1199,18 @@ def _main_commit_terminal(args: argparse.Namespace) -> int:
 
 
 def _main_request_release(args: argparse.Namespace) -> int:
-    """Drop one release request into ``pending/``. Never writes ``head_skip.json``."""
+    """Drop one release request into ``pending/``. Never writes ``head_skip.json``.
+
+    Refused (exit 2, before the payload is read, nothing created) while ``RELEASES_SHIPPED`` is
+    False.
+    """
+    if not RELEASES_SHIPPED:
+        print(
+            "head_skip: request-release refused: operator release is not available in this "
+            "release; nothing was written",
+            file=sys.stderr,
+        )
+        return 2
     try:
         if args.payload_file:
             payload_raw = Path(args.payload_file).read_text(encoding="utf-8")
@@ -1282,14 +1306,15 @@ def main() -> int:
             REPORT_MODE_VALUE,
         ),
         help=(
-            "decide: batch-evaluate, emit verdicts, refresh observation, and first apply any "
-            "queued operator release for a candidate (resets launches_same_head to 0 and clears "
-            "the terminal stop; no other launch-baseline field); commit-launch: apply launch "
+            "decide: batch-evaluate, emit verdicts, refresh observation; it would first apply "
+            "a queued operator release for a candidate (reset launches_same_head to 0 and clear "
+            "the terminal stop), but operator release is not available in this release, so "
+            "decide applies none; commit-launch: apply launch "
             "baseline for one thread; "
             "revert-launch: undo one commit-launch whose session never started; "
             "commit-terminal: record (or clear) one thread's terminal stop after the session "
-            "returns; request-release: queue an operator release (decide applies it; this "
-            "mode never writes the state file); list-releases: print release requests; "
+            "returns; request-release: refused in this release (exit 2, writes nothing); "
+            "list-releases: print release requests; "
             "report: dry-run decide (never touch state)"
         ),
     )

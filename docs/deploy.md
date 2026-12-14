@@ -866,7 +866,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/logs/conductor-YYYY-MM-DD.log` | sweep log. Detail is buffered and only committed when a tick actually does something — an idle tick collapses to one line, which is what keeps a minute-scale cadence readable |
 | `<data_dir>/logs/clock-YYYY-MM-DD.log` | clock-sync log |
 | `<data_dir>/state/head_skip.json` | per-thread head-skip predicate record (nomination-target, launch attempts, cached observation) — the skip decision above. Single writer: `scripts/head_skip_decide.py`; atomic replace |
-| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`) or `rejected/` (with `rejection_reason`, and `raw` when the file was not a JSON object). Never delete `applied/` |
+| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). Nothing is written there in this release: `request-release` refuses and `decide` applies none. `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`) or `rejected/` (with `rejection_reason`, and `raw` when the file was not a JSON object). Never delete `applied/` |
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
@@ -1500,6 +1500,11 @@ on a duplicate, `claim_holder=<uuid of the other row>`.
   that becomes a board fault) on the same head is sent again.
 
 ### Releasing a park by hand (T-terminal-stop-clear-keeps-same-head-launch-count)
+
+**Not available in this release.** `--mode request-release` refuses every request (exit 2, nothing
+written) and the sweep's `decide` applies none, until the follow-up PR to
+SpirrowGames/spirrow-mindwire#701 lands. Until then a terminal park cannot be released this way;
+the rest of this section describes the mechanism that PR turns on.
 
 When the cause of a park has been removed outside the thread (2026-12-09: a duplicate session
 board row), do **not** run `--mode commit-terminal` by hand and do not edit `head_skip.json`: it
