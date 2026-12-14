@@ -9789,10 +9789,14 @@ try {
             # throws; that is routed to the degraded fallback below as a deterministic-payload
             # failure, without a POST.
             # Scheduled PR-review sweep: one run just before the digest (msg-11654 §4). Off by default.
-            $null = Invoke-PrReviewSweepScheduledRun -SweepConfigPath $sweepConfigPath `
+            # The settings are read once for both calls, and this run's outcome is passed to the
+            # digest lines so a run that left no record is a row of its own (msg-12171 #7 / adv. 10).
+            $prReviewSweepSettings = Get-PrReviewSweepScheduledSettings -SweepConfigPath $sweepConfigPath
+            $prReviewSweepOutcome = Invoke-PrReviewSweepScheduledRun -Settings $prReviewSweepSettings `
                 -PrReviewSweepConfigPath (Join-Path $dataDir 'config\pr_review_sweep.json') `
                 -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }
-            $prReviewSweepDigestLines = @(Get-PrReviewSweepDigestLines -SweepConfigPath $sweepConfigPath `
+            $prReviewSweepDigestLines = @(Get-PrReviewSweepDigestLines -Settings $prReviewSweepSettings `
+                -RunOutcome $prReviewSweepOutcome `
                 -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
                 -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } | ForEach-Object { $_ })
             $digestArgs = @{

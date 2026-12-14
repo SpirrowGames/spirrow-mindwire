@@ -20,6 +20,15 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
   every run is a dry run. A latch file that cannot be read counts as set (fail-closed).
 * ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
   to clear it, and it records who cleared it and why.
+* ``running.json`` -- ``{run_id, started_at}``, written before the tick and removed only
+  after the run record is appended. A run that finds it left behind knows the previous
+  run did not finish (killed by the bounded probe, say): it sets the latch with
+  ``run <id> did not finish`` and runs dry (gate round 3 @ 9ceec257 objection 3,
+  msg-12171).
+* ``lock`` -- an OS advisory lock (``stall_ledger.lock.LedgerLock``), held for the whole
+  of ``run`` and of ``clear-latch``, so two runs, or a run and a clear, never interleave
+  their read-modify-writes. The OS releases it when the holder dies, so "``running.json``
+  present and the lock free" means the owner is dead (objection 8, msg-12171).
 
 Reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts
 nothing into a chatroom thread itself; the only chatroom write is the close Phase 2 sends
@@ -28,7 +37,10 @@ reads it through the daily digest section built by ``show`` (surface (1), a dura
 operator log).
 
 Exit codes of ``run``: 0 ran clean; 1 the run failed with an exception (recorded, latch
-set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set).
+set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set),
+or another run or clear holds the lock (nothing written, no record printed); 4 the latch
+or the run record could not be written (each was still attempted; see stderr).
+``clear-latch`` exits 2 when there is nothing to clear and 3 when the lock is held.
 """
 
 from __future__ import annotations
@@ -36,6 +48,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import uuid
 from collections import Counter
@@ -46,6 +59,7 @@ from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
 from spirrow_mindwire.filesystem.atomic import atomic_write_text
+from spirrow_mindwire.stall_ledger.lock import LedgerLock
 
 from .config import SweepConfig, SweepConfigError, load_sweep_config
 from .phase2 import (
@@ -69,6 +83,31 @@ DEFAULT_SCHEDULED_AUTHOR = "Heisenberg"
 LATCH_FILE = "latch.json"
 LATCH_LOG_FILE = "latch-log.jsonl"
 RUNS_DIR = "runs"
+RUNNING_FILE = "running.json"
+LOCK_FILE = "lock"
+
+
+class LockHeldError(Exception):
+    """Another run or clear holds the state directory's lock."""
+
+
+class StateLock:
+    """The state directory's lock, held for the whole of a run or a clear (objection 8).
+
+    Non-blocking: :meth:`__enter__` raises :class:`LockHeldError` when it is held.
+    Pinned by ``tests/test_pr_review_sweep_scheduled_cli.py::test_held_lock_blocks_run_and_clear``.
+    """
+
+    def __init__(self, state_dir: Path) -> None:
+        self._lock = LedgerLock(state_dir / LOCK_FILE)
+
+    def __enter__(self) -> StateLock:
+        if not self._lock.acquire({"pid": os.getpid(), "started_at": _iso(datetime.now(UTC))}):
+            raise LockHeldError("another run or clear holds the lock")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._lock.release({"released_at": _iso(datetime.now(UTC))})
 
 
 def check_scheduled_cap(max_attempts: int) -> None:
@@ -109,7 +148,9 @@ def read_latch(state_dir: Path) -> dict[str, Any] | None:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError is a ValueError, not an OSError (objection 6, msg-12171).
+        # Pinned by ``::test_invalid_utf8_latch_counts_as_set_and_can_be_cleared``.
         return {"set": True, "reasons": [f"latch file unreadable: {exc}"]}
     try:
         payload = json.loads(text)
@@ -133,9 +174,19 @@ def set_latch(state_dir: Path, run_id: str, now: datetime, reasons: list[str]) -
 
 
 def clear_latch(state_dir: Path, by: str, reason: str, now: datetime) -> dict[str, Any]:
-    """Clear a set latch and log it. Raises ``ValueError`` when nothing is set or input is blank."""
+    """Clear a set latch and log it. Raises ``ValueError`` when nothing is set or input is blank.
+
+    The read and the write happen under :class:`StateLock`, so a latch a run sets in
+    between cannot be overwritten by a stale clear; raises :class:`LockHeldError` when the
+    lock is held (objection 8, msg-12171).
+    """
     if not by.strip() or not reason.strip():
         raise ValueError("clear-latch needs a non-empty --by and --reason")
+    with StateLock(state_dir):
+        return _clear_latch_locked(state_dir, by, reason, now)
+
+
+def _clear_latch_locked(state_dir: Path, by: str, reason: str, now: datetime) -> dict[str, Any]:
     latch = read_latch(state_dir)
     if latch is None:
         raise ValueError("the latch is not set")
@@ -278,7 +329,7 @@ async def run_once(
     author: str,
     role: str,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> tuple[dict[str, Any], Path]:
+) -> tuple[dict[str, Any], Path | None]:
     """Run one scheduled tick and record it. Never raises for a failed tick.
 
     The latch is read first: a set latch turns the run into a dry run
@@ -289,12 +340,76 @@ async def run_once(
     retry state written
     (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
     A cap outside 1..10 raises ``ValueError`` before anything is read or written.
+
+    Gate round 3 @ 9ceec257, ruled in msg-12171:
+
+    * the whole run holds :class:`StateLock`; a held lock raises :class:`LockHeldError`
+      with nothing written (objection 8);
+    * a ``running.json`` left by an earlier run sets the latch and makes this run dry; this
+      run writes its own marker before the tick and removes it only after its record is
+      appended (objection 3, ``::test_leftover_marker_latches_and_makes_the_run_dry``);
+    * a failed retry-state write is a stop, and the latch and the record are each attempted
+      on their own; what failed is returned in ``record["persist_errors"]`` (objection 2,
+      ``::test_state_write_failure_still_sets_the_latch_and_records``). ``path`` is
+      ``None`` when the record could not be appended.
     """
     check_scheduled_cap(max_attempts)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with StateLock(state_dir):
+        return await _run_once_locked(
+            tick,
+            config,
+            state_dir,
+            requested_enable=requested_enable,
+            max_attempts=max_attempts,
+            author=author,
+            role=role,
+            now=now,
+        )
+
+
+def _read_marker_run_id(path: Path) -> str:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"? (marker unreadable: {exc})"
+    run_id = payload.get("run_id") if isinstance(payload, dict) else None
+    return run_id if isinstance(run_id, str) and run_id else "? (marker has no run_id)"
+
+
+async def _run_once_locked(
+    tick: Tick,
+    config: SweepConfig,
+    state_dir: Path,
+    *,
+    requested_enable: bool,
+    max_attempts: int,
+    author: str,
+    role: str,
+    now: Callable[[], datetime],
+) -> tuple[dict[str, Any], Path | None]:
     started_at = now()
     run_id = f"{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+    stops: list[str] = []
+    persist_errors: list[str] = []
+    marker = state_dir / RUNNING_FILE
+    if marker.exists():
+        # The lock is ours, so the run that wrote this marker is not running: it died.
+        unfinished = f"run {_read_marker_run_id(marker)} did not finish"
+        stops.append(unfinished)
+        try:
+            set_latch(state_dir, run_id, started_at, [unfinished])
+        except OSError as exc:
+            persist_errors.append(f"latch write failed: {exc}")
     latched = read_latch(state_dir)
-    enabled = requested_enable and latched is None
+    try:
+        atomic_write_text(
+            marker,
+            json.dumps({"run_id": run_id, "started_at": _iso(started_at)}, ensure_ascii=True),
+        )
+    except OSError as exc:
+        stops.append(f"run marker write failed: {exc}")
+    enabled = requested_enable and latched is None and not stops
     projects = tuple(e.project for e in config.entries)
     settings = Phase2Settings(
         enabled=enabled, max_attempts=max_attempts, author=author, role=role, run_id=run_id
@@ -305,15 +420,18 @@ async def run_once(
     state, warnings = read_state(state_dir, projects)
     report = Phase2Report(settings=settings, now=started_at, rows=[])
     report.state = dict(state)
-    stops: list[str] = []
+    tick_stops: list[str] = []
     try:
         await tick(inputs, state, started_at, settings, report)
     except Exception as exc:
-        stops.append(f"exception: {type(exc).__name__}: {exc}")
-    stops = stop_reasons(report) + stops
+        tick_stops.append(f"exception: {type(exc).__name__}: {exc}")
+    stops = stops + stop_reasons(report) + tick_stops
     warnings.extend(report.warnings)
     if enabled:
-        write_state(state_dir, projects, report.state)
+        try:
+            write_state(state_dir, projects, report.state)
+        except OSError as exc:
+            stops.append(f"state write failed: {exc}")
     ended_at = now()
     record = build_record(
         report,
@@ -326,8 +444,24 @@ async def run_once(
         warnings=warnings,
     )
     if stops:
-        set_latch(state_dir, run_id, ended_at, stops)
-    path = append_record(state_dir, record, started_at)
+        try:
+            set_latch(state_dir, run_id, ended_at, stops)
+        except OSError as exc:
+            persist_errors.append(f"latch write failed: {exc}")
+    record["persist_errors"] = list(persist_errors)
+    path: Path | None
+    try:
+        path = append_record(state_dir, record, started_at)
+    except OSError as exc:
+        path = None
+        persist_errors.append(f"record append failed: {exc}")
+        record["persist_errors"] = list(persist_errors)
+    if path is not None:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError as exc:
+            persist_errors.append(f"run marker removal failed: {exc}")
+            record["persist_errors"] = list(persist_errors)
     return record, path
 
 
@@ -461,6 +595,9 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
         except ValueError as exc:
             print(f"scheduled_cli: {exc}", file=sys.stderr)
             return 2
+        except LockHeldError as exc:
+            print(f"scheduled_cli: {exc}", file=sys.stderr)
+            return 3
         print(json.dumps(entry, ensure_ascii=True, sort_keys=True))
         return 0
     try:
@@ -470,18 +607,31 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
     except (SweepConfigError, ValueError) as exc:
         print(f"scheduled_cli: {exc}", file=sys.stderr)
         return 2
-    record, path = asyncio.run(
-        run_once(
-            tick or _live_tick(args.url),
-            config,
-            state_dir,
-            requested_enable=bool(args.enable),
-            max_attempts=args.max_attempts,
-            author=args.author,
-            role=args.role,
+    try:
+        record, path = asyncio.run(
+            run_once(
+                tick or _live_tick(args.url),
+                config,
+                state_dir,
+                requested_enable=bool(args.enable),
+                max_attempts=args.max_attempts,
+                author=args.author,
+                role=args.role,
+            )
+        )
+    except LockHeldError as exc:
+        print(f"scheduled_cli: {exc}", file=sys.stderr)
+        return 3
+    print(
+        json.dumps(
+            record | {"record_path": None if path is None else str(path)},
+            ensure_ascii=True,
+            sort_keys=True,
         )
     )
-    print(json.dumps(record | {"record_path": str(path)}, ensure_ascii=True, sort_keys=True))
+    if record.get("persist_errors"):
+        print(f"scheduled_cli: {'; '.join(record['persist_errors'])}", file=sys.stderr)
+        return 4
     if any(s.startswith("exception:") for s in record["stops"]):
         return 1
     return 3 if record["stopped"] else 0

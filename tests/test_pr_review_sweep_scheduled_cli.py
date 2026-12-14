@@ -110,6 +110,14 @@ class _Tick:
 
 
 def _run(tick: _Tick, state_dir: Path, *, enable: bool = True) -> tuple[dict[str, Any], Path]:
+    record, path = _run_maybe(tick, state_dir, enable=enable)
+    assert path is not None, record.get("persist_errors")
+    return record, path
+
+
+def _run_maybe(
+    tick: _Tick, state_dir: Path, *, enable: bool = True
+) -> tuple[dict[str, Any], Path | None]:
     return asyncio.run(
         cli.run_once(
             tick,
@@ -388,3 +396,133 @@ def test_design_threads_absent_is_empty() -> None:
     payload = _with_design(None)
     del payload["design_threads"]
     assert parse_sweep_config(payload).design_threads == ()
+
+
+# --- gate round 3 @ 9ceec257 (msg-12169), ruled in msg-12171 ------------------------------
+
+
+def test_state_write_failure_still_sets_the_latch_and_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Objection 2: a failed retry-state write is a stop; latch and record still happen."""
+
+    def failing_write_state(*_: Any) -> None:
+        raise OSError("disk said no")
+
+    monkeypatch.setattr(cli, "write_state", failing_write_state)
+    record, path = _run(_Tick(), tmp_path)
+    assert any(s.startswith("state write failed: ") for s in record["stops"])
+    assert record["stopped"] is True
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and latch["run_id"] == record["run_id"]
+    assert path is not None and path.exists()
+    assert record["closed"] and record["persist_errors"] == []
+    assert not (tmp_path / cli.RUNNING_FILE).exists()
+
+
+def test_latch_and_record_failures_are_each_attempted_and_exit_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Objection 2: a failing latch write does not skip the record, and the reverse."""
+
+    def failing_set_latch(*_: Any) -> None:
+        raise OSError("latch disk said no")
+
+    monkeypatch.setattr(cli, "set_latch", failing_set_latch)
+    record, path = _run(_Tick(aborted=True), tmp_path)
+    assert path is not None and path.exists()
+    assert record["persist_errors"] == ["latch write failed: latch disk said no"]
+    on_disk = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert on_disk["persist_errors"] == record["persist_errors"]
+    monkeypatch.undo()
+
+    def failing_append(*_: Any) -> Path:
+        raise OSError("record disk said no")
+
+    monkeypatch.setattr(cli, "append_record", failing_append)
+    state_dir = tmp_path / "s2"
+    record, maybe = _run_maybe(_Tick(aborted=True), state_dir)
+    assert maybe is None
+    assert record["persist_errors"] == ["record append failed: record disk said no"]
+    assert cli.read_latch(state_dir) is not None
+    # The record was not appended, so the marker stays: the next run latches on it.
+    assert (state_dir / cli.RUNNING_FILE).exists()
+    config = _write_config(tmp_path)
+    argv = ["--state-dir", str(tmp_path / "s3"), "run", "--config", str(config), "--enable"]
+    assert cli.main(argv, tick=_Tick()) == 4
+
+
+def test_leftover_marker_latches_and_makes_the_run_dry(tmp_path: Path) -> None:
+    """Objection 3: a marker left by a killed run sets the latch naming it; this run is dry."""
+    (tmp_path / cli.RUNNING_FILE).write_text(
+        json.dumps({"run_id": "20261209T000000Z-deadbeef", "started_at": "x"}), encoding="utf-8"
+    )
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False
+    assert record["closing"] is False and record["closed"] == []
+    assert record["stops"][0] == "run 20261209T000000Z-deadbeef did not finish"
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None
+    assert "run 20261209T000000Z-deadbeef did not finish" in latch["reasons"]
+    assert path is not None and path.exists()
+    assert not (tmp_path / cli.RUNNING_FILE).exists()
+
+
+def test_marker_is_present_while_the_tick_runs(tmp_path: Path) -> None:
+    """Objection 3: the marker exists before the tick, so a kill mid-tick leaves it behind."""
+    seen: list[dict[str, Any]] = []
+
+    class _Peek(_Tick):
+        async def __call__(self, *args: Any) -> Phase2Report:
+            seen.append(json.loads((tmp_path / cli.RUNNING_FILE).read_text(encoding="utf-8")))
+            return await super().__call__(*args)
+
+    record, _ = _run(_Peek(), tmp_path)
+    assert seen and seen[0]["run_id"] == record["run_id"]
+    assert not (tmp_path / cli.RUNNING_FILE).exists()
+
+
+def test_invalid_utf8_latch_counts_as_set_and_can_be_cleared(tmp_path: Path) -> None:
+    """Objection 6: undecodable bytes are an unreadable latch: set, dry, clearable."""
+    (tmp_path / cli.LATCH_FILE).write_bytes(b"\xff")
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and "unreadable" in latch["reasons"][0]
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False and record["closing"] is False
+    assert path is not None and path.exists()
+    (tmp_path / cli.LATCH_FILE).write_bytes(b"\xff")
+    entry = cli.clear_latch(tmp_path, "Heisenberg", "corrupt latch replaced", _NOW)
+    assert "unreadable" in entry["latch"]["reasons"][0]
+    assert cli.read_latch(tmp_path) is None
+    log = [json.loads(x) for x in (tmp_path / cli.LATCH_LOG_FILE).read_text().splitlines()]
+    assert log[-1]["action"] == "clear"
+
+
+def test_held_lock_blocks_run_and_clear(tmp_path: Path) -> None:
+    """Objection 8: while the lock is held, run writes nothing and clear-latch refuses."""
+    state_dir = tmp_path / "s"
+    _run(_Tick(aborted=True), state_dir)
+    latch_before = (state_dir / cli.LATCH_FILE).read_text(encoding="utf-8")
+    log_before = (state_dir / cli.LATCH_LOG_FILE).read_text(encoding="utf-8")
+    config = _write_config(tmp_path)
+    with cli.StateLock(state_dir):
+        tick = _Tick()
+        with pytest.raises(cli.LockHeldError):
+            _run(tick, state_dir)
+        assert tick.seen == []
+        with pytest.raises(cli.LockHeldError):
+            cli.clear_latch(state_dir, "a", "b", _NOW)
+        argv = ["--state-dir", str(state_dir), "run", "--config", str(config), "--enable"]
+        assert cli.main(argv, tick=_Tick()) == 3
+        clear = ["--state-dir", str(state_dir), "clear-latch", "--by", "a", "--reason", "b"]
+        assert cli.main(clear) == 3
+    assert (state_dir / cli.LATCH_FILE).read_text(encoding="utf-8") == latch_before
+    assert (state_dir / cli.LATCH_LOG_FILE).read_text(encoding="utf-8") == log_before
+    runs = list((state_dir / cli.RUNS_DIR).glob("*.jsonl"))
+    assert sum(len(p.read_text(encoding="utf-8").splitlines()) for p in runs) == 1
+    assert not (state_dir / cli.RUNNING_FILE).exists()
+    # Released: a clear goes through again.
+    cli.clear_latch(state_dir, "a", "b", _NOW)
+    assert cli.read_latch(state_dir) is None
