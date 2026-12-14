@@ -21,6 +21,7 @@ import pytest
 
 import spirrow_mindwire
 from spirrow_mindwire import session_board_recover as sbr
+from spirrow_mindwire.conductor import session_board as session_board_module
 from spirrow_mindwire.conductor.session_board import (
     TOOL_DECLARE,
     TOOL_LIST,
@@ -28,6 +29,7 @@ from spirrow_mindwire.conductor.session_board import (
     encode_state_root,
 )
 from spirrow_mindwire.session_board_without_record import (
+    HOST_PREMISE,
     RUN_ENDED_PROVEN,
     RUN_ENDED_UNPROVEN,
     ClaimLine,
@@ -44,8 +46,9 @@ UUID = "0f0e0d0c-0000-4000-8000-000000000001"
 PROJECT = "spirrow-mindwire"
 THREAD = "T-x"
 IDENTITY = "Heisenberg"
-BOOT_THEN = "11111111-1111-4111-8111-111111111111"
-BOOT_NOW = "22222222-2222-4222-8222-222222222222"
+# Letters a-f, so ``.upper()`` really changes the spelling (gate round 2 Obj-5).
+BOOT_THEN = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+BOOT_NOW = "f9e8d7c6-b5a4-4f3e-9d2c-1b0a9f8e7d6c"
 HOST = "host-a"
 PREFIX = "INFO:spirrow_mindwire.conductor.session_board:"
 
@@ -256,6 +259,15 @@ def test_dry_run_all_evidence_holds(tmp_path: Path) -> None:
     assert rep["dry_run"] is True
 
 
+def test_dry_run_states_the_hostname_premise(tmp_path: Path) -> None:
+    """Takahito's ruling msg-12180: hostnames are assumed unique within the deployment, and
+    every report says so, whether it passes or not."""
+    assert "hostnames are assumed unique within the deployment" in HOST_PREMISE
+    assert "SpirrowGames/spirrow-mindwire#700" in HOST_PREMISE
+    for checks in (_checks(tmp_path), _checks(tmp_path, naming=[1])):
+        assert _dry(SpyBoard([_row()]), tmp_path, checks)["host_premise"] == HOST_PREMISE
+
+
 def test_fifty_minutes_after_boot_but_same_boot_id_is_unproven(tmp_path: Path) -> None:
     """v3 Obj-2-1's example: the clock says the host booted 50 min after the row started, but
     the boot id is the claim's own — the time comparison is an observation, never evidence."""
@@ -350,6 +362,47 @@ def test_lease_evidence_refusals(tmp_path: Path) -> None:
     assert rep["failed"] == ["no_lease"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Win32 paths collapse `..` lexically, as abspath does")
+def test_state_root_symlink_then_parent_is_compared_resolved(tmp_path: Path) -> None:
+    """Gate round 2 Obj-2 (ruling msg-12178 item 2): with ``srv/link -> mnt/run/subdir``, the
+    root ``srv/link/../state`` is ``mnt/run/state`` on disk but ``srv/state`` to ``abspath``.
+    The claim logs the resolved root, and the dry-run compares resolved dirs, so an empty store
+    at the lexical ``srv/state`` cannot stand in for the run's store."""
+    (tmp_path / "mnt" / "run" / "subdir").mkdir(parents=True)
+    real_state = tmp_path / "mnt" / "run" / "state"
+    lexical_state = tmp_path / "srv" / "state"
+    real_state.mkdir()
+    lexical_state.mkdir(parents=True)
+    try:
+        os.symlink(tmp_path / "mnt" / "run" / "subdir", tmp_path / "srv" / "link")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks cannot be made here")
+    configured = os.path.join(str(tmp_path / "srv" / "link"), "..", "state")
+    assert os.path.abspath(configured) == str(lexical_state)
+    assert os.path.realpath(configured) == str(real_state)
+    _store(real_state, {"version": 1, "repos": {"r": {"slots": {"0": _lease(THREAD)}}}})
+    _store(lexical_state, {"version": 1, "repos": {}})
+    assert lease_threads_at(real_state) == {THREAD}
+    assert lease_threads_at(lexical_state) == set()
+
+    # The claim side: the line names the resolved root.
+    assert session_board_module._resolved(configured) == str(real_state)
+
+    line = parse_claim_line(_line_text(state_root=str(real_state)))
+    assert line is not None
+    real_checks = dataclasses.replace(
+        _checks(tmp_path, lines=[line]), lease_threads=lease_threads_at
+    )
+    # --state-dir given lexically: it resolves to another dir, so no_lease fails.
+    rep = _dry(SpyBoard([_row()]), lexical_state, real_checks)
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == "--state-dir is not the run's state root"
+    # --state-dir given as configured: same resolved dir, and the held lease is seen.
+    rep = _dry(SpyBoard([_row()]), Path(configured), real_checks)
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == f"a lease on thread {THREAD} is held"
+
+
 def test_lease_store_read_from_the_lines_state_root(tmp_path: Path) -> None:
     seen: list[Path] = []
     checks = dataclasses.replace(
@@ -432,6 +485,9 @@ def test_lease_threads_at_real_store(tmp_path: Path) -> None:
         "{not json",
         "[]",
         {"version": 2, "repos": {}},
+        {"version": True, "repos": {}},  # True == 1 in Python (gate round 2 Obj-3)
+        {"version": 1.0, "repos": {}},
+        {"version": "1", "repos": {}},
         {"repos": {}},
         {"version": 1, "repos": []},
         {"version": 1},
@@ -445,6 +501,9 @@ def test_lease_threads_at_real_store(tmp_path: Path) -> None:
         "unreadable-json",
         "not-object",
         "wrong-version",
+        "bool-version",
+        "float-version",
+        "string-version",
         "no-version",
         "repos-not-object",
         "no-repos",

@@ -234,6 +234,15 @@ def _same_dir(a: Path | str, b: Path | str) -> bool:
     return norm(a) == norm(b)
 
 
+def _real(p: Path | str) -> str | None:
+    """``p`` with every symlink followed, as the filesystem walks it (ruling msg-12178 item 2);
+    ``None`` if it cannot be resolved."""
+    try:
+        return os.path.realpath(os.fspath(p))
+    except Exception:
+        return None
+
+
 def _attributes(line: ClaimLine, here: str) -> bool:
     """A clear line attributes its row to this host unless it is a ``v=2`` line naming another
     host (a legacy line names none and still attributes: ruling msg-12153 items 2c / 3)."""
@@ -361,7 +370,11 @@ def lease_threads_at(root: Path) -> set[str] | None:
         data = json.loads((root / LEASES_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    # ``type(...) is int``: JSON ``true`` and ``1.0`` compare equal to 1 (gate round 2 Obj-3).
+    if type(version) is not int or version != SCHEMA_VERSION:
         return None
     repos = data.get("repos")
     if not isinstance(repos, dict):
@@ -383,6 +396,16 @@ def lease_threads_at(root: Path) -> set[str] | None:
             except LeaseError:
                 return None
     return threads
+
+
+#: Stated in every dry-run report (Takahito's ruling, msg-12180): a claim line whose ``host``
+#: equals this host's name is taken to come from this machine. Nothing checks that no other
+#: machine has the same name; SpirrowGames/spirrow-mindwire#700 tracks a machine identity.
+HOST_PREMISE = (
+    "hostnames are assumed unique within the deployment: a claim line naming this host's "
+    "name is taken to come from this machine (no machine id is checked; "
+    "SpirrowGames/spirrow-mindwire#700)"
+)
 
 
 def _evidence(holds: bool, detail: str, **values: Any) -> dict[str, Any]:
@@ -492,12 +515,21 @@ async def dry_run(
         evidence["no_lease"] = _evidence(
             False, "the claim line's state root is not absolute", state_root=root
         )
-    elif not _same_dir(root, os.path.abspath(state_dir)):
+    elif (real_root := _real(root)) is None or (real_dir := _real(state_dir)) is None:
+        evidence["no_lease"] = _evidence(
+            False,
+            "the state root or --state-dir could not be resolved",
+            state_root=root,
+            state_dir=str(state_dir),
+        )
+    elif not _same_dir(real_root, real_dir):
         evidence["no_lease"] = _evidence(
             False,
             "--state-dir is not the run's state root",
             state_root=root,
             state_dir=str(state_dir),
+            resolved_state_root=real_root,
+            resolved_state_dir=real_dir,
         )
     else:
         threads = checks.lease_threads(Path(root))
@@ -548,6 +580,7 @@ async def dry_run(
         "would_close": would_close,
         "failed": [name for name, e in evidence.items() if not e["holds"]],
         "evidence": evidence,
+        "host_premise": HOST_PREMISE,
     }
 
 

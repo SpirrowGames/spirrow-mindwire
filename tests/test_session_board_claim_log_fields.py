@@ -105,7 +105,7 @@ def test_every_verdict_line_carries_both_fields(caplog: pytest.LogCaptureFixture
     assert m is not None, lines[0]
     assert m.group("host") == "host-a"
     assert m.group("boot_id") == "win:44"
-    assert decode_state_root(m.group("state_root")) == root
+    assert decode_state_root(m.group("state_root")) == os.path.realpath(root)
     assert TOKEN not in caplog.text
 
 
@@ -138,7 +138,7 @@ def test_relative_state_root_is_logged_absolute(
     _run(_board(_clear(), state_root=os.path.join("data", "state")))
     m = FIELDS.match(_claim_lines(caplog)[0])
     assert m is not None
-    assert decode_state_root(m.group("state_root")) == str(tmp_path / "data" / "state")
+    assert decode_state_root(m.group("state_root")) == os.path.realpath(tmp_path / "data" / "state")
 
 
 def _no_host() -> ProcessFacts:
@@ -219,6 +219,6 @@ def test_loop_wiring_logs_the_conductor_state_dir(
         assert m is not None, lines[0]
         root = decode_state_root(m.group("state_root"))
         assert root is not None and os.path.isabs(root)
-        assert root == str(tmp_path / "state")
+        assert root == os.path.realpath(tmp_path / "state")
         assert decode_state_root(m.group("host")) == socket.gethostname()
         assert claim.cc_session_uuid in lines[0]

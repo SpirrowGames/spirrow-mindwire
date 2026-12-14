@@ -142,13 +142,16 @@ def decode_state_root(value: str) -> str | None:
     return unquote(value)
 
 
-def _absolute(path: str | None) -> str | None:
-    """``path`` made absolute in the claiming process, whose working directory a later reader
-    does not know (gate round 1 Obj-5, ruling msg-12153 item 5); ``None`` if that fails."""
+def _resolved(path: str | None) -> str | None:
+    """``path`` resolved in the claiming process, whose working directory a later reader does
+    not know (gate round 1 Obj-5, ruling msg-12153 item 5). ``realpath``, not ``abspath``: on
+    POSIX ``abspath`` collapses ``link/..`` lexically while the kernel follows ``link`` first, so
+    the logged root could name another directory than the one the lease store uses (gate round 2
+    Obj-2, ruling msg-12178 item 2). ``None`` if that fails."""
     if path is None or not path.strip():
         return None
     try:
-        return os.path.abspath(path)
+        return os.path.realpath(path)
     except Exception:
         return None
 
@@ -703,7 +706,7 @@ class SessionBoard:
             claim.identity,
             encode_state_root(self._current_host()),
             self._current_boot_id(),
-            encode_state_root(_absolute(self._state_root)),
+            encode_state_root(_resolved(self._state_root)),
             ",".join(claim.holders) or "-",
             ",".join(claim.holder_classes) or "-",
             claim.detail or "-",
