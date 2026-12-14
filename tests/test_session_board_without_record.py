@@ -551,21 +551,73 @@ def test_case_sensitive_windows_directory_pair_is_not_one(tmp_path: Path) -> Non
     _assert_other_dir_refused(upper, lower)
 
 
-def test_one_directory_spelled_in_another_case_still_passes(tmp_path: Path) -> None:
+def test_one_directory_spelled_in_another_case_passes_where_it_resolves_identically(
+    tmp_path: Path,
+) -> None:
     """Dropping case folding does not refuse one directory spelled in another case, on a
-    filesystem that folds case (msg-12226 item b)."""
+    filesystem that folds case, provided both spellings resolve to an identical string (msg-12226
+    item b). That is the whole positive guarantee (gate round 6 of #696, msg-12236 fix_cut;
+    ruling msg-12238): where ``realpath`` does not canonicalize case, the spellings resolve to
+    different strings and the refusal is pinned by
+    :func:`test_one_directory_resolved_to_two_spellings_is_refused`."""
     state = tmp_path / "ci_Dir"
     state.mkdir()
     other = tmp_path / "CI_DIR"
     if not other.exists() or not os.path.samefile(state, other):
         pytest.skip("this filesystem is case-sensitive")
+    resolved_state = session_board_module.resolve_existing_dir(state)
+    resolved_other = session_board_module.resolve_existing_dir(other)
+    assert resolved_state is not None and resolved_other is not None
+    if resolved_state != resolved_other:
+        pytest.skip("realpath here does not canonicalize case; the refusal is tested separately")
     _store(state, {"version": 1, "repos": {}})
-    line = parse_claim_line(_line_text(state_root=str(state)))
+    line = parse_claim_line(_line_text(state_root=resolved_state))
     assert line is not None
     checks = dataclasses.replace(_checks(other, lines=[line]), lease_threads=lease_threads_at)
     rep = _dry(SpyBoard([_row()]), other, checks)
     assert "no_lease" not in rep["failed"]
     assert rep["evidence"]["no_lease"]["detail"] == "no lease on the thread"
+
+
+def test_one_directory_resolved_to_two_spellings_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate round 6 of #696 (msg-12236 fix_cut, ruling msg-12238), portable: when the resolver
+    returns two different strings for one directory (as POSIX ``realpath`` can on a
+    case-insensitive, case-preserving filesystem), the comparison does not reach ``samestat``
+    and ``no_lease`` fails closed, showing both resolved spellings. A trailing separator stands
+    in for the second spelling: it names the same directory to the kernel but is another
+    string."""
+    state = tmp_path / "state"
+    state.mkdir()
+    _store(state, {"version": 1, "repos": {}})
+    claimed = session_board_module.resolve_existing_dir(state)
+    assert claimed is not None
+    variant = claimed + os.sep
+    assert os.path.samefile(claimed, variant) and variant != claimed
+    given = tmp_path / "given"
+    given.mkdir()
+
+    def resolver(path: str | os.PathLike[str] | None) -> str | None:
+        if path is not None and os.fspath(path) == os.fspath(given):
+            return variant
+        return session_board_module.resolve_existing_dir(path)
+
+    monkeypatch.setattr(
+        "spirrow_mindwire.session_board_without_record.resolve_existing_dir", resolver
+    )
+    # The claim logs the resolver's spelling; the dry-run sees another spelling of that dir.
+    line = parse_claim_line(_line_text(state_root=claimed))
+    assert line is not None
+    checks = dataclasses.replace(_checks(given, lines=[line]), lease_threads=lease_threads_at)
+    rep = _dry(SpyBoard([_row()]), given, checks)
+    assert rep["failed"] == ["no_lease"]
+    no_lease = rep["evidence"]["no_lease"]
+    assert no_lease["holds"] is False
+    assert no_lease["detail"] == "--state-dir is not the run's state root"
+    assert no_lease["resolved_state_root"] == claimed
+    assert no_lease["resolved_state_dir"] == variant
+    assert rep["would_close"] is False
 
 
 def test_current_boot_id_reader_raising_is_unproven(tmp_path: Path) -> None:

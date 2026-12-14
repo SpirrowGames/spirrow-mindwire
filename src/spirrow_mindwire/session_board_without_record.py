@@ -228,7 +228,13 @@ def run_ended_verdict(logged: str | None, current: str | None) -> tuple[str, str
 def _same_dir(a: Path | str, b: Path | str) -> bool:
     """Two ``resolve_existing_dir`` results name one directory only if the strings are equal
     with nothing folded and the kernel stats them to the same file; an error is "no" (gate
-    round 5 of #696, msg-12224: case folding made two directories compare equal)."""
+    round 5 of #696, msg-12224: case folding made two directories compare equal).
+
+    The positive guarantee covers only spellings that resolve to an identical string. Where the
+    platform's ``realpath`` does not canonicalize case (e.g. a case-insensitive,
+    case-preserving POSIX filesystem such as default macOS APFS), two spellings of one directory
+    can resolve to different strings; those are refused, conservatively, and ``no_lease`` fails
+    closed (gate round 6 of #696, msg-12236 fix_cut; Takahito's ruling msg-12238)."""
     if os.fspath(a) != os.fspath(b):
         return False
     try:
