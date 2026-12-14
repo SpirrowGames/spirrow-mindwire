@@ -46,6 +46,17 @@ instead of dropping it silently. :func:`scan_decision_lines` and
 the conductor and the §3 acceptance scan (U4b) use, so the log and a
 recount from message bodies cannot apply different rules.
 
+Precedent citations (T-discretion-precedents-inject-into-role-turns PR-2)
+-----------------------------------------------------------------------
+
+A decision line may end its reason with ``PRECEDENT: <id>@v<n>`` (rev.1 D-3, Bohr msg-11551). The
+line shape above is unchanged and ``reason`` keeps the citation verbatim, so the row key and the
+U4b recount are what they were. The citation becomes extra columns, matched against the rows the
+post's own ``<!-- precedents: … -->`` marker says were injected; a citation that does not match is
+written with ``precedent_unresolved: true`` and its cause, never dropped (msg-11771). A naysayer
+line that cites a precedent becomes a ``PRECEDENT_BY_NAYSAYER`` row (rev.2 Obj-1-4). Nothing here
+sends anything to magickit: that is PR-4, after magickit's B-7 contract.
+
 RETRY store
 -----------
 
@@ -84,6 +95,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .precedents import (
+    CitationStatus,
+    PrecedentCitation,
+    PrecedentsMarker,
+    SnapshotLoader,
+    citation_fields,
+    marker_fields,
+    parse_precedent_citation,
+    resolve_citation,
+)
 from .tier_c_admission_gate import LogEntry, LogKind, RetryLookup
 from .value_objects import Role
 
@@ -108,6 +129,9 @@ class DecisionLine:
     kind: LogKind
     what: str
     reason: str
+    #: ``PRECEDENT: <id>@v<n>`` at the end of ``reason`` (PR-2). ``reason`` keeps it verbatim, so
+    #: the row key — and so the U4b recount — is the same as before PR-2.
+    precedent: PrecedentCitation | None = None
 
 
 @dataclass(frozen=True)
@@ -150,7 +174,14 @@ def scan_decision_lines(body: str) -> DecisionLineScan:
         if not sep or not what or not reason:
             malformed.append(raw.strip())
             continue
-        lines.append(DecisionLine(kind=LogKind(match.group("kind")), what=what, reason=reason))
+        lines.append(
+            DecisionLine(
+                kind=LogKind(match.group("kind")),
+                what=what,
+                reason=reason,
+                precedent=parse_precedent_citation(reason),
+            )
+        )
     return DecisionLineScan(lines=tuple(lines), malformed=tuple(malformed))
 
 
@@ -160,6 +191,8 @@ def decision_log_entries(
     author: str,
     author_role: Role,
     now: datetime,
+    marker: PrecedentsMarker | None = None,
+    load_snapshot: SnapshotLoader | None = None,
 ) -> tuple[LogEntry, ...]:
     """The ``DECIDED`` / ``DEFERRED`` :class:`LogEntry` rows for the well-formed lines in ``scan``.
 
@@ -167,22 +200,76 @@ def decision_log_entries(
     from implementation-time (implementer) ones (msg-5657). Raises :class:`ValueError` for a role
     outside :data:`DECISION_LOG_AUTHOR_ROLES`, so the allowlist is enforced when rows are built and
     not only by the caller.
+
+    Precedents (T-discretion-precedents-inject-into-role-turns PR-2): ``marker`` is the post's own
+    ``<!-- precedents: … -->`` line; its state and hashes are copied onto every row
+    (:func:`~spirrow_mindwire.precedents.marker_fields`). A line whose reason ends in
+    ``PRECEDENT: <id>@v<n>`` also gets the citation columns and ``precedent_status``, matched
+    through ``load_snapshot`` against the rows the marker says were injected. A citation that does
+    not match is written with ``precedent_unresolved: true`` and its cause, never dropped
+    (``tests/test_precedent_citations.py::test_every_unmatched_citation_is_kept_with_its_cause``).
+    With neither argument and no citation, a row is exactly what it was before PR-2.
     """
     if author_role not in DECISION_LOG_AUTHOR_ROLES:
         raise ValueError(f"role {author_role.value!r} may not write decision-log entries")
     ts = now.isoformat()
+    from_marker = marker_fields(marker)
+    entries: list[LogEntry] = []
+    for line in scan.lines:
+        payload: dict[str, Any] = {
+            "ts": ts,
+            "author": author,
+            "author_role": author_role.value,
+            "what": line.what,
+            "reason": line.reason,
+            **from_marker,
+        }
+        if line.precedent is not None:
+            status = resolve_citation(line.precedent, marker, load_snapshot)
+            payload.update(citation_fields(line.precedent))
+            payload["precedent_status"] = status.value
+            payload["precedent_unresolved"] = status is not CitationStatus.RESOLVED
+        entries.append(LogEntry(kind=line.kind, payload=payload))
+    return tuple(entries)
+
+
+def precedent_violation_entries(
+    scan: DecisionLineScan,
+    *,
+    author: str,
+    author_role: Role,
+    now: datetime,
+    marker: PrecedentsMarker | None = None,
+) -> tuple[LogEntry, ...]:
+    """``PRECEDENT_BY_NAYSAYER`` rows for the naysayer's decision lines that cite a precedent.
+
+    rev.2 Obj-1-4 (Bohr msg-11553): the naysayer uses precedents only to check other roles'
+    citations, so a line-start ``DECIDED:`` / ``DEFERRED:`` with ``PRECEDENT:`` in its post is
+    recorded as a violation, under its own kind so it is never a ``DECIDED`` row and never a use
+    of the precedent. Lines without a citation produce nothing: the naysayer quoting other
+    authors' decisions stays unlogged (msg-3702 §1). Raises :class:`ValueError` for any role but
+    the naysayer.
+    """
+    if author_role is not Role.NAYSAYER:
+        raise ValueError(f"role {author_role.value!r} is not the naysayer")
+    ts = now.isoformat()
+    from_marker = marker_fields(marker)
     return tuple(
         LogEntry(
-            kind=line.kind,
+            kind=LogKind.PRECEDENT_BY_NAYSAYER,
             payload={
                 "ts": ts,
                 "author": author,
                 "author_role": author_role.value,
+                "decision_kind": line.kind.value,
                 "what": line.what,
                 "reason": line.reason,
+                **from_marker,
+                **citation_fields(line.precedent),
             },
         )
         for line in scan.lines
+        if line.precedent is not None
     )
 
 
@@ -374,7 +461,16 @@ def decision_key(msg_id: str, entry: LogEntry) -> DecisionKey:
     )
 
 
-def logged_decision_keys(log_path: Path, *, thread: str) -> Counter[DecisionKey]:
+DECISION_KEY_KINDS: frozenset[LogKind] = frozenset({LogKind.DECIDED, LogKind.DEFERRED})
+"""The kinds the U4b recount compares (the default of every key reader below)."""
+
+EXTRACTED_KEY_KINDS: frozenset[LogKind] = DECISION_KEY_KINDS | {LogKind.PRECEDENT_BY_NAYSAYER}
+"""Every kind the conductor's extraction writes, so its idempotency check covers all of them."""
+
+
+def logged_decision_keys(
+    log_path: Path, *, thread: str, kinds: frozenset[LogKind] = DECISION_KEY_KINDS
+) -> Counter[DecisionKey]:
     """The ``DECIDED`` / ``DEFERRED`` rows already in the log for ``thread``, as a multiset of keys.
 
     The conductor sees the same message on more than one run (every run re-reads the whole thread),
@@ -385,11 +481,14 @@ def logged_decision_keys(log_path: Path, *, thread: str) -> Counter[DecisionKey]
     identical lines in one message are two rows. One full scan per call, for the same reason as
     :func:`build_retry_lookup`.
     """
-    return logged_decision_keys_by_thread(log_path, threads={thread})[thread]
+    return logged_decision_keys_by_thread(log_path, threads={thread}, kinds=kinds)[thread]
 
 
 def logged_decision_keys_by_thread(
-    log_path: Path, *, threads: Iterable[str]
+    log_path: Path,
+    *,
+    threads: Iterable[str],
+    kinds: frozenset[LogKind] = DECISION_KEY_KINDS,
 ) -> dict[str, Counter[DecisionKey]]:
     """:func:`logged_decision_keys` for several threads in one pass over the log.
 
@@ -397,11 +496,14 @@ def logged_decision_keys_by_thread(
     threads (the U4b acceptance scan) reads the file once instead of once per thread (PR #449
     gate, advisory 2); :func:`logged_decision_keys` delegates here, so both build keys one way.
     """
-    return decision_keys_by_thread(iter_rows(log_path), threads=threads)
+    return decision_keys_by_thread(iter_rows(log_path), threads=threads, kinds=kinds)
 
 
 def decision_keys_by_thread(
-    rows: Iterable[Mapping[str, Any]], *, threads: Iterable[str]
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    threads: Iterable[str],
+    kinds: frozenset[LogKind] = DECISION_KEY_KINDS,
 ) -> dict[str, Counter[DecisionKey]]:
     """The key-building half of :func:`logged_decision_keys_by_thread`, over rows already read.
 
@@ -409,11 +511,11 @@ def decision_keys_by_thread(
     ``DECIDED`` / ``DEFERRED`` / ``BOUNCED`` totals) feeds a pass-through over :func:`iter_rows`
     in, so the log is read exactly once (U4c, Bohr msg-6490 step E).
     """
-    kinds = {LogKind.DECIDED.value, LogKind.DEFERRED.value}
+    kind_values = {k.value for k in kinds}
     by_thread: dict[str, Counter[DecisionKey]] = {t: Counter() for t in threads}
     for row in rows:
         keys = by_thread.get(str(row.get("thread")))
-        if keys is None or row.get("kind") not in kinds:
+        if keys is None or row.get("kind") not in kind_values:
             continue
         keys[
             (
