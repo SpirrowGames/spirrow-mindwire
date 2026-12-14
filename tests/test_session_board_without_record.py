@@ -410,7 +410,30 @@ def test_lease_store_read_from_the_lines_state_root(tmp_path: Path) -> None:
         lease_threads=lambda r: seen.append(r) or set(),  # type: ignore[func-returns-value]
     )
     _dry(SpyBoard([_row()]), tmp_path, checks)
-    assert seen == [tmp_path]
+    # The directory compared is the one read (ruling msg-12192 item 1b).
+    assert seen == [Path(os.path.realpath(tmp_path, strict=True))]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Win32 collapses `..` before it opens the path")
+def test_state_dir_through_a_missing_component_is_not_resolved(tmp_path: Path) -> None:
+    """Gate round 3 Obj-1 (ruling msg-12192 item 1c): ``<tmp>/missing/../state`` with
+    ``missing`` absent is ``<tmp>/state`` to non-strict ``realpath``, but the kernel cannot walk
+    it. Even with a valid empty store at the logged root, ``no_lease`` fails closed."""
+    state = tmp_path / "state"
+    state.mkdir()
+    _store(state, {"version": 1, "repos": {}})
+    assert lease_threads_at(state) == set()
+    via_missing = Path(os.path.join(str(tmp_path), "missing", "..", "state"))
+    assert not (tmp_path / "missing").exists()
+    line = parse_claim_line(_line_text(state_root=str(state)))
+    assert line is not None
+    checks = dataclasses.replace(_checks(state, lines=[line]), lease_threads=lease_threads_at)
+    rep = _dry(SpyBoard([_row()]), via_missing, checks)
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == (
+        "the state root or --state-dir could not be resolved"
+    )
+    assert rep["would_close"] is False
 
 
 def test_current_boot_id_reader_raising_is_unproven(tmp_path: Path) -> None:

@@ -147,11 +147,14 @@ def _resolved(path: str | None) -> str | None:
     not know (gate round 1 Obj-5, ruling msg-12153 item 5). ``realpath``, not ``abspath``: on
     POSIX ``abspath`` collapses ``link/..`` lexically while the kernel follows ``link`` first, so
     the logged root could name another directory than the one the lease store uses (gate round 2
-    Obj-2, ruling msg-12178 item 2). ``None`` if that fails."""
+    Obj-2, ruling msg-12178 item 2). ``strict=True``: a path the filesystem cannot resolve (a
+    missing component, which non-strict mode drops lexically before ``..`` on POSIX) is not
+    evidence, so it is ``None`` and the line says ``state_root=-`` (gate round 3 Obj-1, ruling
+    msg-12192 item 1a). ``None`` if that fails; the claim itself is never affected."""
     if path is None or not path.strip():
         return None
     try:
-        return os.path.realpath(path)
+        return os.path.realpath(path, strict=True)
     except Exception:
         return None
 

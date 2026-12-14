@@ -1537,6 +1537,11 @@ def build_session_board(
     """
     env = os.environ if environ is None else environ
     state_root = settings.paths.data_dir / "state"
+    # Best effort, so the claim line's strict resolver finds the run's own state dir on the
+    # first claim of a fresh data_dir with no store (ruling msg-12198 (ii)). On failure the
+    # line says ``state_root=-`` and recovery fails ``no_lease`` closed; the board is unchanged.
+    with suppress(OSError):
+        state_root.mkdir(parents=True, exist_ok=True)
     store = ClaimStore(state_root) if isolation_checked else None
     repo_dir = settings.loop.repo_dir
     return SessionBoard(

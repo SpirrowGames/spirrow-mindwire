@@ -94,9 +94,12 @@ def _board(mcp: FakeMcp, **kw: Any) -> SessionBoard:
     ],
     ids=["clear", "duplicate", "undeclared"],
 )
-def test_every_verdict_line_carries_both_fields(caplog: pytest.LogCaptureFixture, mcp: Any) -> None:
+def test_every_verdict_line_carries_both_fields(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, mcp: Any
+) -> None:
     caplog.set_level(logging.INFO)
-    root = os.path.abspath(os.path.join(os.sep, "Program Files", "mindwire data", "state"))
+    root = str(tmp_path / "mindwire data" / "state")
+    os.makedirs(root)
     _run(_board(mcp(), state_root=root, boot_id=lambda: "win:44"))
     lines = _claim_lines(caplog)
     assert len(lines) == 1
@@ -135,6 +138,7 @@ def test_relative_state_root_is_logged_absolute(
     working directory, which a later reader cannot know."""
     caplog.set_level(logging.INFO)
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "data" / "state").mkdir(parents=True)
     _run(_board(_clear(), state_root=os.path.join("data", "state")))
     m = FIELDS.match(_claim_lines(caplog)[0])
     assert m is not None
@@ -164,6 +168,20 @@ def test_unencodable_state_root_is_logged_missing_and_claim_unaffected(
     caplog.set_level(logging.INFO)
     root = "/tmp/\udcff/state"
     assert encode_state_root(root) == "-"
+    claim = asyncio.run(_board(_clear(), state_root=root).claim("T-1", "Heisenberg"))
+    assert claim.may_spawn
+    m = FIELDS.match(_claim_lines(caplog)[0])
+    assert m is not None and m.group("state_root") == "-"
+
+
+def test_unresolvable_state_root_is_logged_missing_and_claim_unaffected(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """Gate round 3 Obj-1 (ruling msg-12192 item 1c): a root under a missing component cannot be
+    resolved strictly, so the line says ``state_root=-`` and the claim still returns its
+    verdict (recovery then fails ``no_lease`` closed)."""
+    caplog.set_level(logging.INFO)
+    root = os.path.join(str(tmp_path), "missing", "..", "state")
     claim = asyncio.run(_board(_clear(), state_root=root).claim("T-1", "Heisenberg"))
     assert claim.may_spawn
     m = FIELDS.match(_claim_lines(caplog)[0])
@@ -222,3 +240,37 @@ def test_loop_wiring_logs_the_conductor_state_dir(
         assert root == os.path.realpath(tmp_path / "state")
         assert decode_state_root(m.group("host")) == socket.gethostname()
         assert claim.cc_session_uuid in lines[0]
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_loop_wiring_creates_the_state_dir(tmp_path: Path, checked: bool) -> None:
+    """Ruling msg-12198 (ii): a fresh data_dir with no ``state/`` gets one when the board is
+    built, store or not, so the first claim's strict resolver finds the run's own state dir."""
+    data_dir = tmp_path / "fresh"
+    settings = MindwireSettings.model_validate({"paths": {"data_dir": str(data_dir)}})
+    assert not (data_dir / "state").exists()
+    board = build_session_board(
+        settings, _clear(), project="p", isolation_checked=checked, environ={}
+    )
+    assert (data_dir / "state").is_dir()
+    assert (board._store is not None) is checked
+
+
+def test_loop_wiring_survives_an_uncreatable_state_dir(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Ruling msg-12198 (ii): if the state dir cannot be made (``data_dir`` is a regular file),
+    building the board does not raise, and the claim logs ``state_root=-``."""
+    caplog.set_level(logging.INFO)
+    data_dir = tmp_path / "a-file"
+    data_dir.write_text("x", encoding="utf-8")
+    settings = MindwireSettings.model_validate({"paths": {"data_dir": str(data_dir)}})
+    board = build_session_board(
+        settings, _clear(), project="p", isolation_checked=False, environ={}
+    )
+    assert board._store is None
+    claim = asyncio.run(board.claim("T-1", "Heisenberg"))
+    lines = _claim_lines(caplog)
+    assert len(lines) == 1 and claim.cc_session_uuid in lines[0]
+    m = FIELDS.match(lines[0])
+    assert m is not None and m.group("state_root") == "-"

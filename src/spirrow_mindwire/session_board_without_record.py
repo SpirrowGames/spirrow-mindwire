@@ -236,9 +236,11 @@ def _same_dir(a: Path | str, b: Path | str) -> bool:
 
 def _real(p: Path | str) -> str | None:
     """``p`` with every symlink followed, as the filesystem walks it (ruling msg-12178 item 2);
-    ``None`` if it cannot be resolved."""
+    ``None`` if it cannot be resolved. ``strict=True``, the same resolver as the claim side
+    (``session_board._resolved``): a missing component is not dropped lexically before ``..``
+    (gate round 3 Obj-1, ruling msg-12192 item 1a)."""
     try:
-        return os.path.realpath(os.fspath(p))
+        return os.path.realpath(os.fspath(p), strict=True)
     except Exception:
         return None
 
@@ -532,18 +534,16 @@ async def dry_run(
             resolved_state_dir=real_dir,
         )
     else:
-        threads = checks.lease_threads(Path(root))
+        # Read the directory that was compared, not the logged spelling (ruling msg-12192 1b).
+        threads = checks.lease_threads(Path(real_root))
         thread = line.thread_id
+        where = {"state_root": root, "resolved_state_root": real_root}
         if threads is None:
-            evidence["no_lease"] = _evidence(
-                False, "the lease store could not be read", state_root=root
-            )
+            evidence["no_lease"] = _evidence(False, "the lease store could not be read", **where)
         elif thread in threads:
-            evidence["no_lease"] = _evidence(
-                False, f"a lease on thread {thread} is held", state_root=root
-            )
+            evidence["no_lease"] = _evidence(False, f"a lease on thread {thread} is held", **where)
         else:
-            evidence["no_lease"] = _evidence(True, "no lease on the thread", state_root=root)
+            evidence["no_lease"] = _evidence(True, "no lease on the thread", **where)
 
     # 4. run_ended -------------------------------------------------------------------------
     logged = line.boot_id if line is not None else None
