@@ -597,7 +597,10 @@ def test_10b_10c_crashes_on_both_requests_keep_each_audit(
     assert applied[rid_b]["applied_at"] == t2.isoformat()
     # B was applied on top of A: its prior is the released record, which is what it replaced.
     assert applied[rid_b]["prior_record"]["launches_same_head"] == 0
-    assert applied[rid_b]["prior_record"]["release_journal"]["request_id"] == rid_a
+    # The previous release is linked by id, not nested (gate #701 r1 #8).
+    assert "release_journal" not in applied[rid_b]["prior_record"]
+    assert applied[rid_b]["prior_release_request_id"] == rid_a
+    assert applied[rid_a]["prior_release_request_id"] is None
     assert (
         state_path.parent / "head_skip-release-requests" / "applied" / f"{rid_a}.json"
     ).read_bytes() == a_bytes
@@ -616,3 +619,295 @@ def test_10d_b_waits_while_a_cannot_be_audited(
     rec = _read_state(state_path)[_TID]
     assert rec.release_journal is not None and rec.release_journal["request_id"] == rid_a
     assert rid_b in {p["request_id"] for p in _dir(state_path, "pending")}
+
+
+# --- gate #701 round 1 (Bohr msg-12245) ---------------------------------------------------------
+
+
+def _release_root(state_path: Path) -> Path:
+    return state_path.parent / "head_skip-release-requests"
+
+
+def _decide_with(
+    monkeypatch: pytest.MonkeyPatch, state_path: Path, cands: list[dict[str, Any]], now: datetime
+) -> int:
+    path = state_path.parent / "cands.json"
+    path.write_text(json.dumps(cands), encoding="utf-8")
+    return _run(
+        monkeypatch,
+        "--project",
+        _PROJECT,
+        "--state-file",
+        str(state_path),
+        "--mode",
+        "decide",
+        "--candidates",
+        str(path),
+        "--now-iso",
+        now.isoformat(),
+    )
+
+
+# A: one thread is released once per write, however often it is a candidate.
+
+
+def test_a_duplicate_candidates_apply_one_request_and_audit_nothing_before_the_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    rid_a, rid_b = _two_requests(monkeypatch, state_path)
+    applied_at_save: list[int] = []
+    real_save = _CLI._save_state
+
+    def save(path: Path, state: dict[str, Record]) -> None:
+        applied_at_save.append(len(_dir(state_path, "applied")))
+        real_save(path, state)
+
+    monkeypatch.setattr(_CLI, "_save_state", save)
+    cand = {"thread_id": _TID, "head_msg_id": _HEAD, "control_state": "run"}
+    assert (
+        _decide_with(monkeypatch, state_path, [cand, dict(cand)], _T0 + timedelta(minutes=5)) == 0
+    )
+    assert applied_at_save == [0]
+    assert [a["request_id"] for a in _dir(state_path, "applied")] == [rid_a]
+    assert [p["request_id"] for p in _dir(state_path, "pending")] == [rid_b]
+    assert _read_state(state_path)[_TID].release_journal["request_id"] == rid_a  # type: ignore[index]
+
+
+def test_a_apply_releases_dedups_thread_ids_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    rid_a, _rid_b = _two_requests(monkeypatch, state_path)
+    new_state, applied_now = _CLI._apply_releases(
+        project=_PROJECT,
+        thread_ids=[_TID, _TID],
+        state=_read_state(state_path),
+        root=_release_root(state_path),
+        now=_T0 + timedelta(minutes=5),
+    )
+    assert applied_now == [_TID]
+    assert new_state[_TID].release_journal["request_id"] == rid_a
+    assert _dir(state_path, "applied") == []  # written only after the state write
+    assert len(_dir(state_path, "pending")) == 2
+
+
+# B: reading and accepting request files.
+
+
+def test_b_an_unreadable_request_stays_pending_and_state_is_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    real_bytes, real_text = Path.read_bytes, Path.read_text
+
+    def denied(self: Path) -> bool:
+        return "pending" in self.parts
+
+    def read_bytes(self: Path) -> bytes:
+        if denied(self):
+            raise PermissionError(13, "simulated sharing violation", str(self))
+        return real_bytes(self)
+
+    def read_text(self: Path, *a: Any, **k: Any) -> str:
+        if denied(self):
+            raise PermissionError(13, "simulated sharing violation", str(self))
+        return real_text(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", read_bytes)
+        m.setattr(Path, "read_text", read_text)
+        assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 0
+    rec = _read_state(state_path)[_TID]
+    assert rec.launches_same_head == 2 and rec.release_journal is None
+    assert rec.terminal_stop_reason == "no_progress_to_human"
+    assert len(_dir(state_path, "pending")) == 1
+    assert _dir(state_path, "rejected") == [] and _dir(state_path, "applied") == []
+    # Readable again: the next tick applies it.
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert _read_state(state_path)[_TID].launches_same_head == 0
+
+
+def test_b_invalid_utf8_is_rejected_with_raw_and_a_good_request_still_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    bad = _release_root(state_path) / "pending" / "BADUTF8.json"
+    bad.write_bytes(b'{"thread_id": "T-a", "actor": "\xff"}')
+    capsys.readouterr()
+    assert _run(monkeypatch, "--state-file", str(state_path), "--mode", "list-releases") == 0
+    listed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert {"file": "BADUTF8.json"}.items() <= next(
+        e for e in listed["pending"] if e.get("file") == "BADUTF8.json"
+    ).items()
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 0
+    rejected = _dir(state_path, "rejected")
+    assert len(rejected) == 1
+    assert rejected[0]["request_id"] == "BADUTF8"
+    assert "UTF-8" in rejected[0]["rejection_reason"] and rejected[0]["rejected_at"]
+    assert "\\xff" in rejected[0]["raw"]
+    assert len(_dir(state_path, "applied")) == 1
+    assert _read_state(state_path)[_TID].launches_same_head == 0
+    assert _run(monkeypatch, "--state-file", str(state_path), "--mode", "list-releases") == 0
+
+
+def test_b_list_releases_reports_unreadable_and_malformed_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked()})
+    root = _release_root(state_path)
+    for sub in ("pending", "applied", "rejected"):
+        (root / sub).mkdir(parents=True)
+        (root / sub / "broken.json").write_text("{", encoding="utf-8")
+        (root / sub / "list.json").write_text("[]", encoding="utf-8")
+        (root / sub / "dir.json").mkdir()
+    capsys.readouterr()
+    assert _run(monkeypatch, "--state-file", str(state_path), "--mode", "list-releases") == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    for sub in ("pending", "applied", "rejected"):
+        by_file = {e["file"]: e for e in out[sub]}
+        assert "malformed" in by_file["broken.json"]
+        assert "malformed" in by_file["list.json"]
+        assert by_file["dir.json"]["unreadable"] is True and by_file["dir.json"]["error"]
+
+
+def _valid_request_body(rid: str) -> dict[str, Any]:
+    return {
+        "request_id": rid,
+        "requested_at": _T0.isoformat(),
+        "thread_id": _TID,
+        "project": _PROJECT,
+        "expect_head_msg_id": _HEAD,
+        "actor": "Fermi",
+        "reason": "duplicate session-board row closed",
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "mutate"),
+    [
+        ("no actor", lambda b: b.pop("actor")),
+        ("empty reason", lambda b: b.update(reason="  ")),
+        ("actor not a str", lambda b: b.update(actor=123)),
+        ("reason not normalized", lambda b: b.update(reason="line one\nline `two`")),
+        ("request_id is not the file name", lambda b: b.update(request_id="OTHERID")),
+    ],
+)
+def test_b_an_incomplete_request_is_rejected_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str, mutate: Any
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    body = _valid_request_body("REQ1")
+    mutate(body)
+    pending = _release_root(state_path) / "pending"
+    pending.mkdir(parents=True)
+    (pending / "REQ1.json").write_text(json.dumps(body), encoding="utf-8")
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 0
+    rec = _read_state(state_path)[_TID]
+    assert rec.launches_same_head == 2 and rec.release_journal is None, label
+    assert rec.terminal_stop_reason == "no_progress_to_human"
+    rejected = _dir(state_path, "rejected")
+    assert len(rejected) == 1 and rejected[0]["request_id"] == "REQ1"
+    assert rejected[0]["rejection_reason"] and rejected[0]["rejected_at"]
+    assert _dir(state_path, "applied") == [] and _dir(state_path, "pending") == []
+
+
+def test_b_the_unmutated_request_body_is_valid() -> None:
+    assert _CLI.validate_release_request(_valid_request_body("REQ1"), "REQ1") is None
+
+
+# C: an audit is a file that matches the journal, not a path that exists.
+
+
+def _plant(path: Path, kind: str) -> None:
+    if kind == "empty":
+        path.write_bytes(b"")
+    elif kind == "broken":
+        path.write_text('{"request_id": ', encoding="utf-8")
+    elif kind == "directory":
+        path.mkdir()
+    else:  # "other": a well-formed object for the same id with different content
+        path.write_text(
+            json.dumps({"request_id": path.stem, "actor": "someone else", "applied_at": "x"}),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize("kind", ["empty", "broken", "directory", "other"])
+def test_c_a_bad_audit_file_does_not_count_as_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    t1 = _T0 + timedelta(minutes=5)
+    with monkeypatch.context() as m:
+        _fail_applied(m)
+        assert _decide(monkeypatch, state_path, now=t1) == 1
+    rid = _read_state(state_path)[_TID].release_journal["request_id"]  # type: ignore[index]
+    applied_dir = _release_root(state_path) / "applied"
+    applied_dir.mkdir(parents=True, exist_ok=True)
+    _plant(applied_dir / f"{rid}.json", kind)
+
+    before = state_path.read_bytes()
+    assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=6)) == 1
+    assert state_path.read_bytes() == before
+    assert _read_state(state_path)[_TID].release_journal is not None
+
+    rc = _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=7))
+    if kind == "directory":
+        # The journal cannot be written over a directory: exit 1, journal kept, still refused.
+        assert rc == 1
+        assert _read_state(state_path)[_TID].release_journal is not None
+        assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=8)) == 1
+        assert (_release_root(state_path) / "pending" / f"{rid}.json").exists()
+    else:
+        # Rewritten from the journal: the first applied_at and prior_record survive.
+        assert rc == 0
+        audit = json.loads((applied_dir / f"{rid}.json").read_text(encoding="utf-8"))
+        assert audit["applied_at"] == t1.isoformat() and audit["actor"] == "Fermi"
+        assert audit["prior_record"]["launches_same_head"] == 2
+        assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=8)) == 0
+        assert _read_state(state_path)[_TID].release_journal is None
+
+
+@pytest.mark.parametrize("sub", ["applied", "rejected"])
+@pytest.mark.parametrize("kind", ["empty", "broken", "directory", "other"])
+def test_c_a_pending_request_is_kept_when_its_outcome_file_does_not_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, sub: str
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    rid = _dir(state_path, "pending")[0]["request_id"]
+    out_dir = _release_root(state_path) / sub
+    out_dir.mkdir(parents=True)
+    _plant(out_dir / f"{rid}.json", kind)
+    if kind == "other" and sub == "rejected":
+        # A rejected file for this id is a valid outcome; "other" for rejected means another id.
+        (out_dir / f"{rid}.json").write_text(json.dumps({"request_id": "OTHER"}), encoding="utf-8")
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 0
+    assert [p["request_id"] for p in _dir(state_path, "pending")] == [rid]
+    rec = _read_state(state_path)[_TID]
+    assert rec.launches_same_head == 2 and rec.release_journal is None
+
+
+# D: the decide help no longer promises that decide leaves the launch family alone.
+
+
+def test_d_decide_help_states_the_release_exception(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "--help")
+    text = " ".join(capsys.readouterr().out.split())
+    assert "refresh observation only" not in text
+    assert "operator release" in text and "launches_same_head" in text

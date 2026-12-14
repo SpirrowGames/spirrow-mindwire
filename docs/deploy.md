@@ -866,8 +866,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/logs/conductor-YYYY-MM-DD.log` | sweep log. Detail is buffered and only committed when a tick actually does something — an idle tick collapses to one line, which is what keeps a minute-scale cadence readable |
 | `<data_dir>/logs/clock-YYYY-MM-DD.log` | clock-sync log |
 | `<data_dir>/state/head_skip.json` | per-thread head-skip predicate record (nomination-target, launch attempts, cached observation) — the skip decision above. Single writer: `scripts/head_skip_decide.py`; atomic replace |
-| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests (T-terminal-stop-clear-keeps-same-head-launch-count): `pending/` is written by `--mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, requested_at, applied_at, prior_record) or `rejected/` (with `rejection_reason`). See *Releasing a park by hand* |
-| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (see *Releasing a park by hand* below). `pending/` is written by `head_skip_decide.py --mode request-release`; the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`) or `rejected/` (with `rejection_reason`). Never delete `applied/` |
+| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`) or `rejected/` (with `rejection_reason`, and `raw` when the file was not a JSON object). Never delete `applied/` |
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
@@ -1525,7 +1524,16 @@ uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_ski
 - At most one request per thread per tick. A crash between the state write and the audit file
   is completed from the record's `release_journal` on the next tick; until then decide exits 1
   and `commit-launch` refuses the thread, so nothing launches on an unaudited release.
-- `--mode list-releases` prints pending / applied / rejected, read-only.
+- A pending file is judged by the same rule `request-release` applies (`validate_release_request`:
+  `request_id` equal to the file name, ISO `requested_at`, non-empty string `thread_id` /
+  `project` / `expect_head_msg_id` / `actor` / `reason`, `reason` already one line). One that
+  fails, or that is not a UTF-8 JSON object, goes to `rejected/`. One that cannot be opened or
+  read (a lock, a permission error) stays in `pending/` and is read again on the next tick.
+- A release counts as audited only when `applied/<request_id>.json` is a JSON object matching
+  the record's journal. An empty, broken or foreign file there does not count: `decide` rewrites
+  it from the journal (exit 1 if it cannot), and `commit-launch` keeps refusing until it does.
+- `--mode list-releases` prints pending / applied / rejected, read-only; an unreadable or
+  malformed file is listed as such instead of failing the command.
 
 ### Spawn-unavailable targets stop at the human (ADR-2026-09-14-21)
 

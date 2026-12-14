@@ -166,6 +166,10 @@ Check "sweep throws when decide is not ok" $true ($null -ne $decideFail)
 Check "sweep throws when commit-launch is not ok" $true ($null -ne $commitFail)
 $spawn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -like '& $inner*' }, $true)) | Select-Object -First 1
 Check "the conductor spawn (& `$inner) is found" $true ($null -ne $spawn)
+# LIMIT (gate #701 r1 #9): the two checks below compare source offsets, so they establish lexical
+# order only. They would still pass if a surrounding catch swallowed the throw and went on to the
+# spawn, or if the matching throw sat in an unrelated nested branch. They are not a behavioural test
+# of the control flow; the helper exit-code checks above are the behavioural half.
 if ($null -ne $decideFail -and $null -ne $commitFail -and $null -ne $spawn) {
     Check "decide's throw comes before the spawn" $true ($decideFail.Extent.StartOffset -lt $spawn.Extent.StartOffset)
     Check "commit-launch's throw comes before the spawn" $true ($commitFail.Extent.StartOffset -lt $spawn.Extent.StartOffset)
