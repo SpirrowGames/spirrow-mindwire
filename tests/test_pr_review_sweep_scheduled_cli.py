@@ -31,6 +31,15 @@ from spirrow_mindwire.pr_review_sweep.phase2 import (
 from spirrow_mindwire.pr_review_sweep.scheduled import ScheduledInputs
 
 _NOW = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _close_path_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the close path the follow-up PR switches on (msg-12199), so they
+    run with it shipped; ``test_enable_is_refused_in_this_release`` pins this release."""
+    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", True)
+
+
 _P = "spirrow-mindwire"
 _EXAMPLE = Path(__file__).resolve().parents[1] / "deploy" / "pr_review_sweep.json.example"
 _CONFIG = parse_sweep_config(
@@ -110,6 +119,14 @@ class _Tick:
 
 
 def _run(tick: _Tick, state_dir: Path, *, enable: bool = True) -> tuple[dict[str, Any], Path]:
+    record, path = _run_maybe(tick, state_dir, enable=enable)
+    assert path is not None, record.get("persist_errors")
+    return record, path
+
+
+def _run_maybe(
+    tick: _Tick, state_dir: Path, *, enable: bool = True
+) -> tuple[dict[str, Any], Path | None]:
     return asyncio.run(
         cli.run_once(
             tick,
@@ -388,3 +405,89 @@ def test_design_threads_absent_is_empty() -> None:
     payload = _with_design(None)
     del payload["design_threads"]
     assert parse_sweep_config(payload).design_threads == ()
+
+
+# --- gate round 3 @ 9ceec257 (msg-12169), ruled in msg-12171 ------------------------------
+
+
+def test_state_write_failure_still_sets_the_latch_and_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Objection 2: a failed retry-state write is a stop; latch and record still happen."""
+
+    def failing_write_state(*_: Any) -> None:
+        raise OSError("disk said no")
+
+    monkeypatch.setattr(cli, "write_state", failing_write_state)
+    record, path = _run(_Tick(), tmp_path)
+    assert any(s.startswith("state write failed: ") for s in record["stops"])
+    assert record["stopped"] is True
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and latch["run_id"] == record["run_id"]
+    assert path is not None and path.exists()
+    assert record["closed"] and record["persist_errors"] == []
+
+
+def test_latch_and_record_failures_are_each_attempted_and_exit_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Objection 2: a failing latch write does not skip the record, and the reverse."""
+
+    def failing_set_latch(*_: Any) -> None:
+        raise OSError("latch disk said no")
+
+    monkeypatch.setattr(cli, "set_latch", failing_set_latch)
+    record, path = _run(_Tick(aborted=True), tmp_path)
+    assert path is not None and path.exists()
+    assert record["persist_errors"] == ["latch write failed: latch disk said no"]
+    on_disk = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert on_disk["persist_errors"] == record["persist_errors"]
+    monkeypatch.undo()
+
+    def failing_append(*_: Any) -> Path:
+        raise OSError("record disk said no")
+
+    monkeypatch.setattr(cli, "append_record", failing_append)
+    state_dir = tmp_path / "s2"
+    record, maybe = _run_maybe(_Tick(aborted=True), state_dir)
+    assert maybe is None
+    assert record["persist_errors"] == ["record append failed: record disk said no"]
+    assert cli.read_latch(state_dir) is not None
+    config = _write_config(tmp_path)
+    argv = ["--state-dir", str(tmp_path / "s3"), "run", "--config", str(config), "--enable"]
+    assert cli.main(argv, tick=_Tick()) == 4
+
+
+def test_invalid_utf8_latch_counts_as_set_and_can_be_cleared(tmp_path: Path) -> None:
+    """Objection 6: undecodable bytes are an unreadable latch: set, dry, clearable."""
+    (tmp_path / cli.LATCH_FILE).write_bytes(b"\xff")
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and "unreadable" in latch["reasons"][0]
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False and record["closing"] is False
+    assert path is not None and path.exists()
+    (tmp_path / cli.LATCH_FILE).write_bytes(b"\xff")
+    entry = cli.clear_latch(tmp_path, "Heisenberg", "corrupt latch replaced", _NOW)
+    assert "unreadable" in entry["latch"]["reasons"][0]
+    assert cli.read_latch(tmp_path) is None
+    log = [json.loads(x) for x in (tmp_path / cli.LATCH_LOG_FILE).read_text().splitlines()]
+    assert log[-1]["action"] == "clear"
+
+
+def test_enable_is_refused_in_this_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """msg-12199: ``--enable`` with a passing ledger closes nothing; the record says why."""
+    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", False)
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False
+    assert record["closing"] is False and record["closed"] == []
+    assert record["requested_enable"] is True and record["stopped"] is False
+    assert record["enable_refused"] == cli.ENABLE_REFUSED
+    assert cli.read_latch(tmp_path) is None
+    assert not list(tmp_path.glob("*.json"))
+    assert path.exists()
+    lines = cli.digest_lines(tmp_path, _NOW)
+    assert any(x == f"  enable refused: {cli.ENABLE_REFUSED}" for x in lines)
+    argv = ["--state-dir", str(tmp_path / "m"), "run", "--config", str(_write_config(tmp_path))]
+    assert cli.main([*argv, "--enable"], tick=_Tick()) == 0

@@ -10,6 +10,9 @@
 #   * Get-PrReviewSweepDigestLines: off returns nothing and spawns nothing; on frames `show` rows as
 #     the section; a `show` that fails is shown, never dropped
 #   * wiring: the wrapper dot-sources the lib, runs the sweep before the digest, and adds the section
+#   * gate round 3 @ 9ceec257 (msg-12171): a top-level array and a wrong-case key are CONFIG ERRORs
+#     (objection 5); the digest carries a row for THIS run's outcome, even when `show` reports an
+#     older success (objection 7); the settings are read once and passed to both calls (advisory 10)
 #
 # Repo convention: plain pwsh with a Check helper, not Pester.
 
@@ -55,6 +58,9 @@ try {
         'enabled 1 + close true'       = @('{"pr_review_sweep_scheduled": {"enabled": 1, "close": true}}', 'enabled must be')
         'close null'                   = @('{"pr_review_sweep_scheduled": {"enabled": true, "close": null}}', 'close must be')
         'unknown key + close true'     = @('{"pr_review_sweep_scheduled": {"enabled": true, "close": true, "cap": 50}}', 'unknown key')
+        'singleton root array + close true' = @('[{"pr_review_sweep_scheduled": {"enabled": true, "close": true}}]', 'root is not an object')
+        'upper-case CLOSE true'        = @('{"pr_review_sweep_scheduled": {"enabled": true, "CLOSE": true}}', 'unknown key')
+        'upper-case ENABLED + close'   = @('{"pr_review_sweep_scheduled": {"ENABLED": true, "close": true}}', 'unknown key')
     }
     foreach ($name in $cases.Keys) {
         $x = S $cases[$name][0]
@@ -66,52 +72,77 @@ try {
     $fake = { param($a, $t, $l) $script:invoked += , @($a); return [PSCustomObject]@{ ok = $true; code = 0; stdout = "no runs in the last 24h`nrecords: x"; stderr = '' } }
     $cfg = Join-Path $tmp 'pr_review_sweep.json'
 
-    $null = Invoke-PrReviewSweepScheduledRun -SweepConfigPath (Write-Sweep '{}') -PrReviewSweepConfigPath $cfg -Invoke $fake
+    $null = Invoke-PrReviewSweepScheduledRun -Settings (S '{}') -PrReviewSweepConfigPath $cfg -Invoke $fake
     Check 'run off: nothing is spawned' ($script:invoked.Count -eq 0)
 
-    $null = Invoke-PrReviewSweepScheduledRun -SweepConfigPath (Write-Sweep '{"pr_review_sweep_scheduled": {"enabled": true}}') -PrReviewSweepConfigPath $cfg -Invoke $fake
+    $null = Invoke-PrReviewSweepScheduledRun -Settings (S '{"pr_review_sweep_scheduled": {"enabled": true}}') -PrReviewSweepConfigPath $cfg -Invoke $fake
     $a0 = if ($script:invoked.Count -ge 1) { $script:invoked[0] -join ' ' } else { '' }
     Check 'dry run: one call' ($script:invoked.Count -eq 1)
     Check 'dry run: run --config' ($a0 -eq "-m spirrow_mindwire.pr_review_sweep.scheduled_cli run --config $cfg")
 
     $script:invoked = @()
-    $null = Invoke-PrReviewSweepScheduledRun -SweepConfigPath (Write-Sweep '{"pr_review_sweep_scheduled": {"enabled": true, "close": true}}') -PrReviewSweepConfigPath $cfg -Invoke $fake
+    $null = Invoke-PrReviewSweepScheduledRun -Settings (S '{"pr_review_sweep_scheduled": {"enabled": true, "close": true}}') -PrReviewSweepConfigPath $cfg -Invoke $fake
     Check 'close: --enable passed' ((($script:invoked[0]) -join ' ') -like '* --enable')
 
     $script:invoked = @()
-    $null = Invoke-PrReviewSweepScheduledRun -SweepConfigPath (Write-Sweep '{"pr_review_sweep_scheduled": {"enabled": "false", "close": true}}') -PrReviewSweepConfigPath $cfg -Invoke $fake
+    $null = Invoke-PrReviewSweepScheduledRun -Settings (S '{"pr_review_sweep_scheduled": {"enabled": "false", "close": true}}') -PrReviewSweepConfigPath $cfg -Invoke $fake
     Check 'config error: run is made, without --enable' ($script:invoked.Count -eq 1 -and -not ((($script:invoked[0]) -join ' ') -like '*--enable*'))
     Check 'config error: logged' (@($script:logs | Where-Object { $_ -like '*CONFIG ERROR*' }).Count -ge 1)
 
     $script:invoked = @()
-    $lines = @(Get-PrReviewSweepDigestLines -SweepConfigPath (Write-Sweep '{"pr_review_sweep_scheduled": {"enabled": "false", "close": true}}') -Invoke $fake | ForEach-Object { $_ })
+    $lines = @(Get-PrReviewSweepDigestLines -Settings (S '{"pr_review_sweep_scheduled": {"enabled": "false", "close": true}}') -Invoke $fake | ForEach-Object { $_ })
     Check 'config error: header says so' ($lines[0] -eq 'PR-review sweep (dry run, CONFIG ERROR):') "got '$($lines[0])'"
     Check 'config error: first row names it' ($lines[1] -like '*設定エラー*enabled must be*')
-    Check 'config error: show rows still follow' ($lines[2] -eq '  no runs in the last 24h')
+    Check 'config error: outcome row follows' ($lines[2] -like '  今回の実行:*')
+    Check 'config error: show rows still follow' ($lines[3] -eq '  no runs in the last 24h')
 
     $script:invoked = @()
-    $lines = @(Get-PrReviewSweepDigestLines -SweepConfigPath (Write-Sweep '{not json') -Invoke $fake | ForEach-Object { $_ })
+    $lines = @(Get-PrReviewSweepDigestLines -Settings (S '{not json') -Invoke $fake | ForEach-Object { $_ })
     Check 'config error: unparseable file shown in digest' ($lines[1] -like '*設定エラー*does not parse*')
 
     $script:invoked = @()
-    $lines = @(Get-PrReviewSweepDigestLines -SweepConfigPath (Write-Sweep '{}') -Invoke $fake | ForEach-Object { $_ })
+    $lines = @(Get-PrReviewSweepDigestLines -Settings (S '{}') -Invoke $fake | ForEach-Object { $_ })
     Check 'digest off: no lines, nothing spawned' (@($lines).Count -eq 0 -and $script:invoked.Count -eq 0)
 
-    $lines = @(Get-PrReviewSweepDigestLines -SweepConfigPath (Write-Sweep '{"pr_review_sweep_scheduled": {"enabled": true}}') -Invoke $fake | ForEach-Object { $_ })
+    $lines = @(Get-PrReviewSweepDigestLines -Settings (S '{"pr_review_sweep_scheduled": {"enabled": true}}') -Invoke $fake | ForEach-Object { $_ })
     Check 'digest on: header names the mode' ($lines[0] -eq 'PR-review sweep (dry run):')
     Check 'digest on: show called' ((($script:invoked[0]) -join ' ') -eq '-m spirrow_mindwire.pr_review_sweep.scheduled_cli show')
-    Check 'digest on: rows indented' ($lines[1] -eq '  no runs in the last 24h')
+    Check 'digest on: outcome row without a run outcome' ($lines[1] -like '  今回の実行: 結果なし*')
+    Check 'digest on: rows indented' ($lines[2] -eq '  no runs in the last 24h')
     Check 'digest on: trailing blank' ($lines[-1] -eq '')
 
     $failing = { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 2; stdout = ''; stderr = 'bad' } }
-    $lines = @(Get-PrReviewSweepDigestLines -SweepConfigPath (Write-Sweep '{"pr_review_sweep_scheduled": {"enabled": true}}') -Invoke $failing | ForEach-Object { $_ })
-    Check 'digest: failed show is shown' ($lines[1] -like '*表示に失敗: exit=2 bad*')
+    $lines = @(Get-PrReviewSweepDigestLines -Settings (S '{"pr_review_sweep_scheduled": {"enabled": true}}') -Invoke $failing | ForEach-Object { $_ })
+    Check 'digest: failed show is shown' ($lines[2] -like '*表示に失敗: exit=2 bad*')
+
+    # objection 7: this run's outcome is a row of its own, even when `show` lists an older success
+    $okShow = { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 0; stdout = "20261208T000000Z-aaaaaaaa (close): closed 1, not closed 0`nrecords: x"; stderr = '' } }
+    $on = S '{"pr_review_sweep_scheduled": {"enabled": true, "close": true}}'
+    $timedOut = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $false; error = 'timed out after 900s' } }
+    Check 'outcome: timeout is not completed' ($null -ne $timedOut -and -not $timedOut.Completed)
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $timedOut -Invoke $okShow | ForEach-Object { $_ })
+    Check 'outcome: timeout row shown before older history' ($lines[1] -like '*今回の実行: 完了せず (timed out after 900s)*記録なし*') "got '$($lines[1])'"
+    Check 'outcome: older success still listed' ($lines[2] -like '*20261208T000000Z-aaaaaaaa*')
+
+    $noRecord = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 2; stdout = ''; stderr = 'scheduled_cli: config missing' } }
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $noRecord -Invoke $okShow | ForEach-Object { $_ })
+    Check 'outcome: exit 2 with no record shown' ($lines[1] -eq '  今回の実行: exit=2, 記録なし: scheduled_cli: config missing') "got '$($lines[1])'"
+
+    $recorded = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 0; stdout = '{"run_id": "20261209T000000Z-bbbbbbbb", "stopped": false}'; stderr = '' } }
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $recorded -Invoke $okShow | ForEach-Object { $_ })
+    Check 'outcome: recorded run named' ($lines[1] -eq '  今回の実行: 20261209T000000Z-bbbbbbbb exit=0') "got '$($lines[1])'"
+
+    $thrown = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) throw 'uv not found' }
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $thrown -Invoke $okShow | ForEach-Object { $_ })
+    Check 'outcome: launch failure shown' ($lines[1] -like '*完了せず (uv not found)*') "got '$($lines[1])'"
 
     $wrapper = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1') -Raw -Encoding UTF8
     Check 'wiring: lib dot-sourced' ($wrapper -match "lib/PrReviewSweep\.ps1")
     $runAt = $wrapper.IndexOf('Invoke-PrReviewSweepScheduledRun')
     $digestAt = $wrapper.IndexOf('$digestArgs = @{')
     Check 'wiring: run happens before the digest is built' ($runAt -gt 0 -and $runAt -lt $digestAt)
+    Check 'wiring: settings read once, passed to both calls' (([regex]::Matches($wrapper, 'Get-PrReviewSweepScheduledSettings')).Count -eq 1 -and $wrapper -match [regex]::Escape('Invoke-PrReviewSweepScheduledRun -Settings $prReviewSweepSettings') -and $wrapper -match [regex]::Escape('Get-PrReviewSweepDigestLines -Settings $prReviewSweepSettings'))
+    Check 'wiring: this run''s outcome reaches the digest' ($wrapper -match [regex]::Escape('-RunOutcome $prReviewSweepOutcome'))
     Check 'wiring: section joins the digest' ($wrapper -match [regex]::Escape('$threadRefsDigestLines + $prReviewSweepDigestLines +'))
 }
 finally {

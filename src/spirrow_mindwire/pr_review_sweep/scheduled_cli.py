@@ -21,6 +21,11 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
 * ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
   to clear it, and it records who cleared it and why.
 
+**This release cannot close on schedule** (msg-12199): :data:`SCHEDULED_CLOSE_SHIPPED` is
+False, so ``run --enable`` is still a dry run and its record carries ``enable_refused``.
+The unfinished-run marker and the state-directory lock (gate round 3 @ 9ceec257
+objections 3 and 8) ship in the follow-up PR, which also flips this.
+
 Reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts
 nothing into a chatroom thread itself; the only chatroom write is the close Phase 2 sends
 into each passing ledger (see ``phase2.py``). The run record's reader is the operator, who
@@ -28,7 +33,8 @@ reads it through the daily digest section built by ``show`` (surface (1), a dura
 operator log).
 
 Exit codes of ``run``: 0 ran clean; 1 the run failed with an exception (recorded, latch
-set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set).
+set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set);
+4 the latch or the run record could not be written (each was still attempted; see stderr).
 """
 
 from __future__ import annotations
@@ -70,6 +76,15 @@ LATCH_FILE = "latch.json"
 LATCH_LOG_FILE = "latch-log.jsonl"
 RUNS_DIR = "runs"
 
+#: msg-12199: scheduled closing ships in the follow-up PR, with the marker and the lock
+#: (gate round 3 @ 9ceec257 objections 3/8). Until then every run is dry, whatever
+#: ``--enable`` says. Pinned by ``::test_enable_is_refused_in_this_release``.
+SCHEDULED_CLOSE_SHIPPED = False
+ENABLE_REFUSED = (
+    "scheduled closing ships in the follow-up PR "
+    "(T-pr-review-threads-outlive-their-prs round 3 #3/#8)"
+)
+
 
 def check_scheduled_cap(max_attempts: int) -> None:
     """Raise ``ValueError`` for a per-run cap outside 1..10 (msg-11654 §4).
@@ -109,7 +124,9 @@ def read_latch(state_dir: Path) -> dict[str, Any] | None:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError is a ValueError, not an OSError (objection 6, msg-12171).
+        # Pinned by ``::test_invalid_utf8_latch_counts_as_set_and_can_be_cleared``.
         return {"set": True, "reasons": [f"latch file unreadable: {exc}"]}
     try:
         payload = json.loads(text)
@@ -278,7 +295,7 @@ async def run_once(
     author: str,
     role: str,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> tuple[dict[str, Any], Path]:
+) -> tuple[dict[str, Any], Path | None]:
     """Run one scheduled tick and record it. Never raises for a failed tick.
 
     The latch is read first: a set latch turns the run into a dry run
@@ -289,12 +306,24 @@ async def run_once(
     retry state written
     (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
     A cap outside 1..10 raises ``ValueError`` before anything is read or written.
+
+    Gate round 3 @ 9ceec257, ruled in msg-12171 / msg-12199:
+
+    * ``enabled`` is always False in this release (:data:`SCHEDULED_CLOSE_SHIPPED`); a
+      requested enable is recorded as ``enable_refused``, not a stop
+      (``::test_enable_is_refused_in_this_release``);
+    * a failed retry-state write is a stop, and the latch and the record are each attempted
+      on their own; what failed is returned in ``record["persist_errors"]`` (objection 2,
+      ``::test_state_write_failure_still_sets_the_latch_and_records``). ``path`` is
+      ``None`` when the record could not be appended.
     """
     check_scheduled_cap(max_attempts)
     started_at = now()
     run_id = f"{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+    stops: list[str] = []
+    persist_errors: list[str] = []
     latched = read_latch(state_dir)
-    enabled = requested_enable and latched is None
+    enabled = SCHEDULED_CLOSE_SHIPPED and requested_enable and latched is None
     projects = tuple(e.project for e in config.entries)
     settings = Phase2Settings(
         enabled=enabled, max_attempts=max_attempts, author=author, role=role, run_id=run_id
@@ -305,7 +334,6 @@ async def run_once(
     state, warnings = read_state(state_dir, projects)
     report = Phase2Report(settings=settings, now=started_at, rows=[])
     report.state = dict(state)
-    stops: list[str] = []
     try:
         await tick(inputs, state, started_at, settings, report)
     except Exception as exc:
@@ -313,7 +341,10 @@ async def run_once(
     stops = stop_reasons(report) + stops
     warnings.extend(report.warnings)
     if enabled:
-        write_state(state_dir, projects, report.state)
+        try:
+            write_state(state_dir, projects, report.state)
+        except OSError as exc:
+            stops.append(f"state write failed: {exc}")
     ended_at = now()
     record = build_record(
         report,
@@ -325,9 +356,21 @@ async def run_once(
         stops=stops,
         warnings=warnings,
     )
+    if requested_enable and not SCHEDULED_CLOSE_SHIPPED:
+        record["enable_refused"] = ENABLE_REFUSED
     if stops:
-        set_latch(state_dir, run_id, ended_at, stops)
-    path = append_record(state_dir, record, started_at)
+        try:
+            set_latch(state_dir, run_id, ended_at, stops)
+        except OSError as exc:
+            persist_errors.append(f"latch write failed: {exc}")
+    record["persist_errors"] = list(persist_errors)
+    path: Path | None
+    try:
+        path = append_record(state_dir, record, started_at)
+    except OSError as exc:
+        path = None
+        persist_errors.append(f"record append failed: {exc}")
+        record["persist_errors"] = list(persist_errors)
     return record, path
 
 
@@ -386,6 +429,8 @@ def digest_lines(
             lines.append(f"  closed {c.get('project')}/{c.get('thread_id')} {c.get('pr')} {head}")
         for stop in r.get("stops") or []:
             lines.append(f"  STOP: {stop}")
+        if r.get("enable_refused"):
+            lines.append(f"  enable refused: {r['enable_refused']}")
     latch = read_latch(state_dir)
     if latch is not None:
         lines.append(
@@ -481,7 +526,16 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
             role=args.role,
         )
     )
-    print(json.dumps(record | {"record_path": str(path)}, ensure_ascii=True, sort_keys=True))
+    print(
+        json.dumps(
+            record | {"record_path": None if path is None else str(path)},
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+    )
+    if record.get("persist_errors"):
+        print(f"scheduled_cli: {'; '.join(record['persist_errors'])}", file=sys.stderr)
+        return 4
     if any(s.startswith("exception:") for s in record["stops"]):
         return 1
     return 3 if record["stopped"] else 0
