@@ -135,11 +135,12 @@ from .config import (
     resolve_thread_references_index_path,
     resolve_tier_c_decisions_log_path,
     resolve_tierc_annotations_path,
-    resolve_tierc_rules_path,
+    resolve_tierc_docs_clone,
     resolve_tierc_rules_snapshot_dir,
     resolve_turn_ref_snapshot_dir,
 )
 from .decider.annotation import ANNOTATING_TIERC_MODES
+from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
 from .design_conditions import DesignConditionsPolicy
 from .design_conditions import build_policy as build_design_conditions_policy
@@ -189,7 +190,6 @@ from .preflight import (
     emit_preflight_ok,
     emit_preflight_refused_payload,
     preflight_gate,
-    tierc_rules_drift,
 )
 from .repo_projects import load_repo_project_map
 from .slot_continuation import (
@@ -1314,10 +1314,17 @@ def build_conductor(
                 genuine_max=dec_cfg.thresholds.tierc_genuine_max,
                 spurious_min=dec_cfg.thresholds.tierc_spurious_min,
             ),
-            # tierc-v2 (msg-4380 / 4382 / 4384): the rules file is read here, once; a missing or
-            # malformed file refuses startup through the ValueError below.
+            # tierc-v2: the six articles come from spirrow-docs main (Magickit → clone →
+            # clone-stale, T-tierc-rules-source-in-spirrow-docs msg-11809 §3) and are re-read for
+            # every judgement. A missing clone or no valid version refuses startup through the
+            # ValueError below (§3-4).
             questions=dec_cfg.tierc.questions,
-            rules_path=resolve_tierc_rules_path(settings),
+            rules_source=TierCRulesSource(
+                clone=resolve_tierc_docs_clone(settings),
+                docs_path=dec_cfg.tierc.source.docs_path,
+                fetch_min_interval_s=dec_cfg.tierc.source.fetch_min_interval_s,
+                magickit=magickit_mcp_fetcher(),
+            ),
             # msg-4631 / 4633 / 5130: the loaded bytes are saved by sha256; never refuses startup.
             snapshot_dir=resolve_tierc_rules_snapshot_dir(settings),
             v2_thresholds=TierCV2Thresholds(
@@ -1327,15 +1334,6 @@ def build_conductor(
         )
     except ValueError as exc:
         raise SystemExit(f"decider misconfigured ([decider] in mindwire.toml): {exc}") from exc
-    if decider is not None and dec_cfg.tierc.questions == "tierc-v2":
-        # msg-9912 A: the runtime rules file Jev just loaded vs the packaged template. A warning,
-        # never a refusal (Einstein msg-9913): the runtime file may differ on purpose.
-        try:
-            drift = tierc_rules_drift(resolve_tierc_rules_path(settings))
-        except ValueError as exc:  # TierCRulesError; build_decider read it a moment ago
-            drift = f"tierc rules file could not be compared with the template: {exc}"
-        if drift is not None:
-            logger.warning("decider: %s", drift)
     # One INFO line each, on every start, whatever the value (DECIDED 2e-1b, the msg-4748
     # recurrence fix): the Decider sat at backend=off for days with nothing in the log to say so.
     # ``built`` is whether a Decider object exists — the only fact the hook acts on.

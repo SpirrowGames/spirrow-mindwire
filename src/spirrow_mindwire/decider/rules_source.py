@@ -109,6 +109,47 @@ class MagickitRulesFetcher(Protocol):
     def __call__(self) -> Mapping[str, Any]: ...
 
 
+MAGICKIT_TOOL = "get_tierc_rules"
+"""Magickit's MCP tool for the six articles (spirrow-magickit/T-tierc-rules-served-by-magickit
+msg-2473 §2). Same body as ``GET /api/tierc-rules``; reached over the MCP connection mindwire
+already uses (``MINDWIRE_MAGICKIT_MCP_URL``), so no new credential or scope is involved."""
+
+MAGICKIT_TIMEOUT_S = 10.0
+
+
+def magickit_mcp_fetcher(
+    caller_factory: Callable[[], Any] | None = None,
+    *,
+    timeout_s: float = MAGICKIT_TIMEOUT_S,
+) -> MagickitRulesFetcher:
+    """A :class:`MagickitRulesFetcher` over Magickit's ``get_tierc_rules`` MCP tool.
+
+    Synchronous: it runs its own event loop, so call it off the Conductor's loop (the adapter
+    calls :meth:`TierCRulesSource.load` through ``asyncio.to_thread``). Every failure — transport,
+    an ``isError`` / error envelope, a timeout — raises, and :meth:`TierCRulesSource.load` treats
+    any raise as "Magickit did not answer" and reads the clone.
+    pin: ``tests/test_tierc_rules_wiring.py::TestMagickitMcpFetcher``.
+    """
+    import asyncio
+
+    from spirrow_mindwire.magickit.client import StreamableHttpChatroomMcp, parse_tool_result
+
+    factory: Callable[[], Any] = (
+        caller_factory if caller_factory is not None else StreamableHttpChatroomMcp
+    )
+
+    def fetch() -> Mapping[str, Any]:
+        async def _call() -> Any:
+            return await asyncio.wait_for(factory().call_tool(MAGICKIT_TOOL, {}), timeout=timeout_s)
+
+        payload = parse_tool_result(asyncio.run(_call()))
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"{MAGICKIT_TOOL} returned {type(payload).__name__}")
+        return payload
+
+    return fetch
+
+
 def validate_magickit_payload(payload: Any, *, docs_path: str) -> tuple[TierCRules, str] | str:
     """Magickit の応答を検査する。採用できれば ``(rules, commit)``、できなければ理由の文字列。
 
