@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import sys
+import uuid
 
 import pytest
 
-from spirrow_mindwire.conductor.boot_id import BOOT_ID_UNKNOWN, boot_changed, read_boot_id
+from spirrow_mindwire.conductor.boot_id import (
+    BOOT_ID_UNKNOWN,
+    parse_linux_boot_id,
+    read_boot_id,
+)
 
 LINUX_ID = "6f1c2a1e-6b55-4c7e-9a43-0c3c6d3d9f10"
 
@@ -59,23 +64,25 @@ def test_read_boot_id_real_host_reads_something_or_unknown() -> None:
 
 
 @pytest.mark.parametrize(
-    ("logged", "current", "changed"),
+    ("value", "parsed"),
     [
-        (LINUX_ID, "0b6a4f9c-0000-4000-8000-000000000001", True),
-        ("win:43", "win:44", True),
-        (LINUX_ID, LINUX_ID, False),
-        ("win:44", "win:44", False),
-        (BOOT_ID_UNKNOWN, LINUX_ID, False),
-        (LINUX_ID, BOOT_ID_UNKNOWN, False),
-        (BOOT_ID_UNKNOWN, BOOT_ID_UNKNOWN, False),
-        (None, LINUX_ID, False),
-        (LINUX_ID, None, False),
-        ("", LINUX_ID, False),
-        (LINUX_ID, "  ", False),
+        (LINUX_ID, uuid.UUID(LINUX_ID)),
+        (LINUX_ID.upper(), uuid.UUID(LINUX_ID)),  # one uuid, two spellings: equal
+        (LINUX_ID[:8], None),  # truncated
+        (LINUX_ID[:-1], None),
+        ("garbage", None),
+        (BOOT_ID_UNKNOWN, None),
+        ("win:44", None),
+        ("", None),
+        (None, None),
+        (LINUX_ID.replace("-", ""), None),  # bare hex
+        ("{" + LINUX_ID + "}", None),
+        ("urn:uuid:" + LINUX_ID, None),
+        (LINUX_ID + "\n", None),
+        (" " + LINUX_ID, None),
+        (LINUX_ID[:-1] + "g", None),
     ],
 )
-def test_boot_changed_is_fail_closed(
-    logged: str | None, current: str | None, changed: bool
-) -> None:
-    """Only two known, different ids prove a reboot; an unknown on either side never does."""
-    assert boot_changed(logged, current) is changed
+def test_parse_linux_boot_id(value: str | None, parsed: uuid.UUID | None) -> None:
+    """Only the full 8-4-4-4-12 form is a Linux boot id (gate round 1 Obj-1, msg-12153 item 1)."""
+    assert parse_linux_boot_id(value) == parsed

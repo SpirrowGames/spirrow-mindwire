@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import os
 import secrets
 import uuid
 from collections.abc import Callable, Mapping
@@ -107,20 +108,31 @@ HOLDER_LOCAL_DEAD = "local_dead"
 HOLDER_UNKNOWN = "unknown"
 
 
-#: Characters of a state root written as-is on the claim line; everything else (a space in a
-#: Windows path, ``=``, ``%``) is percent-encoded so the line stays ``key=value`` separable.
+#: Characters of a claim-line value (state root, host) written as-is; everything else (a space in
+#: a Windows path, ``=``, ``%``) is percent-encoded so the line stays ``key=value`` separable.
 _STATE_ROOT_SAFE = "/\\:._-~"
+
+#: The claim line's format version. Only a ``v=2`` line carries ``host=`` / ``boot_id=`` /
+#: ``state_root=``, and all of them come before the free-text ``detail=`` (gate round 1 Obj-2,
+#: ruling msg-12153 item 2a), so no earlier line and no ``detail`` can supply them.
+CLAIM_LINE_VERSION = "2"
 
 
 def encode_state_root(state_root: str | None) -> str:
-    """The ``state_root=`` value of the claim line: percent-encoded, ``-`` when there is none.
+    """A claim-line value (the state root, the host): percent-encoded, ``-`` when there is none.
 
-    :func:`decode_state_root` inverts it. Pinned by
-    ``tests/test_session_board_claim_log_fields.py::test_state_root_round_trips``.
+    Never raises: a value that cannot be encoded (a POSIX path holding a ``surrogateescape``
+    byte) is ``-``, the missing-value sentinel, so logging can never abort a claim (gate round 1
+    Obj-7, ruling msg-12153 item 7). :func:`decode_state_root` inverts it. Pinned by
+    ``tests/test_session_board_claim_log_fields.py::test_state_root_round_trips`` and
+    ``::test_unencodable_state_root_is_logged_missing_and_claim_unaffected``.
     """
     if state_root is None or not state_root.strip():
         return "-"
-    return quote(state_root, safe=_STATE_ROOT_SAFE)
+    try:
+        return quote(state_root, safe=_STATE_ROOT_SAFE)
+    except Exception:
+        return "-"
 
 
 def decode_state_root(value: str) -> str | None:
@@ -128,6 +140,17 @@ def decode_state_root(value: str) -> str | None:
     if value == "-" or not value:
         return None
     return unquote(value)
+
+
+def _absolute(path: str | None) -> str | None:
+    """``path`` made absolute in the claiming process, whose working directory a later reader
+    does not know (gate round 1 Obj-5, ruling msg-12153 item 5); ``None`` if that fails."""
+    if path is None or not path.strip():
+        return None
+    try:
+        return os.path.abspath(path)
+    except Exception:
+        return None
 
 
 class EndOutcome(enum.Enum):
@@ -655,28 +678,40 @@ class SessionBoard:
             return BOOT_ID_UNKNOWN
         return value.strip()
 
+    def _current_host(self) -> str | None:
+        """This host's name as :class:`ClaimRecord` records it; ``None`` when it cannot be read."""
+        try:
+            host = self._facts().hostname
+        except Exception:
+            return None
+        return host if isinstance(host, str) and host.strip() else None
+
     def _log_claim(self, claim: SessionClaim) -> None:
-        """One line per claim. ``boot_id=`` and ``state_root=`` close the line; ``detail`` is
-        free text, so a reader takes those two from the line's end. Pinned by
+        """One ``v=2`` line per claim. Every evidence field (``host`` / ``boot_id`` /
+        ``state_root``) comes before the free-text ``detail``, which closes the line. Never
+        raises for a field it cannot read: that field is ``-`` / ``unknown``. Pinned by
         ``tests/test_session_board_claim_log_fields.py``."""
         log = logger.info if claim.may_spawn else logger.warning
         log(
-            "session_board.claim verdict=%s uuid=%s project=%s thread=%s identity=%s "
-            "holders=%s holder_classes=%s detail=%s boot_id=%s state_root=%s",
+            "session_board.claim v=%s verdict=%s uuid=%s project=%s thread=%s identity=%s "
+            "host=%s boot_id=%s state_root=%s holders=%s holder_classes=%s detail=%s",
+            CLAIM_LINE_VERSION,
             claim.verdict.value,
             claim.cc_session_uuid,
             self._project,
             claim.thread_id,
             claim.identity,
+            encode_state_root(self._current_host()),
+            self._current_boot_id(),
+            encode_state_root(_absolute(self._state_root)),
             ",".join(claim.holders) or "-",
             ",".join(claim.holder_classes) or "-",
             claim.detail or "-",
-            self._current_boot_id(),
-            encode_state_root(self._state_root),
         )
 
 
 __all__ = [
+    "CLAIM_LINE_VERSION",
     "END_ATTEMPTS",
     "END_REASON_DUPLICATE",
     "END_REASON_OPERATOR_RECOVERED",

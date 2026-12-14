@@ -7,27 +7,41 @@ posts to a chatroom thread — the json line is read by the operator who ran the
 such a row needs a Conclair-side operator path that does not exist yet (v2 Obj-1-3); until then
 the dry-run only says whether the evidence would hold.
 
-The tie between a board row and the run that claimed it is the run's own claim log line
-(``session_board.claim verdict=clear uuid=<u> ... boot_id=<b> state_root=<s>``, written by
-:meth:`~.conductor.session_board.SessionBoard._log_claim` into ``<data_dir>/logs/conductor-*.log``).
-A board row carries no host, so "this row is this host's" means "this host's log holds a clear
-claim line for its uuid" (or this host has its claim record).
+The tie between a board row and the run that claimed it is the run's own claim log line,
+written by :meth:`~.conductor.session_board.SessionBoard._log_claim` into
+``<data_dir>/logs/conductor-*.log`` through the loop runner's ``logging.basicConfig`` default
+format::
+
+    INFO:spirrow_mindwire.conductor.session_board:session_board.claim v=2 verdict=clear uuid=<u>
+        project=<p> thread=<t> identity=<i> host=<h> boot_id=<b> state_root=<s> holders=..
+        holder_classes=.. detail=<free text>
+
+(one line). A line is read only when it starts with that logger prefix, so a message of another
+logger that quotes a claim line is not a claim (gate round 1 Obj-2, ruling msg-12153 item 2b).
+Only a ``v=2`` line supplies ``host`` / ``boot_id`` / ``state_root``; a line written before
+``v=2`` existed is read for listing attribution only and its evidence fields are ``None``
+(item 2c). A board row carries no host, so "this row is this host's" means "this host's log
+holds a clear claim line for its uuid" (or this host has its claim record); a ``v=2`` line whose
+``host`` is not this host's name attributes nothing (item 3).
 
 Evidence of the dry-run (v3), each reported with its values:
 
 1. ``row_open``: the row is on the board of ``--project``, not ended, ``source=loop``, and this
-   host's log holds exactly one clear claim line for the uuid whose project / thread / identity
-   match the row.
+   host's log holds exactly one clear claim line for the uuid, a ``v=2`` line whose ``host`` is
+   this host's name and whose project / thread / identity match the row.
 2. ``no_process``: no process names the uuid (the process list must be readable).
-3. ``no_lease``: the claim line names a state root, ``--state-dir`` is that root, and the lease
-   store there is readable and holds no lease on the row's thread. A lease records the thread
+3. ``no_lease``: the claim line names an absolute state root, ``--state-dir`` is that root, and
+   the lease store there is readable (read without a lock and without writing,
+   :func:`lease_threads_at`) and holds no lease on the row's thread. A lease records the thread
    but not the identity, so any lease on the thread refuses (stricter than thread + identity).
 4. ``run_ended``: ``proven`` only when the claim line's boot id and this host's current boot id
-   are both known Linux boot ids and differ. Anything else is ``unproven``: a line without
-   ``boot_id=`` (claimed before this change), ``unknown`` on either side (Einstein's condition,
-   msg-11742), the same boot, or a Windows ``win:`` value — whether the Windows ``BootId``
-   tells two boots apart is not shown, so it is never evidence (msg-11998 item 2). The boot time
-   and the row's ``started_at`` are printed as observations only; they never decide (Obj-2-1).
+   both parse as Linux boot uuids (:func:`~.conductor.boot_id.parse_linux_boot_id`) and differ
+   as uuids. Anything else is ``unproven``: a line without ``boot_id=`` (claimed before ``v=2``),
+   ``unknown`` on either side (Einstein's condition, msg-11742), a malformed or truncated value
+   (ruling msg-12153 item 1), the same boot, or a Windows ``win:`` value — whether the Windows
+   ``BootId`` tells two boots apart is not shown, so it is never evidence (msg-11998 item 2).
+   The boot time and the row's ``started_at`` are printed as observations only; they never
+   decide (Obj-2-1).
 
 Pinned by tests/test_session_board_without_record.py.
 """
@@ -35,6 +49,8 @@ Pinned by tests/test_session_board_without_record.py.
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import json
 import os
 import re
 import time
@@ -44,8 +60,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .conductor.boot_id import BOOT_ID_UNKNOWN
+from .conductor.boot_id import BOOT_ID_UNKNOWN, parse_linux_boot_id
 from .conductor.session_board import (
+    CLAIM_LINE_VERSION,
     SOURCE_LOOP,
     ClaimVerdict,
     classify_holder_record,
@@ -66,17 +83,29 @@ WINDOWS_BOOT_ID_PREFIX = "win:"
 RUN_ENDED_PROVEN = "proven"
 RUN_ENDED_UNPROVEN = "unproven"
 
-_CLAIM_RE = re.compile(
-    r"session_board\.claim verdict=(?P<verdict>\S+) uuid=(?P<uuid>\S+) project=(?P<project>\S+) "
-    r"thread=(?P<thread>\S+) identity=(?P<identity>\S+) "
+#: The start of a claim line: ``logging.basicConfig``'s default ``%(levelname)s:%(name)s:``
+#: prefix for the session board's logger (it logs claims at INFO or WARNING), then the event.
+#: Copied from a real line of this host's ``conductor-2026-12-14.log`` (ruling msg-12153 item 2b).
+_CLAIM_PREFIX = r"(?:INFO|WARNING):spirrow_mindwire\.conductor\.session_board:session_board\.claim "
+_CLAIM_V2_RE = re.compile(
+    _CLAIM_PREFIX + rf"v={CLAIM_LINE_VERSION} "
+    r"verdict=(?P<verdict>\S+) uuid=(?P<uuid>\S+) project=(?P<project>\S+) "
+    r"thread=(?P<thread>\S+) identity=(?P<identity>\S+) host=(?P<host>\S+) "
+    r"boot_id=(?P<boot_id>\S+) state_root=(?P<state_root>\S+) "
+    r"holders=\S+ holder_classes=\S+ detail="
 )
-_TAIL_RE = re.compile(r" boot_id=(?P<boot_id>\S+) state_root=(?P<state_root>\S+)\s*$")
+#: A line written before ``v=2``: attribution only, no evidence field (item 2c).
+_CLAIM_LEGACY_RE = re.compile(
+    _CLAIM_PREFIX + r"verdict=(?P<verdict>\S+) uuid=(?P<uuid>\S+) project=(?P<project>\S+) "
+    r"thread=(?P<thread>\S+) identity=(?P<identity>\S+) holders="
+)
 
 
 @dataclass(frozen=True)
 class ClaimLine:
-    """One parsed claim log line. ``boot_id`` / ``state_root`` are ``None`` on a line written
-    before they were added (or ``state_root=-``)."""
+    """One parsed claim log line. ``host`` / ``boot_id`` / ``state_root`` come only from a
+    ``v=2`` line (``evidence`` true); they are ``None`` on a legacy line, and ``host`` /
+    ``state_root`` are ``None`` for ``-``."""
 
     verdict: str
     uuid: str
@@ -86,6 +115,8 @@ class ClaimLine:
     boot_id: str | None
     state_root: str | None
     source: str = ""
+    host: str | None = None
+    evidence: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -94,6 +125,8 @@ class ClaimLine:
             "project": self.project,
             "thread": self.thread_id,
             "identity": self.identity,
+            "v2": self.evidence,
+            "host": self.host,
             "boot_id": self.boot_id,
             "state_root": self.state_root,
             "log": self.source,
@@ -101,41 +134,62 @@ class ClaimLine:
 
 
 def parse_claim_line(text: str, *, source: str = "") -> ClaimLine | None:
-    """The claim line in ``text``, or ``None``. ``detail=`` is free text, so the two new fields
-    are taken from the line's end only. Pinned by
-    tests/test_session_board_without_record.py::test_parse_claim_line_old_and_new."""
-    m = _CLAIM_RE.search(text)
+    """The claim line ``text`` is, or ``None``.
+
+    The line must start with the session board logger's prefix (item 2b). A ``v=2`` line gives
+    every field, all of them before the free-text ``detail``; a legacy line gives the
+    attribution fields only, whatever its ``detail`` holds (item 2c). Pinned by
+    tests/test_session_board_without_record.py::test_parse_claim_line_v2_and_legacy and
+    ::test_parse_claim_line_refuses_quotes_and_legacy_suffixes.
+    """
+    text = text.rstrip("\r\n")
+    m = _CLAIM_V2_RE.match(text)
+    if m is not None:
+        return ClaimLine(
+            verdict=m.group("verdict"),
+            uuid=m.group("uuid"),
+            project=m.group("project"),
+            thread_id=m.group("thread"),
+            identity=m.group("identity"),
+            boot_id=m.group("boot_id"),
+            state_root=decode_state_root(m.group("state_root")),
+            source=source,
+            host=decode_state_root(m.group("host")),
+            evidence=True,
+        )
+    m = _CLAIM_LEGACY_RE.match(text)
     if m is None:
         return None
-    tail = _TAIL_RE.search(text, m.end() - 1)
-    boot_id = tail.group("boot_id") if tail else None
-    state_root = decode_state_root(tail.group("state_root")) if tail else None
     return ClaimLine(
         verdict=m.group("verdict"),
         uuid=m.group("uuid"),
         project=m.group("project"),
         thread_id=m.group("thread"),
         identity=m.group("identity"),
-        boot_id=boot_id,
-        state_root=state_root,
+        boot_id=None,
+        state_root=None,
         source=source,
     )
 
 
 def read_claim_lines(log_dir: Path, uuids: set[str]) -> dict[str, list[ClaimLine]] | None:
     """Every claim line of ``uuids`` in this host's conductor logs; ``None`` when the log
-    directory cannot be listed or a log cannot be read (never a silent "no line")."""
+    directory cannot be listed or a log cannot be read (never a silent "no line").
+
+    The directory is listed with :func:`os.scandir`, which raises when it cannot be enumerated
+    (``Path.glob`` swallows that error: gate round 1 Obj-6, ruling msg-12153 item 6). Pinned by
+    tests/test_session_board_without_record.py::test_read_claim_lines_unlistable_dir_is_unreadable.
+    """
     found: dict[str, list[ClaimLine]] = {u: [] for u in uuids}
     try:
-        if not log_dir.is_dir():
-            return None
-        paths = sorted(log_dir.glob(CONDUCTOR_LOG_GLOB))
-        for path in paths:
-            with path.open(encoding="utf-8", errors="replace") as fh:
+        with os.scandir(log_dir) as entries:
+            names = sorted(e.name for e in entries if fnmatch.fnmatch(e.name, CONDUCTOR_LOG_GLOB))
+        for name in names:
+            with (log_dir / name).open(encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
                     if "session_board.claim " not in raw:
                         continue
-                    line = parse_claim_line(raw, source=path.name)
+                    line = parse_claim_line(raw, source=name)
                     if line is not None and line.uuid in found:
                         found[line.uuid].append(line)
     except OSError:
@@ -147,33 +201,43 @@ def _clear_lines(lines: Iterable[ClaimLine]) -> list[ClaimLine]:
     return [ln for ln in lines if ln.verdict == ClaimVerdict.CLEAR.value]
 
 
-def _known(boot_id: str | None) -> bool:
-    return bool(boot_id) and boot_id != BOOT_ID_UNKNOWN
-
-
 def run_ended_verdict(logged: str | None, current: str | None) -> tuple[str, str]:
-    """Evidence 4: ``proven`` only for two known, different, non-Windows boot ids. Pinned by
+    """Evidence 4: ``proven`` only when both values parse as Linux boot uuids and differ as
+    uuids (ruling msg-12153 item 1). Pinned by
     tests/test_session_board_without_record.py::test_run_ended_is_fail_closed."""
-    if not _known(logged):
+    if logged is None or logged == BOOT_ID_UNKNOWN:
         return RUN_ENDED_UNPROVEN, "the claim line carries no known boot id"
-    if not _known(current):
+    if current is None or current == BOOT_ID_UNKNOWN or not current:
         return RUN_ENDED_UNPROVEN, "this host's current boot id is unknown"
-    assert logged is not None and current is not None
     if logged.startswith(WINDOWS_BOOT_ID_PREFIX) or current.startswith(WINDOWS_BOOT_ID_PREFIX):
         return (
             RUN_ENDED_UNPROVEN,
             "a Windows BootId is not shown to tell two boots apart (msg-11998 item 2)",
         )
-    if logged == current:
+    then, now = parse_linux_boot_id(logged), parse_linux_boot_id(current)
+    if then is None:
+        return RUN_ENDED_UNPROVEN, "the claim line's boot id is not a Linux boot uuid"
+    if now is None:
+        return RUN_ENDED_UNPROVEN, "this host's current boot id is not a Linux boot uuid"
+    if then == now:
         return RUN_ENDED_UNPROVEN, "same boot as the claim"
     return RUN_ENDED_PROVEN, "boot id changed since the claim"
 
 
 def _same_dir(a: Path | str, b: Path | str) -> bool:
+    """The platform's own path comparison; no character of a name is stripped (a trailing
+    backslash is part of a POSIX name: ruling msg-12153 item 5)."""
+
     def norm(p: Path | str) -> str:
-        return os.path.normcase(os.path.abspath(os.fspath(p))).rstrip("\\/")
+        return os.path.normcase(os.path.normpath(os.fspath(p)))
 
     return norm(a) == norm(b)
+
+
+def _attributes(line: ClaimLine, here: str) -> bool:
+    """A clear line attributes its row to this host unless it is a ``v=2`` line naming another
+    host (a legacy line names none and still attributes: ruling msg-12153 items 2c / 3)."""
+    return line.verdict == ClaimVerdict.CLEAR.value and (not line.evidence or line.host == here)
 
 
 # --- --list-open -------------------------------------------------------------------------------
@@ -198,11 +262,13 @@ async def list_open(
     list_board_rows`, the same per-project timeout and overall deadline, an ``unreadable`` entry
     per project that could not be read); the differences are no age filter, and only rows this
     host claimed go to ``rows``. A row is this host's when its claim record here names this host
-    or this host's log holds a claim line for it. An open loop row with neither is listed under
-    ``unattributed`` (another host's, or this host's with its log gone), so nothing open is
-    hidden. ``logs_readable`` false means the log check could not run and every row without a
-    record here is unattributed. Pinned by tests/test_session_board_without_record.py::
-    test_list_open_splits_by_host_and_keeps_old_rows and ::test_list_open_project_timeout.
+    or this host's log holds a clear claim line for it that does not name another host (a
+    ``duplicate`` / ``undeclared`` line never attributes: ruling msg-12153 item 4). An open
+    loop row with neither is listed under ``unattributed`` (another host's, or this host's with
+    its log gone), so nothing open is hidden. ``logs_readable`` false means the log check could
+    not run and every row without a record here is unattributed. Pinned by
+    tests/test_session_board_without_record.py::test_list_open_splits_by_host_and_keeps_old_rows,
+    ::test_list_open_attributes_only_clear_lines and ::test_list_open_project_timeout.
     """
     open_items: list[tuple[str, Mapping[str, Any]]] = []
     unreadable: list[dict[str, str]] = []
@@ -233,7 +299,7 @@ async def list_open(
             record = load_record(uuid) if uuid else None
         except Exception:
             record = None
-        own_lines = (lines or {}).get(uuid, [])
+        own_lines = [ln for ln in (lines or {}).get(uuid, []) if _attributes(ln, here)]
         last = own_lines[-1] if own_lines else None
         row = {
             "uuid": uuid,
@@ -272,19 +338,51 @@ class DryRunChecks:
     current_boot_id: Callable[[], str]
     #: This host's boot time (epoch seconds), an observation only; ``None`` when unknown.
     boot_time: Callable[[], float | None]
+    #: This host's name, as a ``v=2`` claim line's ``host=`` records it.
+    hostname: Callable[[], str]
 
 
 def lease_threads_at(root: Path) -> set[str] | None:
-    """Thread ids of every held lease in ``root``'s lease store; ``None`` when it is not there or
-    cannot be read."""
-    from .clone_slot_lease import LeaseStore
+    """Thread ids of every held lease in ``root``'s lease store; ``None`` when it cannot be shown.
 
-    if not root.is_dir():
-        return None
+    READ ONLY (ruling msg-12153 item 8): no lock, no ``mkdir``, no write — ``LeaseStore``'s own
+    reads take the lock and write the file back, and treat a missing file as an empty store.
+    Writers replace the file whole (mkstemp + ``os.replace``), so one plain read sees a complete
+    snapshot. A missing file, unreadable or non-object JSON, a wrong ``version``, a ``repos``
+    that is not an object, and any repo, ``slots`` or slot entry that is not an object, or a
+    held slot that is not a valid lease, give ``None`` (fail closed). A slot entry without
+    ``state`` is a free slot, as :meth:`LeaseStore.all_leases` reads it. Pinned by
+    tests/test_session_board_without_record.py::test_lease_threads_at_real_store and
+    ::test_lease_threads_at_writes_nothing.
+    """
+    from .clone_slot_lease import LEASES_FILE, SCHEMA_VERSION, Lease, LeaseError
+
     try:
-        return {lease.thread_id for lease in LeaseStore(root).all_leases()}
-    except Exception:
+        data = json.loads((root / LEASES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
+    if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
+        return None
+    repos = data.get("repos")
+    if not isinstance(repos, dict):
+        return None
+    threads: set[str] = set()
+    for repo, r in repos.items():
+        if not isinstance(r, dict):
+            return None
+        slots = r.get("slots", {})
+        if not isinstance(slots, dict):
+            return None
+        for raw in slots.values():
+            if not isinstance(raw, dict):
+                return None
+            if "state" not in raw:
+                continue
+            try:
+                threads.add(Lease.from_json(str(repo), raw).thread_id)
+            except LeaseError:
+                return None
+    return threads
 
 
 def _evidence(holds: bool, detail: str, **values: Any) -> dict[str, Any]:
@@ -316,6 +414,10 @@ async def dry_run(
     lines = checks.claim_lines(uuid)
     clear = _clear_lines(lines or [])
     line = clear[0] if len(clear) == 1 else None
+    try:
+        here: str | None = checks.hostname()
+    except Exception:
+        here = None
     if items is None:
         evidence["row_open"] = _evidence(False, f"board not readable ({detail})")
     elif row is None:
@@ -334,7 +436,20 @@ async def dry_run(
         assert line is not None
         want = (project, str(row.get("thread_id") or ""), str(row.get("identity") or ""))
         got = (line.project, line.thread_id, line.identity)
-        if want != got:
+        if not line.evidence:
+            evidence["row_open"] = _evidence(
+                False,
+                "the claim line predates v=2: attribution only, it names no host",
+                claim_line=line.to_json(),
+            )
+        elif not here or line.host != here:
+            evidence["row_open"] = _evidence(
+                False,
+                "the claim line's host is not this host",
+                claim_host=line.host,
+                this_host=here,
+            )
+        elif want != got:
             evidence["row_open"] = _evidence(
                 False, f"the claim line names {got}, the row {want}", claim_line=line.to_json()
             )
@@ -350,6 +465,9 @@ async def dry_run(
         }
     if line is not None:
         evidence["row_open"]["claim_line"] = line.to_json()
+    # Only a v=2 line from this host speaks for the run's state root and boot (items 2c / 3).
+    if line is not None and not (line.evidence and here and line.host == here):
+        line = None
 
     # 2. no_process ------------------------------------------------------------------------
     naming = checks.naming(uuid)
@@ -365,10 +483,16 @@ async def dry_run(
     # 3. no_lease --------------------------------------------------------------------------
     root = line.state_root if line is not None else None
     if line is None:
-        evidence["no_lease"] = _evidence(False, "no single clear claim line to name the state root")
+        evidence["no_lease"] = _evidence(
+            False, "no single clear v=2 claim line of this host to name the state root"
+        )
     elif root is None:
         evidence["no_lease"] = _evidence(False, "the claim line names no state root")
-    elif not _same_dir(root, state_dir):
+    elif not os.path.isabs(root):
+        evidence["no_lease"] = _evidence(
+            False, "the claim line's state root is not absolute", state_root=root
+        )
+    elif not _same_dir(root, os.path.abspath(state_dir)):
         evidence["no_lease"] = _evidence(
             False,
             "--state-dir is not the run's state root",
@@ -440,7 +564,6 @@ def run_read_only(args: Any, projects: list[str]) -> int:
     piece of evidence holds; 2: refused (a bad flag combination, or evidence that does not
     hold); 1: the command itself failed. Never writes to the board. Pinned by
     tests/test_session_board_without_record.py::test_cli_flag_combinations."""
-    import json
     import socket
     import sys
 
@@ -503,6 +626,7 @@ def run_read_only(args: Any, projects: list[str]) -> int:
         lease_threads=lease_threads_at,
         current_boot_id=read_boot_id,
         boot_time=lambda: current_process_facts().boot_time,
+        hostname=socket.gethostname,
     )
     try:
         report = asyncio.run(

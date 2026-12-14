@@ -11,9 +11,11 @@ no clock enters the comparison.
   PrefetchParameters``.
 * Anything else, or a read that fails or yields nothing: :data:`BOOT_ID_UNKNOWN`.
 
-Fail-closed (Einstein's condition, msg-11742): :func:`boot_changed` is ``True`` only when BOTH
-values are known and differ; an unknown value on either side — the logged one or the current
-one — is never evidence. Pinned by ``tests/test_boot_id.py::test_boot_changed_is_fail_closed``.
+Fail-closed (Einstein's condition, msg-11742): only two values that both parse as Linux boot
+uuids (:func:`parse_linux_boot_id`) and differ as uuids are evidence of a reboot; the comparison
+lives in ``session_board_without_record.run_ended_verdict``. An unknown, malformed or truncated
+value on either side — the logged one or the current one — is never evidence (gate round 1
+Obj-1 / ruling msg-12153 item 1). Pinned by ``tests/test_boot_id.py::test_parse_linux_boot_id``.
 
 Whether the Windows value really tells two boots apart is not yet shown in this repository; the
 dry-run that compares it (PR-B) must treat a Windows comparison as ``unproven`` until it is
@@ -23,7 +25,9 @@ comparable later.
 
 from __future__ import annotations
 
+import re
 import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -83,15 +87,22 @@ def read_boot_id(
     return value
 
 
-def boot_changed(logged: str | None, current: str | None) -> bool:
-    """``True`` only when both boot ids are known and differ (fail-closed, msg-11742).
+_LINUX_BOOT_ID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
-    Pinned by ``tests/test_boot_id.py::test_boot_changed_is_fail_closed``.
+
+def parse_linux_boot_id(value: str | None) -> uuid.UUID | None:
+    """``value`` as a Linux boot uuid, or ``None``.
+
+    Only the full hyphenated 8-4-4-4-12 form is accepted (no braces, no ``urn:uuid:``, no bare
+    hex, no surrounding whitespace, nothing truncated); ``unknown`` and ``win:`` values are
+    ``None``. Hex case is not significant, so two spellings of one uuid parse equal and never
+    look like a reboot. Pinned by ``tests/test_boot_id.py::test_parse_linux_boot_id``.
     """
-    known = [v for v in (logged, current) if v and v.strip() and v.strip() != BOOT_ID_UNKNOWN]
-    if len(known) != 2:
-        return False
-    return known[0].strip() != known[1].strip()
+    if not isinstance(value, str) or _LINUX_BOOT_ID_RE.fullmatch(value) is None:
+        return None
+    return uuid.UUID(value)
 
 
 __all__ = [
@@ -99,6 +110,6 @@ __all__ = [
     "LINUX_BOOT_ID_PATH",
     "WINDOWS_BOOT_ID_KEY",
     "WINDOWS_BOOT_ID_VALUE",
-    "boot_changed",
+    "parse_linux_boot_id",
     "read_boot_id",
 ]

@@ -1,10 +1,12 @@
-"""``boot_id=`` and ``state_root=`` on every claim line (T-session-board-recover-without-claim-store
-v3 Obj-2-1 / Obj-2-2)."""
+"""``v=2`` claim lines: ``host=``, ``boot_id=`` and ``state_root=`` on every claim line, before the
+free-text ``detail=`` (T-session-board-recover-without-claim-store v3 Obj-2-1 / Obj-2-2; gate
+round 1 rulings msg-12153 items 2a / 3 / 5 / 7 / 11)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -13,19 +15,30 @@ import pytest
 
 from spirrow_mindwire.conductor.boot_id import BOOT_ID_UNKNOWN
 from spirrow_mindwire.conductor.session_board import (
+    CLAIM_LINE_VERSION,
     TOOL_DECLARE,
     TOOL_LIST,
     SessionBoard,
     decode_state_root,
     encode_state_root,
 )
+from spirrow_mindwire.conductor.session_claim_store import ProcessFacts
 from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.loop_runner import build_session_board
 
 MINE = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 TOKEN = "secret-token-do-not-log"
-TAIL = re.compile(r" boot_id=(\S+) state_root=(\S+)$")
+#: The fields of a v=2 line, all before the free-text ``detail``.
+FIELDS = re.compile(
+    r"^session_board\.claim v=2 verdict=\S+ uuid=\S+ project=\S+ thread=\S+ identity=\S+ "
+    r"host=(?P<host>\S+) boot_id=(?P<boot_id>\S+) state_root=(?P<state_root>\S+) "
+    r"holders=\S+ holder_classes=\S+ detail=.*$"
+)
+
+
+def _facts() -> ProcessFacts:
+    return ProcessFacts("host-a", os.getpid(), None, None)
 
 
 class FakeMcp:
@@ -61,6 +74,7 @@ def _run(board: SessionBoard) -> None:
 
 
 def _board(mcp: FakeMcp, **kw: Any) -> SessionBoard:
+    kw.setdefault("process_facts", _facts)
     return SessionBoard(
         mcp, project="proj", uuid_factory=lambda: MINE, token_factory=lambda: TOKEN, **kw
     )
@@ -82,14 +96,16 @@ def _board(mcp: FakeMcp, **kw: Any) -> SessionBoard:
 )
 def test_every_verdict_line_carries_both_fields(caplog: pytest.LogCaptureFixture, mcp: Any) -> None:
     caplog.set_level(logging.INFO)
-    root = r"C:\Program Files\mindwire data\state"
+    root = os.path.abspath(os.path.join(os.sep, "Program Files", "mindwire data", "state"))
     _run(_board(mcp(), state_root=root, boot_id=lambda: "win:44"))
     lines = _claim_lines(caplog)
     assert len(lines) == 1
-    m = TAIL.search(lines[0])
+    assert CLAIM_LINE_VERSION == "2"
+    m = FIELDS.match(lines[0])
     assert m is not None, lines[0]
-    assert m.group(1) == "win:44"
-    assert decode_state_root(m.group(2)) == root
+    assert m.group("host") == "host-a"
+    assert m.group("boot_id") == "win:44"
+    assert decode_state_root(m.group("state_root")) == root
     assert TOKEN not in caplog.text
 
 
@@ -106,10 +122,63 @@ def test_unreadable_boot_id_is_logged_unknown_and_claim_unaffected(
     board = _board(_clear(), boot_id=reader)
     claim = asyncio.run(board.claim("T-1", "Heisenberg"))
     assert claim.may_spawn
-    m = TAIL.search(_claim_lines(caplog)[0])
+    m = FIELDS.match(_claim_lines(caplog)[0])
     assert m is not None
-    assert m.group(1) == BOOT_ID_UNKNOWN
-    assert m.group(2) == "-"
+    assert m.group("boot_id") == BOOT_ID_UNKNOWN
+    assert m.group("state_root") == "-"
+
+
+def test_relative_state_root_is_logged_absolute(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling msg-12153 item 5: the claiming process logs the root made absolute against its own
+    working directory, which a later reader cannot know."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.chdir(tmp_path)
+    _run(_board(_clear(), state_root=os.path.join("data", "state")))
+    m = FIELDS.match(_claim_lines(caplog)[0])
+    assert m is not None
+    assert decode_state_root(m.group("state_root")) == str(tmp_path / "data" / "state")
+
+
+def _no_host() -> ProcessFacts:
+    raise OSError("no facts")
+
+
+def test_unreadable_host_is_logged_missing_and_claim_unaffected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    claim = asyncio.run(_board(_clear(), process_facts=_no_host).claim("T-1", "Heisenberg"))
+    assert claim.may_spawn
+    m = FIELDS.match(_claim_lines(caplog)[0])
+    assert m is not None and m.group("host") == "-"
+
+
+def test_unencodable_state_root_is_logged_missing_and_claim_unaffected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Gate round 1 Obj-7 (ruling msg-12153 item 7): a POSIX path holding a ``surrogateescape``
+    byte cannot be percent-encoded; the claim still returns its verdict and the line says
+    ``state_root=-``."""
+    caplog.set_level(logging.INFO)
+    root = "/tmp/\udcff/state"
+    assert encode_state_root(root) == "-"
+    claim = asyncio.run(_board(_clear(), state_root=root).claim("T-1", "Heisenberg"))
+    assert claim.may_spawn
+    m = FIELDS.match(_claim_lines(caplog)[0])
+    assert m is not None and m.group("state_root") == "-"
+
+
+def test_detail_cannot_supply_a_field(caplog: pytest.LogCaptureFixture) -> None:
+    """Every evidence field precedes the free-text ``detail`` (ruling msg-12153 item 2a)."""
+    caplog.set_level(logging.INFO)
+    mcp = FakeMcp({TOOL_DECLARE: [{"status": "error"}] * 5})
+    _run(_board(mcp, state_root=None))
+    line = _claim_lines(caplog)[0]
+    m = FIELDS.match(line)
+    assert m is not None
+    assert line.index(" detail=") > line.index(" state_root=") > line.index(" host=")
 
 
 @pytest.mark.parametrize(
@@ -131,11 +200,25 @@ def test_state_root_round_trips(root: str | None) -> None:
 def test_loop_wiring_logs_the_conductor_state_dir(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The loop's board logs ``<data_dir>/state`` — the root its slot leases live under —
-    whether or not the claim record store is wired."""
+    """Ruling msg-12153 item 11: a real claim through the loop's composed board logs a ``v=2``
+    line with ``<data_dir>/state`` (absolute) — the root its slot leases live under — and this
+    host's name, whether or not the claim record store is wired."""
+    import socket
+
+    caplog.set_level(logging.INFO)
     settings = MindwireSettings.model_validate({"paths": {"data_dir": str(tmp_path)}})
     for checked in (True, False):
+        caplog.clear()
         board = build_session_board(
             settings, _clear(), project="p", isolation_checked=checked, environ={}
         )
-        assert board._state_root == str(tmp_path / "state")
+        claim = asyncio.run(board.claim("T-1", "Heisenberg"))
+        lines = _claim_lines(caplog)
+        assert len(lines) == 1, (checked, lines)
+        m = FIELDS.match(lines[0])
+        assert m is not None, lines[0]
+        root = decode_state_root(m.group("state_root"))
+        assert root is not None and os.path.isabs(root)
+        assert root == str(tmp_path / "state")
+        assert decode_state_root(m.group("host")) == socket.gethostname()
+        assert claim.cc_session_uuid in lines[0]

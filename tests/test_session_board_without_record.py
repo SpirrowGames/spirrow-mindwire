@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
+import json
+import logging
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -17,13 +21,19 @@ import pytest
 
 import spirrow_mindwire
 from spirrow_mindwire import session_board_recover as sbr
-from spirrow_mindwire.conductor.session_board import TOOL_LIST, encode_state_root
+from spirrow_mindwire.conductor.session_board import (
+    TOOL_DECLARE,
+    TOOL_LIST,
+    SessionBoard,
+    encode_state_root,
+)
 from spirrow_mindwire.session_board_without_record import (
     RUN_ENDED_PROVEN,
     RUN_ENDED_UNPROVEN,
     ClaimLine,
     DryRunChecks,
     dry_run,
+    lease_threads_at,
     list_open,
     parse_claim_line,
     read_claim_lines,
@@ -36,6 +46,8 @@ THREAD = "T-x"
 IDENTITY = "Heisenberg"
 BOOT_THEN = "11111111-1111-4111-8111-111111111111"
 BOOT_NOW = "22222222-2222-4222-8222-222222222222"
+HOST = "host-a"
+PREFIX = "INFO:spirrow_mindwire.conductor.session_board:"
 
 
 def _line_text(
@@ -45,16 +57,20 @@ def _line_text(
     thread: str = THREAD,
     boot_id: str | None = BOOT_THEN,
     state_root: str | None = None,
+    host: str | None = HOST,
     detail: str = "-",
 ) -> str:
-    base = (
-        "INFO:spirrow_mindwire.conductor.session_board:session_board.claim "
-        f"verdict={verdict} uuid={uuid} project={PROJECT} thread={thread} identity={IDENTITY} "
-        f"holders=- holder_classes=- detail={detail}"
-    )
+    """A ``v=2`` claim line as ``_log_claim`` writes it; ``boot_id=None`` gives a legacy line."""
     if boot_id is None:
-        return base
-    return f"{base} boot_id={boot_id} state_root={encode_state_root(state_root)}"
+        return (
+            f"{PREFIX}session_board.claim verdict={verdict} uuid={uuid} project={PROJECT} "
+            f"thread={thread} identity={IDENTITY} holders=- holder_classes=- detail={detail}"
+        )
+    return (
+        f"{PREFIX}session_board.claim v=2 verdict={verdict} uuid={uuid} project={PROJECT} "
+        f"thread={thread} identity={IDENTITY} host={encode_state_root(host)} boot_id={boot_id} "
+        f"state_root={encode_state_root(state_root)} holders=- holder_classes=- detail={detail}"
+    )
 
 
 class SpyBoard:
@@ -94,6 +110,7 @@ def _checks(
     threads: set[str] | None = None,
     current: str = BOOT_NOW,
     boot_time: float | None = None,
+    hostname: str = HOST,
 ) -> DryRunChecks:
     if lines is None:
         lines = [parse_claim_line(_line_text(state_root=str(state_dir)))]  # type: ignore[list-item]
@@ -103,6 +120,7 @@ def _checks(
         lease_threads=lambda _r: set() if threads is None else threads,
         current_boot_id=lambda: current,
         boot_time=lambda: boot_time,
+        hostname=lambda: hostname,
     )
 
 
@@ -115,17 +133,48 @@ def _dry(board: SpyBoard, state_dir: Path, checks: DryRunChecks) -> dict[str, An
 # --- the claim line ----------------------------------------------------------------------------
 
 
-def test_parse_claim_line_old_and_new(tmp_path: Path) -> None:
+def test_parse_claim_line_v2_and_legacy(tmp_path: Path) -> None:
     root = str(tmp_path / "with space" / "state")
-    new = parse_claim_line(_line_text(state_root=root, detail="a b=c boot_id=x"))
-    assert new is not None
-    assert (new.verdict, new.uuid, new.thread_id) == ("clear", UUID, THREAD)
+    new = parse_claim_line(_line_text(state_root=root, detail="a b=c boot_id=x state_root=/y"))
+    assert new is not None and new.evidence
+    assert (new.verdict, new.uuid, new.thread_id, new.host) == ("clear", UUID, THREAD, HOST)
     assert new.boot_id == BOOT_THEN
     assert new.state_root == root
     old = parse_claim_line(_line_text(boot_id=None))
-    assert old is not None
-    assert old.boot_id is None and old.state_root is None
+    assert old is not None and not old.evidence
+    assert old.boot_id is None and old.state_root is None and old.host is None
     assert parse_claim_line("INFO:other line") is None
+    assert parse_claim_line(_line_text() + "\r\n") is not None
+    warning = _line_text(verdict="duplicate").replace("INFO:", "WARNING:", 1)
+    assert parse_claim_line(warning) is not None
+
+
+def test_parse_claim_line_refuses_quotes_and_legacy_suffixes() -> None:
+    """Gate round 1 Obj-2 (ruling msg-12153 item 2): a claim quoted inside another logger's
+    message is no claim, and a legacy line whose free-text detail ends like the old suffix
+    supplies no evidence field."""
+    quoted = (
+        "WARNING:spirrow_mindwire.conductor.core:decision log: malformed line: '"
+        + _line_text()[len(PREFIX) :]
+        + "'"
+    )
+    assert parse_claim_line(quoted) is None
+    assert parse_claim_line("  " + _line_text()) is None
+    other_logger = _line_text().replace("conductor.session_board:", "conductor.core:", 1)
+    assert parse_claim_line(other_logger) is None
+    legacy = parse_claim_line(
+        _line_text(boot_id=None, detail=f"foo boot_id={BOOT_THEN} state_root=/data/state")
+    )
+    assert legacy is not None
+    assert (legacy.boot_id, legacy.state_root, legacy.host, legacy.evidence) == (
+        None,
+        None,
+        None,
+        False,
+    )
+    # A legacy line cannot spell v=2 either: its first field is verdict=.
+    fake_v2 = parse_claim_line(_line_text(boot_id=None, detail="v=2 host=host-a"))
+    assert fake_v2 is not None and not fake_v2.evidence
 
 
 def test_read_claim_lines_from_conductor_logs(tmp_path: Path) -> None:
@@ -142,6 +191,32 @@ def test_read_claim_lines_from_conductor_logs(tmp_path: Path) -> None:
     assert read_claim_lines(tmp_path / "missing", {UUID}) is None
 
 
+def test_read_claim_lines_unlistable_dir_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate round 1 Obj-6 (ruling msg-12153 item 6): a directory that cannot be enumerated is
+    unreadable logs, never "no claim line"."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+
+    def denied(_path: Any) -> Any:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(os, "scandir", denied)
+    assert read_claim_lines(logs, {UUID}) is None
+    rep = asyncio.run(
+        list_open(
+            SpyBoard([_row()]),
+            [PROJECT],
+            claim_lines=lambda uuids: read_claim_lines(logs, uuids),
+            load_record=lambda _u: None,
+            here=HOST,
+            alive=lambda _p, _c: False,
+        )
+    )
+    assert rep["logs_readable"] is False
+
+
 # --- evidence 4: boot id ------------------------------------------------------------------------
 
 
@@ -156,6 +231,13 @@ def test_read_claim_lines_from_conductor_logs(tmp_path: Path) -> None:
         (BOOT_THEN, "", RUN_ENDED_UNPROVEN),
         ("win:43", "win:44", RUN_ENDED_UNPROVEN),  # Windows not shown (msg-11998 item 2)
         (BOOT_THEN, "win:44", RUN_ENDED_UNPROVEN),
+        # Gate round 1 Obj-1 (ruling msg-12153 item 1): only two Linux boot uuids compare.
+        ("garbage", BOOT_NOW, RUN_ENDED_UNPROVEN),
+        (BOOT_NOW, "garbage", RUN_ENDED_UNPROVEN),
+        (BOOT_THEN[:8], BOOT_NOW, RUN_ENDED_UNPROVEN),  # truncated
+        (BOOT_THEN, BOOT_NOW[:-1], RUN_ENDED_UNPROVEN),
+        (BOOT_NOW.upper(), BOOT_NOW, RUN_ENDED_UNPROVEN),  # one boot, two spellings
+        (BOOT_THEN.upper(), BOOT_NOW, RUN_ENDED_PROVEN),
     ],
 )
 def test_run_ended_is_fail_closed(logged: str | None, current: str, expected: str) -> None:
@@ -204,6 +286,21 @@ def test_row_open_refusals(
     assert rep["would_close"] is False
 
 
+def test_claim_line_of_another_host_or_no_host_refuses(tmp_path: Path) -> None:
+    """Gate round 1 Obj-3 (ruling msg-12153 item 3): logs of another host (copied, or a shared
+    log dir) prove nothing here, and a line without a host does not either."""
+    for host in ("host-b", None):
+        line = parse_claim_line(_line_text(state_root=str(tmp_path), host=host))
+        rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, lines=[line]))  # type: ignore[list-item]
+        assert {"row_open", "no_lease", "run_ended"} <= set(rep["failed"]), host
+        assert rep["evidence"]["row_open"]["claim_host"] == host
+        assert rep["evidence"]["row_open"]["this_host"] == HOST
+        assert rep["would_close"] is False
+    # The host check is against this host's name, not a constant.
+    rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, hostname="host-b"))
+    assert "row_open" in rep["failed"]
+
+
 def test_logs_unreadable_or_no_line_or_two_lines_refuse(tmp_path: Path) -> None:
     one = parse_claim_line(_line_text(state_root=str(tmp_path)))
     assert one is not None
@@ -212,13 +309,7 @@ def test_logs_unreadable_or_no_line_or_two_lines_refuse(tmp_path: Path) -> None:
     for lines in ([], [refused], [one, one]):
         rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, lines=lines))
         assert {"row_open", "no_lease", "run_ended"} <= set(rep["failed"]), lines
-    unreadable = DryRunChecks(
-        claim_lines=lambda _u: None,
-        naming=lambda _u: [],
-        lease_threads=lambda _r: set(),
-        current_boot_id=lambda: BOOT_NOW,
-        boot_time=lambda: None,
-    )
+    unreadable = dataclasses.replace(_checks(tmp_path), claim_lines=lambda _u: None)
     rep = _dry(SpyBoard([_row()]), tmp_path, unreadable)
     assert "row_open" in rep["failed"] and rep["would_close"] is False
 
@@ -227,14 +318,7 @@ def test_process_evidence_refusals(tmp_path: Path) -> None:
     rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, naming=[4242]))
     assert rep["failed"] == ["no_process"]
     assert rep["evidence"]["no_process"]["pids"] == [4242]
-    unreadable = _checks(tmp_path)
-    unreadable = DryRunChecks(
-        claim_lines=unreadable.claim_lines,
-        naming=lambda _u: None,
-        lease_threads=unreadable.lease_threads,
-        current_boot_id=unreadable.current_boot_id,
-        boot_time=unreadable.boot_time,
-    )
+    unreadable = dataclasses.replace(_checks(tmp_path), naming=lambda _u: None)
     assert _dry(SpyBoard([_row()]), tmp_path, unreadable)["failed"] == ["no_process"]
 
 
@@ -244,20 +328,22 @@ def test_lease_evidence_refusals(tmp_path: Path) -> None:
     assert other is not None
     rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, lines=[other]))
     assert rep["failed"] == ["no_lease"]
-    # A line written before state_root existed names none.
+    # A line written before v=2 is attribution only: no host, no state root, no boot id.
     old = parse_claim_line(_line_text(boot_id=None))
     assert old is not None
     rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, lines=[old]))
-    assert {"no_lease", "run_ended"} == set(rep["failed"])
+    assert {"row_open", "no_lease", "run_ended"} == set(rep["failed"])
+    # A v=2 line naming no state root.
+    rootless = parse_claim_line(_line_text(state_root=None))
+    rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, lines=[rootless]))  # type: ignore[list-item]
+    assert rep["failed"] == ["no_lease"]
+    # A relative root (ruling msg-12153 item 5): its meaning depends on a cwd the line lacks.
+    relative = parse_claim_line(_line_text(state_root=os.path.join("data", "state")))
+    rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, lines=[relative]))  # type: ignore[list-item]
+    assert rep["failed"] == ["no_lease"]
+    assert rep["evidence"]["no_lease"]["detail"] == "the claim line's state root is not absolute"
     # The store is unreadable.
-    base = _checks(tmp_path)
-    unreadable = DryRunChecks(
-        claim_lines=base.claim_lines,
-        naming=base.naming,
-        lease_threads=lambda _r: None,
-        current_boot_id=base.current_boot_id,
-        boot_time=base.boot_time,
-    )
+    unreadable = dataclasses.replace(_checks(tmp_path), lease_threads=lambda _r: None)
     assert _dry(SpyBoard([_row()]), tmp_path, unreadable)["failed"] == ["no_lease"]
     # A lease on the row's thread is held.
     rep = _dry(SpyBoard([_row()]), tmp_path, _checks(tmp_path, threads={THREAD}))
@@ -266,31 +352,19 @@ def test_lease_evidence_refusals(tmp_path: Path) -> None:
 
 def test_lease_store_read_from_the_lines_state_root(tmp_path: Path) -> None:
     seen: list[Path] = []
-    base = _checks(tmp_path)
-    checks = DryRunChecks(
-        claim_lines=base.claim_lines,
-        naming=base.naming,
+    checks = dataclasses.replace(
+        _checks(tmp_path),
         lease_threads=lambda r: seen.append(r) or set(),  # type: ignore[func-returns-value]
-        current_boot_id=base.current_boot_id,
-        boot_time=base.boot_time,
     )
     _dry(SpyBoard([_row()]), tmp_path, checks)
     assert seen == [tmp_path]
 
 
 def test_current_boot_id_reader_raising_is_unproven(tmp_path: Path) -> None:
-    base = _checks(tmp_path)
-
     def boom() -> str:
         raise OSError("no")
 
-    checks = DryRunChecks(
-        claim_lines=base.claim_lines,
-        naming=base.naming,
-        lease_threads=base.lease_threads,
-        current_boot_id=boom,
-        boot_time=base.boot_time,
-    )
+    checks = dataclasses.replace(_checks(tmp_path), current_boot_id=boom)
     rep = _dry(SpyBoard([_row()]), tmp_path, checks)
     assert rep["evidence"]["run_ended"]["run_ended"] == RUN_ENDED_UNPROVEN
 
@@ -307,6 +381,111 @@ def test_dry_run_never_writes(tmp_path: Path) -> None:
     for board, checks in cases:
         _dry(board, tmp_path, checks)
         assert [name for name, _ in board.calls] == [TOOL_LIST]
+
+
+# --- the real lease adapter (ruling msg-12153 item 8) -----------------------------------------
+
+
+def _lease(thread: str, slot: str = "0") -> dict[str, Any]:
+    return {
+        "slot": slot,
+        "thread_id": thread,
+        "turn_id": "turn-1",
+        "acquired_at": "2026-12-14T00:00:00Z",
+        "state": "running",
+    }
+
+
+def _store(root: Path, content: Any) -> None:
+    text = content if isinstance(content, str) else json.dumps(content)
+    (root / "slot-leases.json").write_text(text, encoding="utf-8")
+
+
+def test_lease_threads_at_real_store(tmp_path: Path) -> None:
+    from spirrow_mindwire.clone_slot_lease import LeaseStore
+
+    # Absent file: not "no lease", but unknown.
+    assert lease_threads_at(tmp_path) is None
+    assert lease_threads_at(tmp_path / "missing") is None
+    # An empty, valid store.
+    _store(tmp_path, {"version": 1, "repos": {}})
+    assert lease_threads_at(tmp_path) == set()
+    # Populated; a free slot (no ``state``) is not a lease.
+    _store(
+        tmp_path,
+        {
+            "version": 1,
+            "repos": {
+                "r": {"slots": {"0": _lease(THREAD), "1": {"last_thread_id": "T-free"}}},
+                "s": {"slots": {"0": _lease("T-y")}, "waiting": {}},
+            },
+        },
+    )
+    assert lease_threads_at(tmp_path) == {THREAD, "T-y"}
+    # The same file as the production store reads it: same threads.
+    assert {lease.thread_id for lease in LeaseStore(tmp_path).all_leases()} == {THREAD, "T-y"}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[]",
+        {"version": 2, "repos": {}},
+        {"repos": {}},
+        {"version": 1, "repos": []},
+        {"version": 1},
+        {"version": 1, "repos": {"r": []}},
+        {"version": 1, "repos": {"r": {"slots": []}}},
+        {"version": 1, "repos": {"r": {"slots": {"0": "running"}}}},
+        {"version": 1, "repos": {"r": {"slots": {"0": {"state": "running"}}}}},  # no thread
+        {"version": 1, "repos": {"r": {"slots": {"0": {**_lease(THREAD), "state": "bogus"}}}}},
+    ],
+    ids=[
+        "unreadable-json",
+        "not-object",
+        "wrong-version",
+        "no-version",
+        "repos-not-object",
+        "no-repos",
+        "repo-not-object",
+        "slots-not-object",
+        "slot-not-object",
+        "lease-missing-field",
+        "lease-bad-state",
+    ],
+)
+def test_lease_threads_at_malformed_fails_closed(tmp_path: Path, content: Any) -> None:
+    _store(tmp_path, content)
+    assert lease_threads_at(tmp_path) is None
+
+
+def test_lease_threads_at_unreadable_file_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "slot-leases.json").mkdir()  # exists, but reading it raises
+    assert lease_threads_at(tmp_path) is None
+
+
+def test_lease_threads_at_writes_nothing(tmp_path: Path) -> None:
+    """No lock file, no mkdir, no write-back, whatever the store holds."""
+
+    def snapshot(root: Path) -> dict[str, tuple[int, int]]:
+        return {
+            str(p.relative_to(root)): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in root.rglob("*")
+        }
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    lease_threads_at(empty)
+    assert snapshot(empty) == {}
+    lease_threads_at(tmp_path / "absent")
+    assert not (tmp_path / "absent").exists()
+    full = tmp_path / "full"
+    full.mkdir()
+    _store(full, {"version": 1, "repos": {"r": {"slots": {"0": _lease(THREAD)}}}})
+    before = snapshot(full)
+    assert lease_threads_at(full) == {THREAD}
+    assert snapshot(full) == before
 
 
 # --- --list-open --------------------------------------------------------------------------------
@@ -341,6 +520,56 @@ def test_list_open_splits_by_host_and_keeps_old_rows() -> None:
     assert [r["uuid"] for r in rep["unattributed"]] == ["foreign"]
     assert rep["logs_readable"] is True
     assert [name for name, _ in board.calls] == [TOOL_LIST]
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "attributed"),
+    [
+        (["duplicate"], False),
+        (["undeclared"], False),
+        (["undeclared", "duplicate"], False),
+        (["undeclared", "clear"], True),
+        (["clear", "duplicate"], True),  # the attributing line is the clear one
+    ],
+)
+def test_list_open_attributes_only_clear_lines(verdicts: list[str], attributed: bool) -> None:
+    """Gate round 1 Obj-4 (ruling msg-12153 item 4): a failed claim is not a local claim."""
+    lines = [parse_claim_line(_line_text(verdict=v)) for v in verdicts]
+    rep = asyncio.run(
+        list_open(
+            SpyBoard([_row()]),
+            [PROJECT],
+            claim_lines=lambda _u: {UUID: lines},  # type: ignore[dict-item]
+            load_record=lambda _u: None,
+            here=HOST,
+            alive=lambda _p, _c: False,
+        )
+    )
+    assert bool(rep["rows"]) is attributed and bool(rep["unattributed"]) is not attributed
+    if attributed:
+        assert rep["rows"][0]["claim_line"]["verdict"] == "clear"
+
+
+def test_list_open_ignores_a_v2_line_of_another_host() -> None:
+    """Ruling msg-12153 item 3: a v=2 line attributes only when its host is this host; a legacy
+    line names no host and still attributes (item 2c)."""
+    board = SpyBoard([_row(cc_session_uuid="a"), _row(cc_session_uuid="b")])
+    lines = {
+        "a": [parse_claim_line(_line_text(uuid="a", host="host-b"))],
+        "b": [parse_claim_line(_line_text(uuid="b", boot_id=None))],
+    }
+    rep = asyncio.run(
+        list_open(
+            board,
+            [PROJECT],
+            claim_lines=lambda _u: lines,  # type: ignore[arg-type,return-value]
+            load_record=lambda _u: None,
+            here=HOST,
+            alive=lambda _p, _c: False,
+        )
+    )
+    assert [r["uuid"] for r in rep["rows"]] == ["b"]
+    assert [r["uuid"] for r in rep["unattributed"]] == ["a"]
 
 
 def test_list_open_unreadable_logs_and_project() -> None:
@@ -419,18 +648,105 @@ def test_cli_flag_combinations(tmp_path: Path, argv: list[str]) -> None:
 # --- the invariant evidence 4 rests on (v2 Obj-1-2) ---------------------------------------------
 
 
-def test_claim_uuid_is_fresh_and_nothing_resumes_a_session_by_uuid() -> None:
-    """A row's uuid is drawn per claim, and no launch argument resumes an existing session, so
-    once the claiming run is gone no process can come back under the same uuid. If either
-    changes, the dry-run's evidence has to be revisited."""
+class _DeclareSpy:
+    """A board on which every claim clears; records each ``session_declare`` uuid."""
+
+    def __init__(self) -> None:
+        self.declared: list[str] = []
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == TOOL_DECLARE:
+            if arguments.get("kind") == "start":
+                self.declared.append(str(arguments["cc_session_uuid"]))
+            return {"status": "declared"}
+        return {
+            "status": "listed",
+            "items": [_row(cc_session_uuid=self.declared[-1], thread_id="T-1")],
+        }
+
+
+def test_claim_uuid_is_fresh_per_claim_with_the_production_default(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ruling msg-12153 item 9a: two claims through a board built with the production default
+    uuid factory declare two distinct uuids, and the uuid each claim returns is the one it
+    declared."""
+    caplog.set_level(logging.INFO)
+    spy = _DeclareSpy()
+    board = SessionBoard(spy, project=PROJECT)
+    first = asyncio.run(board.claim("T-1", IDENTITY))
+    second = asyncio.run(board.claim("T-1", IDENTITY))
+    assert first.may_spawn and second.may_spawn
+    assert len(spy.declared) == 2 and spy.declared[0] != spy.declared[1]
+    assert [first.cc_session_uuid, second.cc_session_uuid] == spy.declared
+
+
+#: Anything in a string literal or keyword that resumes or continues a CLI / SDK session by id.
+_RESUME = re.compile(
+    r"""["'][^"'\n]*--(resume|continue)(?![\w-])|\bresume\s*=|\bcontinue_conversation\b"""
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ('args = ["--resume", u]', True),
+        ('f"--resume={u}"', True),
+        ("'claude --continue'", True),
+        ("ClaudeAgentOptions(resume=u)", True),
+        ("opts.continue_conversation", True),
+        ('"--resumed-at"', False),
+        ('"--resume-notice-summons"', False),  # loop_runner's own flag, not a session resume
+        ("resumed = True", False),
+    ],
+)
+def test_resume_guard_pattern(text: str, hit: bool) -> None:
+    assert bool(_RESUME.search(text)) is hit
+
+
+def test_nothing_resumes_a_session_by_uuid() -> None:
+    """Ruling msg-12153 item 9b: no source file names a resume / continue argument or option,
+    so once the claiming run is gone no process can come back under the same uuid. If this
+    changes, the dry-run's evidence has to be revisited (v2 Obj-1-2)."""
     root = Path(spirrow_mindwire.__file__).parent
-    board_src = (root / "conductor" / "session_board.py").read_text(encoding="utf-8")
-    assert "uuid_factory or (lambda: str(uuid.uuid4()))" in board_src
-    assert "cc_uuid = self._uuid_factory()" in board_src
-    resume = re.compile(r"""["']--(resume|continue)["']|\bresume\s*=|continue_conversation""")
     hits = [
         str(p.relative_to(root))
         for p in root.rglob("*.py")
-        if resume.search(p.read_text(encoding="utf-8"))
+        if _RESUME.search(p.read_text(encoding="utf-8"))
     ]
     assert hits == []
+
+
+@pytest.mark.parametrize("role", ["proposer", "implementer", "naysayer"])
+def test_role_turn_sdk_options_never_resume(role: str, tmp_path: Path) -> None:
+    """Ruling msg-12153 item 9c: the options production builds for each role turn start a new
+    session — ``resume`` is None and ``continue_conversation`` is False."""
+    from test_role_tool_surface import _role_options
+
+    options = _role_options(role, tmp_path)
+    assert options.resume is None
+    assert options.continue_conversation is False
+
+
+def test_watcher_session_sdk_options_never_resume(tmp_path: Path) -> None:
+    """Ruling msg-12153 item 9c, for ``claude_code/session.py``'s ``invoke_claude_code``."""
+    from claude_agent_sdk import ResultMessage
+
+    from spirrow_mindwire.claude_code import invoke_claude_code
+
+    seen: list[Any] = []
+
+    async def runner(*, prompt: str, options: Any) -> Any:
+        seen.append(options)
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+        )
+
+    asyncio.run(invoke_claude_code("hi", cwd=tmp_path, system_prompt="s", runner=runner))
+    assert len(seen) == 1
+    assert seen[0].resume is None and seen[0].continue_conversation is False
