@@ -16,12 +16,6 @@
 # says), and the error is printed as the first row of the digest section. So a typo can neither silence
 # the section nor start closing. Pinned by tests/Test-PrReviewSweep.ps1 ('config error: ...' checks).
 #
-# The settings are read ONCE per digest and the same object is passed to the run and to the digest
-# lines, so a config replaced between the two cannot change one and not the other (advisory 10).
-# The run's own outcome is passed to the digest lines too, so a run that timed out, failed to launch,
-# or exited without a record is a row of its own, not hidden behind older records in `show`'s 24h
-# window (objection 7, ruled in msg-12171).
-#
 # The Python side owns every rule (spirrow_mindwire.pr_review_sweep.scheduled_cli): the run record,
 # the latch (a stopped run makes every later run dry until `clear-latch`), the 1..10-per-run cap.
 

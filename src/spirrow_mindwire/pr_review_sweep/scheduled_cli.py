@@ -76,9 +76,7 @@ LATCH_FILE = "latch.json"
 LATCH_LOG_FILE = "latch-log.jsonl"
 RUNS_DIR = "runs"
 
-#: msg-12199: scheduled closing ships in the follow-up PR, with the close-path fixes of
-#: gate round 3 @ 9ceec257 (objections 2/3/4/5/8). Until then every run is dry, whatever
-#: ``--enable`` says. Pinned by ``::test_enable_is_refused_in_this_release``.
+#: See the module docstring (msg-12199). Pinned by ``::test_enable_is_refused_in_this_release``.
 SCHEDULED_CLOSE_SHIPPED = False
 ENABLE_REFUSED = (
     "scheduled closing ships in the follow-up PR "
