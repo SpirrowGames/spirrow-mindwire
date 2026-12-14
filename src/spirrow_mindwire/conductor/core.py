@@ -1000,6 +1000,10 @@ class Conductor:
         # this run, for the ``run_ended`` declaration at the end of :meth:`run`.
         self._session_board = session_board
         self._board_claims: dict[str, SessionClaim] = {}
+        # Abort-path cleanup tasks still running (D8, msg-11750 §1-1): a strong reference so a
+        # task the caller stopped waiting for is not garbage-collected mid-flight; each task
+        # removes itself in :meth:`_abort_cleanup_done`.
+        self._abort_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._board_dispatcher: BoardDispatcher | None = None
         if session_board is not None:
             if not isinstance(dispatcher, BoardDispatcher):
@@ -1064,15 +1068,18 @@ class Conductor:
         one above: a row is ended only on ``exit_confirmed is True``, so the run that held it is
         known to be gone (design v4 Obj-10-1's "never two runs at once" still holds); any other
         evidence logs ``session_board.row_left_open``. A cleanup that times out or raises also
-        logs ``session_board.row_left_open`` for each claim it had not settled. Either way the
-        rounds' own exception is re-raised unchanged (same object), so ``loop_runner.main``'s
+        logs ``session_board.row_left_open`` for each claim it had not settled, and so does a
+        cancel delivered to this run while it waits for the cleanup. In every case the rounds'
+        own exception is re-raised unchanged (same object), so ``loop_runner.main``'s
         ``adapter_error`` stop line and :class:`ConductorStopSlot` see what they saw before.
         Pinned by tests/test_conductor_session_board_wiring.py::
         test_run_that_raises_ends_confirmed_row_and_reraises,
         test_run_that_raises_without_exit_evidence_logs_row_left_open,
         test_cancelled_run_cleanup_is_bounded,
-        test_cleanup_timeout_keeps_original_exception and
-        test_cleanup_that_raises_keeps_original_exception.
+        test_cleanup_timeout_keeps_original_exception,
+        test_cleanup_that_raises_keeps_original_exception,
+        test_cleanup_that_swallows_cancel_does_not_hold_run and
+        test_cancel_while_waiting_for_cleanup_keeps_original_exception.
 
         A turn the remaining budget cannot hold is not started (:class:`_BudgetYield`, raised from
         the one place each kind of turn is dispatched) and the run stops on
@@ -1087,9 +1094,11 @@ class Conductor:
                 outcome = self._stop(
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
-        except BaseException:
+        except BaseException as orig:
+            # The helper never raises (it absorbs its own faults and any cancel delivered while
+            # it waits), so ``orig`` -- the same object -- is what leaves ``run()``.
             await self._end_board_sessions_on_abort(sessions)
-            raise
+            raise orig
         await self._end_board_sessions(sessions)
         return outcome
 
@@ -4893,32 +4902,94 @@ class Conductor:
     async def _end_board_sessions_on_abort(self, sessions: dict[str, SessionHandle]) -> None:
         """Run :meth:`_end_board_sessions` for a run whose rounds raised or were cancelled (D8).
 
-        Bounded by :data:`ABORT_CLEANUP_TIMEOUT_S`. A cleanup that times out or raises is
-        swallowed here (the caller re-raises the rounds' own exception) after logging
-        ``session_board.row_left_open`` for each claim it had not yet settled. Pinned by
-        tests/test_conductor_session_board_wiring.py::test_cleanup_timeout_keeps_original_exception
-        and test_cleanup_that_raises_keeps_original_exception.
+        The cleanup runs as its own task, held in ``_abort_cleanup_tasks``, and this method
+        waits for it at most :data:`ABORT_CLEANUP_TIMEOUT_S` with :func:`asyncio.wait`, which
+        does not wait for the task to finish once the time is up (msg-11700 / msg-11750). This
+        method never raises; the caller re-raises the rounds' own exception. Three ways out:
+
+        - the task finished: a fault it raised is logged as ``cleanup=<ExcType>``;
+        - the time ran out: the task is asked to cancel (not awaited) and ``cleanup=timeout``;
+        - this run was cancelled (or anything else was raised into it) while waiting: the task
+          is asked to cancel (not awaited) and ``cleanup=interrupted``, with the type of what
+          interrupted the wait in ``interrupt=<ExcType>``. That exception is absorbed here,
+          behind the rounds' own exception.
+
+        In the last three cases ``session_board.row_left_open`` is logged for each claim the
+        cleanup had not settled at that moment. It reports the state at that moment, not a
+        final one: a task that ignores its cancel may still end a row later, and only on
+        ``exit_confirmed is True``. Whatever the task finally returns is read by
+        :meth:`_abort_cleanup_done`. Pinned by tests/test_conductor_session_board_wiring.py::
+        test_cleanup_timeout_keeps_original_exception,
+        test_cleanup_that_raises_keeps_original_exception,
+        test_cleanup_that_swallows_cancel_does_not_hold_run and
+        test_cancel_while_waiting_for_cleanup_keeps_original_exception.
         """
         if self._session_board is None or self._board_dispatcher is None:
             return
         claims = dict(self._board_claims)
         settled: set[str] = set()
+        task = asyncio.create_task(self._end_board_sessions(sessions, settled=settled))
+        self._abort_cleanup_tasks.add(task)
+        task.add_done_callback(self._abort_cleanup_done)
+        interrupt: BaseException | None = None
         try:
-            async with asyncio.timeout(ABORT_CLEANUP_TIMEOUT_S):
-                await self._end_board_sessions(sessions, settled=settled)
-        except (Exception, asyncio.CancelledError) as exc:
-            for identity, claim in claims.items():
-                if identity in settled:
-                    continue
-                logger.warning(
-                    "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
-                    "exit_confirmed=unread cleanup=%s — needs a person to check",
-                    claim.cc_session_uuid,
-                    claim.thread_id,
-                    identity,
-                    identity in sessions,
-                    type(exc).__name__,
-                )
+            done, _ = await asyncio.wait({task}, timeout=ABORT_CLEANUP_TIMEOUT_S)
+        except BaseException as exc:  # a cancel (or other fault) delivered to this run's wait
+            interrupt = exc
+            done = set()
+        if task in done:
+            if task.cancelled():
+                tag = "CancelledError"
+            else:
+                fault = task.exception()
+                if fault is None:
+                    return
+                tag = type(fault).__name__
+        else:
+            task.cancel()
+            tag = "timeout" if interrupt is None else "interrupted"
+        if interrupt is not None:
+            logger.warning(
+                "session_board.abort_cleanup_interrupted thread=%s interrupt=%s — the rounds' "
+                "own exception is re-raised instead",
+                self._thread_ref.thread_id,
+                type(interrupt).__name__,
+            )
+        for identity, claim in claims.items():
+            if identity in settled:
+                continue
+            logger.warning(
+                "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
+                "exit_confirmed=unread cleanup=%s — needs a person to check",
+                claim.cc_session_uuid,
+                claim.thread_id,
+                identity,
+                identity in sessions,
+                tag,
+            )
+
+    def _abort_cleanup_done(self, task: asyncio.Task[None]) -> None:
+        """Done callback of an abort-path cleanup task: drop the reference, read the result.
+
+        ``task.cancelled()`` is checked first, because ``result()`` / ``exception()`` on a
+        cancelled task raise :class:`asyncio.CancelledError`. A fault is read with
+        ``exception()`` and logged, so it is never reported as "Task exception was never
+        retrieved". Pinned by tests/test_conductor_session_board_wiring.py::
+        test_cancel_while_waiting_for_cleanup_keeps_original_exception.
+        """
+        self._abort_cleanup_tasks.discard(task)
+        if task.cancelled():
+            logger.info("session_board.abort_cleanup_finished result=cancelled")
+            return
+        fault = task.exception()
+        if fault is not None:
+            logger.warning(
+                "session_board.abort_cleanup_finished result=%s (%s)",
+                type(fault).__name__,
+                fault,
+            )
+        else:
+            logger.info("session_board.abort_cleanup_finished result=ok")
 
     async def _end_board_sessions(
         self, sessions: dict[str, SessionHandle], *, settled: set[str] | None = None

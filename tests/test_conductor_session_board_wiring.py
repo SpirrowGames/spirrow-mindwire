@@ -366,7 +366,7 @@ def test_cancelled_run_cleanup_is_bounded(
     assert elapsed < 2.0
     assert board.ends() == []
     (line,) = _left_open(caplog)
-    assert _UUID in line and "cleanup=TimeoutError" in line
+    assert _UUID in line and "cleanup=timeout" in line
 
 
 def test_cleanup_timeout_keeps_original_exception(
@@ -388,7 +388,7 @@ def test_cleanup_timeout_keeps_original_exception(
     assert type(info.value) is _BoomError
     assert board.ends() == []
     (line,) = _left_open(caplog)
-    assert _UUID in line and "cleanup=TimeoutError" in line
+    assert _UUID in line and "cleanup=timeout" in line
 
 
 def test_cleanup_that_raises_keeps_original_exception(
@@ -412,6 +412,134 @@ def test_cleanup_that_raises_keeps_original_exception(
     assert board.ends() == []
     (line,) = _left_open(caplog)
     assert _UUID in line and "cleanup=ValueError" in line
+
+
+def test_cleanup_that_swallows_cancel_does_not_hold_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """msg-11700 / msg-11750 §1-4(a): a cleanup that swallows its cancel cannot hold ``run()``.
+
+    The time limit asks the cleanup task to cancel but does not wait for it, so ``run()``
+    re-raises the rounds' own exception while the task is still stuck on ``release``.
+    """
+    monkeypatch.setattr(core_mod, "ABORT_CLEANUP_TIMEOUT_S", 0.05)
+    chat = _human_to_implementer()
+    disp, err = _raising_dispatcher(chat)
+    release = asyncio.Event()
+    cancels_swallowed = 0
+
+    real_health = disp.health
+
+    async def _health_stubborn(handle: SessionHandle) -> HealthStatus:
+        nonlocal cancels_swallowed
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancels_swallowed += 1
+        return await real_health(handle)
+
+    disp.health = _health_stubborn  # type: ignore[method-assign]
+    board = _BoardMcp()
+    conductor = _conductor(chat, disp, board)
+
+    async def _main() -> None:
+        try:
+            with pytest.raises(_BoomError) as info:
+                await conductor.run()
+            assert info.value is err
+            assert type(info.value) is _BoomError
+            (pending,) = conductor._abort_cleanup_tasks
+            assert not pending.done()
+            assert pending.cancelling() >= 1  # asked to cancel, not awaited
+            assert board.ends() == []
+        finally:
+            release.set()  # a failed assertion must not leave asyncio.run waiting on the task
+        await asyncio.wait({pending}, timeout=5.0)
+        assert pending.done()
+        assert cancels_swallowed >= 1
+        await asyncio.sleep(0)  # let the done callback run
+        assert conductor._abort_cleanup_tasks == set()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(_main())
+    (line,) = _left_open(caplog)
+    assert _UUID in line and "cleanup=timeout" in line
+    # The row reported open at the time limit may still be ended later, on confirmed exit only
+    # (msg-11751): row_left_open is the state at that moment, not a final one.
+    (end,) = board.ends()
+    assert end["end_reason"] == END_REASON_RUN_ENDED
+
+
+def test_cancel_while_waiting_for_cleanup_keeps_original_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """msg-11749 Obj-1 / msg-11750 §1-4(b): a cancel delivered while ``run()`` waits for the
+    cleanup does not replace the rounds' own exception; the cleanup is asked to cancel, its
+    unsettled claim logs ``row_left_open … cleanup=interrupted``, and its late fault is read by
+    the done callback (no "Task exception was never retrieved")."""
+    chat = _human_to_implementer()
+    disp, err = _raising_dispatcher(chat)
+    board = _BoardMcp()
+    conductor = _conductor(chat, disp, board)
+    cleanup_started = asyncio.Event()
+    release = asyncio.Event()
+    cancels_swallowed = 0
+
+    async def _cleanup_stubborn_then_fails(
+        sessions: dict[str, SessionHandle], *, settled: set[str] | None = None
+    ) -> None:
+        nonlocal cancels_swallowed
+        cleanup_started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancels_swallowed += 1
+        raise ValueError("late cleanup fault")
+
+    conductor._end_board_sessions = _cleanup_stubborn_then_fails  # type: ignore[method-assign]
+    loop_errors: list[dict[str, Any]] = []
+
+    async def _main() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
+            (pending,) = conductor._abort_cleanup_tasks
+            run_task.cancel()
+            with pytest.raises(_BoomError) as info:
+                await asyncio.wait_for(run_task, timeout=5.0)
+            assert info.value is err
+            assert type(info.value) is _BoomError
+            assert not pending.done()
+            assert pending.cancelling() >= 1  # the child was asked to cancel, not awaited
+        finally:
+            release.set()  # a failed assertion must not leave asyncio.run waiting on the task
+        await asyncio.wait({pending}, timeout=5.0)
+        assert pending.done()
+        assert cancels_swallowed >= 1
+        await asyncio.sleep(0)  # let the done callback run
+        assert conductor._abort_cleanup_tasks == set()
+        del pending
+        import gc
+
+        gc.collect()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(_main())
+    assert loop_errors == []
+    (line,) = _left_open(caplog)
+    assert _UUID in line and "cleanup=interrupted" in line
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any(
+        "session_board.abort_cleanup_interrupted" in m and "interrupt=CancelledError" in m
+        for m in msgs
+    )
+    assert any(
+        "session_board.abort_cleanup_finished result=ValueError" in m and "late cleanup fault" in m
+        for m in msgs
+    )
 
 
 def test_returned_stop_takes_no_abort_path(monkeypatch: pytest.MonkeyPatch) -> None:
