@@ -95,6 +95,23 @@ def test_reflog_op_split_create_vs_import(op: str, cls: str) -> None:
     assert rv.op_class(op) == cls
 
 
+def test_pattern_kind_redacts_names_not_in_registry() -> None:
+    """改訂 10 §2 (i): allow-list by registry membership AND shape; anything else is REDACTED."""
+    names = frozenset(
+        ["Known kind", "Dotted.kind", "kind " + FAKE_SECRET, "Two  spaces", "Trailing ", "A" * 65]
+    )
+    assert rv.pattern_kind("Known kind", names) == "Known%20kind"  # 改訂 16: spaces encoded
+    assert rv.pattern_kind("Other kind", names) == "REDACTED"  # well-shaped, not defined
+    assert rv.pattern_kind(FAKE_SECRET, names) == "REDACTED"
+    assert rv.pattern_kind("Dotted.kind", names) == "REDACTED"  # defined, off shape
+    assert rv.pattern_kind("Two  spaces", names) == "REDACTED"  # defined, consecutive spaces
+    assert rv.pattern_kind("Trailing ", names) == "REDACTED"  # defined, trailing space
+    assert rv.pattern_kind("A" * 65, names) == "REDACTED"  # defined, longer than 64
+    assert rv.pattern_kind("Known kind", frozenset()) == "REDACTED"
+    assert rv.safe("kind_enc", "Known%20kind") == "Known%20kind"
+    assert rv.safe("kind_enc", "Known kind") == "REDACTED"
+
+
 def test_item_of_separates_registry_values_from_patterns() -> None:
     assert rv.item_of("registered as {{PATH_DOCS}}") == ("value", "PATH_DOCS")
     assert rv.item_of("ipv4") == ("pattern", "ipv4")
