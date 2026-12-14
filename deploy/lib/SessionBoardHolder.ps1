@@ -42,3 +42,53 @@ function Get-SessionBoardHolderNotices {
     }
     return ,$notices
 }
+
+# T-session-board-rows-leak-without-host-crash D-2: a claimed row the run could not end. The
+# conductor prints one `MINDWIRE_SESSION_BOARD_ROW_OPEN {json}` line per such row (loop_runner.py
+# print_row_open_notice), on every exit path including a raised run. The sweep reads these lines
+# BEFORE it looks at the exit code, so a run that exits non-zero still notifies (pinned by
+# tests/Test-SessionBoardHolder.ps1, 'row-open notice survives a non-zero exit' and the source-order
+# check). Key = row uuid, signature = cause: one notice per row and cause. Same reader and surface
+# as the holder notice above (operator, Discord; never a chatroom post).
+
+$SessionBoardRowOpenPrefix = 'MINDWIRE_SESSION_BOARD_ROW_OPEN '
+
+function Get-SessionBoardRowOpenNotices {
+    param([string[]]$Output)
+    $notices = @()
+    $seen = @{}
+    foreach ($line in @($Output)) {
+        $text = "$line"
+        if (-not $text.StartsWith($SessionBoardRowOpenPrefix)) { continue }
+        try { $row = $text.Substring($SessionBoardRowOpenPrefix.Length) | ConvertFrom-Json -ErrorAction Stop }
+        catch { continue }
+        $uuid = "$($row.uuid)"
+        $cause = "$($row.cause)"
+        if (-not $uuid -or -not $cause -or $seen.ContainsKey($uuid)) { continue }
+        $seen[$uuid] = $true
+        $where = "$($row.project)/$($row.thread) ($($row.identity))"
+        $message = "⚠ session board の行を閉じられないまま run が終わりました: $where`nuuid=$uuid cause=$cause exit_confirmed=$($row.exit_confirmed)`n" +
+            "この行が残る間、同じスレッド・同じ identity の次の起動は重複で止まります。プロセスが残っていないことを確かめてから閉じてください。"
+        $notices += @{ key = "__session_board_row_open__/$uuid"; signature = $cause; message = $message }
+    }
+    return ,$notices
+}
+
+# Both notice kinds above, sent from one run's captured output (PR #691 gate round 2 Obj-2-1).
+# The readers return their list with `return ,$notices` (one pipeline object); the caller must take
+# it by assignment and iterate the variable. Wrapping the CALL in `@(...)` instead keeps that list as
+# ONE nested element, so the loop ran once with array-valued .key/.signature/.message — two notices
+# collapsed into one malformed send, and zero notices still made one empty send. The sweep calls
+# this function, so the iteration shape it runs is the one tests/Test-SessionBoardHolder.ps1 pins
+# ('run notices: zero lines, zero sends' and 'run notices: two rows, two independent sends').
+# -Send is param([string]$Key, [string]$Signature, [string]$Message) (Send-NotificationIfChanged
+# in the sweep). Returns the number of sends.
+function Send-SessionBoardRunNotices {
+    param([string[]]$Output, [Parameter(Mandatory)][scriptblock]$Send)
+    $holderNotices = Get-SessionBoardHolderNotices -Output $Output
+    $rowOpenNotices = Get-SessionBoardRowOpenNotices -Output $Output
+    $sends = 0
+    foreach ($n in $holderNotices) { $null = & $Send $n.key $n.signature $n.message; $sends++ }
+    foreach ($n in $rowOpenNotices) { $null = & $Send $n.key $n.signature $n.message; $sends++ }
+    return $sends
+}
