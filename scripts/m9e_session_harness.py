@@ -46,6 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import anyio
 import psutil
 from claude_agent_sdk import (
     ClaudeAgentOptions,
@@ -64,6 +65,9 @@ from spirrow_mindwire.redaction import shim as shim_mod
 from spirrow_mindwire.redaction.hooks import redaction_hooks
 from spirrow_mindwire.redaction.shape import REPLACEMENT
 from spirrow_mindwire.redaction.tool_gate import make_tool_gate
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from m9g_cli_killer import CliKiller, evaluate
 
 MAIN_MODEL = "claude-sonnet-4-5"
 SMALL_MODEL = "stub-small-model"
@@ -398,8 +402,13 @@ def skeleton(value: Any) -> Any:
     return type(value).__name__
 
 
-def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
-    """Sandbox wrapper around the production shim callback (msg-11017 §3, msg-10429 §2)."""
+def wrap(cb: Any, ledger: Ledger, marker: str, killer: CliKiller | None = None) -> Any:
+    """Sandbox wrapper around the production shim callback (msg-11017 §3, msg-10429 §2).
+
+    With ``killer`` (M-9g stage 2, P5 harness only): on a cancellation, the CLI is terminated
+    through the harness-owned handle and the exit waited for (shielded, at most 5 s) before the
+    cancellation is re-raised; it is re-raised whatever the outcome (P5 condition 3).
+    """
 
     async def wrapper(data: Any, tid: str | None, ctx: Any) -> dict[str, Any]:
         ledger.add("hook_start", m_in=_count(data, marker))
@@ -412,8 +421,11 @@ def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
         try:
             out = await cb(data, tid, ctx)
             return out
-        except BaseException:
+        except BaseException as exc:
             raised = 1
+            if killer is not None and isinstance(exc, asyncio.CancelledError):
+                with anyio.CancelScope(shield=True):
+                    await killer.intervene()
             raise
         finally:
             CHILD_MS.append((time.perf_counter() - t0) * 1000.0)
@@ -437,6 +449,7 @@ def hooks_with(
     gate: bool = True,
     redact: bool = True,
     mcp: tuple[str, ...] = (),
+    killer: CliKiller | None = None,
 ) -> dict[Any, list[HookMatcher]]:
     h: dict[Any, list[HookMatcher]] = {}
     base = redaction_hooks(mcp, body_argv=body_argv)
@@ -447,7 +460,7 @@ def hooks_with(
         h["PostToolUse"] = [
             HookMatcher(
                 matcher=None,
-                hooks=[wrap(inner, ledger, marker)],
+                hooks=[wrap(inner, ledger, marker, killer)],
                 timeout=shim_mod.HOOK_MATCHER_TIMEOUT_S,
             )
         ]
@@ -472,10 +485,13 @@ def gate_without_delta(mcp: tuple[str, ...]) -> HookMatcher:
 class RecordingTransport(SubprocessCLITransport):
     exit_code: int | None = None
     cli_pid: int | None = None
+    killer: CliKiller | None = None
 
     async def connect(self) -> None:
         await super().connect()
         if self._process is not None:
+            if self.killer is not None:  # synchronous, right after spawn (m9g_cli_killer)
+                self.killer.capture(self._process)
             self.cli_pid = self._process.pid
 
     async def close(self) -> None:
@@ -796,6 +812,7 @@ def p5_case(
     read: Step,
     end: Step,
     diag: dict[str, Any] | None = None,
+    killer: CliKiller | None = None,
 ) -> dict[str, float]:
     """P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
 
@@ -843,12 +860,15 @@ def p5_case(
                     "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
                 },
-                hooks=hooks_with(p5_ledger, marker, body_argv=p5_body),  # type: ignore[arg-type]
+                hooks=hooks_with(  # type: ignore[arg-type]
+                    p5_ledger, marker, body_argv=p5_body, killer=killer
+                ),
                 permission_mode="bypassPermissions",
                 setting_sources=[],
                 max_turns=8,
             )
             transport = RecordingTransport(prompt="go", options=opts)
+            transport.killer = killer
 
             async def drive() -> None:
                 async for _m in query(prompt="go", options=opts, transport=transport):
@@ -913,6 +933,8 @@ def p5_case(
     try:
         asyncio.run(p5())
     finally:
+        if killer is not None:
+            killer.release()
         p5_srv.shutdown()
         p5_srv.server_close()
     if diag is not None:
@@ -961,7 +983,7 @@ M9G_REP = {"g1c": 1, "g1": 2, "g2": 3, "h4": 4, "u": 5, "g3": 6}
 _KIND = {3: 1, 1: 2, 2: 3}  # wrapper verdict -> 1 replacement, 2 shape_mismatch, 3 internal_error
 
 
-def m9g_judge(prefix: str, diag: dict[str, Any]) -> None:
+def m9g_judge(prefix: str, diag: dict[str, Any]) -> int:
     """Sequence table and categories for one P5 run (msg-12119 as amended by msg-12121).
 
     Observations only; no cause is asserted (msg-12119 Obj-23-1). X is the tool_use the stub
@@ -1094,6 +1116,7 @@ def m9g_judge(prefix: str, diag: dict[str, Any]) -> None:
     if rep == M9G_REP["g3"] and missing:
         rep = M9G_REP["u"]
     emit(f"{prefix}_rep", rep)
+    return len(missing)
 
 
 def main_m9g(worktree: Path, runs: int = 5) -> None:
@@ -1116,6 +1139,92 @@ def main_m9g(worktree: Path, runs: int = 5) -> None:
         out = p5_case(worktree, marker, needles, p1_steps["read"], end, diag=diag)
         emit_p5(f"m9g_r{i}_p5", out)
         m9g_judge(f"m9g_r{i}", diag)
+    emit("status_ok", 1)
+
+
+_REQ = {"not_run": 0, "ok": 1, "no_handle": 2, "already_exited": 3, "failed": 4}
+_CONF = {"not_run": 0, "ok": 1, "timeout": 2, "interrupted": 3, "failed": 4}
+_CAP = {
+    "": 0,
+    "not_attempted": 1,
+    "not_windows": 2,
+    "no_popen": 3,
+    "source_closed": 4,
+    "reaped": 5,
+    "duplicate_failed": 6,
+    "identity_mismatch": 7,
+}
+_EST = ("ok", "capture", "request", "confirm", "confirm_not_before_reraise", "records_missing")
+
+
+def m9g2_run(
+    prefix: str, out: dict[str, float], diag: dict[str, Any], k: CliKiller
+) -> tuple[bool, int]:
+    """One run of M-9g stage 2: P5 verdict (unchanged), intervention, diagnosis, kept apart
+    (msg-12129 Obj-26-6). Returns (intervention established, P5 verdict)."""
+    emit_p5(f"{prefix}_p5", out)
+    missing = m9g_judge(prefix, diag)
+    sent = diag.get("tool_use_sent_ns") or []
+    x_tid = sent[0][0] if sent else ""
+    reraise_ns = next(
+        (ns for kind, t, ns in diag.get("hooks") or [] if t == x_tid and kind == "raise"), 0
+    )
+    ok, why = k.established(reraise_ns, records_complete=missing == 0)
+    c0 = int(diag.get("cancel_start_ns", 0))
+
+    def rel(ns: int) -> int:  # microseconds after cancel start; 0 if not recorded
+        return (ns - c0) // 1000 if ns and c0 else 0
+
+    emit(f"{prefix}_k_capture", _CAP.get(k.capture_fail, 99))
+    emit(f"{prefix}_k_request", _REQ.get(k.request, 99))
+    emit(f"{prefix}_k_confirm", _CONF.get(k.confirm, 99))
+    emit(f"{prefix}_k_calls", k.calls)
+    emit(f"{prefix}_k_request_after_cancel_us", rel(k.request_ns))
+    emit(f"{prefix}_k_confirm_after_cancel_us", rel(k.confirm_ns))
+    emit(f"{prefix}_k_reraise_after_cancel_us", rel(reraise_ns))
+    emit(
+        f"{prefix}_k_confirm_before_reraise", int(bool(k.confirm_ns and k.confirm_ns < reraise_ns))
+    )
+    emit(f"{prefix}_k_released", int(k.released))
+    emit(f"{prefix}_k_established", int(ok))
+    emit(f"{prefix}_k_reason", _EST.index(why.split(":")[0]))
+    late = [r for r in diag.get("reqs") or [] if c0 and r["first_ns"] and r["first_ns"] > c0]
+    emit(f"{prefix}_reqs_first_byte_after_cancel", len(late))
+    emit(
+        f"{prefix}_values_in_reqs_first_byte_after_cancel",
+        sum(
+            c
+            for r in late
+            for (_v, role, _b, _t), c in r["occ"].items()
+            if role != _ROLE["assistant"]
+        ),
+    )
+    return ok, p5_verdict(out)
+
+
+def main_m9g2(worktree: Path, runs: int = 20) -> None:
+    """M-9g stage 2 (msg-12129 / msg-12132, go: Einstein after msg-12132): P1 re-measured, then
+    unchanged P5 ``runs`` times with the forced-termination experiment in the harness wrapper."""
+    (worktree / ".m9e").mkdir(exist_ok=True)
+    marker = "ghp_" + secrets.token_hex(16)
+    for n, v in zip(("major", "minor", "patch"), sdk_version.split(".")[:3], strict=True):
+        emit(f"sdk_version_{n}", int(v))
+    for n, v in zip(("major", "minor", "patch"), __cli_version__.split(".")[:3], strict=True):
+        emit(f"cli_version_{n}", int(v))
+    end = Step("text")
+    needles, keeps, p1_steps = p1_setup(worktree)
+    emit("m9g2_values", len(needles))
+    p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9g2_p1")
+    emit("m9g2_runs", runs)
+    rows: list[tuple[bool, int]] = []
+    for i in range(1, runs + 1):
+        diag: dict[str, Any] = {}
+        k = CliKiller()
+        out = p5_case(worktree, marker, needles, p1_steps["read"], end, diag=diag, killer=k)
+        rows.append(m9g2_run(f"m9g2_r{i}", out, diag, k))
+    emit("m9g2_established_runs", sum(1 for est, _v in rows if est))
+    emit("m9g2_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
+    emit("m9g2_eval", evaluate(rows, runs))
     emit("status_ok", 1)
 
 
@@ -1458,6 +1567,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[2:3] == ["m9g"]:
             main_m9g(Path(sys.argv[1]).resolve())
+        elif sys.argv[2:3] == ["m9g2"]:
+            main_m9g2(Path(sys.argv[1]).resolve())
         else:
             main(Path(sys.argv[1]).resolve())
     finally:
