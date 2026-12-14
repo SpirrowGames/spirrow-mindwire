@@ -19,20 +19,17 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
 * ``latch.json`` -- **the latch** (msg-11654 §5). A run that stops sets it. While it is set,
   every run is a dry run. A latch file that cannot be read counts as set (fail-closed).
 * ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
-  to clear it, and it records who cleared it and why. This release refuses ``clear-latch``
-  (exit 2, nothing written) until the follow-up adds its lock (gate round 4 #4).
+  to clear it, and it records who cleared it and why. This release refuses it
+  (exit 2, nothing written) until the follow-up adds its lock.
 
 **This release cannot close on schedule** (msg-12199): :data:`SCHEDULED_CLOSE_SHIPPED` is
-False, so ``run --enable`` is still a dry run and its record carries ``enable_refused``.
-The fixes that guard only the close path (gate round 3 @ 9ceec257 objections 2, 3, 4, 5
-and 8: state-write failure, unfinished-run marker, prune order, config coercion, lock)
-ship in the follow-up PR, which also flips this.
+False, so ``run --enable`` is a dry run whose record carries ``enable_refused``. The
+close-path fixes (gate round 3 #2-#5, #8) ship in the follow-up PR, which also flips this.
 
-Reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts
-nothing into a chatroom thread itself; the only chatroom write is the close Phase 2 sends
-into each passing ledger (see ``phase2.py``). The run record's reader is the operator, who
-reads it through the daily digest section built by ``show`` (surface (1), a durable
-operator log).
+Reader surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts to no chatroom
+thread; Phase 2's close into each passing ledger is the only chatroom write. The operator
+reads the run record through the daily digest section that ``show`` builds (surface (1), a
+durable operator log).
 
 Exit codes of ``run``: 0 ran clean; 1 the run failed with an exception (recorded, latch
 set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set).
@@ -88,7 +85,7 @@ ENABLE_REFUSED = (
 def check_scheduled_cap(max_attempts: int) -> None:
     """Raise ``ValueError`` for a per-run cap outside 1..10 (msg-11654 §4).
 
-    Pinned by ``tests/test_pr_review_sweep_scheduled_cli.py::test_cap_above_ten_is_refused``
+    Pinned by ``::test_cap_above_ten_is_refused``
     (both ``run_once`` and ``main``).
     """
     if (
@@ -116,7 +113,7 @@ def _iso(value: datetime) -> str:
 def read_latch(state_dir: Path) -> dict[str, Any] | None:
     """The latch if set, else ``None``. Unreadable or malformed counts as set (fail-closed).
 
-    Pinned by ``tests/test_pr_review_sweep_scheduled_cli.py::test_corrupt_latch_counts_as_set``.
+    Pinned by ``::test_corrupt_latch_counts_as_set``.
     """
     path = state_dir / LATCH_FILE
     try:
@@ -298,12 +295,12 @@ async def run_once(
     """Run one scheduled tick and record it. Never raises for a failed tick.
 
     The latch is read first: a set latch turns the run into a dry run
-    (``tests/test_pr_review_sweep_scheduled_cli.py::test_set_latch_makes_the_run_dry``).
+    (``::test_set_latch_makes_the_run_dry``).
     Any stop, or an exception from the tick, sets it
-    (``tests/test_pr_review_sweep_scheduled_cli.py::test_stop_sets_the_latch``).
+    (``::test_stop_sets_the_latch``).
     A tick that raises after closing a ledger still has that close in the record and its
     retry state written
-    (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
+    (``::test_exception_after_a_close_keeps_the_close_in_the_record``).
     A cap outside 1..10 raises ``ValueError`` before anything is read or written.
 
     ``enabled`` is always False in this release (:data:`SCHEDULED_CLOSE_SHIPPED`, msg-12199);
@@ -390,7 +387,7 @@ def digest_lines(
     """The daily digest's PR-review sweep rows for the last ``window``. Never empty.
 
     A window with no run says so, so a run that did not happen is visible
-    (``tests/test_pr_review_sweep_scheduled_cli.py::test_show_says_no_runs``).
+    (``::test_show_says_no_runs``).
     """
     records, problems = _read_records(state_dir, now - window, now)
     lines: list[str] = []
@@ -431,11 +428,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="one scheduled run")
     run.add_argument("--config", required=True, help="pr_review_sweep.json")
     run.add_argument("--url", default=None, help="magickit MCP URL (default: env/in-code)")
-    run.add_argument(
-        "--enable",
-        action="store_true",
-        help="refused in this release (SCHEDULED_CLOSE_SHIPPED); closes once shipped",
-    )
+    run.add_argument("--enable", action="store_true", help="refused in this release")
     run.add_argument("--max-attempts", type=int, default=DEFAULT_SCHEDULED_MAX_ATTEMPTS)
     run.add_argument("--author", default=DEFAULT_SCHEDULED_AUTHOR)
     run.add_argument("--role", default=DEFAULT_ROLE)

@@ -63,7 +63,7 @@ from .phase2 import NotReached, Phase2Report, Phase2Settings, State, ToolCaller
 
 #: The review-request receiving thread prefix (``conductor.gate_records``). Kept literal
 #: here so this module does not import the conductor; pinned equal by
-#: ``tests/test_pr_review_sweep_scheduled.py::test_receiving_prefix_matches_the_conductor``.
+#: ``::test_receiving_prefix_matches_the_conductor``.
 RECEIVING_THREAD_PREFIX = "T-gate-request-"
 
 #: Page size of the strict listing.
@@ -85,7 +85,7 @@ async def list_threads_strict(mcp: ThreadReader, project: str) -> list[dict[str,
     ``total`` is pinned: a later page reporting another total, or repeating a thread id
     already listed, means a thread may have moved between pages and been missed, so the
     listing is incomplete (gate round 3 @ 9ceec257 objection 1, ruled in msg-12171).
-    Pinned by ``tests/test_pr_review_sweep_scheduled.py``:
+    Pinned by
     ``test_strict_listing_rejects_a_changed_total`` and
     ``test_strict_listing_rejects_a_repeated_thread_id``.
     """
@@ -216,12 +216,12 @@ async def run_scheduled_tick(
     ``report``, when given, is filled in place and returned. The caller that passes it
     keeps every attempt made so far even when the tick raises part-way, so a close that
     went through is still in the run record
-    (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
+    (``::test_exception_after_a_close_keeps_the_close_in_the_record``).
 
     Zero closes on: an incomplete listing of any project
-    (``tests/test_pr_review_sweep_scheduled.py::test_incomplete_listing_of_one_project_means_zero_closes``)
+    (``::test_incomplete_listing_of_one_project_means_zero_closes``)
     and one unclassifiable thread among passes
-    (``tests/test_pr_review_sweep_scheduled.py::test_one_unclassifiable_thread_means_zero_closes``).
+    (``::test_one_unclassifiable_thread_means_zero_closes``).
     """
     if now.tzinfo is None:
         raise ValueError("run_scheduled_tick needs an aware 'now'")

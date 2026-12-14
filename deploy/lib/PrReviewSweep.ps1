@@ -12,7 +12,7 @@
 # is not a JSON boolean is a CONFIG ERROR (run made as a dry run, error is the digest's first row).
 # Limits: key names match case-insensitively and a single-element root array is unwrapped; strict
 # root-shape and key-case checks ship in the follow-up. --enable is refused in this release regardless,
-# so no close can result. Pinned by tests/Test-PrReviewSweep.ps1 ('config error: ...' checks).
+# so no close can result. Pinned by Test-PrReviewSweep.ps1 ('config error' checks).
 #
 # The Python side owns every rule (spirrow_mindwire.pr_review_sweep.scheduled_cli): the run record,
 # the latch (a stopped run makes every later run dry until `clear-latch`), the 1..10-per-run cap.
