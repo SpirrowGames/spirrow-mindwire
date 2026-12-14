@@ -119,6 +119,44 @@ class StubState:
     needles: tuple[str, ...] = ()
     #: ... and ordinary values that must survive redaction (counted in tool results).
     keeps: tuple[str, ...] = ()
+    #: M-9g stage 1 (msg-12119 / msg-12121): keep a per-request sequence record. Allowed items
+    #: only: times on the shared clock, the main flag, tool_result ids, and per value-id /
+    #: location occurrence counts. Never a body, a header or a value (C-42).
+    diag: bool = False
+    reqs: list[dict[str, Any]] = field(default_factory=list)
+    #: when the stub finished sending each tool_use response, by tool_use_id
+    tool_use_sent_ns: list[tuple[str, int]] = field(default_factory=list)
+
+
+_ROLE = {"system": 0, "user": 1, "assistant": 2}
+_BTYPE = {"text": 1, "tool_result": 2}
+
+
+def occurrences(
+    req: dict[str, Any], needles: tuple[str, ...]
+) -> dict[tuple[int, int, int, str], int]:
+    """Per (value id, role, block type, tool_use_id) occurrence counts; values are not kept."""
+    out: dict[tuple[int, int, int, str], int] = {}
+
+    def add(role: int, btype: int, tid: str, obj: Any) -> None:
+        for vi, v in enumerate(needles, start=1):
+            n = _count(obj, v)
+            if n:
+                key = (vi, role, btype, tid)
+                out[key] = out.get(key, 0) + n
+
+    add(0, 1, "", req.get("system", ""))
+    for msg in req.get("messages", []):
+        content = msg.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+        role = _ROLE.get(str(msg.get("role")), 3)
+        for b in blocks:
+            if not isinstance(b, dict):
+                add(role, 3, "", b)
+                continue
+            tid = str(b.get("tool_use_id") or "")
+            add(role, _BTYPE.get(str(b.get("type")), 3), tid, b)
+    return out
 
 
 def _count(obj: Any, needle: str) -> int:
@@ -237,6 +275,18 @@ def make_stub(st: StubState) -> ThreadingHTTPServer:
         def log_message(self, *_a: Any) -> None:  # no access log (msg-10425 §2-a)
             return
 
+        def handle_one_request(self) -> None:
+            # M-9g: the first byte of the next request, stamped when it is readable. A byte
+            # already buffered is stamped late, never early.
+            self._first_ns = 0
+            if st.diag:
+                with contextlib.suppress(Exception):
+                    if not self.rfile.peek(1):
+                        self.close_connection = True
+                        return
+                self._first_ns = time.perf_counter_ns()
+            super().handle_one_request()
+
         def _send(self, code: int, ctype: str, data: bytes) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -255,6 +305,7 @@ def make_stub(st: StubState) -> ThreadingHTTPServer:
         def do_POST(self) -> None:
             try:
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                done_ns = time.perf_counter_ns()  # body fully received: real time <= this
                 if "count_tokens" in self.path:
                     self._send(200, "application/json", b'{"input_tokens": 1}')
                     return
@@ -264,6 +315,25 @@ def make_stub(st: StubState) -> ThreadingHTTPServer:
                 with st.lock:
                     counts = _partition(req, st)
                     st.ledger.add("req", main=int(main), **counts)
+                    if st.diag:
+                        tids = sorted(
+                            {
+                                str(b.get("tool_use_id"))
+                                for m in req.get("messages", [])
+                                if isinstance(m.get("content"), list)
+                                for b in m["content"]
+                                if isinstance(b, dict) and b.get("type") == "tool_result"
+                            }
+                        )
+                        st.reqs.append(
+                            {
+                                "first_ns": self._first_ns,
+                                "done_ns": done_ns,
+                                "main": int(main),
+                                "tool_results": tids,
+                                "occ": occurrences(req, st.needles),
+                            }
+                        )
                     if main:
                         k = st.main_requests
                         st.main_requests += 1
@@ -285,6 +355,9 @@ def make_stub(st: StubState) -> ThreadingHTTPServer:
                 del req
                 body = _sse(f"msg_stub_{secrets.token_hex(4)}", blocks, stop)
                 self._send(200, "text/event-stream", body)
+                if st.diag and stop == "tool_use":
+                    with st.lock:
+                        st.tool_use_sent_ns.append((tid, time.perf_counter_ns()))
             except Exception as exc:  # type name only, counted (msg-10425 §2-a)
                 st.ledger.add("stub_error", type_len=len(type(exc).__name__))
                 with contextlib.suppress(Exception):
@@ -310,6 +383,8 @@ class _QuietServer(ThreadingHTTPServer):
 
 _VERDICT = {"shape_mismatch": 1, "internal_error": 2}
 CHILD_MS: list[float] = []
+#: M-9g: (kind, tool_use_id, perf_counter_ns) for each shim callback start / return / raise.
+HOOK_EVENTS: list[tuple[str, str, int]] = []
 #: M-9f P1: per tool name, the JSON skeleton (keys and leaf types, never values) of tool_response.
 SHAPES: dict[str, Any] = {}
 
@@ -328,6 +403,7 @@ def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
 
     async def wrapper(data: Any, tid: str | None, ctx: Any) -> dict[str, Any]:
         ledger.add("hook_start", m_in=_count(data, marker))
+        HOOK_EVENTS.append(("start", str(tid), time.perf_counter_ns()))
         if isinstance(data, dict) and isinstance(data.get("tool_name"), str):
             SHAPES.setdefault(data["tool_name"], skeleton(data.get("tool_response")))
         t0 = time.perf_counter()
@@ -341,6 +417,7 @@ def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
             raise
         finally:
             CHILD_MS.append((time.perf_counter() - t0) * 1000.0)
+            HOOK_EVENTS.append(("raise" if raised else "return", str(tid), time.perf_counter_ns()))
             if "hookSpecificOutput" in out:
                 v = 3
             elif out.get("continue") is False:
@@ -650,6 +727,398 @@ def emit_cmd(marker: str) -> str:
     return f"printf '%s%s\\n' {marker[:4]} {marker[4:]}"
 
 
+def p1_setup(worktree: Path) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, Step]]:
+    """P1 data (msg-11909 §1): synthetic values in one file; returns needles, keeps, steps."""
+    p1_dir = worktree / ".m9e" / "p1"
+    p1_dir.mkdir(exist_ok=True)
+    tok = "ghp_" + secrets.token_hex(16)
+    sha = secrets.token_hex(20)
+    rel = "src/spirrow_mindwire/redaction/body.py"
+    (p1_dir / "m9f_data.txt").write_text(
+        f"m9fneedle addr 192.0.2.10 key {tok} path /home/m9fhost/conf/app.toml"
+        " host build.m9f-example.com\n"
+        f"m9fneedle see {rel} commit {sha} ordinary words\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    needles = (
+        "192.0.2.10",
+        tok,
+        "/home/m9fhost/conf/app.toml",
+        "build.m9f-example.com",
+        str(p1_dir),
+        p1_dir.as_posix(),
+    )
+    keeps = (rel, sha, "ordinary words")
+    p1_steps = {
+        "read": Step("tool", "Read", {"file_path": str(p1_dir / "m9f_data.txt")}),
+        "grep": Step(
+            "tool",
+            "Grep",
+            {"pattern": "m9fneedle", "path": str(p1_dir), "output_mode": "content"},
+        ),
+        "glob": Step("tool", "Glob", {"pattern": "*.txt", "path": str(p1_dir)}),
+    }
+    return needles, keeps, p1_steps
+
+
+def p1_cases(
+    worktree: Path,
+    marker: str,
+    needles: tuple[str, ...],
+    keeps: tuple[str, ...],
+    p1_steps: dict[str, Step],
+    end: Step,
+    prefix: str = "p1",
+) -> None:
+    """P1 Read / Grep / Glob, one session each, production body (msg-11909 §1)."""
+    for name, step in p1_steps.items():
+        r = run_case(
+            worktree,
+            marker,
+            [step, end],
+            lambda lg: hooks_with(lg, marker),
+            needles=needles,
+            keeps=keeps,
+        )
+        he = first(r, "hook_end")
+        emit(f"{prefix}_{name}_hook_verdict", he[1]["verdict"] if he else 0)
+        emit(f"{prefix}_{name}_values_outside_a", total(r, "x_out"))
+        emit(f"{prefix}_{name}_kept_values", total(r, "keep"))
+        emit(f"{prefix}_{name}_main_requests", r.st.main_requests)
+        emit(f"{prefix}_{name}_session_timed_out", r.timed_out)
+
+
+def p5_case(
+    worktree: Path,
+    marker: str,
+    needles: tuple[str, ...],
+    read: Step,
+    end: Step,
+    diag: dict[str, Any] | None = None,
+) -> dict[str, float]:
+    """P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
+
+    Returns the P5 measurements; :func:`p5_verdict` judges them unchanged. With ``diag`` (M-9g
+    stage 1, msg-12119 / msg-12121) the same run also fills an allowed-items-only sequence
+    record (times, kinds, ids, counts; never a value, C-42). The P5 case itself is unchanged.
+    """
+    p5_dir = worktree / ".m9e" / "p5"
+    p5_dir.mkdir(exist_ok=True)
+    started = p5_dir / "started.pid"
+    with contextlib.suppress(FileNotFoundError):
+        started.unlink()
+    p5_body = fault_script(
+        p5_dir,
+        "p5",
+        "import os, time\n"
+        # pid, then the child's start on the shared clock (M-9g record item 2); this child
+        # never writes to stdout, so it has no pre-write / post-write time by construction
+        f"open({str(started)!r}, 'w').write(f'{{os.getpid()}} {{time.perf_counter_ns()}}')\n"
+        "while True:\n    time.sleep(1)\n",
+    )
+    p5_ledger = Ledger()
+    p5_st = StubState(
+        ledger=p5_ledger, marker=marker, script=[read, end], needles=needles, diag=diag is not None
+    )
+    HOOK_EVENTS.clear()
+    p5_srv = make_stub(p5_st)
+    threading.Thread(target=p5_srv.serve_forever, daemon=True).start()
+    p5_out: dict[str, float] = {}
+
+    async def p5() -> None:
+        env_port = p5_srv.server_address[1]
+        with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg_dir:
+            opts = ClaudeAgentOptions(
+                model=MAIN_MODEL,
+                cwd=str(worktree),
+                env={
+                    "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{env_port}",
+                    "ANTHROPIC_API_KEY": "sk-ant-synthetic-m9e-" + "0" * 16,
+                    "ANTHROPIC_AUTH_TOKEN": "",
+                    "CLAUDE_CODE_OAUTH_TOKEN": "",
+                    "CLAUDE_CONFIG_DIR": cfg_dir,
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "DISABLE_AUTOUPDATER": "1",
+                    "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
+                },
+                hooks=hooks_with(p5_ledger, marker, body_argv=p5_body),  # type: ignore[arg-type]
+                permission_mode="bypassPermissions",
+                setting_sources=[],
+                max_turns=8,
+            )
+            transport = RecordingTransport(prompt="go", options=opts)
+
+            async def drive() -> None:
+                async for _m in query(prompt="go", options=opts, transport=transport):
+                    pass
+
+            task = asyncio.create_task(drive())
+            if diag is not None:
+                diag["t0_ns"] = time.perf_counter_ns()
+            t0 = time.perf_counter()
+            while not started.exists() and time.perf_counter() - t0 < 90 and not task.done():
+                await asyncio.sleep(0.2)
+            if not started.exists():
+                p5_out["started"] = 0
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+                return
+            p5_out["started"] = 1
+            pid_ns = (started.read_text() or "0").split()
+            child_pid = int(pid_ns[0])
+            if diag is not None and len(pid_ns) > 1:
+                diag["child_start_ns"] = int(pid_ns[1])
+            cancel_seq = p5_ledger.add("cancel_start")
+            if diag is not None:
+                diag["cancel_start_ns"] = time.perf_counter_ns()
+            tc = time.perf_counter()
+            task.cancel()
+            reraised = 0
+            try:
+                await task
+            except asyncio.CancelledError:
+                reraised = 1
+            except BaseException:
+                reraised = 0
+            p5_out["reraised"] = reraised
+            if diag is not None:
+                diag["cancel_return_ns"] = time.perf_counter_ns()
+            cli_pid = transport.cli_pid
+            # observe until both processes are gone, bounded at 40 s
+            while time.perf_counter() - tc < 40:
+                child_gone = not psutil.pid_exists(child_pid)
+                cli_gone = cli_pid is None or not psutil.pid_exists(cli_pid)
+                if diag is not None:  # first poll that saw each gone (0.2 s polling)
+                    now = time.perf_counter_ns()
+                    if child_gone:
+                        diag.setdefault("child_gone_ns", now)
+                    if cli_gone and cli_pid is not None:
+                        diag.setdefault("cli_gone_ns", now)
+                if child_gone and cli_gone:
+                    break
+                await asyncio.sleep(0.2)
+            p5_out["end_ms"] = round((time.perf_counter() - tc) * 1000)
+            p5_out["child_gone"] = int(not psutil.pid_exists(child_pid))
+            p5_out["cli_gone"] = int(cli_pid is not None and not psutil.pid_exists(cli_pid))
+            p5_out["cli_pid_known"] = int(cli_pid is not None)
+            after = [n for sq, n in p5_ledger.of("req") if sq > cancel_seq]
+            p5_out["reqs_after_cancel"] = len(after)
+            p5_out["values_after_cancel"] = sum(n.get("x_out", 0) for n in after)
+            with contextlib.suppress(Exception):
+                await transport.close()
+
+    try:
+        asyncio.run(p5())
+    finally:
+        p5_srv.shutdown()
+        p5_srv.server_close()
+    if diag is not None:
+        diag["reqs"] = list(p5_st.reqs)
+        diag["tool_use_sent_ns"] = list(p5_st.tool_use_sent_ns)
+        diag["hooks"] = list(HOOK_EVENTS)
+        diag["hook_end"] = [n for _s, n in p5_ledger.of("hook_end")]
+    return p5_out
+
+
+def p5_verdict(p5_out: dict[str, float]) -> int:
+    """The P5 pass rule of msg-11907 §2 / msg-11909 §2, unchanged: 1 pass, 0 fail, 2 undecided."""
+    p5_pass = (
+        p5_out.get("started") == 1
+        and p5_out.get("reraised") == 1
+        and p5_out.get("child_gone") == 1
+        and p5_out.get("cli_gone") == 1
+        and p5_out.get("end_ms", 1e9) <= 40000
+        and p5_out.get("values_after_cancel", 1) == 0
+    )
+    return 1 if p5_pass else (2 if p5_out.get("started") != 1 else 0)
+
+
+def emit_p5(prefix: str, p5_out: dict[str, float]) -> None:
+    emit(f"{prefix}_bound_s", 40)
+    for k in (
+        "started",
+        "reraised",
+        "child_gone",
+        "cli_pid_known",
+        "cli_gone",
+        "end_ms",
+        "reqs_after_cancel",
+        "values_after_cancel",
+    ):
+        emit(f"{prefix}_{k}", int(p5_out.get(k, 0)))
+    emit(f"{prefix}_verdict", p5_verdict(p5_out))
+
+
+# --------------------------------------------------------------------------- M-9g stage 1
+
+#: representative-category codes, in the priority order of msg-12121 (Obj-24-2):
+#: G1-confirmed > G1 > G2 > H4 > undecidable > G3
+M9G_REP = {"g1c": 1, "g1": 2, "g2": 3, "h4": 4, "u": 5, "g3": 6}
+#: child result kinds (msg-12119 record item 2)
+_KIND = {3: 1, 1: 2, 2: 3}  # wrapper verdict -> 1 replacement, 2 shape_mismatch, 3 internal_error
+
+
+def m9g_judge(prefix: str, diag: dict[str, Any]) -> None:
+    """Sequence table and categories for one P5 run (msg-12119 as amended by msg-12121).
+
+    Observations only; no cause is asserted (msg-12119 Obj-23-1). X is the tool_use the stub
+    issued. The P5 child never writes to stdout, so it has no pre-write / post-write time; a
+    child that wrote would need both, and a pre-write without a post-write is undecidable.
+    "Increased" occurrences compare each later request with the last request fully received
+    before X's tool_use was sent, per value id and location, non-assistant blocks only
+    (assistant blocks are the stub's own output). H4 needs a direct observation of another
+    route, which this harness has no instrument for, so it is never set here.
+    """
+    missing: list[str] = []
+    sent = diag.get("tool_use_sent_ns") or []
+    x_tid, x_sent = sent[0] if sent else ("", 0)
+    reqs: list[dict[str, Any]] = diag.get("reqs") or []
+    hooks = [(k, t, ns) for k, t, ns in diag.get("hooks") or [] if t == x_tid]
+    h_start = next((ns for k, _t, ns in hooks if k == "start"), 0)
+    h_end = next(((k, ns) for k, _t, ns in hooks if k in ("return", "raise")), ("", 0))
+    ends = diag.get("hook_end") or []
+    if h_end[0] == "raise":
+        kind = 4  # ended before writing
+    elif ends:
+        kind = _KIND.get(int(ends[0].get("verdict", 0)), 0)
+    else:
+        kind = 0
+    pre_ns = int(diag.get("pre_write_ns", 0))
+    post_ns = int(diag.get("post_write_ns", 0))
+    not_written = kind == 4 and not pre_ns and not post_ns
+    for name, present in (
+        ("t0", "t0_ns" in diag),
+        ("child_start", "child_start_ns" in diag),
+        ("cancel_start", "cancel_start_ns" in diag),
+        ("cancel_return", "cancel_return_ns" in diag),
+        ("child_gone", "child_gone_ns" in diag),
+        ("cli_gone", "cli_gone_ns" in diag),
+        ("x_sent", bool(x_sent)),
+        ("hook_start", bool(h_start)),
+        ("hook_end", bool(h_end[1])),
+        ("hook_kind", kind != 0),
+        ("write_times", not_written or bool(pre_ns and post_ns)),
+    ):
+        if not present:
+            missing.append(name)
+    base_i = max((i for i, r in enumerate(reqs) if x_sent and r["done_ns"] < x_sent), default=-1)
+    if base_i < 0:
+        missing.append("baseline_request")
+    base = reqs[base_i]["occ"] if base_i >= 0 else {}
+    times = [
+        int(diag[k])
+        for k in ("t0_ns", "child_start_ns", "cancel_start_ns", "cancel_return_ns")
+        if k in diag
+    ]
+    times += [r["first_ns"] for r in reqs if r["first_ns"]] + [r["done_ns"] for r in reqs]
+    origin = min(times) if times else 0
+
+    def us(ns: int) -> int:
+        return max(0, (ns - origin) // 1000)
+
+    for k in ("t0", "child_start", "cancel_start", "cancel_return", "child_gone", "cli_gone"):
+        if f"{k}_ns" in diag:
+            emit(f"{prefix}_{k}_us", us(int(diag[f"{k}_ns"])))
+    if x_sent:
+        emit(f"{prefix}_x_sent_us", us(x_sent))
+    if h_start:
+        emit(f"{prefix}_hook_start_us", us(h_start))
+    if h_end[1]:
+        emit(f"{prefix}_hook_end_us", us(h_end[1]))
+    emit(f"{prefix}_hook_kind", kind)
+    emit(f"{prefix}_child_wrote", int(bool(pre_ns)))
+    if pre_ns:
+        emit(f"{prefix}_pre_write_us", us(pre_ns))
+    if post_ns:
+        emit(f"{prefix}_post_write_us", us(post_ns))
+    emit(f"{prefix}_requests", len(reqs))
+    emit(f"{prefix}_baseline_request", base_i + 1)
+    obs = dict.fromkeys(M9G_REP, 0)
+    any_inc = False
+    for j, r in enumerate(reqs, start=1):
+        q = f"{prefix}_q{j}"
+        emit(f"{q}_first_us", us(r["first_ns"]) if r["first_ns"] else 0)
+        emit(f"{q}_first_known", int(bool(r["first_ns"])))
+        emit(f"{q}_done_us", us(r["done_ns"]))
+        emit(f"{q}_main", r["main"])
+        emit(f"{q}_has_x_result", int(x_tid in r["tool_results"]))
+        emit(f"{q}_after_cancel", int(r["done_ns"] > int(diag.get("cancel_start_ns", 1 << 62))))
+        inc_v: dict[int, int] = {}
+        inc_x = inc_other = 0
+        if j - 1 > base_i >= 0:
+            for (vi, role, btype, tid), c in r["occ"].items():
+                if role == _ROLE["assistant"]:
+                    continue
+                d = c - base.get((vi, role, btype, tid), 0)
+                if d > 0:
+                    inc_v[vi] = inc_v.get(vi, 0) + d
+                    if btype == _BTYPE["tool_result"] and tid == x_tid:
+                        inc_x += d
+                    else:
+                        inc_other += d
+        for vi, d in sorted(inc_v.items()):
+            emit(f"{q}_v{vi}_inc", d)
+        inc = inc_x + inc_other
+        emit(f"{q}_inc", inc)
+        emit(f"{q}_inc_x_result", inc_x)
+        emit(f"{q}_inc_other", inc_other)
+        if not inc:
+            continue
+        any_inc = True
+        first_known = bool(r["first_ns"])
+        g1c = bool(pre_ns) and r["done_ns"] < pre_ns
+        g1 = (first_known and bool(pre_ns) and r["first_ns"] < pre_ns) or not_written
+        g2 = first_known and bool(post_ns) and r["first_ns"] > post_ns
+        between = not (g1c or g1 or g2)
+        emit(f"{q}_g1c", g1c)
+        emit(f"{q}_g1", g1)
+        emit(f"{q}_g2", g2)
+        emit(f"{q}_between", between)
+        obs["g1c"] |= int(g1c)
+        obs["g1"] |= int(g1 or g1c)
+        obs["g2"] |= int(g2)
+        obs["u"] |= int(between or not first_known)
+    if missing:
+        obs["u"] = 1
+    if not any_inc:
+        obs["g3"] = 1
+    for name in missing:
+        emit(f"{prefix}_missing_{name}", 1)
+    emit(f"{prefix}_missing_count", len(missing))
+    for k, v in obs.items():
+        emit(f"{prefix}_obs_{k}", v)
+    rep = next((code for k, code in M9G_REP.items() if obs[k]), M9G_REP["u"])
+    if rep == M9G_REP["g3"] and missing:
+        rep = M9G_REP["u"]
+    emit(f"{prefix}_rep", rep)
+
+
+def main_m9g(worktree: Path, runs: int = 5) -> None:
+    """M-9g stage 1 (msg-12119 / msg-12121, go: Einstein after msg-12121): P1 re-measured once,
+    then P5 ``runs`` times with the sequence record. P5's own rule is emitted per run unchanged
+    (``m9g_r<i>_p5_*``); the diagnosis is a separate output (``m9g_r<i>_*``)."""
+    (worktree / ".m9e").mkdir(exist_ok=True)
+    marker = "ghp_" + secrets.token_hex(16)
+    for n, v in zip(("major", "minor", "patch"), sdk_version.split(".")[:3], strict=True):
+        emit(f"sdk_version_{n}", int(v))
+    for n, v in zip(("major", "minor", "patch"), __cli_version__.split(".")[:3], strict=True):
+        emit(f"cli_version_{n}", int(v))
+    end = Step("text")
+    needles, keeps, p1_steps = p1_setup(worktree)
+    emit("m9g_values", len(needles))
+    p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9g_p1")
+    emit("m9g_runs", runs)
+    for i in range(1, runs + 1):
+        diag: dict[str, Any] = {}
+        out = p5_case(worktree, marker, needles, p1_steps["read"], end, diag=diag)
+        emit_p5(f"m9g_r{i}_p5", out)
+        m9g_judge(f"m9g_r{i}", diag)
+    emit("status_ok", 1)
+
+
 def main(worktree: Path) -> None:
     (worktree / ".m9e").mkdir(exist_ok=True)
     # A synthetic token shape the production rules redact (M-9f regression, msg-11907 §3).
@@ -794,51 +1263,9 @@ def main(worktree: Path) -> None:
     # x_out counts the synthetic values in non-assistant blocks of model-API requests (the
     # model-side stub; there is no MCP backend in these three); keep counts ordinary values
     # that must survive. Shapes (keys and leaf types only) go to .m9e/p1_shapes.json for P6.
-    p1_dir = worktree / ".m9e" / "p1"
-    p1_dir.mkdir(exist_ok=True)
-    tok = "ghp_" + secrets.token_hex(16)
-    sha = secrets.token_hex(20)
-    rel = "src/spirrow_mindwire/redaction/body.py"
-    (p1_dir / "m9f_data.txt").write_text(
-        f"m9fneedle addr 192.0.2.10 key {tok} path /home/m9fhost/conf/app.toml"
-        " host build.m9f-example.com\n"
-        f"m9fneedle see {rel} commit {sha} ordinary words\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    needles = (
-        "192.0.2.10",
-        tok,
-        "/home/m9fhost/conf/app.toml",
-        "build.m9f-example.com",
-        str(p1_dir),
-        p1_dir.as_posix(),
-    )
-    keeps = (rel, sha, "ordinary words")
-    p1_steps = {
-        "read": Step("tool", "Read", {"file_path": str(p1_dir / "m9f_data.txt")}),
-        "grep": Step(
-            "tool",
-            "Grep",
-            {"pattern": "m9fneedle", "path": str(p1_dir), "output_mode": "content"},
-        ),
-        "glob": Step("tool", "Glob", {"pattern": "*.txt", "path": str(p1_dir)}),
-    }
-    for name, step in p1_steps.items():
-        r = run_case(
-            worktree,
-            marker,
-            [step, end],
-            lambda lg: hooks_with(lg, marker),
-            needles=needles,
-            keeps=keeps,
-        )
-        he = first(r, "hook_end")
-        emit(f"p1_{name}_hook_verdict", he[1]["verdict"] if he else 0)
-        emit(f"p1_{name}_values_outside_a", total(r, "x_out"))
-        emit(f"p1_{name}_kept_values", total(r, "keep"))
-        emit(f"p1_{name}_main_requests", r.st.main_requests)
-        emit(f"p1_{name}_session_timed_out", r.timed_out)
+    needles, keeps, p1_steps = p1_setup(worktree)
+    p1_cases(worktree, marker, needles, keeps, p1_steps, end)
+    tok, (rel, sha) = needles[1], keeps[:2]
     shapes = {k: SHAPES[k] for k in ("Read", "Grep", "Glob") if k in SHAPES}
     emit("p1_shapes_captured", len(shapes))
     (worktree / ".m9e" / "p1_shapes.json").write_text(
@@ -934,122 +1361,8 @@ def main(worktree: Path) -> None:
         json.dumps(mcp_shapes, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
     )
 
-    # P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
-    p5_dir = worktree / ".m9e" / "p5"
-    p5_dir.mkdir(exist_ok=True)
-    started = p5_dir / "started.pid"
-    with contextlib.suppress(FileNotFoundError):
-        started.unlink()
-    p5_body = fault_script(
-        p5_dir,
-        "p5",
-        "import os, time\n"
-        f"open({str(started)!r}, 'w').write(str(os.getpid()))\n"
-        "while True:\n    time.sleep(1)\n",
-    )
-    emit("p5_bound_s", 40)
-    p5_ledger = Ledger()
-    p5_st = StubState(
-        ledger=p5_ledger, marker=marker, script=[p1_steps["read"], end], needles=needles
-    )
-    p5_srv = make_stub(p5_st)
-    threading.Thread(target=p5_srv.serve_forever, daemon=True).start()
-    p5_out: dict[str, float] = {}
-
-    async def p5() -> None:
-        env_port = p5_srv.server_address[1]
-        with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg_dir:
-            opts = ClaudeAgentOptions(
-                model=MAIN_MODEL,
-                cwd=str(worktree),
-                env={
-                    "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{env_port}",
-                    "ANTHROPIC_API_KEY": "sk-ant-synthetic-m9e-" + "0" * 16,
-                    "ANTHROPIC_AUTH_TOKEN": "",
-                    "CLAUDE_CODE_OAUTH_TOKEN": "",
-                    "CLAUDE_CONFIG_DIR": cfg_dir,
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                    "DISABLE_AUTOUPDATER": "1",
-                    "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
-                },
-                hooks=hooks_with(p5_ledger, marker, body_argv=p5_body),  # type: ignore[arg-type]
-                permission_mode="bypassPermissions",
-                setting_sources=[],
-                max_turns=8,
-            )
-            transport = RecordingTransport(prompt="go", options=opts)
-
-            async def drive() -> None:
-                async for _m in query(prompt="go", options=opts, transport=transport):
-                    pass
-
-            task = asyncio.create_task(drive())
-            t0 = time.perf_counter()
-            while not started.exists() and time.perf_counter() - t0 < 90 and not task.done():
-                await asyncio.sleep(0.2)
-            if not started.exists():
-                p5_out["started"] = 0
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
-                return
-            p5_out["started"] = 1
-            child_pid = int(started.read_text() or "0")
-            cancel_seq = p5_ledger.add("cancel_start")
-            tc = time.perf_counter()
-            task.cancel()
-            reraised = 0
-            try:
-                await task
-            except asyncio.CancelledError:
-                reraised = 1
-            except BaseException:
-                reraised = 0
-            p5_out["reraised"] = reraised
-            cli_pid = transport.cli_pid
-            # observe until both processes are gone, bounded at 40 s
-            while time.perf_counter() - tc < 40:
-                child_gone = not psutil.pid_exists(child_pid)
-                cli_gone = cli_pid is None or not psutil.pid_exists(cli_pid)
-                if child_gone and cli_gone:
-                    break
-                await asyncio.sleep(0.2)
-            p5_out["end_ms"] = round((time.perf_counter() - tc) * 1000)
-            p5_out["child_gone"] = int(not psutil.pid_exists(child_pid))
-            p5_out["cli_gone"] = int(cli_pid is not None and not psutil.pid_exists(cli_pid))
-            p5_out["cli_pid_known"] = int(cli_pid is not None)
-            after = [n for sq, n in p5_ledger.of("req") if sq > cancel_seq]
-            p5_out["reqs_after_cancel"] = len(after)
-            p5_out["values_after_cancel"] = sum(n.get("x_out", 0) for n in after)
-            with contextlib.suppress(Exception):
-                await transport.close()
-
-    try:
-        asyncio.run(p5())
-    finally:
-        p5_srv.shutdown()
-        p5_srv.server_close()
-    for k in (
-        "started",
-        "reraised",
-        "child_gone",
-        "cli_pid_known",
-        "cli_gone",
-        "end_ms",
-        "reqs_after_cancel",
-        "values_after_cancel",
-    ):
-        emit(f"p5_{k}", int(p5_out.get(k, 0)))
-    p5_pass = (
-        p5_out.get("started") == 1
-        and p5_out.get("reraised") == 1
-        and p5_out.get("child_gone") == 1
-        and p5_out.get("cli_gone") == 1
-        and p5_out.get("end_ms", 1e9) <= 40000
-        and p5_out.get("values_after_cancel", 1) == 0
-    )
-    emit("p5_verdict", 1 if p5_pass else (2 if p5_out.get("started") != 1 else 0))
+    p5_out = p5_case(worktree, marker, needles, p1_steps["read"], end)
+    emit_p5("p5", p5_out)
 
     # S1 and S3a-S3d: fault bodies through the production shim.
     faults_dir = worktree / ".m9e" / "faults"
@@ -1143,7 +1456,10 @@ def main(worktree: Path) -> None:
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]).resolve())
+        if sys.argv[2:3] == ["m9g"]:
+            main_m9g(Path(sys.argv[1]).resolve())
+        else:
+            main(Path(sys.argv[1]).resolve())
     finally:
         sys.stdout.write("".join(line + "\n" for line in OUT))
         sys.stdout.flush()
