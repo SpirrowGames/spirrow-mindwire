@@ -115,7 +115,7 @@ from .conductor.run_budget import (
     run_with_budget,
     validate_budgets,
 )
-from .conductor.session_board import HolderNotice, SessionBoard
+from .conductor.session_board import HolderNotice, RowOpenNotice, SessionBoard
 from .conductor.session_claim_store import ENV_SLOT_TURN_ID, ClaimStore
 from .conductor.spawn_refused import (
     SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
@@ -135,11 +135,12 @@ from .config import (
     resolve_thread_references_index_path,
     resolve_tier_c_decisions_log_path,
     resolve_tierc_annotations_path,
-    resolve_tierc_rules_path,
+    resolve_tierc_docs_clone,
     resolve_tierc_rules_snapshot_dir,
     resolve_turn_ref_snapshot_dir,
 )
 from .decider.annotation import ANNOTATING_TIERC_MODES
+from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
 from .design_conditions import DesignConditionsPolicy
 from .design_conditions import build_policy as build_design_conditions_policy
@@ -179,6 +180,7 @@ from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
+from .precedents import NoPrecedentSource, PrecedentsInjector
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -188,7 +190,6 @@ from .preflight import (
     emit_preflight_ok,
     emit_preflight_refused_payload,
     preflight_gate,
-    tierc_rules_drift,
 )
 from .repo_projects import load_repo_project_map
 from .slot_continuation import (
@@ -1313,10 +1314,17 @@ def build_conductor(
                 genuine_max=dec_cfg.thresholds.tierc_genuine_max,
                 spurious_min=dec_cfg.thresholds.tierc_spurious_min,
             ),
-            # tierc-v2 (msg-4380 / 4382 / 4384): the rules file is read here, once; a missing or
-            # malformed file refuses startup through the ValueError below.
+            # tierc-v2: the six articles come from spirrow-docs main (Magickit → clone →
+            # clone-stale, T-tierc-rules-source-in-spirrow-docs msg-11809 §3) and are re-read for
+            # every judgement. A missing clone or no valid version refuses startup through the
+            # ValueError below (§3-4).
             questions=dec_cfg.tierc.questions,
-            rules_path=resolve_tierc_rules_path(settings),
+            rules_source=TierCRulesSource(
+                clone=resolve_tierc_docs_clone(settings),
+                docs_path=dec_cfg.tierc.source.docs_path,
+                fetch_min_interval_s=dec_cfg.tierc.source.fetch_min_interval_s,
+                magickit=magickit_mcp_fetcher(),
+            ),
             # msg-4631 / 4633 / 5130: the loaded bytes are saved by sha256; never refuses startup.
             snapshot_dir=resolve_tierc_rules_snapshot_dir(settings),
             v2_thresholds=TierCV2Thresholds(
@@ -1326,15 +1334,6 @@ def build_conductor(
         )
     except ValueError as exc:
         raise SystemExit(f"decider misconfigured ([decider] in mindwire.toml): {exc}") from exc
-    if decider is not None and dec_cfg.tierc.questions == "tierc-v2":
-        # msg-9912 A: the runtime rules file Jev just loaded vs the packaged template. A warning,
-        # never a refusal (Einstein msg-9913): the runtime file may differ on purpose.
-        try:
-            drift = tierc_rules_drift(resolve_tierc_rules_path(settings))
-        except ValueError as exc:  # TierCRulesError; build_decider read it a moment ago
-            drift = f"tierc rules file could not be compared with the template: {exc}"
-        if drift is not None:
-            logger.warning("decider: %s", drift)
     # One INFO line each, on every start, whatever the value (DECIDED 2e-1b, the msg-4748
     # recurrence fix): the Decider sat at backend=off for days with nothing in the log to say so.
     # ``built`` is whether a Decider object exists — the only fact the hook acts on.
@@ -1391,6 +1390,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
+            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
+            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            precedents_injector=PrecedentsInjector(
+                NoPrecedentSource(), settings.paths.data_dir / "state"
+            ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
             # (absent, ``verify_only``, unknown) offers nothing (msg-7960 Obj-5-1).
@@ -1497,6 +1502,20 @@ def print_holder_notice(notice: HolderNotice) -> None:
     print(SESSION_BOARD_HOLDER_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
 
 
+#: The stdout prefix of one claimed row a run could not end (T-session-board-rows-leak-without-
+#: host-crash D-2). The sweep turns each line into an operator notification whatever the exit
+#: code of the run (deploy/run-conductor-scheduled.ps1, Get-SessionBoardRowOpenNotices).
+SESSION_BOARD_ROW_OPEN_PREFIX = "MINDWIRE_SESSION_BOARD_ROW_OPEN "
+
+
+def print_row_open_notice(notice: RowOpenNotice) -> None:
+    """Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to a
+    chatroom thread. The reader is the operator; the surface is the sweep's Discord notice built
+    from this stdout line (fallback surface (1), the tick's own output). No token is in it
+    (tests/test_conductor_session_board_wiring.py::test_row_open_notice_has_no_token)."""
+    print(SESSION_BOARD_ROW_OPEN_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
+
+
 def build_session_board(
     settings: MindwireSettings,
     mcp: McpToolCaller,
@@ -1524,6 +1543,7 @@ def build_session_board(
         turn_id=(env.get(ENV_SLOT_TURN_ID) or "").strip() or None,
         repo_dir=str(repo_dir) if repo_dir is not None else None,
         holder_sink=print_holder_notice,
+        row_open_sink=print_row_open_notice,
     )
 
 

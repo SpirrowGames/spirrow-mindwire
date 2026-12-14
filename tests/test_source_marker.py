@@ -879,3 +879,66 @@ def test_backend_set_round_trips_through_the_marker() -> None:
     parsed = parse_attestation_marker(render_attestation_marker(record))
     assert parsed == record
     assert split_backends(parsed.backend) == frozenset({"codex", "gemini-fallback"})
+
+
+# --------------------------------------------------------------------------- #
+# PR-1b (T-discretion-precedents-inject-into-role-turns msg-11785): the
+# precedents line joins the block BEFORE source/attest, so attest stays last.
+# --------------------------------------------------------------------------- #
+
+_PRECEDENTS_LINE = "<!-- precedents: state=no_source -->"
+
+
+@pytest.mark.parametrize("with_source", [False, True])
+@pytest.mark.parametrize("with_attest", [False, True])
+@pytest.mark.parametrize("with_precedents", [False, True])
+def test_append_markers_line_order_over_every_combination(
+    with_source: bool, with_attest: bool, with_precedents: bool
+) -> None:
+    """All 8 presence combinations: precedents → source → attest, attest always last."""
+    opts = _options(env={"ANTHROPIC_BASE_URL": "http://{{IP_SERVICES}}:8110"}, model="naysayer")
+    record = _attestation()
+    expected = [
+        line
+        for line, present in (
+            (_PRECEDENTS_LINE, with_precedents),
+            (render_source_marker(opts), with_source),
+            (render_attestation_marker(record), with_attest),
+        )
+        if present
+    ]
+    body = "critique body\n\nNEXT: Bohr\n"
+    stamped = append_markers(
+        body,
+        opts if with_source else None,
+        record if with_attest else None,
+        precedents_marker=_PRECEDENTS_LINE if with_precedents else None,
+    )
+    if not expected:
+        assert stamped == body  # byte-identical
+        return
+    assert stamped == "critique body\n\nNEXT: Bohr\n\n" + "\n".join(expected)
+    # Same order on an empty body, with no leading blank line.
+    assert append_markers(
+        "",
+        opts if with_source else None,
+        record if with_attest else None,
+        precedents_marker=_PRECEDENTS_LINE if with_precedents else None,
+    ) == "\n".join(expected)
+    parsed = parse_attestation_marker(stamped)
+    if with_attest:
+        assert parsed == record
+    else:
+        assert parsed is None
+
+
+def test_attest_followed_by_a_precedents_line_still_reads_as_unattested() -> None:
+    """The reverse check: the parser stays strict — attest not last → ``None``.
+
+    This is exactly the shape PR-1's dispatcher produced; PR-1b fixes the
+    writer, not the reader.
+    """
+    opts = _options()
+    stamped = append_markers("critique body", opts, _attestation())
+    assert parse_attestation_marker(stamped) is not None
+    assert parse_attestation_marker(f"{stamped}\n{_PRECEDENTS_LINE}") is None

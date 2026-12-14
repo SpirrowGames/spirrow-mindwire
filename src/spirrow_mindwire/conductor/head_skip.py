@@ -268,6 +268,20 @@ TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
 )
 
 
+# T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741): a run
+# that stopped because the session board claim did not clear spawned no role. Deliberately NOT
+# in :data:`TERMINAL_STOP_REASONS`: the claim is decided by the board, not by the head, so the
+# same head launched again resumes as soon as the blocking row is closed. Nor is its launch
+# counted toward the stall watchdog: :func:`commit_terminal` takes back the one
+# ``launches_same_head`` step its :func:`commit_launch` added (pinned by
+# tests/test_claim_refused_stop.py::test_claim_refused_launch_is_not_counted_toward_stall), or the
+# third refused launch would post a STALLED notice ending ``NEXT: human`` and park the thread
+# behind a head move again. The backoff (``launch_attempts``) is kept, so a row that stays open
+# is retried at most once per backoff cap, with no inference. A string, like
+# :data:`TERMINAL_STOP_REASONS`, so the sweep CLI need not import the conductor.
+CLAIM_REFUSED_STOP_REASON = "claim_refused"
+
+
 class Decision(StrEnum):
     """The three possible verdicts for a single candidate on a single tick."""
 
@@ -385,10 +399,12 @@ class Record:
     # runs and the status would otherwise be invisible. ``""`` fails open in Stage 0.
     last_observed_status: str = ""
     # T42 stall watchdog: how many LAUNCHes in a row were committed on ``head_msg_id_at_launch``,
-    # counting the latest one. Launch family: only :func:`commit_launch` changes it (+1 on the
-    # same head, back to 1 on a different head); a DEFER, SKIP, park or observation leaves it
-    # alone, so a backoff tick can never move the stall threshold (Bohr, T-silent-stops thread,
-    # instruction 1). It is keyed on ``head_msg_id_at_launch`` and deliberately NOT on
+    # counting the latest one. Launch family: :func:`commit_launch` changes it (+1 on the
+    # same head, back to 1 on a different head), and :func:`commit_terminal` takes that step back
+    # after a ``claim_refused`` run (:data:`CLAIM_REFUSED_STOP_REASON`) and only then; a DEFER,
+    # SKIP, park or observation leaves it alone, so a backoff tick can never move the stall
+    # threshold (Bohr, T-silent-stops thread, instruction 1). It is keyed on
+    # ``head_msg_id_at_launch`` and deliberately NOT on
     # ``last_observed_head_msg_id``, which moves on every evaluation. An observed count of this
     # module's own actions, not a derived schedule value, so it fits the all-observation rule
     # above (Einstein Objection 2). ``0`` = never launched, or a record written before the field
@@ -896,9 +912,16 @@ def commit_terminal(
     thread parked on an outcome that has since been superseded. Giving the caller one
     unconditional call to make after every run is also what keeps the wrapper simple enough to
     get right.
+
+    One reason also moves the launch family: :data:`CLAIM_REFUSED_STOP_REASON` takes back the
+    ``launches_same_head`` step of the launch it ends (never below 0), because a refused claim
+    spawned nothing and is not evidence that this head stalls.
     """
     terminal = reason in TERMINAL_STOP_REASONS
     base = record if record is not None else Record()
+    launches_same_head = base.launches_same_head
+    if reason == CLAIM_REFUSED_STOP_REASON:
+        launches_same_head = max(0, launches_same_head - 1)
     return Record(
         last_launch_at=base.last_launch_at,
         nomination_at_launch=base.nomination_at_launch,
@@ -913,8 +936,8 @@ def commit_terminal(
         last_observed_status=base.last_observed_status,
         terminal_stop_reason=reason if terminal else "",
         terminal_head_msg_id=head_msg_id if terminal and head_msg_id else "",
-        # Launch family — an outcome never moves it (T42).
-        launches_same_head=base.launches_same_head,
+        # Launch family — an outcome moves it only to take back a refused claim's launch (above).
+        launches_same_head=launches_same_head,
     )
 
 

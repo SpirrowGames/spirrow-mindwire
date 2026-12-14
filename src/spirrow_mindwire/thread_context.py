@@ -263,6 +263,10 @@ def build_turn_prompt(event: ChatroomEvent, own_role: Role, closing: str) -> str
     # from other threads, before the history. Absent -> no block, so the prompt is unchanged.
     if event.references_notice:
         blocks.append(event.references_notice)
+    # T-discretion-precedents-inject-into-role-turns D-2: right after the references, before the
+    # history. Absent -> no block, so the prompt is unchanged.
+    if event.precedents_notice:
+        blocks.append(event.precedents_notice)
     if history:
         blocks.append(history)
     blocks.append(f"New message from {payload.author}:\n\n{payload.body}")
