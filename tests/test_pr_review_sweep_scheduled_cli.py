@@ -30,6 +30,7 @@ from spirrow_mindwire.pr_review_sweep.phase2 import (
 )
 from spirrow_mindwire.pr_review_sweep.scheduled import ScheduledInputs
 
+_SHIPPED = cli.SCHEDULED_CLOSE_SHIPPED  # read before any fixture patches it (msg-12214)
 _NOW = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
 
 
@@ -421,7 +422,8 @@ def test_invalid_utf8_latch_counts_as_set_and_can_be_cleared(tmp_path: Path) -> 
 
 def test_enable_is_refused_in_this_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """msg-12199: ``--enable`` with a passing ledger closes nothing; the record says why."""
-    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", False)
+    assert _SHIPPED is False
+    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", _SHIPPED)
     tick = _Tick()
     record, path = _run(tick, tmp_path)
     assert tick.seen[0][1].enabled is False
