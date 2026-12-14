@@ -915,6 +915,201 @@ Check "the daily digest is given the Summon lines from Get-SummonDigestLines (PR
     $digestArgsAssign[0].Right.Extent.Text -match '-SummonByKey\s+\$summonByKey' -and $digestArgsAssign[0].Right.Extent.Text -match '-Dispositions\s+\$dispositions')
 Check "the wrapper never spells the resume flags itself (the lib decides)" (-not $wrapperText.Contains('--resume-notice-') -and -not $wrapperText.Contains('--summon-owner-project'))
 
+# =============================================================================================
+# Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick, design v4: Bohr msg-12268
+# §1, msg-12270 §1-§2, msg-12272 §1-§2). (i)-(vii) are the design's test list. Every tick reads the
+# saved class back from a JSON "disk" (a string, ConvertTo-Json / Get-JsonState-shaped round trip),
+# so a value that was not written cannot leak into the next tick through memory.
+Write-Host "role-lane alternation — order, state transitions, and the saved value read back each tick"
+function New-ShortVerdict { [PSCustomObject]@{ decision = 'launch'; token = 'heisenberg'; reason = 'test'; turn_class = 'short' } }
+function New-NormalVerdict { [PSCustomObject]@{ decision = 'launch'; token = 'heisenberg'; reason = 'test'; turn_class = 'normal' } }
+function Read-RoleDisk {
+    param([hashtable]$Disk)
+    if ($null -eq $Disk.json) { return @{} }
+    try {
+        $o = $Disk.json | ConvertFrom-Json
+        if ($o -isnot [PSCustomObject]) { return @{} }
+        $h = @{}; foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value }; return $h
+    } catch { return @{} }   # Get-JsonState: unreadable -> empty
+}
+# One tick: the dispatch loop with the role-class read / order / rewrite / save, as the wrapper does.
+function Invoke-SimRoleTick {
+    param(
+        [array]$Candidates, [hashtable]$Verdicts, [hashtable]$State, [datetime]$Now, [hashtable]$Disk,
+        [int]$LaunchBudget = 120, [double]$PreLoop = 10,
+        [scriptblock]$RunSeconds = { param($k) 1 },
+        [scriptblock]$Rounds = { param($k) 1 },
+        [scriptblock]$LeaseOk = { param($k) $true },
+        [scriptblock]$WriteFails = { $false }
+    )
+    $logs = [System.Collections.ArrayList]::new()
+    Update-LaunchWaitFromVerdicts -EvaluatedState $State -Verdicts $Verdicts -Now $Now
+    $cls0 = ConvertTo-RoleClassState (Read-RoleDisk $Disk)
+    $ordered = Get-OrderedSweepCandidates -Candidates $Candidates -Verdicts $Verdicts -EvaluatedState $State -Now $Now -LastWorkedRoleClass $cls0
+    $sched = New-LaunchScheduler -LaunchBudgetSeconds $LaunchBudget -GateBudgetSeconds 60
+    $t = $PreLoop; $launched = @(); $worked = $null; $roleOrder = @()
+    foreach ($c in $ordered) {
+        $v = if ($Verdicts.ContainsKey($c.key)) { $Verdicts[$c.key] } else { $null }
+        $lane = Get-SweepLane -Verdict $v
+        if ($lane -eq 'none') { continue }
+        if ($lane -eq 'role') { $roleOrder += $c.key }
+        $adm = Request-LaunchAdmission -Scheduler $sched -Lane $lane -Key $c.key -TickElapsed $t -LoopElapsed ($t - $PreLoop)
+        if (-not $adm.admit) { if ($adm.scope -eq 'break') { break }; continue }
+        if (-not (& $LeaseOk $c.key)) { Complete-LaunchAttempt -Scheduler $sched -Lane $lane -Outcome 'lease-busy'; $t += 0.5; continue }
+        Complete-LaunchAttempt -Scheduler $sched -Lane $lane -Outcome 'launched'
+        Clear-LaunchWait -EvaluatedState $State -Key $c.key
+        $launched += $c.key
+        $t += (& $RunSeconds $c.key)
+        $rnd = & $Rounds $c.key
+        $tc = Get-SweepTurnClass -Verdict $v
+        if ($rnd -gt 0 -and $lane -eq 'role') {
+            $worked = $c.key
+            $next = Get-NextRoleClassState -Current $cls0 -Lane $lane -Rounds $rnd -TurnClass $tc
+            $fail = & $WriteFails
+            $null = Save-RoleClassState -Value $next -Write { param($st) if ($fail) { throw 'disk full' }; $Disk.json = ($st | ConvertTo-Json) } `
+                -Log { param($m) [void]$logs.Add($m) }
+        }
+        if ((Get-PostRunAction -Lane $lane -Rounds $rnd) -eq 'break') { break }
+    }
+    return @{ launched = $launched; worked = $worked; state_read = $cls0; roleOrder = $roleOrder; logs = $logs; sched = $sched
+              state_after = (ConvertTo-RoleClassState (Read-RoleDisk $Disk)) }
+}
+# Two short (s1, s2) and two normal (n1, n2) candidates that are LAUNCH every tick, so both classes
+# always have a workable candidate. A gate candidate is added where a test needs one.
+$cAlt = @((New-Cand 'p/T-n1'), (New-Cand 'p/T-s1'), (New-Cand 'p/T-n2'), (New-Cand 'p/T-s2'))
+$vAlt = @{ 'p/T-n1' = (New-NormalVerdict); 'p/T-n2' = (New-NormalVerdict); 'p/T-s1' = (New-ShortVerdict); 'p/T-s2' = (New-ShortVerdict) }
+function Get-Cls { param([string]$k) if ($k -like '*-s*') { 'short' } else { 'normal' } }
+
+# Verdict reading: only an exact `short` is short.
+Check "turn class: short / normal / missing / garbage" (
+    (Get-SweepTurnClass -Verdict (New-ShortVerdict)) -eq 'short' -and (Get-SweepTurnClass -Verdict (New-NormalVerdict)) -eq 'normal' -and
+    (Get-SweepTurnClass -Verdict (New-Verdict)) -eq 'normal' -and
+    (Get-SweepTurnClass -Verdict ([PSCustomObject]@{ decision = 'launch'; turn_class = 'SHORT' })) -eq 'normal' -and
+    (Get-SweepTurnClass -Verdict $null) -eq 'normal')
+
+# (i) state normal -> short first; (ii) state short -> normal first.
+$stA = @{}
+$ordN = @((Get-OrderedSweepCandidates -Candidates $cAlt -Verdicts $vAlt -EvaluatedState $stA -Now $t0 -LastWorkedRoleClass 'normal') | ForEach-Object { $_.key }) -join ','
+Check "(i) state normal: short (oldest first) then normal" ($ordN -eq 'p/T-s1,p/T-s2,p/T-n1,p/T-n2') "got=$ordN"
+$ordS = @((Get-OrderedSweepCandidates -Candidates $cAlt -Verdicts $vAlt -EvaluatedState $stA -Now $t0 -LastWorkedRoleClass 'short') | ForEach-Object { $_.key }) -join ','
+Check "(ii) state short: normal (oldest first) then short" ($ordS -eq 'p/T-n1,p/T-n2,p/T-s1,p/T-s2') "got=$ordS"
+$stOld = @{ 'p/T-s2' = @{ launch_wait_since = $t0.AddHours(-2).ToString('o') } }
+$ordW = @((Get-OrderedSweepCandidates -Candidates $cAlt -Verdicts $vAlt -EvaluatedState $stOld -Now $t0 -LastWorkedRoleClass 'normal') | ForEach-Object { $_.key }) -join ','
+Check "(i) inside a class, oldest launch_wait_since first" ($ordW -eq 'p/T-s2,p/T-s1,p/T-n1,p/T-n2') "got=$ordW"
+
+# (iii) both classes wait for 6 ticks, a role works every tick: normal works at least 3 times, and
+# no two worked ticks in a row are both short.
+$diskA = @{ json = (@{ last_worked_role_class = 'normal' } | ConvertTo-Json) }
+$stA = @{}; $seq = @()
+for ($i = 0; $i -lt 6; $i++) {
+    $r = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stA -Now $t0.AddMinutes($i) -Disk $diskA
+    $seq += (Get-Cls $r.worked)
+}
+$normals = @($seq | Where-Object { $_ -eq 'normal' }).Count
+$twoShort = $false; for ($i = 1; $i -lt $seq.Count; $i++) { if ($seq[$i] -eq 'short' -and $seq[$i - 1] -eq 'short') { $twoShort = $true } }
+Check "(iii) 6 worked ticks: normal worked >= 3, never two short in a row" ($normals -ge 3 -and -not $twoShort) "seq=$($seq -join ',')"
+
+# (iii') short works; a gate spends the budget (no role works); normal must go first next; repeat.
+$cAltG = @($cAlt) + @(New-Cand 'p/T-gate')
+$vAltG = $vAlt.Clone(); $vAltG['p/T-gate'] = New-Verdict -Token 'pr-review'
+$vNoGate = $vAlt
+$diskB = @{ json = (@{ last_worked_role_class = 'normal' } | ConvertTo-Json) }
+$stB = @{}; $okB = $true; $detailB = @()
+for ($rep = 0; $rep -lt 2; $rep++) {
+    $base = $rep * 4
+    $r1 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vNoGate -State $stB -Now $t0.AddMinutes($base) -Disk $diskB
+    if ((Get-Cls $r1.worked) -ne 'short' -or $r1.state_after -ne 'short') { $okB = $false; $detailB += "t1:$($r1.worked)/$($r1.state_after)" }
+    $r2 = Invoke-SimRoleTick -Candidates $cAltG -Verdicts $vAltG -State $stB -Now $t0.AddMinutes($base + 1) -Disk $diskB -RunSeconds { param($k) if ($k -eq 'p/T-gate') { 500 } else { 1 } }
+    if ($null -ne $r2.worked -or $r2.state_after -ne 'short') { $okB = $false; $detailB += "t2:$($r2.worked)/$($r2.state_after)" }
+    $r3 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vNoGate -State $stB -Now $t0.AddMinutes($base + 2) -Disk $diskB
+    if ((Get-Cls $r3.roleOrder[0]) -ne 'normal' -or (Get-Cls $r3.worked) -ne 'normal' -or $r3.state_after -ne 'normal') { $okB = $false; $detailB += "t3:$($r3.roleOrder[0])/$($r3.worked)/$($r3.state_after)" }
+    $r4 = Invoke-SimRoleTick -Candidates $cAltG -Verdicts $vAltG -State $stB -Now $t0.AddMinutes($base + 3) -Disk $diskB -RunSeconds { param($k) if ($k -eq 'p/T-gate') { 500 } else { 1 } }
+    if ($null -ne $r4.worked -or $r4.state_after -ne 'normal') { $okB = $false; $detailB += "t4:$($r4.worked)/$($r4.state_after)" }
+}
+Check "(iii') short / gate-only / normal-first / gate-only, twice: the gate-only ticks keep the state, normal progresses" $okB ($detailB -join ' ')
+
+# (iii'') state normal; the first short ends rounds=0; the next candidate (short s2) ... then a
+# normal works: the state is that worker's class, and the next tick puts short first.
+$diskC = @{ json = (@{ last_worked_role_class = 'normal' } | ConvertTo-Json) }
+$stC = @{}
+$rC = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stC -Now $t0 -Disk $diskC -Rounds { param($k) if ($k -like '*-s*') { 0 } else { 1 } }
+Check "(iii'') shorts tried first end rounds=0, then a normal works; the state is rewritten to normal" (
+    ($rC.launched -join ',') -eq 'p/T-s1,p/T-s2,p/T-n1' -and $rC.worked -eq 'p/T-n1' -and $rC.state_after -eq 'normal') "launched=$($rC.launched -join ',') state=$($rC.state_after)"
+$rC2 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stC -Now $t0.AddMinutes(1) -Disk $diskC
+Check "(iii'') next tick reads normal back and puts short first" ($rC2.state_read -eq 'normal' -and (Get-Cls $rC2.roleOrder[0]) -eq 'short') "read=$($rC2.state_read) first=$($rC2.roleOrder[0])"
+
+# (iii''') the state is kept when no role works: budget spent, no candidate, gate / Summon only,
+# not launched (lease-busy), all rounds=0.
+$diskD = @{ json = (@{ last_worked_role_class = 'short' } | ConvertTo-Json) }
+$stD = @{}
+$rD1 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stD -Now $t0 -Disk $diskD -PreLoop 200
+$rD2 = Invoke-SimRoleTick -Candidates @() -Verdicts @{} -State $stD -Now $t0.AddMinutes(1) -Disk $diskD
+$rD3 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stD -Now $t0.AddMinutes(2) -Disk $diskD -LeaseOk { param($k) $false }
+$rD4 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stD -Now $t0.AddMinutes(3) -Disk $diskD -Rounds { param($k) 0 }
+Check "(iii''') budget spent / no candidate / not launched / all rounds=0 keep the state" (
+    $rD1.state_after -eq 'short' -and $rD2.state_after -eq 'short' -and $rD3.state_after -eq 'short' -and $rD4.state_after -eq 'short' -and
+    $null -eq $rD1.worked -and $null -eq $rD3.worked -and $null -eq $rD4.worked)
+Check "(iii''') a worked gate or Summon run keeps the state; only a worked role run rewrites it" (
+    (Get-NextRoleClassState -Current 'short' -Lane 'gate' -Rounds 3 -TurnClass 'normal') -eq 'short' -and
+    (Get-NextRoleClassState -Current 'short' -Lane 'summon' -Rounds 3 -TurnClass 'normal') -eq 'short' -and
+    (Get-NextRoleClassState -Current 'short' -Lane 'role' -Rounds 0 -TurnClass 'normal') -eq 'short' -and
+    $null -eq (Get-NextRoleClassState -Current $null -Lane 'gate' -Rounds 1 -TurnClass 'short') -and
+    (Get-NextRoleClassState -Current 'short' -Lane 'role' -Rounds 1 -TurnClass 'normal') -eq 'normal')
+
+# (iv) a gate is attempted before a short role turn (short is a role turn: same admission, same invariant).
+$diskE = @{ json = (@{ last_worked_role_class = 'normal' } | ConvertTo-Json) }
+$rE = Invoke-SimRoleTick -Candidates $cAltG -Verdicts $vAltG -State @{} -Now $t0 -Disk $diskE
+Check "(iv) the gate goes before the short role turn, and the gate-before-role invariant holds" (
+    $rE.launched[0] -eq 'p/T-gate' -and (Get-Cls $rE.launched[1]) -eq 'short' -and
+    $null -eq (Test-GateAdmissionInvariant -Scheduler $rE.sched -GateCandidateCount 1)) "launched=$($rE.launched -join ',')"
+$rE2 = Invoke-SimRoleTick -Candidates $cAltG -Verdicts $vAltG -State @{} -Now $t0 -Disk $diskE -PreLoop 200
+Check "(iv) with the tick budget spent, the short role turn is refused like any role turn" ($rE2.launched.Count -eq 0)
+
+# (v) a worked short run breaks the sweep: one worked role per tick.
+Check "(v) a short role run that did work breaks; one role launched" ((Get-Cls $rE.launched[1]) -eq 'short' -and $rE.launched.Count -eq 2)
+
+# (vi) missing / unknown / corrupt state -> the old order (the older normal before the newer short);
+# then the first worked role writes a valid value.
+$cVi = @((New-Cand 'p/T-s1'), (New-Cand 'p/T-n1'))
+$vVi = @{ 'p/T-s1' = (New-ShortVerdict); 'p/T-n1' = (New-NormalVerdict) }
+$okVi = $true; $detVi = @()
+foreach ($json in @($null, (@{ last_worked_role_class = 'medium' } | ConvertTo-Json), '{not json', '[1,2]', (@{ last_worked_role_class = 3 } | ConvertTo-Json))) {
+    $diskF = @{ json = $json }
+    $stF = @{ 'p/T-n1' = @{ launch_wait_since = $t0.AddHours(-1).ToString('o') }; 'p/T-s1' = @{ launch_wait_since = $t0.ToString('o') } }
+    $rF = Invoke-SimRoleTick -Candidates $cVi -Verdicts $vVi -State $stF -Now $t0 -Disk $diskF
+    if ($null -ne $rF.state_read -or $rF.roleOrder[0] -ne 'p/T-n1' -or $rF.state_after -ne 'normal') { $okVi = $false; $detVi += "[$json] read=$($rF.state_read) first=$($rF.roleOrder[0]) after=$($rF.state_after)" }
+}
+Check "(vi) missing / unknown value / bad JSON / non-object / non-string: old order, then a valid value is saved" $okVi ($detVi -join ' ')
+
+# (vii) a failed save: logged, the tick goes on, the old value orders the next tick (short again),
+# and once a save succeeds the alternation is back.
+$diskG = @{ json = (@{ last_worked_role_class = 'normal' } | ConvertTo-Json) }
+$stG = @{}
+$rG1 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stG -Now $t0 -Disk $diskG -WriteFails { $true }
+Check "(vii) tick 1: short worked, the save failed and was logged, the tick did not throw, disk still normal" (
+    (Get-Cls $rG1.worked) -eq 'short' -and @($rG1.logs | Where-Object { $_ -like 'sweep.role_class_state.write_failed*' }).Count -eq 1 -and
+    $rG1.state_after -eq 'normal') "worked=$($rG1.worked) logs=$($rG1.logs -join '|') after=$($rG1.state_after)"
+$rG2 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stG -Now $t0.AddMinutes(1) -Disk $diskG
+Check "(vii) tick 2: the stale normal puts short first again; this save succeeds -> short" (
+    (Get-Cls $rG2.roleOrder[0]) -eq 'short' -and (Get-Cls $rG2.worked) -eq 'short' -and $rG2.state_after -eq 'short' -and $rG2.logs.Count -eq 0)
+$rG3 = Invoke-SimRoleTick -Candidates $cAlt -Verdicts $vAlt -State $stG -Now $t0.AddMinutes(2) -Disk $diskG
+Check "(vii) tick 3: read back short, normal goes first and works: alternation restored" (
+    $rG3.state_read -eq 'short' -and (Get-Cls $rG3.roleOrder[0]) -eq 'normal' -and (Get-Cls $rG3.worked) -eq 'normal' -and $rG3.state_after -eq 'normal')
+
+# Observation helper: oldest wait per class over role-lane candidates only.
+$stH = @{ 'p/T-s1' = @{ launch_wait_since = $t0.AddMinutes(-30).ToString('o') }; 'p/T-n1' = @{ launch_wait_since = $t0.AddHours(-2).ToString('o') }
+          'p/T-gate' = @{ launch_wait_since = $t0.AddHours(-9).ToString('o') } }
+$ow = Get-RoleClassOldestWait -Candidates $cAltG -Verdicts $vAltG -EvaluatedState $stH -Now $t0
+Check "oldest wait per class: short 30m, normal 2h, the gate is not counted" ($ow.short.TotalMinutes -eq 30 -and $ow.normal.TotalHours -eq 2)
+
+Write-Host "role-lane alternation — wiring (the wrapper reads, orders, rewrites and saves as simulated)"
+$wrapperTextRC = Get-Content -LiteralPath $sweepScript -Raw
+Check "the wrapper orders the role lane with the saved class" ($wrapperTextRC -match 'Get-OrderedSweepCandidates[^\r\n]*`\r?\n[^\r\n]*-LastWorkedRoleClass \$roleClassState')
+Check "the wrapper reads the class through ConvertTo-RoleClassState (Get-JsonState)" ($wrapperTextRC.Contains('ConvertTo-RoleClassState (Get-JsonState -Path $roleClassStatePath)'))
+Check "the wrapper rewrites only inside the worked branch, for the role lane, via Get-NextRoleClassState + Save-RoleClassState" (
+    $wrapperTextRC -match "(?s)if \(\`$verdict\.rounds -gt 0\) \{.{0,200}if \(\`$lane -eq 'role'\) \{.{0,200}Get-NextRoleClassState.{0,300}Save-RoleClassState")
+Check "the per-tick role-class observation line is logged" ($wrapperTextRC.Contains('role-class: state={0} worked={1} short_launched={2} short_duration_gt_600s={3}'))
+
 Write-Host ""
 if ($script:failures -gt 0) { Write-Host "$($script:failures) FAILURE(S)"; exit 1 }
 Write-Host "all launch-fairness checks passed"

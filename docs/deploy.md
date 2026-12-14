@@ -766,6 +766,20 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   the thread from the heads, so it is treated as unknown and launched. If a step returns nothing
   usable (timeout, crash), it may have posted somewhere, so the heads are read once more.
 
+#### Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick)
+
+decide puts `turn_class` on every verdict: `short` only for a LAUNCH whose head is a MERGE-SELF
+relay (the column-zero `MERGE-SELF:` line) naming a persona, `normal` for everything else
+(`src/spirrow_mindwire/conductor/turn_class.py`). On a head-cache hit the class comes from the
+head_skip record's `last_observed_merge_self` for that same head. Inside the role lane only, the
+order alternates on one saved value, `last_worked_role_class` in `state\role-class.json`:
+`short` → normal first, `normal` → short first, missing or unreadable → the order as before. Only a
+role-lane run that did work (`rounds > 0`) rewrites it. Admission, the gate-before-role rule, the
+post-run break and the one worked role turn per tick are unchanged. A failed save is logged as
+`sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
+alternation is not guaranteed. Every tick logs one line:
+`role-class: state=… worked=… short_launched=… short_duration_gt_600s=… oldest_wait short=… normal=…`.
+
 ### Why the sweep is cheap enough to run on a short interval
 
 Launching the conductor is not uniformly cheap:
