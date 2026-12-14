@@ -265,6 +265,22 @@ def test_clear_latch_cli_exit_codes(tmp_path: Path) -> None:
     assert cli.main(args) == 0
 
 
+def test_clear_latch_is_refused_in_this_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Gate round 4 #4: no unlocked clear can erase a newer latch; nothing is written."""
+    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", _SHIPPED)
+    _run(_Tick(aborted=True), tmp_path)
+    latch = (tmp_path / cli.LATCH_FILE).read_bytes()
+    log = (tmp_path / cli.LATCH_LOG_FILE).read_bytes()
+    args = ["--state-dir", str(tmp_path), "clear-latch", "--by", "a", "--reason", "b"]
+    assert cli.main(args) == 2
+    assert "ships with the follow-up PR" in capsys.readouterr().err
+    assert (tmp_path / cli.LATCH_FILE).read_bytes() == latch
+    assert (tmp_path / cli.LATCH_LOG_FILE).read_bytes() == log
+    assert b'"clear"' not in log
+
+
 # --- main ------------------------------------------------------------------------------------
 
 

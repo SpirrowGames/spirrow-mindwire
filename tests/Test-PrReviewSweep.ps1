@@ -118,12 +118,13 @@ try {
     $timedOut = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $false; error = 'timed out after 900s' } }
     Check 'outcome: timeout is not completed' ($null -ne $timedOut -and -not $timedOut.Completed)
     $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $timedOut -Invoke $okShow | ForEach-Object { $_ })
-    Check 'outcome: timeout row shown before older history' ($lines[1] -like '*今回の実行: 完了せず (timed out after 900s)*記録なし*') "got '$($lines[1])'"
+    Check 'outcome: timeout row shown before older history' ($lines[1] -like '*今回の実行: 完了せず (timed out after 900s)*' -and $lines[1] -notlike '*記録なし*') "got '$($lines[1])'"
+    Check 'close true: header still dry run (enable refused)' ($lines[0] -eq 'PR-review sweep (dry run):') "got '$($lines[0])'"
     Check 'outcome: older success still listed' ($lines[2] -like '*20261208T000000Z-aaaaaaaa*')
 
     $noRecord = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 2; stdout = ''; stderr = 'scheduled_cli: config missing' } }
     $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $noRecord -Invoke $okShow | ForEach-Object { $_ })
-    Check 'outcome: exit 2 with no record shown' ($lines[1] -eq '  今回の実行: exit=2, 記録なし: scheduled_cli: config missing') "got '$($lines[1])'"
+    Check 'outcome: exit 2 with no record shown' ($lines[1] -eq '  今回の実行: exit=2: scheduled_cli: config missing' -and $lines[1] -notlike '*記録なし*') "got '$($lines[1])'"
 
     $recorded = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 0; stdout = '{"run_id": "20261209T000000Z-bbbbbbbb", "stopped": false}'; stderr = '' } }
     $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $recorded -Invoke $okShow | ForEach-Object { $_ })

@@ -19,7 +19,8 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
 * ``latch.json`` -- **the latch** (msg-11654 §5). A run that stops sets it. While it is set,
   every run is a dry run. A latch file that cannot be read counts as set (fail-closed).
 * ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
-  to clear it, and it records who cleared it and why.
+  to clear it, and it records who cleared it and why. This release refuses ``clear-latch``
+  (exit 2, nothing written) until the follow-up adds its lock (gate round 4 #4).
 
 **This release cannot close on schedule** (msg-12199): :data:`SCHEDULED_CLOSE_SHIPPED` is
 False, so ``run --enable`` is still a dry run and its record carries ``enable_refused``.
@@ -430,7 +431,11 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="one scheduled run")
     run.add_argument("--config", required=True, help="pr_review_sweep.json")
     run.add_argument("--url", default=None, help="magickit MCP URL (default: env/in-code)")
-    run.add_argument("--enable", action="store_true", help="close passing ledgers")
+    run.add_argument(
+        "--enable",
+        action="store_true",
+        help="refused in this release (SCHEDULED_CLOSE_SHIPPED); closes once shipped",
+    )
     run.add_argument("--max-attempts", type=int, default=DEFAULT_SCHEDULED_MAX_ATTEMPTS)
     run.add_argument("--author", default=DEFAULT_SCHEDULED_AUTHOR)
     run.add_argument("--role", default=DEFAULT_ROLE)
@@ -479,6 +484,12 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
         print("\n".join(digest_lines(state_dir, now)))
         return 0
     if args.command == "clear-latch":
+        if not SCHEDULED_CLOSE_SHIPPED:
+            print(
+                "scheduled_cli: clear-latch ships with the follow-up PR (lock, gate round 4 #4)",
+                file=sys.stderr,
+            )
+            return 2
         try:
             entry = clear_latch(state_dir, args.by, args.reason, now)
         except ValueError as exc:

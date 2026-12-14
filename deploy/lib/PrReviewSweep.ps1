@@ -5,16 +5,14 @@
 #   "pr_review_sweep_scheduled": { "enabled": true, "close": false }
 #
 #   enabled  run the sweep once per digest, just before the digest is built, and add its section.
-#   close    pass --enable, so passing ledgers are closed. false (or absent) = a dry run that still
-#            writes the run record. msg-11654 §6: the first scheduled run on the real ledgers is a
-#            dry run; close is switched on only after the naysayer reviews that step.
+#   close    pass --enable, which this release refuses (scheduled_cli.SCHEDULED_CLOSE_SHIPPED), so every
+#            run is a dry run that writes the run record.
 #
-# The section is validated as a unit. It is valid only when it is an object whose keys are a subset of
-# {enabled, close} and each of those, when present, is a JSON boolean. Anything else -- a file that does
-# not parse, a section that is not an object, an unknown key, `"enabled": "false"`, `"close": "yes"` --
-# is a CONFIG ERROR: the run is still made, always as a dry run (close forced OFF, whatever `close`
-# says), and the error is printed as the first row of the digest section. So a typo can neither silence
-# the section nor start closing. Pinned by tests/Test-PrReviewSweep.ps1 ('config error: ...' checks).
+# Validated: a file that does not parse, a section that is not an object, an unknown key, or a value that
+# is not a JSON boolean is a CONFIG ERROR (run made as a dry run, error is the digest's first row).
+# Limits: key names match case-insensitively and a single-element root array is unwrapped; strict
+# root-shape and key-case checks ship in the follow-up. --enable is refused in this release regardless,
+# so no close can result. Pinned by tests/Test-PrReviewSweep.ps1 ('config error: ...' checks).
 #
 # The Python side owns every rule (spirrow_mindwire.pr_review_sweep.scheduled_cli): the run record,
 # the latch (a stopped run makes every later run dry until `clear-latch`), the 1..10-per-run cap.
@@ -93,9 +91,9 @@ function Invoke-PrReviewSweepScheduledRun {
 function Get-PrReviewSweepRunOutcomeRow {
     param($RunOutcome)
     if ($null -eq $RunOutcome) { return "  今回の実行: 結果なし (run が呼ばれていない)" }
-    if (-not $RunOutcome.Completed) { return "  今回の実行: 完了せず ($($RunOutcome.Detail)) — 記録なし" }
+    if (-not $RunOutcome.Completed) { return "  今回の実行: 完了せず ($($RunOutcome.Detail))" }
     if (-not $RunOutcome.RunId) {
-        return ("  今回の実行: exit=$($RunOutcome.Code), 記録なし" + $(if ($RunOutcome.Detail) { ": $($RunOutcome.Detail)" } else { '' }))
+        return ("  今回の実行: exit=$($RunOutcome.Code)" + $(if ($RunOutcome.Detail) { ": $($RunOutcome.Detail)" } else { '' }))
     }
     $row = "  今回の実行: $($RunOutcome.RunId) exit=$($RunOutcome.Code)"
     if ($RunOutcome.Code -ne 0 -and $RunOutcome.Detail) { $row += " $($RunOutcome.Detail)" }
@@ -125,7 +123,7 @@ function Get-PrReviewSweepDigestLines {
         }
     }
     catch { $rows = @("  表示に失敗: $($_.Exception.Message)") }
-    $mode = if ($s.Close) { 'close' } else { 'dry run' }
+    $mode = 'dry run'
     $errorRows = @()
     if ($s.Error) {
         $mode = 'dry run, CONFIG ERROR'
