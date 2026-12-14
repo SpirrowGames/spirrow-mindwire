@@ -21,6 +21,12 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
 * ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
   to clear it, and it records who cleared it and why.
 
+**This release cannot close on schedule** (msg-12199): :data:`SCHEDULED_CLOSE_SHIPPED` is
+False, so ``run --enable`` is still a dry run and its record carries ``enable_refused``.
+The fixes that guard only the close path (gate round 3 @ 9ceec257 objections 2, 3, 4, 5
+and 8: state-write failure, unfinished-run marker, prune order, config coercion, lock)
+ship in the follow-up PR, which also flips this.
+
 Reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts
 nothing into a chatroom thread itself; the only chatroom write is the close Phase 2 sends
 into each passing ledger (see ``phase2.py``). The run record's reader is the operator, who
@@ -70,6 +76,15 @@ LATCH_FILE = "latch.json"
 LATCH_LOG_FILE = "latch-log.jsonl"
 RUNS_DIR = "runs"
 
+#: msg-12199: scheduled closing ships in the follow-up PR, with the close-path fixes of
+#: gate round 3 @ 9ceec257 (objections 2/3/4/5/8). Until then every run is dry, whatever
+#: ``--enable`` says. Pinned by ``::test_enable_is_refused_in_this_release``.
+SCHEDULED_CLOSE_SHIPPED = False
+ENABLE_REFUSED = (
+    "scheduled closing ships in the follow-up PR "
+    "(T-pr-review-threads-outlive-their-prs round 3 #2/#3/#4/#5/#8)"
+)
+
 
 def check_scheduled_cap(max_attempts: int) -> None:
     """Raise ``ValueError`` for a per-run cap outside 1..10 (msg-11654 §4).
@@ -109,7 +124,9 @@ def read_latch(state_dir: Path) -> dict[str, Any] | None:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError is a ValueError, not an OSError (objection 6, msg-12171).
+        # Pinned by ``::test_invalid_utf8_latch_counts_as_set_and_can_be_cleared``.
         return {"set": True, "reasons": [f"latch file unreadable: {exc}"]}
     try:
         payload = json.loads(text)
@@ -289,12 +306,16 @@ async def run_once(
     retry state written
     (``tests/test_pr_review_sweep_scheduled_cli.py::test_exception_after_a_close_keeps_the_close_in_the_record``).
     A cap outside 1..10 raises ``ValueError`` before anything is read or written.
+
+    ``enabled`` is always False in this release (:data:`SCHEDULED_CLOSE_SHIPPED`, msg-12199);
+    a requested enable is recorded as ``enable_refused``, not a stop
+    (``::test_enable_is_refused_in_this_release``).
     """
     check_scheduled_cap(max_attempts)
     started_at = now()
     run_id = f"{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
     latched = read_latch(state_dir)
-    enabled = requested_enable and latched is None
+    enabled = SCHEDULED_CLOSE_SHIPPED and requested_enable and latched is None
     projects = tuple(e.project for e in config.entries)
     settings = Phase2Settings(
         enabled=enabled, max_attempts=max_attempts, author=author, role=role, run_id=run_id
@@ -325,6 +346,8 @@ async def run_once(
         stops=stops,
         warnings=warnings,
     )
+    if requested_enable and not SCHEDULED_CLOSE_SHIPPED:
+        record["enable_refused"] = ENABLE_REFUSED
     if stops:
         set_latch(state_dir, run_id, ended_at, stops)
     path = append_record(state_dir, record, started_at)
@@ -386,6 +409,8 @@ def digest_lines(
             lines.append(f"  closed {c.get('project')}/{c.get('thread_id')} {c.get('pr')} {head}")
         for stop in r.get("stops") or []:
             lines.append(f"  STOP: {stop}")
+        if r.get("enable_refused"):
+            lines.append(f"  enable refused: {r['enable_refused']}")
     latch = read_latch(state_dir)
     if latch is not None:
         lines.append(

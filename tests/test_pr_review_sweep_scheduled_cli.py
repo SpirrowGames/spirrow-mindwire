@@ -31,6 +31,15 @@ from spirrow_mindwire.pr_review_sweep.phase2 import (
 from spirrow_mindwire.pr_review_sweep.scheduled import ScheduledInputs
 
 _NOW = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _close_path_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the close path the follow-up PR switches on (msg-12199), so they
+    run with it shipped; ``test_enable_is_refused_in_this_release`` pins this release."""
+    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", True)
+
+
 _P = "spirrow-mindwire"
 _EXAMPLE = Path(__file__).resolve().parents[1] / "deploy" / "pr_review_sweep.json.example"
 _CONFIG = parse_sweep_config(
@@ -388,3 +397,41 @@ def test_design_threads_absent_is_empty() -> None:
     payload = _with_design(None)
     del payload["design_threads"]
     assert parse_sweep_config(payload).design_threads == ()
+
+
+# --- gate round 3 @ 9ceec257 (msg-12169), ruled in msg-12171 ------------------------------
+
+
+def test_invalid_utf8_latch_counts_as_set_and_can_be_cleared(tmp_path: Path) -> None:
+    """Objection 6: undecodable bytes are an unreadable latch: set, dry, clearable."""
+    (tmp_path / cli.LATCH_FILE).write_bytes(b"\xff")
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and "unreadable" in latch["reasons"][0]
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False and record["closing"] is False
+    assert path.exists()
+    (tmp_path / cli.LATCH_FILE).write_bytes(b"\xff")
+    entry = cli.clear_latch(tmp_path, "Heisenberg", "corrupt latch replaced", _NOW)
+    assert "unreadable" in entry["latch"]["reasons"][0]
+    assert cli.read_latch(tmp_path) is None
+    log = [json.loads(x) for x in (tmp_path / cli.LATCH_LOG_FILE).read_text().splitlines()]
+    assert log[-1]["action"] == "clear"
+
+
+def test_enable_is_refused_in_this_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """msg-12199: ``--enable`` with a passing ledger closes nothing; the record says why."""
+    monkeypatch.setattr(cli, "SCHEDULED_CLOSE_SHIPPED", False)
+    tick = _Tick()
+    record, path = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False
+    assert record["closing"] is False and record["closed"] == []
+    assert record["requested_enable"] is True and record["stopped"] is False
+    assert record["enable_refused"] == cli.ENABLE_REFUSED
+    assert cli.read_latch(tmp_path) is None
+    assert not list(tmp_path.glob("*.json"))
+    assert path.exists()
+    lines = cli.digest_lines(tmp_path, _NOW)
+    assert any(x == f"  enable refused: {cli.ENABLE_REFUSED}" for x in lines)
+    argv = ["--state-dir", str(tmp_path / "m"), "run", "--config", str(_write_config(tmp_path))]
+    assert cli.main([*argv, "--enable"], tick=_Tick()) == 0

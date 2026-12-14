@@ -81,9 +81,17 @@ async def list_threads_strict(mcp: ThreadReader, project: str) -> list[dict[str,
     """Every thread in ``project``, paged; raises :class:`IncompleteListingError` otherwise.
 
     Unlike Phase 0's lenient lister, every page must be a dict with an ``items`` list and
-    an integer ``total``, and the pages must add up to ``total`` exactly.
+    an integer ``total``, and the pages must add up to ``total`` exactly. The first page's
+    ``total`` is pinned: a later page reporting another total, or repeating a thread id
+    already listed, means a thread may have moved between pages and been missed, so the
+    listing is incomplete (gate round 3 @ 9ceec257 objection 1, ruled in msg-12171).
+    Pinned by ``tests/test_pr_review_sweep_scheduled.py``:
+    ``test_strict_listing_rejects_a_changed_total`` and
+    ``test_strict_listing_rejects_a_repeated_thread_id``.
     """
     out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    first_total: int | None = None
     offset = 0
     while True:
         try:
@@ -101,6 +109,18 @@ async def list_threads_strict(mcp: ThreadReader, project: str) -> list[dict[str,
             raise IncompleteListingError(f"{project}: listing page has no items list or total")
         if not all(isinstance(i, dict) for i in items):
             raise IncompleteListingError(f"{project}: listing page holds a non-object item")
+        if first_total is None:
+            first_total = total
+        elif total != first_total:
+            raise IncompleteListingError(
+                f"{project}: listing total changed from {first_total} to {total} between pages"
+            )
+        for item in items:
+            tid = item.get("thread_id")
+            if isinstance(tid, str) and tid:
+                if tid in seen:
+                    raise IncompleteListingError(f"{project}: listing returned thread {tid} twice")
+                seen.add(tid)
         out.extend(items)
         offset += len(items)
         if offset >= total:

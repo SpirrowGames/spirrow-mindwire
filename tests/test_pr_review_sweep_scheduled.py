@@ -601,3 +601,66 @@ def test_caller_report_with_other_settings_is_refused() -> None:
         asyncio.run(
             run_scheduled_tick(chat, None, gh, ScheduledInputs((_MW,)), {}, _NOW, settings, other)
         )
+
+
+# --- gate round 3 @ 9ceec257 (msg-12169), ruled in msg-12171 ------------------------------
+
+
+class _ShiftingListing(_Chat):
+    """``project``'s listing pages are served from ``pages``, not from the stored threads."""
+
+    def __init__(self, project: str, pages: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.shift_project = project
+        self.pages = pages
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == "chatroom_list_threads" and arguments["project"] == self.shift_project:
+            self.calls.append((name, arguments))
+            return self.pages.pop(0)
+        return await super().call_tool(name, arguments)
+
+
+def _item(tid: str) -> dict[str, Any]:
+    return {"thread_id": tid, "status": "active"}
+
+
+def test_strict_listing_rejects_a_changed_total() -> None:
+    """Objection 1: a later page revising ``total`` is incomplete, even when the count fits."""
+    chat = _ShiftingListing(
+        _MK,
+        [
+            {"items": [_item("T-a"), _item("T-b")], "total": 3},
+            {"items": [], "total": 2},
+        ],
+    )
+    gh = _GitHub()
+    _pass(chat, gh, _MW, _MW, 1)
+    with pytest.raises(IncompleteListingError, match="total changed"):
+        asyncio.run(list_threads_strict(chat, _MK))
+    chat.pages = [
+        {"items": [_item("T-a"), _item("T-b")], "total": 3},
+        {"items": [], "total": 2},
+    ]
+    report = _tick(chat, gh, (_MW, _MK))
+    assert chat.closes == []
+    assert report.aborted is not None and report.aborted[0] == _MK
+    assert stop_reasons(report)
+
+
+def test_strict_listing_rejects_a_repeated_thread_id() -> None:
+    """Objection 1: a thread moving between pages shows up twice; another one is missed."""
+    pages = [
+        {"items": [_item("T-a"), _item("T-b")], "total": 3},
+        {"items": [_item("T-a")], "total": 3},
+    ]
+    chat = _ShiftingListing(_MK, list(pages))
+    gh = _GitHub()
+    _pass(chat, gh, _MW, _MW, 1)
+    with pytest.raises(IncompleteListingError, match="twice"):
+        asyncio.run(list_threads_strict(chat, _MK))
+    chat.pages = list(pages)
+    report = _tick(chat, gh, (_MW, _MK))
+    assert chat.closes == []
+    assert report.aborted is not None and report.aborted[0] == _MK
+    assert stop_reasons(report)
