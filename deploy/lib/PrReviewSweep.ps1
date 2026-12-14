@@ -15,7 +15,7 @@
 # so no close can result. Pinned by Test-PrReviewSweep.ps1 ('config error' checks).
 #
 # The Python side owns every rule (spirrow_mindwire.pr_review_sweep.scheduled_cli): the run record,
-# the latch (a stopped run makes every later run dry until `clear-latch`), the 1..10-per-run cap.
+# the latch (a stopped run makes every later run dry until `clear-latch`, refused in this release), the 1..10-per-run cap.
 
 function Get-PrReviewSweepScheduledSettings {
     param([Parameter(Mandatory)][string]$SweepConfigPath)

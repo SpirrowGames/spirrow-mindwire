@@ -34,6 +34,8 @@ What one tick does
 
 A re-check that finds a non-pass class also stops the tick (msg-11654 §5). What stops a
 tick is :func:`stop_reasons`; the caller sets the latch from it.
+
+In this release the CLI never enables closing (``scheduled_cli.SCHEDULED_CLOSE_SHIPPED``).
 """
 
 from __future__ import annotations

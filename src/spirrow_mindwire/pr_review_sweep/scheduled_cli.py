@@ -433,7 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--author", default=DEFAULT_SCHEDULED_AUTHOR)
     run.add_argument("--role", default=DEFAULT_ROLE)
     sub.add_parser("show", help="print the digest rows for the last 24h")
-    clear = sub.add_parser("clear-latch", help="clear the latch, logged")
+    clear = sub.add_parser("clear-latch", help="refused in this release")
     clear.add_argument("--by", required=True)
     clear.add_argument("--reason", required=True)
     return parser
