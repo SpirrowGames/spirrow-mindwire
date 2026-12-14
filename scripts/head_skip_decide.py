@@ -103,10 +103,14 @@ write, and records the pre-release record and the time in the record's ``release
 before it writes ``applied/<request_id>.json`` (the audit record) from that journal. A request
 whose head no longer matches, or that fails :func:`validate_release_request` (the rule
 ``request-release`` also applies), or that is not UTF-8 JSON object at all, moves to
-``rejected/``; a file that cannot be opened or read stays pending for the next tick.
-``commit-launch`` refuses a thread whose journal has no matching ``applied`` audit
-(:func:`_audit_complete`), so no launch runs on an unaudited release. ``list-releases`` prints all
-three directories, read-only.
+``rejected/``; a file that cannot be opened or read stays pending for the next tick, and while
+one is in the scan no new release is applied to any thread (INV-R3). Each outcome records the
+``request_sha256`` of the bytes it judged; a pending file is removed only by
+:func:`_settle_pending`, when its current bytes hash to that value and the one outcome for its id
+is complete (INV-R1), and no outcome is written for an id that already has one, except the
+journal's own audit rewrite (INV-R2). ``commit-launch`` refuses a thread whose journal has no
+matching ``applied`` audit (:func:`_audit_complete`), so no launch runs on an unaudited release.
+``list-releases`` prints all three directories, read-only.
 
 State file: one JSON object keyed by ``thread_id`` (values are Record dicts per
 :func:`~spirrow_mindwire.conductor.head_skip.record_to_json`). Written in both live modes;
@@ -122,6 +126,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -603,8 +608,9 @@ def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
 
 
 def _remove_quietly(path: Path) -> None:
-    """Delete a pending request whose outcome is already on disk. A failure only leaves it for
-    the next decide, which finds the outcome file and removes the pending one."""
+    """Delete a pending request. Called only by :func:`_settle_pending` (INV-R1), after it has
+    tied the file's current bytes to a complete outcome. A failure only leaves it for the next
+    decide, whose intake finds the outcome and settles it again (INV-R2)."""
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:
@@ -627,6 +633,8 @@ class _RequestFile:
     ``kind`` is :data:`_REQ_OK` (``data`` is the object), :data:`_REQ_UNREADABLE` (opening or
     reading raised ``OSError``: left where it is and read again next tick) or
     :data:`_REQ_MALFORMED` (not UTF-8, not JSON, or not an object: ``raw`` keeps its text).
+    ``sha256`` is the hash of the bytes read (``None`` when they could not be read); every outcome
+    records it as ``request_sha256``, which ties the outcome to those exact bytes (INV-R1).
     """
 
     path: Path
@@ -634,6 +642,7 @@ class _RequestFile:
     data: dict[str, Any] | None = None
     why: str = ""
     raw: str | None = None
+    sha256: str | None = None
 
 
 def _read_request_file(path: Path) -> _RequestFile:
@@ -641,29 +650,30 @@ def _read_request_file(path: Path) -> _RequestFile:
         blob = path.read_bytes()
     except OSError as exc:
         return _RequestFile(path, _REQ_UNREADABLE, why=f"{type(exc).__name__}: {exc}")
+    sha = hashlib.sha256(blob).hexdigest()
     raw = blob[:_RAW_KEEP_BYTES].decode("utf-8", errors="backslashreplace")
     try:
         data = json.loads(blob.decode("utf-8"))
     except UnicodeDecodeError as exc:
-        return _RequestFile(path, _REQ_MALFORMED, why=f"not UTF-8: {exc}", raw=raw)
+        return _RequestFile(path, _REQ_MALFORMED, why=f"not UTF-8: {exc}", raw=raw, sha256=sha)
     except json.JSONDecodeError as exc:
-        return _RequestFile(path, _REQ_MALFORMED, why=f"not JSON: {exc}", raw=raw)
+        return _RequestFile(path, _REQ_MALFORMED, why=f"not JSON: {exc}", raw=raw, sha256=sha)
     except (ValueError, RecursionError) as exc:
         # The decoder's own limits: an integer past ``sys.get_int_max_str_digits`` raises
         # ValueError, nesting past the recursion limit raises RecursionError (gate #701 r2 #2).
-        return _RequestFile(
-            path, _REQ_MALFORMED, why=f"not decodable JSON: {type(exc).__name__}: {exc}", raw=raw
-        )
+        why = f"not decodable JSON: {type(exc).__name__}: {exc}"
+        return _RequestFile(path, _REQ_MALFORMED, why=why, raw=raw, sha256=sha)
     if not isinstance(data, dict):
-        return _RequestFile(path, _REQ_MALFORMED, why="not a JSON object", raw=raw)
-    return _RequestFile(path, _REQ_OK, data=data)
+        return _RequestFile(path, _REQ_MALFORMED, why="not a JSON object", raw=raw, sha256=sha)
+    return _RequestFile(path, _REQ_OK, data=data, sha256=sha)
 
 
 def _read_request_dir(root: Path, sub: str) -> list[_RequestFile]:
     """Every ``*.json`` in ``root/sub``, sorted by file name. Never raises.
 
-    A file whose reading raises anything else is reported as :data:`_REQ_UNREADABLE` with the
+    A file whose reading raises anything else is returned as :data:`_REQ_UNREADABLE` with the
     exception type: it stays where it is, and the other files are still read (gate #701 r2 #2).
+    Nothing is printed here; the caller reports each entry once (gate #701 r3 advisory 3).
     """
     d = root / sub
     try:
@@ -676,9 +686,7 @@ def _read_request_dir(root: Path, sub: str) -> list[_RequestFile]:
         try:
             out.append(_read_request_file(p))
         except Exception as exc:  # one bad file must not stop the others
-            why = f"{type(exc).__name__}: {exc}"
-            print(f"head_skip: release: {p} not read: {why}", file=sys.stderr)
-            out.append(_RequestFile(p, _REQ_UNREADABLE, why=why))
+            out.append(_RequestFile(p, _REQ_UNREADABLE, why=f"{type(exc).__name__}: {exc}"))
     return out
 
 
@@ -714,28 +722,69 @@ def validate_release_request(req: dict[str, Any], stem: str) -> str | None:
     return None
 
 
+def _outcome_subs(root: Path, stem: str) -> list[str]:
+    """Which of ``applied/<stem>.json`` and ``rejected/<stem>.json`` exist (INV-R2).
+
+    ``lstat``, so a dangling link counts. A path whose existence cannot be told (any ``OSError``
+    other than "not found") counts as present: the caller then writes nothing for that id and
+    leaves its pending file alone.
+    """
+    found: list[str] = []
+    for sub in (_APPLIED, _REJECTED):
+        try:
+            (root / sub / f"{stem}.json").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            pass
+        found.append(sub)
+    return found
+
+
 def _reject(
     root: Path,
     pending_path: Path,
     why: str,
     now: datetime,
     *,
+    request_sha256: str,
     request: dict[str, Any] | None = None,
     raw: str | None = None,
-) -> None:
+) -> bool:
+    """Write ``rejected/<stem>.json`` for the pending file read as ``request_sha256``, then settle
+    it (:func:`_settle_pending`). Returns whether the pending file was settled.
+
+    Never writes over an existing outcome for the id (INV-R2): if ``applied/`` or ``rejected/``
+    already has one, nothing is written and the pending file stays.
+    """
     rid = pending_path.stem
+    present = _outcome_subs(root, rid)
+    if present:
+        print(
+            f"head_skip: release {rid}: not rejected, {present[0]}/{rid}.json already exists; "
+            "left pending",
+            file=sys.stderr,
+        )
+        return False
     body: dict[str, Any] = dict(request or {})
     if request is None:
         body["raw"] = raw
-    body.update({"request_id": rid, "rejected_at": now.isoformat(), "rejection_reason": why})
+    body.update(
+        {
+            "request_id": rid,
+            "rejected_at": now.isoformat(),
+            "rejection_reason": why,
+            "request_sha256": request_sha256,
+        }
+    )
     try:
         _write_json_atomic(root / _REJECTED / f"{rid}.json", body)
     except OSError as exc:
         # The request stays pending and is judged again next tick; nothing in state moved.
         print(f"head_skip: release {rid}: could not write rejected: {exc}", file=sys.stderr)
-        return
+        return False
     print(f"head_skip: release {rid} rejected: {why}", file=sys.stderr)
-    _remove_quietly(pending_path)
+    return _settle_pending(root, pending_path)
 
 
 def _write_applied(root: Path, journal: dict[str, Any], now: datetime) -> None:
@@ -785,6 +834,8 @@ _DISPOSITION_KEYS = (
     "requested_at",
     "expect_head_msg_id",
 )
+#: The keys :func:`_reject` sets itself, over whatever the request held.
+_REJECT_OWN_KEYS = frozenset({"request_id", "rejected_at", "rejection_reason", "request_sha256"})
 
 
 def _is_iso_str(value: Any) -> bool:
@@ -797,10 +848,24 @@ def _is_iso_str(value: Any) -> bool:
     return True
 
 
+def _is_rejection_record(out: dict[str, Any], stem: str) -> bool:
+    """The fields every :func:`_reject` output has: the id, an ISO ``rejected_at``, a non-blank
+    ``rejection_reason`` and a ``request_sha256``."""
+    why = out.get("rejection_reason")
+    return (
+        out.get("request_id") == stem
+        and _is_iso_str(out.get("rejected_at"))
+        and isinstance(why, str)
+        and bool(why.strip())
+        and isinstance(out.get("request_sha256"), str)
+    )
+
+
 def _is_complete_disposition(out: dict[str, Any] | None, req: dict[str, Any], sub: str) -> bool:
     """Whether ``out`` (read from ``sub/<request_id>.json``) records the outcome of ``req``.
 
-    Every :data:`_DISPOSITION_KEYS` value is a ``str`` equal to ``req``'s, and:
+    Every :data:`_DISPOSITION_KEYS` value is a ``str`` equal to ``req``'s, ``request_sha256`` is a
+    string, and:
 
     - ``applied``: ``applied_at`` and ``audit_written_at`` are ISO strings and ``prior_record``
       is an object -- what :func:`_write_applied` writes;
@@ -809,6 +874,8 @@ def _is_complete_disposition(out: dict[str, Any] | None, req: dict[str, Any], su
 
     A matching id alone is correspondence, not a disposition. A ``rejected`` file that holds only
     ``raw`` (a request that was never parsed) does not repeat the fields, so it is not one either.
+    Whether it is the outcome of the bytes now in ``pending/`` is :func:`_settle_pending`'s
+    ``request_sha256`` check, not this one.
     """
     if not isinstance(out, dict):
         return False
@@ -816,6 +883,8 @@ def _is_complete_disposition(out: dict[str, Any] | None, req: dict[str, Any], su
         value = out.get(key)
         if not isinstance(value, str) or value != req.get(key):
             return False
+    if not isinstance(out.get("request_sha256"), str):
+        return False
     if sub == _APPLIED:
         return (
             _is_iso_str(out.get("applied_at"))
@@ -826,23 +895,93 @@ def _is_complete_disposition(out: dict[str, Any] | None, req: dict[str, Any], su
     return _is_iso_str(out.get("rejected_at")) and isinstance(why, str) and bool(why.strip())
 
 
+def _outcome_records(out: dict[str, Any], f: _RequestFile, sub: str) -> bool:
+    """Whether ``out`` (from ``sub``) is a complete outcome of the request file ``f``, as read.
+
+    - A valid request (:func:`validate_release_request`): :func:`_is_complete_disposition`.
+    - A parsed object that is not a valid request: only a rejection, and exactly what
+      :func:`_reject` writes with ``request=``: the rejection fields, and every other key of the
+      request repeated with the same value.
+    - A malformed file: only a rejection that holds ``raw`` and the rejection fields.
+    """
+    stem = f.path.stem
+    if f.kind == _REQ_OK and f.data is not None:
+        req = f.data
+        if validate_release_request(req, stem) is None:
+            return _is_complete_disposition(out, req, sub)
+        return (
+            sub == _REJECTED
+            and _is_rejection_record(out, stem)
+            and all(k in out and out[k] == v for k, v in req.items() if k not in _REJECT_OWN_KEYS)
+        )
+    if f.kind == _REQ_MALFORMED:
+        return (
+            sub == _REJECTED and isinstance(out.get("raw"), str) and _is_rejection_record(out, stem)
+        )
+    return False
+
+
+def _settle_pending(root: Path, path: Path) -> bool:
+    """Remove the pending file ``path`` if its outcome is on disk; the only remover (INV-R1).
+
+    Re-reads the file and removes it only if its current bytes hash to the ``request_sha256`` of
+    the one outcome for its id (exactly one of ``applied/`` / ``rejected/``), and that outcome is
+    complete for what the bytes hold (:func:`_outcome_records`). Anything else leaves the file, with
+    one stderr line, and returns ``False``; the caller holds the thread when it knows it. Never
+    raises. ``True`` also when the removal itself failed: the outcome is proven, and the next
+    decide's intake settles the file again.
+    """
+    stem = path.stem
+    try:
+        f = _read_request_file(path)
+        if f.kind == _REQ_UNREADABLE or f.sha256 is None:
+            why = f"unreadable: {f.why}"
+        else:
+            subs = _outcome_subs(root, stem)
+            if len(subs) != 1:
+                why = f"{len(subs)} outcome files for this id, not one"
+            else:
+                out = _read_outcome(root / subs[0] / f"{stem}.json")
+                if out is None:
+                    why = f"{subs[0]}/{stem}.json is not a JSON object"
+                elif out.get("request_sha256") != f.sha256:
+                    why = f"its bytes are not the ones {subs[0]}/{stem}.json records"
+                elif not _outcome_records(out, f, subs[0]):
+                    why = f"{subs[0]}/{stem}.json is not a complete outcome of it"
+                else:
+                    _remove_quietly(path)
+                    return True
+    except Exception as exc:  # judging one file never stops the sweep
+        why = f"settling it raised {type(exc).__name__}: {exc}"
+    print(f"head_skip: release: {path} left pending: {why}", file=sys.stderr)
+    return False
+
+
 def _outcome_settles(root: Path, rid: str, req: dict[str, Any]) -> bool | None:
     """Whether a pending request already has its outcome on disk.
 
-    ``True``: ``applied/<rid>.json`` or ``rejected/<rid>.json`` holds a complete disposition of
-    this request (:func:`_is_complete_disposition`) -- the pending file is a leftover. ``False``:
-    neither path exists. ``None``: a path exists but does not hold one; the caller leaves the
+    ``True``: exactly one of ``applied/<rid>.json`` / ``rejected/<rid>.json`` exists and holds a
+    complete disposition of this request (:func:`_is_complete_disposition`); the caller then
+    settles the file (:func:`_settle_pending`, which also checks the bytes). ``False``: neither
+    exists. ``None``: one exists but does not hold one, or both exist; the caller leaves the
     pending file and the thread alone this tick, for the operator to resolve (gate #701 r2 #1).
     """
-    for sub in (_APPLIED, _REJECTED):
-        path = root / sub / f"{rid}.json"
-        if path.exists():
-            return True if _is_complete_disposition(_read_outcome(path), req, sub) else None
-    return False
+    subs = _outcome_subs(root, rid)
+    if not subs:
+        return False
+    if len(subs) != 1:
+        return None
+    path = root / subs[0] / f"{rid}.json"
+    return True if _is_complete_disposition(_read_outcome(path), req, subs[0]) else None
 
 
 class _ReleaseAuditError(Exception):
     """An applied release whose audit file could not be written: decide must exit 1."""
+
+
+def _thread_of(f: _RequestFile) -> str | None:
+    tid = f.data.get("thread_id") if isinstance(f.data, dict) else None
+    return tid if isinstance(tid, str) and tid else None
 
 
 def _apply_releases(
@@ -865,50 +1004,80 @@ def _apply_releases(
     once however often it is listed (gate #701 r1 #1). Recovery reads only ``state`` -- what is
     saved on disk -- never a journal made in this call, so no audit is written before the state
     write that carries its release.
+
+    Bohr msg-12254: INV-R1 -- a pending file is removed only by :func:`_settle_pending`. INV-R2 --
+    a pending file whose id already has an outcome is only settled, never judged again. INV-R3 --
+    while any pending file in the scan cannot be identified (unreadable, or judging it raised
+    before its thread was known), no new release is applied to any thread this tick.
     """
     new_state = dict(state)
     applied_now: list[str] = []
-    mine_by_thread: dict[str, list[tuple[str, str, Path, dict[str, Any]]]] = {}
-    #: Threads with a request whose judging raised: none of their requests is applied this tick.
+    mine_by_thread: dict[str, list[tuple[str, str, Path, dict[str, Any], str]]] = {}
+    #: Threads with a request that could not be judged or settled: none applied this tick.
     held_threads: set[str] = set()
+    #: Pending files that could not be identified (INV-R3): no new release this tick.
+    scan_blocked: list[str] = []
     for f in _read_request_dir(root, _PENDING):
         # One file's failure never stops the others (gate #701 r2 #2, Bohr msg-12249 F3). The
-        # guard covers only reading and judging a request file, not step 1 or the release itself.
+        # guard covers only reading, judging and settling a request file, not step 1 or the
+        # release itself.
         try:
             if f.kind == _REQ_UNREADABLE:
                 # Possibly a passing lock: keep it and read it again next tick (gate #701 r1 #2).
+                scan_blocked.append(f.path.name)
                 print(
                     f"head_skip: release: {f.path} left pending, unreadable: {f.why}",
                     file=sys.stderr,
                 )
+                if _outcome_subs(root, f.path.stem):
+                    _settle_pending(root, f.path)
+                continue
+            if f.kind == _REQ_OK and f.data is not None:
+                owner = f.data.get("project")
+                if isinstance(owner, str) and owner.strip() and owner != project:
+                    continue  # another project's decide judges it
+            sha = f.sha256 or ""
+            if _outcome_subs(root, f.path.stem):
+                # INV-R2: it already has an outcome. Settle it; never judge it again.
+                if not _settle_pending(root, f.path) and (tid := _thread_of(f)) is not None:
+                    held_threads.add(tid)
                 continue
             if f.kind == _REQ_MALFORMED or f.data is None:
-                _reject(root, f.path, f.why, now, raw=f.raw)
+                _reject(root, f.path, f.why, now, request_sha256=sha, raw=f.raw)
                 continue
             req = f.data
-            owner = req.get("project")
-            if isinstance(owner, str) and owner.strip() and owner != project:
-                continue  # another project's decide judges it
             why = validate_release_request(req, f.path.stem)
             if why is not None:
-                _reject(root, f.path, why, now, request=req)
+                gone = _reject(root, f.path, why, now, request_sha256=sha, request=req)
+                if not gone and (tid := _thread_of(f)) is not None:
+                    held_threads.add(tid)
                 continue
             mine_by_thread.setdefault(req["thread_id"], []).append(
-                (req["requested_at"], f.path.stem, f.path, req)
+                (req["requested_at"], f.path.stem, f.path, req, sha)
             )
         except Exception as exc:  # see the comment above the try
-            tid = f.data.get("thread_id") if isinstance(f.data, dict) else None
-            if isinstance(tid, str):
+            tid = _thread_of(f)
+            if tid is not None:
                 held_threads.add(tid)
+            else:
+                scan_blocked.append(f.path.name)
             print(
                 f"head_skip: release: {f.path} left pending, judging it raised "
                 f"{type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
+    if scan_blocked:
+        print(
+            "head_skip: release: no new release is applied this tick, pending file(s) that "
+            f"cannot be identified: {', '.join(scan_blocked)}",
+            file=sys.stderr,
+        )
     for thread_id in dict.fromkeys(thread_ids):
         rec = state.get(thread_id)
         # 1. An earlier release saved in state but not yet audited: audit it from its journal.
-        #    Never re-applied -- the journal keeps the first prior_record and applied_at.
+        #    Never re-applied -- the journal keeps the first prior_record and applied_at. This is
+        #    the one write over an existing outcome (INV-R2). Its pending file is not touched
+        #    here: step 2 or the next intake settles it against this audit (INV-R1).
         if rec is not None and rec.release_journal is not None:
             journal = rec.release_journal
             rid = journal.get("request_id")
@@ -921,17 +1090,18 @@ def _apply_releases(
                     raise _ReleaseAuditError(
                         f"release {rid} on {thread_id}: audit file not written: {exc}"
                     ) from exc
-            _remove_quietly(root / _PENDING / f"{rid}.json")
         # 2. At most one new request per thread per state write (msg-11801 D2), and only once
         #    the previous journal is audited (step 1 returned, so it is).
         if thread_id in held_threads:
             print(
                 f"head_skip: release: {thread_id} not released this tick, one of its requests "
-                "could not be judged",
+                "could not be judged or settled",
                 file=sys.stderr,
             )
             continue
-        for _at, rid, path, req in sorted(mine_by_thread.get(thread_id, []), key=lambda t: t[:2]):
+        for _at, rid, path, req, sha in sorted(
+            mine_by_thread.get(thread_id, []), key=lambda t: t[:2]
+        ):
             try:
                 if not path.exists():
                     continue
@@ -951,12 +1121,18 @@ def _apply_releases(
                 )
                 break
             if settled:
-                _remove_quietly(path)
-                continue
+                if _settle_pending(root, path):
+                    continue
+                print(f"head_skip: release: {thread_id} not released this tick", file=sys.stderr)
+                break
             why = release_precondition_failure(rec, req["expect_head_msg_id"])
             if why is not None:
-                _reject(root, path, why, now, request=req)
-                continue
+                if _reject(root, path, why, now, request_sha256=sha, request=req):
+                    continue
+                print(f"head_skip: release: {thread_id} not released this tick", file=sys.stderr)
+                break
+            if scan_blocked:
+                break  # INV-R3; the reason is printed once above
             assert rec is not None  # release_precondition_failure rejects a missing record
             prior_journal = rec.release_journal
             journal = {
@@ -967,6 +1143,9 @@ def _apply_releases(
                 "reason": req["reason"],
                 "requested_at": req["requested_at"],
                 "expect_head_msg_id": req["expect_head_msg_id"],
+                # The bytes this release was judged on (INV-R1): the pending file is removed only
+                # while it still holds them.
+                "request_sha256": sha,
                 "applied_at": now.isoformat(),
                 # The previous release, if any, by id only: its own audit is complete (step 1),
                 # so nesting its journal here would only copy history (gate #701 r1 #8).
@@ -984,12 +1163,12 @@ def _apply_releases(
 def _finish_releases(
     *, applied_now: list[str], state: dict[str, Record], root: Path, now: datetime
 ) -> list[str]:
-    """After the state write: write each new release's audit file, then drop its request.
+    """After the state write: write each new release's audit file, then settle its request.
 
     Returns the errors; any error means decide exits 1 (the wrapper then aborts the tick, and
     ``commit-launch`` refuses the thread regardless), and the next decide completes the audit
-    from the journal. A pending file that cannot be removed is not an error: the audit is
-    complete, and the next decide removes it.
+    from the journal. A pending file that is not settled is not an error: the audit is complete,
+    and the next decide's intake settles it, or leaves it for the operator if its bytes changed.
     """
     errors: list[str] = []
     for thread_id in applied_now:
@@ -1007,7 +1186,7 @@ def _finish_releases(
             f"(actor={rec.release_journal.get('actor')})",
             file=sys.stderr,
         )
-        _remove_quietly(root / _PENDING / f"{rid}.json")
+        _settle_pending(root, root / _PENDING / f"{rid}.json")
     return errors
 
 

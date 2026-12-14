@@ -866,7 +866,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/logs/conductor-YYYY-MM-DD.log` | sweep log. Detail is buffered and only committed when a tick actually does something — an idle tick collapses to one line, which is what keeps a minute-scale cadence readable |
 | `<data_dir>/logs/clock-YYYY-MM-DD.log` | clock-sync log |
 | `<data_dir>/state/head_skip.json` | per-thread head-skip predicate record (nomination-target, launch attempts, cached observation) — the skip decision above. Single writer: `scripts/head_skip_decide.py`; atomic replace |
-| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). Nothing is written there in this release: `request-release` refuses and `decide` applies none. `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`) or `rejected/` (with `rejection_reason`, and `raw` when the file was not a JSON object). Never delete `applied/` |
+| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`, `request_sha256`) or `rejected/` (with `rejection_reason`, `request_sha256`, and `raw` when the file was not a JSON object). One outcome per id, never written over. Never delete `applied/` |
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
@@ -1536,19 +1536,34 @@ uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_ski
   decoder's limits: very deep nesting, an integer with thousands of digits), goes to `rejected/`.
   One that cannot be opened or read (a lock, a permission error) stays in `pending/` and is read
   again on the next tick.
+- **While any pending file cannot be identified, no release is applied to any thread.** A file
+  that cannot be read, or whose reading or judging raised before its `thread_id` was known, could
+  be an earlier request for any thread, and applying a later one would let it jump the queue. So
+  for that tick the sweep applies no new release at all; it still completes audits from journals,
+  writes rejections and removes settled files, and prints one stderr line naming the files. The
+  cost: a file that stays unreadable blocks every release until you fix or move it. It shows in
+  `--mode list-releases` (as `unreadable`) and on stderr.
 - A bad file never stops the sweep. If reading or judging one request file raises anything else,
-  that file stays in `pending/`, one stderr line names it and the exception type, its thread is
-  not released this tick, and every other file and thread is handled as usual.
+  that file stays in `pending/` and one stderr line names it and the exception type. If its
+  `thread_id` is known, only that thread is not released this tick; if not, the rule above
+  applies. Every other file and thread is handled as usual.
 - A release counts as audited only when `applied/<request_id>.json` is a JSON object matching
   the record's journal. An empty, broken or foreign file there does not count: `decide` rewrites
   it from the journal (exit 1 if it cannot), and `commit-launch` keeps refusing until it does.
-- A pending file whose id already has an outcome file is removed only when that file is a
-  complete disposition of the same request: it repeats `request_id`, `thread_id`, `project`,
-  `actor`, `reason`, `requested_at` and `expect_head_msg_id` exactly, and, under `applied/`, has
-  ISO `applied_at` / `audit_written_at` and an object `prior_record`; under `rejected/`, ISO
-  `rejected_at` and a non-blank `rejection_reason`. Anything less (a matching id alone, a
-  `raw`-only rejection, a conflicting `actor`) leaves the pending file and the thread alone, with
-  a stderr line; resolve it by hand.
+  That rewrite is the only time an outcome file is written over.
+- Each id gets one outcome, never written over. A pending file whose id already has a file in
+  `applied/` or `rejected/` is never judged again (not rejected, not applied); the sweep only
+  tries to remove it, as below.
+- Every outcome records `request_sha256`, the hash of the pending file's bytes it was decided on.
+  A pending file is removed only when its current bytes have that hash and its one outcome is
+  complete for them. For a valid request that means the outcome repeats `request_id`,
+  `thread_id`, `project`, `actor`, `reason`, `requested_at` and `expect_head_msg_id` exactly, and,
+  under `applied/`, has ISO `applied_at` / `audit_written_at` and an object `prior_record`; under
+  `rejected/`, ISO `rejected_at` and a non-blank `rejection_reason`. For an invalid request it is a
+  rejection repeating the request's fields; for a malformed file, a rejection holding `raw`.
+  Anything less (a matching id alone, an outcome in both directories, a pending file edited after
+  its outcome was written, even by one added field) leaves the pending file where it is, with a
+  stderr line, and that thread is not released while it stays; resolve it by hand.
 - `--mode list-releases` prints pending / applied / rejected, read-only; an unreadable or
   malformed file is listed as such instead of failing the command, and it always exits 0.
 
