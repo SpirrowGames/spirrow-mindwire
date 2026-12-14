@@ -1,0 +1,318 @@
+"""The real Magickit adapters of the remote turn (ADR-2026-10-09-23 unit 4c, design v6).
+
+:class:`HttpTurnRequestClient` runs on an ``httpx.MockTransport`` that answers as
+spirrow-magickit's ``executor_pool/api.py`` at ``1a7684a`` does; :class:`MagickitRemotePoster`
+runs on a fake MCP caller that answers as ``chatroom_post_message`` with ``idempotency_key``
+(Magickit #175) does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+import pytest
+
+from spirrow_mindwire.executor_pool.remote import (
+    TurnRequestConflictError,
+    TurnRequestUnreachableError,
+)
+from spirrow_mindwire.executor_pool.remote_magickit import (
+    IDEMPOTENCY_KEY_REUSED,
+    HttpTurnRequestClient,
+    MagickitRemotePoster,
+    TurnRequestProtocolError,
+)
+from spirrow_mindwire.magickit.client import MagickitMcpError, ThreadResolvedError
+from spirrow_mindwire.value_objects import Role
+
+BASE = "http://magickit.test:8000"
+ROW: dict[str, Any] = {
+    "id": "r1",
+    "project": "spirrow-playproof",
+    "thread_id": "T-x",
+    "executor": "sg-proof-dev-01",
+    "tag": "executor/v1",
+    "payload": {},
+    "state": "queued",
+    "status": "pending",
+    "result": None,
+    "reject_reason": None,
+}
+
+
+def _run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+def _client(handler: Callable[[httpx.Request], httpx.Response]) -> HttpTurnRequestClient:
+    transport = httpx.MockTransport(handler)
+    return HttpTurnRequestClient(BASE, client=httpx.AsyncClient(transport=transport))
+
+
+class _Seen:
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+
+
+def _answer(
+    seen: _Seen, status: int, body: Any = None
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.requests.append(request)
+        return httpx.Response(status, json=body)
+
+    return handler
+
+
+# --- HttpTurnRequestClient ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [201, 200])
+def test_create_sends_caller_id_and_reads_row_written_or_replayed(code: int) -> None:
+    seen = _Seen()
+    client = _client(_answer(seen, code, {**ROW, "created": code == 201}))
+    row = _run(
+        client.create(
+            request_id="r1",
+            project="spirrow-playproof",
+            thread_id="T-x",
+            executor="sg-proof-dev-01",
+            tag="executor/v1",
+            payload={"k": 1},
+        )
+    )
+    assert (row.request_id, row.status) == ("r1", "pending")
+    (req,) = seen.requests
+    assert req.method == "POST"
+    assert req.url.path == "/v1/executor-pool/turn-requests"
+    assert json.loads(req.content) == {
+        "id": "r1",
+        "project": "spirrow-playproof",
+        "thread_id": "T-x",
+        "executor": "sg-proof-dev-01",
+        "tag": "executor/v1",
+        "payload": {"k": 1},
+    }
+
+
+@pytest.mark.parametrize("error", ["executor_reserved", "thread_occupied", "request_id_mismatch"])
+def test_create_409_is_a_named_conflict(error: str) -> None:
+    client = _client(_answer(_Seen(), 409, {"error": error}))
+    with pytest.raises(TurnRequestConflictError) as info:
+        _run(
+            client.create(
+                request_id="r1",
+                project="p",
+                thread_id="t",
+                executor="e",
+                tag="g",
+                payload={},
+            )
+        )
+    assert info.value.error == error
+
+
+@pytest.mark.parametrize("outcome", ["withdrawn", "claimed", "completed"])
+def test_withdrawal_is_a_put_with_the_target_and_reads_the_outcome(outcome: str) -> None:
+    seen = _Seen()
+    client = _client(_answer(seen, 200, {"outcome": outcome, "turn_request": ROW}))
+    got, row = _run(client.withdraw(request_id="r1", project="p", thread_id="t", executor="e"))
+    assert got == outcome
+    assert row.request_id == "r1"
+    (req,) = seen.requests
+    assert (req.method, req.url.path) == ("PUT", "/v1/executor-pool/turn-requests/r1/withdrawal")
+    assert json.loads(req.content) == {"project": "p", "thread_id": "t", "executor": "e"}
+
+
+def test_withdrawal_unknown_outcome_is_a_protocol_error() -> None:
+    client = _client(_answer(_Seen(), 200, {"outcome": "pending", "turn_request": ROW}))
+    with pytest.raises(TurnRequestProtocolError):
+        _run(client.withdraw(request_id="r1", project="p", thread_id="t", executor="e"))
+
+
+def test_status_reads_result_and_404_is_none() -> None:
+    done = {**ROW, "state": "done", "status": "completed", "result": {"ok": True, "body": "b"}}
+    seen = _Seen()
+    row = _run(_client(_answer(seen, 200, done)).status("r1"))
+    assert row is not None
+    assert row.status == "completed"
+    assert row.result == {"ok": True, "body": "b"}
+    assert (seen.requests[0].method, seen.requests[0].url.path) == (
+        "GET",
+        "/v1/executor-pool/turn-requests/r1",
+    )
+    assert _run(_client(_answer(_Seen(), 404, {"error": "not_found"})).status("r1")) is None
+
+
+def test_ack_row_404_none_and_409_conflict() -> None:
+    acked = {**ROW, "state": "done", "status": "acked"}
+    row = _run(_client(_answer(_Seen(), 200, acked)).ack("r1"))
+    assert row is not None and row.status == "acked"
+    assert _run(_client(_answer(_Seen(), 404, {"error": "not_found"})).ack("r1")) is None
+    with pytest.raises(TurnRequestConflictError) as info:
+        _run(_client(_answer(_Seen(), 409, {"error": "not_completed"})).ack("r1"))
+    assert info.value.error == "not_completed"
+
+
+def test_mark_lost_true_on_200_false_on_409() -> None:
+    seen = _Seen()
+    assert _run(_client(_answer(seen, 200, {"transitioned": True})).mark_lost("r1")) is True
+    assert seen.requests[0].url.path == "/v1/executor-pool/turn-requests/r1/lost"
+    assert _run(_client(_answer(_Seen(), 409, {"transitioned": False})).mark_lost("r1")) is False
+
+
+def test_transport_error_and_5xx_are_unreachable() -> None:
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    with pytest.raises(TurnRequestUnreachableError):
+        _run(_client(boom).status("r1"))
+    with pytest.raises(TurnRequestUnreachableError):
+        _run(_client(_answer(_Seen(), 503, {"detail": "down"})).status("r1"))
+
+
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [(422, {"detail": "bad"}), (200, {"status": "pending"}), (409, {"transitioned": False})],
+)
+def test_contract_breaks_are_protocol_errors_not_retried(code: int, body: Any) -> None:
+    with pytest.raises(TurnRequestProtocolError):
+        _run(_client(_answer(_Seen(), code, body)).ack("r1"))
+
+
+def test_empty_base_url_is_refused() -> None:
+    with pytest.raises(ValueError):
+        HttpTurnRequestClient("")
+
+
+# --- MagickitRemotePoster ----------------------------------------------------------------------
+
+
+class FakeMcp:
+    """``chatroom_post_message`` with #175's key: first write stores, a same-argument retry is
+    answered from the store without a body, different arguments are ``IdempotencyKeyReused``."""
+
+    def __init__(self, refuse_disposition: str | None = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.stored: dict[str, tuple[dict[str, Any], str]] = {}
+        self.refuse_disposition = refuse_disposition
+        self.resolved = False
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        assert name == "chatroom_post_message"
+        self.calls.append(arguments)
+        if self.resolved:
+            raise ThreadResolvedError("resolved", error_type="ThreadResolvedError")
+        if "disposition" in arguments and self.refuse_disposition:
+            raise MagickitMcpError("refused", error_type=self.refuse_disposition)
+        key = arguments["idempotency_key"]
+        request = {k: v for k, v in arguments.items() if k != "idempotency_key"}
+        if key in self.stored:
+            first, msg_id = self.stored[key]
+            if first != request:
+                raise MagickitMcpError("reused", error_type=IDEMPOTENCY_KEY_REUSED)
+            return {
+                "msg": {
+                    "msg_id": msg_id,
+                    "thread_id": arguments["thread_id"],
+                    "author": arguments["author"],
+                    "closes_thread": None,
+                },
+                "thread_status_changed_to": None,
+                "replayed": True,
+            }
+        msg_id = f"msg-{len(self.stored) + 1}"
+        self.stored[key] = (request, msg_id)
+        return {"msg": {"msg_id": msg_id, "content": arguments["content"]}}
+
+
+ROSTER = {"Bohr": Role.PROPOSER, "Heisenberg": Role.IMPLEMENTER, "Einstein": Role.NAYSAYER}
+BODY = "did the work\n\nNEXT: Bohr"
+STOP_BODY = "all done\n\nSTOP: done"
+
+
+def _post(poster: MagickitRemotePoster, body: str = BODY) -> Any:
+    return _run(
+        poster.post(
+            project="spirrow-playproof",
+            thread_id="T-x",
+            author="Heisenberg",
+            role="implementer",
+            body=body,
+            reply_to="msg-9",
+            idempotency_key="remote:r1",
+        )
+    )
+
+
+def test_poster_sends_the_key_and_reply_fields() -> None:
+    mcp = FakeMcp()
+    answer = _post(MagickitRemotePoster(mcp, roster=ROSTER))
+    assert (answer.msg_id, answer.replayed) == ("msg-1", False)
+    (call,) = mcp.calls
+    assert call == {
+        "project": "spirrow-playproof",
+        "thread_id": "T-x",
+        "msg_type": "report",
+        "author": "Heisenberg",
+        "content": BODY,
+        "reply_to": "msg-9",
+        "idempotency_key": "remote:r1",
+        "role": "implementer",
+    }
+
+
+@pytest.mark.parametrize("body", [BODY, STOP_BODY])
+def test_poster_arguments_are_identical_on_retry(body: str) -> None:
+    mcp = FakeMcp()
+    first = _post(MagickitRemotePoster(mcp, roster=ROSTER), body)
+    # A restart: a new poster, the same inputs.
+    again = _post(MagickitRemotePoster(mcp, roster=ROSTER), body)
+    assert mcp.calls[0] == mcp.calls[1]
+    assert (again.msg_id, again.replayed) == (first.msg_id, True)
+    assert len(mcp.stored) == 1
+    if body is STOP_BODY:
+        assert mcp.calls[0]["disposition"] == {"kind": "done"}
+
+
+def test_refused_disposition_is_sent_again_without_it() -> None:
+    mcp = FakeMcp(refuse_disposition="DispositionValidationUnavailableError")
+    answer = _post(MagickitRemotePoster(mcp, roster=ROSTER), STOP_BODY)
+    assert answer.msg_id == "msg-1"
+    assert ["disposition" in c for c in mcp.calls] == [True, False]
+
+
+def test_key_reused_retries_without_disposition() -> None:
+    # First attempt: the registry was down, so the post was stored without the disposition.
+    mcp = FakeMcp(refuse_disposition="DispositionValidationUnavailableError")
+    first = _post(MagickitRemotePoster(mcp, roster=ROSTER), STOP_BODY)
+    # After a restart the registry answers: the full form is refused as a reused key, and the
+    # form without the field reaches the stored post.
+    mcp.refuse_disposition = None
+    again = _post(MagickitRemotePoster(mcp, roster=ROSTER), STOP_BODY)
+    assert (again.msg_id, again.replayed) == (first.msg_id, True)
+    assert len(mcp.stored) == 1
+
+
+def test_other_refusals_and_resolved_thread_propagate() -> None:
+    mcp = FakeMcp(refuse_disposition="RoleNotAllowed")
+    with pytest.raises(MagickitMcpError):
+        _post(MagickitRemotePoster(mcp, roster=ROSTER), STOP_BODY)
+    assert len(mcp.calls) == 1
+    gone = FakeMcp()
+    gone.resolved = True
+    with pytest.raises(ThreadResolvedError):
+        _post(MagickitRemotePoster(gone, roster=ROSTER))
+
+
+def test_answer_without_msg_id_is_an_error() -> None:
+    class Empty:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            return {"msg": {}}
+
+    with pytest.raises(MagickitMcpError):
+        _post(MagickitRemotePoster(Empty()))
