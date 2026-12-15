@@ -15,7 +15,14 @@ from spirrow_mindwire.clone_guard import CloneGuard, DirtyCloneError
 from spirrow_mindwire.config import ExecutorConfig, ExecutorPoolConfig, MindwireSettings
 from spirrow_mindwire.dispatcher.core import Dispatcher
 from spirrow_mindwire.dispatcher.registry import InMemoryAdapterRegistry
-from spirrow_mindwire.executor_pool import ExecutorStateStore, Park, build_ledger
+from spirrow_mindwire.executor_pool import (
+    Dispatch,
+    ExecutorStateStore,
+    Park,
+    ThreadExecState,
+    Wait,
+    build_ledger,
+)
 from spirrow_mindwire.executor_pool.local_gate import (
     ExecutorNotSelectedError,
     LocalExecutorGate,
@@ -318,3 +325,163 @@ def test_composition_root_stops_on_a_ledger_that_must_not_run(
 
 def settings_project() -> str:
     return MindwireSettings().loop.project
+
+
+# --------------------------------------------------------------------------- remote rows (4c-2)
+
+_REMOTE = "sg-proof-dev-01"
+_TAG = "executor/v1.2.0"
+
+
+def _remote_row(now: float, **over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "executor": _REMOTE,
+        "reported_at": datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "awake": True,
+        "version": _TAG,
+        "free_slots": 1,
+        "clones": {"p": {"clone_dirty": False}},
+        "sync_failure": None,
+    }
+    row.update(over)
+    return row
+
+
+class _Reports:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.asked: list[float] = []
+
+    def __call__(self, max_age_s: float) -> list[dict[str, Any]]:
+        self.asked.append(max_age_s)
+        return list(self.rows)
+
+
+def _remote_gate(
+    state_dir: Path, reports: _Reports, *, want_version: str | None = _TAG
+) -> LocalExecutorGate:
+    return LocalExecutorGate(
+        build_ledger(
+            {
+                _HOST: ExecutorConfig(projects=("p",)),
+                _REMOTE: ExecutorConfig(transport="remote", capabilities=("ue",), projects=("p",)),
+            },
+            hostname=_HOST,
+            sweep_projects=["p"],
+        ),
+        pool=_POOL,
+        state_store=ExecutorStateStore(state_dir),
+        clock=lambda: 1000.0,
+        reports=reports,
+        want_version=want_version,
+    )
+
+
+@pytest.mark.anyio
+async def test_remote_selection_is_refused_without_a_request(repo: Path, tmp_path: Path) -> None:
+    """4c-2 creates no remote request: a turn only the remote can take is refused before the pin
+    write and delivery, no chatroom call is made, and ``last_executor`` is not the remote."""
+    store_dir = tmp_path / "s"
+    ExecutorStateStore(store_dir).save({"T-x": ThreadExecState(last_executor=_HOST)})
+    reports = _Reports([_remote_row(990.0)])
+    adapter = _Adapter()
+    gw = _CountingGateway()
+    disp = _dispatcher(repo, adapter, _remote_gate(store_dir, reports), gw)
+    handle = await disp.spawn_instance(_thread(), Role.IMPLEMENTER, "implementer-1")
+    with pytest.raises(ExecutorNotSelectedError) as ei:
+        await disp.dispatch(handle, _event("e1", "REQUIRES: ue"))
+    outcome = ei.value.outcome
+    assert isinstance(outcome, Dispatch) and outcome.executor.name == _REMOTE
+    assert adapter.delivered == 0 and gw.calls == 0
+    assert not (repo / ".mindwire" / "pin").exists()
+    assert reports.asked == [60]
+    assert ExecutorStateStore(store_dir).load()["T-x"].last_executor == _HOST
+
+
+def test_local_only_role_still_runs_with_remote_rows(tmp_path: Path) -> None:
+    reports = _Reports([_remote_row(990.0)])
+    decision = _remote_gate(tmp_path / "s", reports).select(
+        thread_id="T-x", project="p", role="proposer", body="hi"
+    )
+    assert decision.dispatch.executor.name == _HOST
+
+
+def test_without_a_conductor_tag_remote_waits_disabled(tmp_path: Path) -> None:
+    gate = _remote_gate(tmp_path / "s", _Reports([_remote_row(990.0)]), want_version=None)
+    with pytest.raises(ExecutorNotSelectedError) as ei:
+        gate.select(thread_id="T-x", project="p", role="implementer", body="REQUIRES: ue")
+    assert isinstance(ei.value.outcome, Wait) and ei.value.outcome.reason == "remote_disabled"
+    assert ExecutorStateStore(tmp_path / "s").load()["T-x"].offline_since == 1000.0
+
+
+def test_no_report_runs_the_offline_timer(tmp_path: Path) -> None:
+    gate = _remote_gate(tmp_path / "s", _Reports([]))
+    with pytest.raises(ExecutorNotSelectedError) as ei:
+        gate.select(thread_id="T-x", project="p", role="implementer", body="REQUIRES: ue")
+    assert isinstance(ei.value.outcome, Wait) and ei.value.outcome.reason == "offline"
+    assert ExecutorStateStore(tmp_path / "s").load()["T-x"].offline_since == 1000.0
+
+
+def test_other_version_runs_the_no_match_timer(tmp_path: Path) -> None:
+    gate = _remote_gate(tmp_path / "s", _Reports([_remote_row(990.0, version="executor/v1.1.0")]))
+    with pytest.raises(ExecutorNotSelectedError) as ei:
+        gate.select(thread_id="T-x", project="p", role="implementer", body="REQUIRES: ue")
+    assert isinstance(ei.value.outcome, Wait) and ei.value.outcome.reason == "no_version_match"
+    assert ExecutorStateStore(tmp_path / "s").load()["T-x"].no_match_since == 1000.0
+
+
+def test_remote_ledger_needs_a_report_source(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="report source"):
+        LocalExecutorGate(
+            build_ledger(
+                {
+                    _HOST: ExecutorConfig(projects=("p",)),
+                    _REMOTE: ExecutorConfig(transport="remote", projects=("p",)),
+                },
+                hostname=_HOST,
+                sweep_projects=["p"],
+            ),
+            pool=_POOL,
+            state_store=ExecutorStateStore(tmp_path),
+        )
+
+
+def test_local_only_ledger_reads_no_report_and_no_tag(tmp_path: Path) -> None:
+    def _boom(*_a: Any) -> Any:
+        raise AssertionError("no Magickit read / git without remote rows")
+
+    gate = LocalExecutorGate.from_settings(
+        {_HOST: ExecutorConfig(projects=("p",))},
+        _POOL,
+        hostname=_HOST,
+        sweep_projects=["p"],
+        state_store=ExecutorStateStore(tmp_path),
+        reports=_boom,
+        want_version=_boom,
+    )
+    gate.select(thread_id="T-x", project="p", role="implementer", body="hi")
+
+
+def test_composition_root_wires_reports_and_tag_for_remote_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loop_runner, "_conductor_tag", lambda: _TAG)
+    host = socket.gethostname()
+    project = settings_project()
+    settings = MindwireSettings(
+        executors={
+            host: ExecutorConfig(projects=(project,)),
+            _REMOTE: ExecutorConfig(transport="remote", projects=(project,)),
+        },
+        executor_pool=ExecutorPoolConfig(
+            liveness_ttl_s=60,
+            offline_park_after_s=600,
+            version_match_park_after_s=600,
+            magickit_url="http://mk:8000",
+        ),
+    )
+    settings.loop.repo_dir = tmp_path
+    gate = _build(settings, monkeypatch)._executor_gate
+    assert isinstance(gate, LocalExecutorGate)
+    assert gate._want_version == _TAG
+    assert gate._reports is not None

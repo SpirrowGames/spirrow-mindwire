@@ -45,12 +45,32 @@ def test_wildcard_capability_is_refused(tmp_path: Path) -> None:
         )
 
 
-def test_remote_row_is_refused_in_unit_4a(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="no remote transport"):
+def test_remote_row_is_read_with_a_magickit_url(tmp_path: Path) -> None:
+    s = _load(
+        tmp_path,
+        '[executors.sg-proof-dev-01]\ntransport = "remote"\ncapabilities = ["ue"]\n'
+        'projects = ["spirrow-playproof"]\n' + _POOL + 'magickit_url = "http://mk:8000"\n',
+    )
+    assert s.executors["sg-proof-dev-01"].transport == "remote"
+    assert s.executor_pool.magickit_url == "http://mk:8000"
+
+
+def test_remote_row_without_a_magickit_url_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="magickit_url must be set"):
         _load(
             tmp_path,
-            '[executors.sg-proof-dev-01]\ntransport = "remote"\ncapabilities = ["ue"]\n'
+            '[executors.sg-proof-dev-01]\ntransport = "remote"\n'
             'projects = ["spirrow-playproof"]\n' + _POOL,
+        )
+
+
+def test_remote_row_with_empty_projects_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _load(
+            tmp_path,
+            '[executors.sg-proof-dev-01]\ntransport = "remote"\nprojects = []\n'
+            + _POOL
+            + 'magickit_url = "http://mk:8000"\n',
         )
 
 

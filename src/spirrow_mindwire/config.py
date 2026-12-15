@@ -801,11 +801,15 @@ class ExecutorConfig(_StrictModel):
     the executor serves, and ``wol``. Clone paths are not here — they live in the executor's own
     local config (§2.2: "台帳は project 名しか知らない").
 
-    Unit 4a accepts ``transport = "local"`` only. A ``"remote"`` row is refused at load time
-    because 4a has no remote transport: accepting the row would leave a path on which a turn
-    selected for a remote executor flows to local instead (thread T-adr23-unit4-...,
-    Obj-1-6). Unit 4c lifts the refusal. Pinned by
-    ``tests/test_executor_pool_config.py::test_remote_row_is_refused_in_unit_4a``.
+    ``transport = "remote"`` is read since unit 4c-2. A remote row needs
+    ``[executor_pool].magickit_url`` (the executor's dynamic report is read from there), and its
+    ``projects`` must hold exactly one project — Magickit's report carries one ``free_slots`` per
+    executor, so it can only describe one project's free capacity (thread T-adr23-unit4-...,
+    msg-12450 §2 / msg-12452 §2). A remote row with another number of projects is dropped from
+    the ledger with a warning (:func:`spirrow_mindwire.executor_pool.ledger.build_ledger`).
+    Selecting a remote executor creates no request in 4c-2: the local gate refuses that turn
+    (:mod:`spirrow_mindwire.executor_pool.local_gate`). Pinned by
+    ``tests/test_executor_pool_config.py::test_remote_row_is_read_with_a_magickit_url``.
     """
 
     transport: Literal["local", "remote"] = "local"
@@ -826,16 +830,6 @@ class ExecutorConfig(_StrictModel):
             raise ValueError("capabilities must not contain an empty string")
         return v
 
-    @field_validator("transport")
-    @classmethod
-    def _remote_not_yet(cls, v: str) -> str:
-        if v == "remote":
-            raise ValueError(
-                "transport = 'remote' is not supported yet: this build has no remote transport "
-                "(ADR-2026-10-09-23 unit 4a); a remote row would route its turns nowhere safe"
-            )
-        return v
-
 
 class ExecutorPoolConfig(_StrictModel):
     """``[executor_pool]`` — the timing knobs the executor ledger needs.
@@ -849,6 +843,10 @@ class ExecutorPoolConfig(_StrictModel):
     liveness_ttl_s: float | None = Field(default=None, gt=0)
     offline_park_after_s: float | None = Field(default=None, gt=0)
     version_match_park_after_s: float | None = Field(default=None, gt=0)
+    magickit_url: str | None = Field(default=None, min_length=1)
+    """Magickit's HTTP root (the part before ``/v1``), where the Conductor reads the remote
+    executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
+    unused otherwise (INV-0)."""
 
 
 class ExecutorLocalConfig(_StrictModel):
@@ -872,6 +870,11 @@ class ExecutorLocalConfig(_StrictModel):
 
     name: str = Field(min_length=1)
     projects: dict[str, str] = Field(min_length=1)
+    magickit_url: str | None = Field(default=None, min_length=1)
+    """Magickit's HTTP root (the part before ``/v1``) the dynamic report is sent to. Absent (the
+    default) keeps the report on stdout exactly as in unit 4b (INV-0); set, the report goes to
+    ``PUT /v1/executor-pool/executors/<name>/report`` and ``projects`` must then hold exactly one
+    project (:class:`spirrow_mindwire.executor_pool.report_http.HttpReportPort`)."""
 
     @field_validator("projects")
     @classmethod
@@ -1015,6 +1018,12 @@ class MindwireSettings(BaseSettings):
             raise ValueError(
                 f"[executors] is set, so [executor_pool] must set {missing}: these are open "
                 "numbers of ADR-2026-10-09-23 §5 and have no built-in default"
+            )
+        remotes = [n for n, e in self.executors.items() if e.transport == "remote"]
+        if remotes and pool.magickit_url is None:
+            raise ValueError(
+                f"[executors] has transport='remote' rows {remotes}, so "
+                "[executor_pool].magickit_url must be set: their reports are read from Magickit"
             )
         return self
 
