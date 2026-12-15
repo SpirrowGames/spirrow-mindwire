@@ -266,7 +266,8 @@ async def run_scheduled_tick(
     # a retry record whose ledger is no longer a pass is stale, drop it (rule 2', as
     # run_tick's prune does). Only after the unclassifiable abort above: a ledger whose
     # read failed is indeterminate and keeps its retry record (gate round 3 #4; pinned by
-    # ``tests/test_pr_review_sweep_scheduled.py::test_unclassifiable_ledger_keeps_its_retry_record``).
+    # tests/test_pr_review_sweep_scheduled.py
+    # ``::test_unclassifiable_ledger_keeps_its_retry_record``).
     keep = {(r.project, r.thread_id) for r in passed}
     for key in [k for k in state if k[0] in inputs.projects and k not in keep]:
         state.pop(key)

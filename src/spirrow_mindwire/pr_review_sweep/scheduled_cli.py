@@ -19,12 +19,19 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
 * ``latch.json`` -- **the latch** (msg-11654 §5). A run that stops sets it. While it is set,
   every run is a dry run. A latch file that cannot be read counts as set (fail-closed).
 * ``latch-log.jsonl`` -- one line per set and per clear. ``clear-latch`` is the only way
-  to clear it, and it records who cleared it and why. This release refuses it
-  (exit 2, nothing written) until the follow-up adds its lock.
+  to clear it, and it records who cleared it and why. The clear line is written and
+  flushed to disk before the latch is replaced, so a cleared latch always has its line
+  (:func:`clear_latch`).
+* ``running.json`` -- ``{run_id, started_at}``, written before the tick and removed only
+  after the run record is appended. A run that finds one left behind knows the previous
+  run did not finish (killed by the bounded probe, say): it sets the latch with
+  ``run <id> did not finish`` and runs dry (gate round 3 #3).
+* ``lock`` -- an OS lock (:class:`StateLock`, ``stall_ledger.lock.LedgerLock``) held for
+  the whole of ``run`` and of ``clear-latch``, so a run's latch set and a clear never
+  interleave (gate round 3 #8, round 4 #4). The OS releases it when the holder dies.
 
-**This release cannot close on schedule** (msg-12199): :data:`SCHEDULED_CLOSE_SHIPPED` is
-False, so ``run --enable`` is a dry run whose record carries ``enable_refused``. The
-close-path fixes (gate round 3 #2-#5, #8) ship in the follow-up PR, which also flips this.
+``run --enable`` closes passing ledgers when the latch is clear (msg-12199 flip, follow-up
+of #683). Records written by #683 may carry ``enable_refused``; ``show`` still prints it.
 
 Reader surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module posts to no chatroom
 thread; Phase 2's close into each passing ledger is the only chatroom write. The operator
@@ -32,7 +39,11 @@ reads the run record through the daily digest section that ``show`` builds (surf
 durable operator log).
 
 Exit codes of ``run``: 0 ran clean; 1 the run failed with an exception (recorded, latch
-set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set).
+set); 2 bad arguments or config (no run, nothing written); 3 the run stopped (latch set),
+or another run or clear holds the lock (nothing written, no record printed); 4 the latch,
+the run record or the run marker could not be written (each was still attempted; see
+stderr). ``clear-latch`` exits 2 when there is nothing to clear, 3 when the lock is held,
+and 4 when its log line or the latch could not be written (the latch is then still set).
 """
 
 from __future__ import annotations
@@ -40,6 +51,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import uuid
 from collections import Counter
@@ -50,6 +62,7 @@ from typing import Any
 
 from spirrow_mindwire.config import DEFAULT_DATA_DIR
 from spirrow_mindwire.filesystem.atomic import atomic_write_text
+from spirrow_mindwire.stall_ledger.lock import LedgerLock
 
 from .config import SweepConfig, SweepConfigError, load_sweep_config
 from .phase2 import (
@@ -73,13 +86,35 @@ DEFAULT_SCHEDULED_AUTHOR = "Heisenberg"
 LATCH_FILE = "latch.json"
 LATCH_LOG_FILE = "latch-log.jsonl"
 RUNS_DIR = "runs"
+RUNNING_FILE = "running.json"
+LOCK_FILE = "lock"
 
-#: See the module docstring (msg-12199). Pinned by ``::test_enable_is_refused_in_this_release``.
-SCHEDULED_CLOSE_SHIPPED = False
-ENABLE_REFUSED = (
-    "scheduled closing ships in the follow-up PR "
-    "(T-pr-review-threads-outlive-their-prs round 3 #2/#3/#4/#5/#8)"
-)
+#: msg-12199: True once every close-path fix (gate round 3 #2-#5, #8; round 4 #4) is in.
+#: Pinned by ``tests/test_pr_review_sweep_scheduled_cli.py::test_enable_closes_a_passing_ledger``.
+SCHEDULED_CLOSE_SHIPPED = True
+
+
+class LockHeldError(Exception):
+    """Another run or clear holds the state directory's lock."""
+
+
+class StateLock:
+    """The state directory's lock, held for the whole of a run or a clear (round 3 #8).
+
+    Non-blocking: entering raises :class:`LockHeldError` when it is held. Pinned by
+    ``tests/test_pr_review_sweep_scheduled_cli.py::test_held_lock_blocks_run_and_clear``.
+    """
+
+    def __init__(self, state_dir: Path) -> None:
+        self._lock = LedgerLock(state_dir / LOCK_FILE)
+
+    def __enter__(self) -> StateLock:
+        if not self._lock.acquire({"pid": os.getpid(), "started_at": _iso(datetime.now(UTC))}):
+            raise LockHeldError("another run or clear holds the lock")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._lock.release({"released_at": _iso(datetime.now(UTC))})
 
 
 def check_scheduled_cap(max_attempts: int) -> None:
@@ -137,6 +172,8 @@ def _append_line(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def set_latch(state_dir: Path, run_id: str, now: datetime, reasons: list[str]) -> None:
@@ -146,9 +183,24 @@ def set_latch(state_dir: Path, run_id: str, now: datetime, reasons: list[str]) -
 
 
 def clear_latch(state_dir: Path, by: str, reason: str, now: datetime) -> dict[str, Any]:
-    """Clear a set latch and log it. Raises ``ValueError`` when nothing is set or input is blank."""
+    """Clear a set latch and log it. Raises ``ValueError`` when nothing is set or input is blank.
+
+    Under :class:`StateLock` (:class:`LockHeldError` when held), so a latch a run sets
+    cannot be lost to an interleaved clear: read, append the clear line (flushed and
+    fsynced), and only then replace the latch. A failed append raises ``OSError`` with the
+    latch still set and no clear line; a failed replace raises with the line written and
+    the latch still set (round 4 #4, msg-12384). Pinned by
+    ``tests/test_pr_review_sweep_scheduled_cli.py::test_clear_latch_write_failure_keeps_the_latch``
+    and ``::test_set_and_clear_serialize_in_either_order``.
+    """
     if not by.strip() or not reason.strip():
         raise ValueError("clear-latch needs a non-empty --by and --reason")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with StateLock(state_dir):
+        return _clear_latch_locked(state_dir, by, reason, now)
+
+
+def _clear_latch_locked(state_dir: Path, by: str, reason: str, now: datetime) -> dict[str, Any]:
     latch = read_latch(state_dir)
     if latch is None:
         raise ValueError("the latch is not set")
@@ -291,7 +343,7 @@ async def run_once(
     author: str,
     role: str,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> tuple[dict[str, Any], Path]:
+) -> tuple[dict[str, Any], Path | None]:
     """Run one scheduled tick and record it. Never raises for a failed tick.
 
     The latch is read first: a set latch turns the run into a dry run
@@ -303,15 +355,75 @@ async def run_once(
     (``::test_exception_after_a_close_keeps_the_close_in_the_record``).
     A cap outside 1..10 raises ``ValueError`` before anything is read or written.
 
-    ``enabled`` is always False in this release (:data:`SCHEDULED_CLOSE_SHIPPED`, msg-12199);
-    a requested enable is recorded as ``enable_refused``, not a stop
-    (``::test_enable_is_refused_in_this_release``).
+    Gate round 3 (msg-12171), all in ``tests/test_pr_review_sweep_scheduled_cli.py``:
+
+    * the whole run holds :class:`StateLock`; a held lock raises :class:`LockHeldError`
+      with nothing written (#8, ``::test_held_lock_blocks_run_and_clear``);
+    * a ``running.json`` left by an earlier run sets the latch and makes this run dry; this
+      run writes its own before the tick and removes it only after its record is appended
+      (#3, ``::test_leftover_marker_latches_and_makes_the_run_dry``);
+    * a failed retry-state write is a stop, and the latch and the record are each attempted
+      on their own; what failed is in ``record["persist_errors"]`` (#2,
+      ``::test_latch_and_record_failures_are_each_attempted_and_exit_nonzero``). ``path``
+      is ``None`` when the record could not be appended.
     """
     check_scheduled_cap(max_attempts)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with StateLock(state_dir):
+        return await _run_once_locked(
+            tick,
+            config,
+            state_dir,
+            requested_enable=requested_enable,
+            max_attempts=max_attempts,
+            author=author,
+            role=role,
+            now=now,
+        )
+
+
+def _read_marker_run_id(path: Path) -> str:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"? (marker unreadable: {exc})"
+    run_id = payload.get("run_id") if isinstance(payload, dict) else None
+    return run_id if isinstance(run_id, str) and run_id else "? (marker has no run_id)"
+
+
+async def _run_once_locked(
+    tick: Tick,
+    config: SweepConfig,
+    state_dir: Path,
+    *,
+    requested_enable: bool,
+    max_attempts: int,
+    author: str,
+    role: str,
+    now: Callable[[], datetime],
+) -> tuple[dict[str, Any], Path | None]:
     started_at = now()
     run_id = f"{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+    stops: list[str] = []
+    persist_errors: list[str] = []
+    marker = state_dir / RUNNING_FILE
+    if marker.exists():
+        # The lock is ours, so the run that wrote this marker is not running: it died.
+        unfinished = f"run {_read_marker_run_id(marker)} did not finish"
+        stops.append(unfinished)
+        try:
+            set_latch(state_dir, run_id, started_at, [unfinished])
+        except OSError as exc:
+            persist_errors.append(f"latch write failed: {exc}")
     latched = read_latch(state_dir)
-    enabled = SCHEDULED_CLOSE_SHIPPED and requested_enable and latched is None
+    try:
+        atomic_write_text(
+            marker,
+            json.dumps({"run_id": run_id, "started_at": _iso(started_at)}, ensure_ascii=True),
+        )
+    except OSError as exc:
+        stops.append(f"run marker write failed: {exc}")
+    enabled = SCHEDULED_CLOSE_SHIPPED and requested_enable and latched is None and not stops
     projects = tuple(e.project for e in config.entries)
     settings = Phase2Settings(
         enabled=enabled, max_attempts=max_attempts, author=author, role=role, run_id=run_id
@@ -322,15 +434,18 @@ async def run_once(
     state, warnings = read_state(state_dir, projects)
     report = Phase2Report(settings=settings, now=started_at, rows=[])
     report.state = dict(state)
-    stops: list[str] = []
+    tick_stops: list[str] = []
     try:
         await tick(inputs, state, started_at, settings, report)
     except Exception as exc:
-        stops.append(f"exception: {type(exc).__name__}: {exc}")
-    stops = stop_reasons(report) + stops
+        tick_stops.append(f"exception: {type(exc).__name__}: {exc}")
+    stops = stops + stop_reasons(report) + tick_stops
     warnings.extend(report.warnings)
     if enabled:
-        write_state(state_dir, projects, report.state)
+        try:
+            write_state(state_dir, projects, report.state)
+        except OSError as exc:
+            stops.append(f"state write failed: {exc}")
     ended_at = now()
     record = build_record(
         report,
@@ -342,11 +457,24 @@ async def run_once(
         stops=stops,
         warnings=warnings,
     )
-    if requested_enable and not SCHEDULED_CLOSE_SHIPPED:
-        record["enable_refused"] = ENABLE_REFUSED
     if stops:
-        set_latch(state_dir, run_id, ended_at, stops)
-    path = append_record(state_dir, record, started_at)
+        try:
+            set_latch(state_dir, run_id, ended_at, stops)
+        except OSError as exc:
+            persist_errors.append(f"latch write failed: {exc}")
+    record["persist_errors"] = list(persist_errors)
+    path: Path | None
+    try:
+        path = append_record(state_dir, record, started_at)
+    except OSError as exc:
+        path = None
+        persist_errors.append(f"record append failed: {exc}")
+    if path is not None:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError as exc:
+            persist_errors.append(f"run marker removal failed: {exc}")
+    record["persist_errors"] = list(persist_errors)
     return record, path
 
 
@@ -405,7 +533,7 @@ def digest_lines(
             lines.append(f"  closed {c.get('project')}/{c.get('thread_id')} {c.get('pr')} {head}")
         for stop in r.get("stops") or []:
             lines.append(f"  STOP: {stop}")
-        if r.get("enable_refused"):
+        if r.get("enable_refused"):  # only records written by #683 carry it
             lines.append(f"  enable refused: {r['enable_refused']}")
     latch = read_latch(state_dir)
     if latch is not None:
@@ -428,12 +556,16 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="one scheduled run")
     run.add_argument("--config", required=True, help="pr_review_sweep.json")
     run.add_argument("--url", default=None, help="magickit MCP URL (default: env/in-code)")
-    run.add_argument("--enable", action="store_true", help="refused in this release")
+    run.add_argument(
+        "--enable", action="store_true", help="close passing ledgers unless the latch is set"
+    )
     run.add_argument("--max-attempts", type=int, default=DEFAULT_SCHEDULED_MAX_ATTEMPTS)
     run.add_argument("--author", default=DEFAULT_SCHEDULED_AUTHOR)
     run.add_argument("--role", default=DEFAULT_ROLE)
     sub.add_parser("show", help="print the digest rows for the last 24h")
-    clear = sub.add_parser("clear-latch", help="refused in this release")
+    clear = sub.add_parser(
+        "clear-latch", help="clear the latch under the lock; the clear is logged first"
+    )
     clear.add_argument("--by", required=True)
     clear.add_argument("--reason", required=True)
     return parser
@@ -477,17 +609,17 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
         print("\n".join(digest_lines(state_dir, now)))
         return 0
     if args.command == "clear-latch":
-        if not SCHEDULED_CLOSE_SHIPPED:
-            print(
-                "scheduled_cli: clear-latch ships with the follow-up PR (lock, gate round 4 #4)",
-                file=sys.stderr,
-            )
-            return 2
         try:
             entry = clear_latch(state_dir, args.by, args.reason, now)
         except ValueError as exc:
             print(f"scheduled_cli: {exc}", file=sys.stderr)
             return 2
+        except LockHeldError as exc:
+            print(f"scheduled_cli: {exc}", file=sys.stderr)
+            return 3
+        except OSError as exc:
+            print(f"scheduled_cli: clear-latch failed, latch still set: {exc}", file=sys.stderr)
+            return 4
         print(json.dumps(entry, ensure_ascii=True, sort_keys=True))
         return 0
     try:
@@ -497,18 +629,26 @@ def main(argv: list[str] | None = None, *, tick: Tick | None = None) -> int:
     except (SweepConfigError, ValueError) as exc:
         print(f"scheduled_cli: {exc}", file=sys.stderr)
         return 2
-    record, path = asyncio.run(
-        run_once(
-            tick or _live_tick(args.url),
-            config,
-            state_dir,
-            requested_enable=bool(args.enable),
-            max_attempts=args.max_attempts,
-            author=args.author,
-            role=args.role,
+    try:
+        record, path = asyncio.run(
+            run_once(
+                tick or _live_tick(args.url),
+                config,
+                state_dir,
+                requested_enable=bool(args.enable),
+                max_attempts=args.max_attempts,
+                author=args.author,
+                role=args.role,
+            )
         )
-    )
-    print(json.dumps(record | {"record_path": str(path)}, ensure_ascii=True, sort_keys=True))
+    except LockHeldError as exc:
+        print(f"scheduled_cli: {exc}", file=sys.stderr)
+        return 3
+    record_path = None if path is None else str(path)
+    print(json.dumps(record | {"record_path": record_path}, ensure_ascii=True, sort_keys=True))
+    if record["persist_errors"]:
+        print(f"scheduled_cli: {'; '.join(record['persist_errors'])}", file=sys.stderr)
+        return 4
     if any(s.startswith("exception:") for s in record["stops"]):
         return 1
     return 3 if record["stopped"] else 0
