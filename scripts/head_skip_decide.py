@@ -114,11 +114,16 @@ assumption, and with temp files cleaned up only while offline, no supported oper
 republishes a settled or withdrawn name, so the bytes ``_settle_pending`` verified are the bytes
 it removes. INV-R2a: an id that a saved journal names and ``rejected/`` also holds is not
 reconciled -- no audit written, nothing settled, the journal's thread gets no new release, one
-stderr line per tick (:func:`_journal_conflicts`). The sweep does not make one itself: intake
-never judges a pending file whose id a saved journal names (:func:`_journal_ids`), and no audit
-is written over a rejection that appeared before it (pinned by
-``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected`` and
-``::test_r2a_rejection_before_finish_writes_no_audit``). ``commit-launch`` refuses a thread whose
+stderr line per tick (:func:`_journal_conflicts`). The sweep does not write such a rejection
+itself: intake never judges a pending file whose id a saved journal names (:func:`_journal_ids`;
+pinned by ``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected``).
+A rejection put there by hand is seen at two snapshots only: the one taken before intake (step 1
+then writes no audit, decide exits 0, and ``commit-launch`` refuses while the audit is missing;
+``::test_r2a_journal_and_rejection_without_audit_keep_everything_and_refuse_launch``) and the one
+taken when :func:`_finish_releases` starts (no audit for that id, decide exits 1;
+``::test_r2a_rejection_before_finish_writes_no_audit``). A rejection created between a snapshot
+and an audit write is not seen, so creating or restoring outcome files by hand is supported only
+while the sweep is stopped (gate #705 r2 #2). ``commit-launch`` refuses a thread whose
 journal has no matching ``applied`` audit (:func:`_audit_complete`), so no launch runs on an
 unaudited release.
 ``list-releases`` prints all three directories, read-only.
@@ -995,13 +1000,8 @@ def _journal_conflicts(state: dict[str, Record], root: Path, *, report: bool) ->
     because intake reads every pending file. ``report`` prints one stderr line per id.
     """
     out: dict[str, str] = {}
-    for thread_id, rec in state.items():
-        journal = rec.release_journal if rec is not None else None
-        if journal is None:
-            continue
-        rid = journal.get("request_id")
-        if not isinstance(rid, str) or not _REQUEST_ID_RE.match(rid):
-            continue  # step 1 raises on it for a candidate; nothing to name here
+    # A journal without a valid request_id is not named here; step 1 raises on it for a candidate.
+    for rid, thread_id in _journal_ids(state).items():
         if _REJECTED in _outcome_subs(root, rid):
             out[rid] = thread_id
             if report:
@@ -1015,11 +1015,16 @@ def _journal_conflicts(state: dict[str, Record], root: Path, *, report: bool) ->
 def _journal_ids(state: dict[str, Record]) -> dict[str, str]:
     """Every request id a saved ``release_journal`` names, mapped to its thread (gate #705 r1 #1).
 
-    Intake never judges a pending file with one of these names: it is only settled against the
-    journal's audit (:func:`_settle_pending`, hash-checked) or left for a later tick, so the sweep
-    can never write a rejection for a release it has already applied (INV-R2). Pinned by
-    ``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected`` and
-    ``::test_r2a_journal_pending_invalid_is_not_rejected``.
+    The one place that decides which journal ids count; :func:`_journal_conflicts` is its subset.
+    Intake never judges a pending file with one of these names: it settles it (hash-checked,
+    :func:`_settle_pending`) only once the journal's own audit is complete
+    (:func:`_audit_complete`), and otherwise leaves it for step 1, which repairs the audit first
+    (gate #705 r2 #1). So the
+    sweep does not write a rejection for a release it has already applied (INV-R2), and does not
+    settle a pending file against an outcome the journal does not record. Pinned by
+    ``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected``
+    (malformed and invalid parameters) and
+    ``::test_r2a_reserved_pending_is_not_settled_against_a_foreign_audit``.
     """
     out: dict[str, str] = {}
     for thread_id, rec in state.items():
@@ -1097,12 +1102,18 @@ def _apply_releases(
                 continue  # INV-R2a: not settled, rejected or applied; reported above
             if f.path.stem in reserved:
                 # A saved journal names this id: never judged or rejected here, whatever its bytes
-                # (gate #705 r1 #1). Settled against the audit once there is one; until then step 1
-                # writes the audit and settles it. A file it cannot settle holds the thread.
-                if _outcome_subs(root, f.path.stem) and not _settle_pending(
-                    root, f.path, conflicted=conflicted
+                # (gate #705 r1 #1). Settled here only once the journal's own audit is complete
+                # (gate #705 r2 #1); otherwise step 1 repairs the audit and settles it then. A file
+                # that cannot be settled against the complete audit holds the thread.
+                owner_tid = reserved[f.path.stem]
+                owner_rec = state.get(owner_tid)
+                journal_of = owner_rec.release_journal if owner_rec is not None else None
+                if (
+                    journal_of is not None
+                    and _audit_complete(root, journal_of)
+                    and not _settle_pending(root, f.path, conflicted=conflicted)
                 ):
-                    held_threads.add(reserved[f.path.stem])
+                    held_threads.add(owner_tid)
                 continue
             if f.kind == _REQ_OK and f.data is not None:
                 owner = f.data.get("project")
@@ -1153,8 +1164,8 @@ def _apply_releases(
         rec = state.get(thread_id)
         # 1. An earlier release saved in state but not yet audited: audit it from its journal.
         #    Never re-applied -- the journal keeps the first prior_record and applied_at. This is
-        #    the one write over an existing outcome (INV-R2). Its pending file is not touched
-        #    here: step 2 or the next intake settles it against this audit (INV-R1).
+        #    the one write over an existing outcome (INV-R2). Its pending file is then settled
+        #    against this audit, below (INV-R1).
         if rec is not None and rec.release_journal is not None:
             journal = rec.release_journal
             rid = journal.get("request_id")
@@ -1170,8 +1181,9 @@ def _apply_releases(
                         raise _ReleaseAuditError(
                             f"release {rid} on {thread_id}: audit file not written: {exc}"
                         ) from exc
-                # Intake left this id's pending file alone (reserved); settle it now against
-                # the audit, hash-checked (INV-R1). One it cannot settle holds the thread.
+                # Intake settled this id's pending file only if the audit was already complete;
+                # otherwise it left it. Settle what is still there against the audit now complete,
+                # hash-checked (INV-R1). One it cannot settle holds the thread.
                 pending = root / _PENDING / f"{rid}.json"
                 if _name_taken(root / _PENDING, rid) and not _settle_pending(
                     root, pending, conflicted=conflicted
@@ -1268,8 +1280,10 @@ def _finish_releases(
             continue
         rid = str(rec.release_journal.get("request_id") or "")
         if rid in conflicted:
-            # A rejection appeared between the decision and this audit: INV-R2a writes no audit
-            # over it (gate #705 r1 #2). Journal and files stay; decide exits 1. Pinned by
+            # A rejection visible when this function took its snapshot (above): INV-R2a writes no
+            # audit for it (gate #705 r1 #2). One created after the snapshot is not seen; outcome
+            # files are restored by hand only while the sweep is stopped (gate #705 r2 #2).
+            # Journal and files stay; decide exits 1. Pinned by
             # tests/test_head_skip_release.py::test_r2a_rejection_before_finish_writes_no_audit.
             print(
                 f"head_skip: release {rid}: journal and rejection both present; not reconciled",

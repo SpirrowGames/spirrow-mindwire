@@ -1567,11 +1567,16 @@ uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_ski
   `applied/<id>.json` is missing or incomplete `commit-launch` keeps refusing the thread; if it is
   complete, the release was applied and audited and the thread may launch. Recover by hand:
   remove the stray `rejected/<id>.json` (the sweep then completes the audit from the journal).
-  The sweep cannot create this state itself: a pending file whose id a saved journal names is
-  never judged or rejected, whatever its bytes; it is only settled against the journal's audit
-  (or left, with a stderr line, if its bytes changed), and the audit is not written if a rejection
-  appeared before it (decide then exits 1). An unreadable pending file still holds every new
-  release (INV-R3), even when its id is in such a conflict.
+  The sweep does not write such a rejection itself: a pending file whose id a saved journal names
+  is never judged or rejected, whatever its bytes. It is settled only once the journal's own audit
+  is complete, and only if its bytes are the ones that audit records; otherwise it stays, with a
+  stderr line. A rejection put there by hand is noticed at two points only: when decide starts
+  (step 1 writes no audit, decide exits 0, and `commit-launch` refuses while the audit is missing),
+  and when decide starts writing the audits of releases it has just applied (no audit for that
+  id, decide exits 1). A rejection created between one of those points and an audit write is not
+  noticed. **So create, copy or restore files in `applied/` or `rejected/` only while the sweep is
+  stopped.** An unreadable pending file still holds every new release (INV-R3), even when its id
+  is in such a conflict.
 - **How requests are written (INV-W).** Supported: submit with `--mode request-release`; withdraw
   a request by deleting its `pending/<id>.json`; resubmit with `--mode request-release`, which
   always gets a new id. `request-release` makes the id itself (`secrets.token_hex(16)`, 128 bits

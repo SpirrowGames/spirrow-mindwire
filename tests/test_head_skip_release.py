@@ -1656,9 +1656,11 @@ def test_r2a_rejection_before_finish_writes_no_audit(
     pending = _pending_file(state_path, rid)
     real_finish = _CLI._finish_releases
     made: list[Path] = []
+    rejected_bytes: list[bytes] = []
 
     def reject_then_finish(**kwargs: Any) -> list[str]:
         made.append(_matching_rejection(state_path, rid, pending))
+        rejected_bytes.append(made[0].read_bytes())  # the baseline, before finish runs
         return list(real_finish(**kwargs))
 
     monkeypatch.setattr(_CLI, "_finish_releases", reject_then_finish)
@@ -1666,13 +1668,39 @@ def test_r2a_rejection_before_finish_writes_no_audit(
     capsys.readouterr()
     assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 1
     assert len(made) == 1
-    rejected_before = made[0].read_bytes()
+    (rejected_before,) = rejected_bytes
     assert f"release {rid}: journal and rejection both present" in capsys.readouterr().err
     assert not (_release_root(state_path) / "applied" / f"{rid}.json").exists()
     assert pending.read_bytes() == pending_before
     assert made[0].read_bytes() == rejected_before
     assert _read_state(state_path)[_TID].release_journal is not None
     assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=6)) == 1
+
+
+def test_r2a_reserved_pending_is_not_settled_against_a_foreign_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r2 #1: journal for actor A, audit missing; the pending file rewritten to actor B and a
+    complete applied/ for B's bytes put next to it. Intake must not settle B against that foreign
+    audit; step 1 rewrites the audit from A's journal, and B's bytes stay for the operator."""
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    _rewrite_pending(pending, "actor-B")
+    req_b = json.loads(pending.read_text(encoding="utf-8"))
+    foreign = {
+        **_complete_outcome(req_b, "applied"),
+        "request_sha256": hashlib.sha256(pending.read_bytes()).hexdigest(),
+    }
+    applied = _release_root(state_path) / "applied" / f"{rid}.json"
+    applied.parent.mkdir(parents=True, exist_ok=True)
+    applied.write_text(json.dumps(foreign), encoding="utf-8")
+    pending_before = pending.read_bytes()
+
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert pending.exists() and pending.read_bytes() == pending_before
+    audit = json.loads(applied.read_text(encoding="utf-8"))
+    assert audit["actor"] == "Fermi"  # rewritten from A's journal, not B's foreign audit
+    assert _dir(state_path, "rejected") == []
 
 
 def test_r3_an_unreadable_conflicted_file_still_blocks_other_threads(
