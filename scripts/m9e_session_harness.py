@@ -502,6 +502,12 @@ class RecordingTransport(SubprocessCLITransport):
             self.exit_code = proc.returncode
 
 
+# The fixed hook-callback text the CLI writes to its stderr at teardown when it stops background
+# tasks (seen in the E4 runs of msg-12403). msg-12404 / msg-12406: record per case only whether it
+# appeared, as a count of this fixed text; never any other stderr content (C-42).
+BG_STOPPED_TEXT = "background tasks were running and are now stopped"
+
+
 @dataclass
 class Run:
     ledger: Ledger
@@ -511,6 +517,7 @@ class Run:
     results: int
     result_error: int
     stderr_markers: int
+    stderr_bg_stopped: int = 0  # count of BG_STOPPED_TEXT on the CLI's stderr callback
 
 
 async def _session(
@@ -537,6 +544,8 @@ async def _session(
 
     def on_stderr(line: str) -> None:
         stderr_count[0] += line.count(st.marker)
+        if len(stderr_count) > 1:
+            stderr_count[1] += line.count(BG_STOPPED_TEXT)
 
     opts = ClaudeAgentOptions(
         model=MAIN_MODEL,
@@ -586,7 +595,7 @@ def run_case(
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
-    stderr_count = [0]
+    stderr_count = [0, 0]
     with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg:
         try:
             ec, to, res, err = asyncio.run(
@@ -609,7 +618,7 @@ def run_case(
             srv.shutdown()
             srv.server_close()
             ledger.add("stub_closed")
-    return Run(ledger, st, ec, to, res, err, stderr_count[0])
+    return Run(ledger, st, ec, to, res, err, stderr_count[0], stderr_count[1])
 
 
 # --------------------------------------------------------------------------- judgements
@@ -1314,6 +1323,39 @@ def main_m9g2(worktree: Path, runs: int = 20) -> None:
     emit("status_ok", 1)
 
 
+@contextlib.contextmanager
+def fd2_text_count(text: str, out: dict[str, int]) -> Any:
+    """Count ``text`` on this process's fd 2 while the block runs; ``out["count"]`` gets it.
+
+    P5 sets no SDK stderr callback, so the SDK passes the CLI no stderr pipe of its own; the
+    redirect is the one S3c uses and changes no session option. Only the count and the byte
+    length are kept; the captured bytes are dropped when the block ends. ``out["captured"]`` is
+    1 only when the reader finished, so an unfinished capture reads as unobserved (-1), not 0.
+    """
+    rfd, wfd = os.pipe()
+    saved = os.dup(2)
+    os.dup2(wfd, 2)
+    os.close(wfd)
+    buf = io.BytesIO()
+    reader = threading.Thread(
+        target=lambda: buf.write(b"".join(iter(lambda: os.read(rfd, 65536), b""))), daemon=True
+    )
+    reader.start()
+    out["captured"] = 0
+    try:
+        yield out
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        reader.join(timeout=10)
+        done = not reader.is_alive()
+        os.close(rfd)
+        out["count"] = buf.getvalue().decode("utf-8", "replace").count(text)
+        out["bytes"] = len(buf.getvalue())  # a length only: shows the channel carried output
+        out["captured"] = int(done)
+        buf = io.BytesIO()
+
+
 def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
     """M-9h E1..E4 and E6 (msg-12281 as amended by msg-12283..12289, go msg-12290).
 
@@ -1342,7 +1384,19 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
     needles, keeps, p1_steps = p1_setup(worktree)
     p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9h_p1")
 
+    def emit_bg(prefix: str, seen: dict[str, int]) -> None:
+        # -1 = unobserved (the capture did not finish), never folded into "did not appear"
+        emit(f"{prefix}_stderr_bg_stopped", seen.get("count", 0) if seen.get("captured") else -1)
+        emit(f"{prefix}_stderr_fd2_bytes", seen.get("bytes", -1))
+
     def one(prefix: str, child: str = "") -> tuple[bool, int, dict[str, Any]]:
+        seen: dict[str, int] = {}
+        with fd2_text_count(BG_STOPPED_TEXT, seen):
+            res = one_run(prefix, child)
+        emit_bg(prefix, seen)
+        return res
+
+    def one_run(prefix: str, child: str = "") -> tuple[bool, int, dict[str, Any]]:
         trial = LauncherTrial(m9e)
         k = JobKiller(trial)
         diag: dict[str, Any] = {}
@@ -1414,12 +1468,17 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
         pidfile = m9e / f"e6-child-{i}.pid"
         with contextlib.suppress(FileNotFoundError):
             pidfile.unlink()
-        r = run_case(
-            worktree,
-            marker,
-            [bg_child_step(pidfile, "sleep"), end],
-            lambda lg: hooks_with(lg, marker),
-        )
+        seen: dict[str, int] = {}
+        with fd2_text_count(BG_STOPPED_TEXT, seen):
+            r = run_case(
+                worktree,
+                marker,
+                [bg_child_step(pidfile, "sleep"), end],
+                lambda lg: hooks_with(lg, marker),
+            )
+        # E6 runs with the SDK stderr callback, so the CLI's text arrives there, not on fd 2
+        seen["count"] = seen.get("count", 0) + r.stderr_bg_stopped
+        emit_bg(f"m9h_e6_r{i}", seen)
         emit(f"m9h_e6_r{i}_session_timed_out", r.timed_out)
         emit(f"m9h_e6_r{i}_child_ready", pidfile.exists())
         if pidfile.exists():
