@@ -1,10 +1,9 @@
 """Mindwire operator CLI.
 
-Only ``mindwire init-config tierc-rules`` exists today (T-decider-tierc-v2-all-escalations,
-Bohr msg-4382 Objection 3): it places the Tier-C rules file (五ヶ条) at its canonical path,
-``[decider.tierc].rules_path`` or ``<data_dir>/config/tierc_rules.toml``, by copying the template
-shipped in the package. An existing file is **never** overwritten — it is Takahito's edited copy.
-The status / debug commands are still deferred to a later phase.
+The former ``init-config`` command for the Tier-C rules file is gone
+(T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §5): the six articles are read from
+spirrow-docs ``main``, so there is no local copy to place. The status / debug commands are
+still deferred to a later phase.
 
 ``mindwire pr-diff-size --repo o/r --pr N [--head SHA]`` (T-fix-now-vs-followup-is-mechanical)
 measures a PR's diff exactly as the naysayer gate does and prints ``decision=fix-now`` (exit 0)
@@ -55,35 +54,17 @@ continuations, the highest ``n``, the cap hits and the clone refusals. Exit 0.
 from __future__ import annotations
 
 import argparse
-import shutil
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import load_settings, resolve_tierc_rules_path
-from .decider.questions import tierc_rules_template_path
-
-
-def init_tierc_rules(dest: Path, *, template: Path | None = None) -> bool:
-    """Copy the packaged template to ``dest`` unless ``dest`` exists. ``True`` = written."""
-    if dest.exists():
-        return False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(template if template is not None else tierc_rules_template_path(), dest)
-    return True
+from .config import load_settings
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mindwire", description="Mindwire operator CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
-    init = sub.add_parser("init-config", help="place a config file from its packaged template")
-    init.add_argument("target", choices=["tierc-rules"], help="which config file to place")
-    init.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help="mindwire.toml to resolve the destination from (default: the standard location)",
-    )
     size = sub.add_parser(
         "pr-diff-size",
         help="measure a PR's diff as the naysayer gate does; decide fix-now (exit 0) or split (3)",
@@ -141,9 +122,18 @@ def _build_parser() -> argparse.ArgumentParser:
     from .session_board_recover import add_parser as add_board_recover_parser
 
     add_board_recover_parser(sub)
+    from .session_board_audit import add_parser as add_board_audit_parser
+
+    add_board_audit_parser(sub)
     from .hooks.install import add_parser as add_hooks_parser
 
     add_hooks_parser(sub)
+    # T-discretion-precedents-inject-into-role-turns, PR #679 ruling condition 1.
+    ph = sub.add_parser(
+        "precedents-health",
+        help="report a run of precedent snapshot failures as an operator notice",
+    )
+    ph.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -219,13 +209,6 @@ def clone_check(repo_dir: Path) -> int:
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for the `mindwire` operator CLI."""
     args = _build_parser().parse_args(argv)
-    if args.command == "init-config" and args.target == "tierc-rules":
-        dest = resolve_tierc_rules_path(load_settings(args.config))
-        if init_tierc_rules(dest):
-            print(f"wrote {dest} (edit it, then restart the conductor)")
-        else:
-            print(f"{dest} already exists; left unchanged", file=sys.stderr)
-        return
     if args.command == "pr-diff-size":
         from .naysayer.pr_diff_size import run
 
@@ -282,6 +265,22 @@ def main(argv: Sequence[str] | None = None) -> None:
             "quarantine-gc": run_gc,
         }
         raise SystemExit(runner[args.command](args))
+    if args.command == "precedents-health":
+        from .precedents import snapshot_failure_health
+
+        # Prints ``MINDWIRE_PRECEDENTS_HEALTH <json>`` (ASCII) for the sweep wrapper, which sends
+        # each notice to the operator. A read failure is exit 1: the wrapper logs it and goes on.
+        try:
+            report = snapshot_failure_health(args.state_dir)
+        except Exception as exc:
+            print(f"precedents-health failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print("MINDWIRE_PRECEDENTS_HEALTH " + json.dumps(report, sort_keys=True))
+        raise SystemExit(0)
+    if args.command == "session-board-audit":
+        from .session_board_audit import run as run_board_audit
+
+        raise SystemExit(run_board_audit(args))
     if args.command == "session-board-recover":
         from .session_board_recover import run as run_board_recover
 

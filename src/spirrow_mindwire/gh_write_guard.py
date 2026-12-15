@@ -1341,7 +1341,44 @@ def _opt_words(words: list[str], vals: frozenset[str]) -> list[tuple[str, str | 
 # ------------------------------------------------ B: arguments bound to the clone's git state
 #: Thread ``T-gh-guard-args-bound-to-local-git-state`` (msg-10299 as revised by msg-10301 and
 #: msg-10303; Einstein's go after msg-10303). The two classes this judgement adds.
-B_CLASSES: tuple[str, ...] = ("gh_repo_not_origin", "gh_ref_not_local")
+#: T-enforce-develop-branch-flow-all-repos D1: the two ``pr create`` base classes. Unlike the
+#: other B classes they are policy, not a missing table row, so their texts carry no "ask for it
+#: to be added" request.
+D1_CLASSES: tuple[str, ...] = ("gh_base_not_develop", "gh_develop_missing")
+B_CLASSES: tuple[str, ...] = ("gh_repo_not_origin", "gh_ref_not_local", *D1_CLASSES)
+
+#: T-enforce-develop-branch-flow-all-repos D1 (Bohr msg-11656 §D1, kept unchanged through v0.8,
+#: Einstein go msg-11673; [security-tighten] — it only narrows what ``pr create`` admits). The
+#: branch a loop PR may target: ``develop``, the only base the branch flow lets a feature PR into.
+PR_CREATE_BASE = "develop"
+#: The one base besides :data:`PR_CREATE_BASE`, and only for a release PR — a head of ``develop``
+#: or ``release/<name>`` (docs/branch-flow.md). The exception lets the PR be *created*; merging it
+#: stays a human's Tier-C step (``gh pr merge`` is still denied, and main is not an auto-merge
+#: base).
+RELEASE_BASE = "main"
+_RELEASE_HEAD = re.compile(r"develop|release/[A-Za-z0-9._/-]+")
+
+
+def _pr_create_base_key(
+    heads: list[str | None], bases: list[str | None], snap: GitSnapshot
+) -> str | None:
+    """D1: the denying class for ``pr create``'s ``--base``, or ``None`` when it is admitted.
+
+    A base of ``develop`` that is not in this clone is ``gh_develop_missing`` — never a fallback to
+    main (the fail-open this thread exists to close, msg-11647) and never the generic
+    ``gh_ref_not_local``, so the deny text can say "create develop" instead of "fetch it". A base
+    of ``main`` is admitted only when every head is a release head. Anything else is
+    ``gh_base_not_develop``. Pinned by tests/test_gh_write_guard_base.py."""
+    for base in bases:
+        if base == PR_CREATE_BASE:
+            if PR_CREATE_BASE not in snap.refs:
+                return "gh_develop_missing"
+        elif base == RELEASE_BASE:
+            if not heads or not all(h is not None and _RELEASE_HEAD.fullmatch(h) for h in heads):
+                return "gh_base_not_develop"
+        else:
+            return "gh_base_not_develop"
+    return None
 
 
 @dataclass(frozen=True)
@@ -1474,6 +1511,9 @@ def _bound_key(argv: list[str], snap: GitSnapshot) -> str | None:
         bases = [v for k, v in opts if k in ("-B", "--base")]
         if not heads or not bases:
             return "gh_ref_not_local"
+        base_key = _pr_create_base_key(heads, bases, snap)
+        if base_key is not None:
+            return base_key
         branches += heads + bases
     elif group == "pr" and sub in PR_SELECTOR_SUBS:
         if len(pos) != 1:
@@ -1761,6 +1801,19 @@ _L2_TEXTS: dict[str, str] = {
         "`refs/remotes/origin/<branch>`. Create or fetch it first, in a separate Bash call. "
         + _L2_REQUEST
     ),
+    "gh_base_not_develop": (
+        "L-p denied this gh call [gh_base_not_develop]: a pull request goes to `--base develop`. "
+        "`--base main` is allowed only for a release PR, whose `--head` is `develop` or "
+        "`release/<name>`; any other base is denied. Do not open it against main instead: open it "
+        "against develop, or stop and say why in the thread."
+    ),
+    "gh_develop_missing": (
+        "L-p denied this gh call [gh_develop_missing]: this clone has no `develop` branch "
+        "(neither `refs/heads/develop` nor `refs/remotes/origin/develop`). Do not fall back to "
+        "main. If `git fetch origin` does not bring `origin/develop`, stop and end the reply "
+        "with `HUMAN-TASK: <owner/repo> に main の先端から develop を作る`, then "
+        "`TIER-C-CHECK: none`, then `NEXT: human`, each on its own line."
+    ),
 }
 #: The deny text for an unexpected failure inside the guard (fail-closed).
 GUARD_ERROR_KEY = "guard_error"
@@ -1943,7 +1996,9 @@ heredoc whose delimiter is quoted (`<<'EOF'`). Name the repository with \
 `-R github.com/owner/repo` instead of `cd`; do `git push` and any other preparation in \
 an earlier, separate Bash call. `gh pr create` must also carry `--head` and `--base` \
 (a plain branch name each) and `-t` with the body; `gh pr comment|edit|review|merge` \
-a PR number or branch.
+a PR number or branch. The base is `develop`; `main` only for a release PR whose \
+head is `develop` or `release/<name>`. With no `develop` in the clone, stop: never \
+fall back to main.
 (ii) `gh api`: for a write only (`-X`/`--method` other than GET). Alone in its \
 own Bash call, every value a literal `-f`/`-F` (no value starting with `@`), \
 `--hostname github.com`, and an endpoint `repos/<owner>/<repo>/...` written out in \

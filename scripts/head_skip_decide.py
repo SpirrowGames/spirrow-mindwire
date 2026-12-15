@@ -7,7 +7,12 @@ round 5, PR #140):
 :func:`spirrow_mindwire.conductor.head_skip.decide`, emit one JSON verdict per candidate. This
 phase refreshes ONLY the observation-side of the state file (``last_observed_*`` and
 ``head_observed_at``) for candidates whose head body was successfully re-fetched — the launch
-baseline (``last_launch_at``, ``launch_attempts``, ``*_at_launch``) is NEVER touched here.
+baseline (``last_launch_at``, ``launch_attempts``, ``*_at_launch``) is NEVER touched here. The one
+exception is an operator release queued by ``request-release`` (below): before evaluating, live
+``decide`` applies it to a candidate, which resets ``launches_same_head`` to 0 and clears the
+terminal stop in the same state write. **Not in this release:** while :data:`RELEASES_SHIPPED` is
+``False``, ``request-release`` refuses (exit 2, nothing written) and ``decide`` applies no release
+and leaves the release directories and the records' release fields untouched.
 
 Rationale: the sweep processes at most one candidate per tick ("thread did work — sweep done").
 If ``decide`` batch-committed launch state for every LAUNCH verdict, all-but-the-first-launched
@@ -80,6 +85,29 @@ record is restored (or the key removed when it was ``null``) only if the current
 exactly ``record``; otherwise the CLI refuses (exit 1) rather than overwrite a change it did not
 make.
 
+**Operator release (``request-release`` / ``list-releases``,
+T-terminal-stop-clear-keeps-same-head-launch-count, design v3.1 msg-11801):** turned off in this
+release (:data:`RELEASES_SHIPPED` is ``False``; gate #701 round 3, msg-12256): ``request-release``
+exits 2 without writing anything and ``decide`` never calls :func:`_apply_releases`. The rest of
+this paragraph describes the mechanism the follow-up PR turns on. An operator who has
+removed the cause of a terminal park does NOT write ``head_skip.json`` (it has one writer, this
+CLI run by the sweep). ``request-release`` only drops a request file:
+
+    {"thread_id": "T-a", "project": "spirrow-mindwire", "expect_head_msg_id": "msg-11076",
+     "actor": "Fermi", "reason": "duplicate session-board row closed (msg-11728)"}
+
+into ``<release-dir>/pending/<request_id>.json`` (``<release-dir>`` defaults to
+``head_skip-release-requests`` beside the state file). ``decide`` applies it -- count to 0,
+terminal park cleared -- inside its own single state write, at most ONE request per thread per
+write, and records the pre-release record and the time in the record's ``release_journal``
+before it writes ``applied/<request_id>.json`` (the audit record) from that journal. A request
+whose head no longer matches, or that fails :func:`validate_release_request` (the rule
+``request-release`` also applies), or that is not UTF-8 JSON object at all, moves to
+``rejected/``; a file that cannot be opened or read stays pending for the next tick.
+``commit-launch`` refuses a thread whose journal has no matching ``applied`` audit
+(:func:`_audit_complete`), so no launch runs on an unaudited release. ``list-releases`` prints all
+three directories, read-only.
+
 State file: one JSON object keyed by ``thread_id`` (values are Record dicts per
 :func:`~spirrow_mindwire.conductor.head_skip.record_to_json`). Written in both live modes;
 ``--mode report`` prints the verdicts but touches nothing on disk.
@@ -96,7 +124,9 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -113,12 +143,16 @@ from spirrow_mindwire.conductor.head_skip import (
     commit_observation,
     commit_terminal,
     decide,
+    operator_release,
     parse_head_token,
     record_from_json,
     record_to_json,
+    release_precondition_failure,
+    sanitize_release_reason,
     verdict_to_json,
 )
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
+from spirrow_mindwire.ulid_util import new_ulid
 
 # Windows stdout defaults to a legacy codepage (e.g. cp932). The machine-read
 # JSON on stdout uses ``ensure_ascii=True`` on every ``json.dumps`` call, so
@@ -368,7 +402,9 @@ async def _decide_all(
         )
 
         # Observation-only refresh. NEVER touches the launch baseline (that is the
-        # commit-launch phase's job, applied to only ONE thread per tick). Two guards:
+        # commit-launch phase's job, applied to only ONE thread per tick). An operator release
+        # was already applied to ``rec`` by ``_apply_releases``, before this loop; this refresh
+        # carries it. Two guards:
         #
         #   1. head_fetched required: a synthesised empty body (fail-open) is not a real
         #      observation and must not overwrite the cache. commit_observation writing
@@ -414,6 +450,7 @@ def _apply_commit_launch(
     state_path: Path,
     payload: dict[str, Any],
     now: datetime,
+    release_dir: Path | None = None,
 ) -> Record:
     """Apply a commit-launch payload to the state file for one thread.
 
@@ -433,6 +470,19 @@ def _apply_commit_launch(
         raise ValueError("commit-launch payload missing thread_id")
     state = _load_state(state_path)
     prior = state.get(thread_id)
+    # commit_launch drops the release journal, so a journal whose audit file is not written yet
+    # would be lost with it. Refuse instead (design msg-11799 D4): decide writes the audit file,
+    # and this check holds whatever the wrapper does with decide's exit code. Pinned by
+    # tests/test_head_skip_release.py::test_commit_launch_refuses_while_the_audit_file_is_missing.
+    # "Written" means an audit that matches the journal, not a path that exists (gate #701 r1 #5).
+    if prior is not None and prior.release_journal is not None:
+        root = release_dir if release_dir is not None else _default_release_dir(state_path)
+        if not _audit_complete(root, prior.release_journal):
+            rid = prior.release_journal.get("request_id")
+            raise ValueError(
+                f"commit-launch refused for {thread_id}: operator release {rid!r} is applied "
+                "but no audit file matching its journal is written yet"
+            )
     verdict = Verdict(
         decision=Decision.LAUNCH,
         reason="",  # not used by commit_launch
@@ -514,6 +564,453 @@ def _apply_commit_terminal(*, state_path: Path, payload: dict[str, Any]) -> Reco
 _ZERO_TIMEDELTA = timedelta(0)
 
 
+# --- Operator release (design v3.1, msg-11801) ---------------------------------------------------
+
+#: Operator release is not available in this release (gate #701 round 3, Bohr msg-12256): while
+#: ``False``, ``request-release`` exits 2 before reading its payload and creates nothing, and
+#: ``decide`` never calls :func:`_apply_releases`. The follow-up PR that lands the round-3
+#: correctness fixes sets it to ``True``.
+RELEASES_SHIPPED = False
+
+_PENDING = "pending"
+_APPLIED = "applied"
+_REJECTED = "rejected"
+#: A request id is used as a file name; anything else is rejected rather than joined into a path.
+_REQUEST_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+
+
+def _default_release_dir(state_path: Path) -> Path:
+    return state_path.parent / "head_skip-release-requests"
+
+
+def _release_dir_of(args: argparse.Namespace) -> Path:
+    # ``getattr``: callers that build a Namespace by hand (tests of the older modes) omit it.
+    explicit = getattr(args, "release_dir", None)
+    if explicit:
+        return Path(explicit)
+    return _default_release_dir(Path(args.state_file))
+
+
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.replace(tmp, path)
+
+
+def _remove_quietly(path: Path) -> None:
+    """Delete a pending request whose outcome is already on disk. A failure only leaves it for
+    the next decide, which finds the outcome file and removes the pending one."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"head_skip: release: could not remove {path}: {exc}", file=sys.stderr)
+
+
+#: How much of an undecodable or non-object request file ``rejected/`` keeps as ``raw``.
+_RAW_KEEP_BYTES = 64 * 1024
+_REQ_OK = "ok"
+_REQ_UNREADABLE = "unreadable"
+_REQ_MALFORMED = "malformed"
+#: The request fields that must be non-empty strings (design msg-11795 D1; gate #701 r1 #4).
+_REQUIRED_STR_FIELDS = ("thread_id", "project", "expect_head_msg_id", "actor", "reason")
+
+
+@dataclass(frozen=True)
+class _RequestFile:
+    """One ``*.json`` in a request directory, read once and classified (gate #701 r1 #2/#3).
+
+    ``kind`` is :data:`_REQ_OK` (``data`` is the object), :data:`_REQ_UNREADABLE` (opening or
+    reading raised ``OSError``: left where it is and read again next tick) or
+    :data:`_REQ_MALFORMED` (not UTF-8, not JSON, or not an object: ``raw`` keeps its text).
+    """
+
+    path: Path
+    kind: str
+    data: dict[str, Any] | None = None
+    why: str = ""
+    raw: str | None = None
+
+
+def _read_request_file(path: Path) -> _RequestFile:
+    try:
+        blob = path.read_bytes()
+    except OSError as exc:
+        return _RequestFile(path, _REQ_UNREADABLE, why=f"{type(exc).__name__}: {exc}")
+    raw = blob[:_RAW_KEEP_BYTES].decode("utf-8", errors="backslashreplace")
+    try:
+        data = json.loads(blob.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        return _RequestFile(path, _REQ_MALFORMED, why=f"not UTF-8: {exc}", raw=raw)
+    except json.JSONDecodeError as exc:
+        return _RequestFile(path, _REQ_MALFORMED, why=f"not JSON: {exc}", raw=raw)
+    except (ValueError, RecursionError) as exc:
+        # The decoder's own limits: an integer past ``sys.get_int_max_str_digits`` raises
+        # ValueError, nesting past the recursion limit raises RecursionError (gate #701 r2 #2).
+        return _RequestFile(
+            path, _REQ_MALFORMED, why=f"not decodable JSON: {type(exc).__name__}: {exc}", raw=raw
+        )
+    if not isinstance(data, dict):
+        return _RequestFile(path, _REQ_MALFORMED, why="not a JSON object", raw=raw)
+    return _RequestFile(path, _REQ_OK, data=data)
+
+
+def _read_request_dir(root: Path, sub: str) -> list[_RequestFile]:
+    """Every ``*.json`` in ``root/sub``, sorted by file name. Never raises.
+
+    A file whose reading raises anything else is reported as :data:`_REQ_UNREADABLE` with the
+    exception type: it stays where it is, and the other files are still read (gate #701 r2 #2).
+    """
+    d = root / sub
+    try:
+        paths = sorted(d.glob("*.json")) if d.is_dir() else []
+    except OSError as exc:
+        print(f"head_skip: release: could not list {d}: {exc}", file=sys.stderr)
+        return []
+    out: list[_RequestFile] = []
+    for p in paths:
+        try:
+            out.append(_read_request_file(p))
+        except Exception as exc:  # one bad file must not stop the others
+            why = f"{type(exc).__name__}: {exc}"
+            print(f"head_skip: release: {p} not read: {why}", file=sys.stderr)
+            out.append(_RequestFile(p, _REQ_UNREADABLE, why=why))
+    return out
+
+
+def validate_release_request(req: dict[str, Any], stem: str) -> str | None:
+    """Why ``req`` (read from ``<stem>.json``) is not a valid release request, or ``None``.
+
+    The one acceptance rule, used by ``request-release`` before it writes a request and by
+    ``decide`` before it applies one (gate #701 r1 #4): the id is the file name and a safe id,
+    ``requested_at`` is ISO, every field of :data:`_REQUIRED_STR_FIELDS` is a ``str`` that is
+    not blank, and ``reason`` is already in :func:`sanitize_release_reason` form.
+    """
+    rid = req.get("request_id")
+    if not isinstance(rid, str) or rid != stem:
+        return f"request_id {rid!r} does not match the file name {stem!r}"
+    if not _REQUEST_ID_RE.match(stem):
+        return f"file name {stem!r} is not a request id"
+    at = req.get("requested_at")
+    if not isinstance(at, str):
+        return f"requested_at {at!r} is not a string"
+    try:
+        datetime.fromisoformat(at)
+    except ValueError:
+        return f"requested_at {at!r} is not an ISO time"
+    for key in _REQUIRED_STR_FIELDS:
+        value = req.get(key)
+        if not isinstance(value, str):
+            return f"{key} {value!r} is not a string"
+        if not value.strip():
+            return f"{key} is empty"
+    reason = req["reason"]
+    if reason != sanitize_release_reason(reason):
+        return "reason is not in normalized form (one line, no backticks, capped)"
+    return None
+
+
+def _reject(
+    root: Path,
+    pending_path: Path,
+    why: str,
+    now: datetime,
+    *,
+    request: dict[str, Any] | None = None,
+    raw: str | None = None,
+) -> None:
+    rid = pending_path.stem
+    body: dict[str, Any] = dict(request or {})
+    if request is None:
+        body["raw"] = raw
+    body.update({"request_id": rid, "rejected_at": now.isoformat(), "rejection_reason": why})
+    try:
+        _write_json_atomic(root / _REJECTED / f"{rid}.json", body)
+    except OSError as exc:
+        # The request stays pending and is judged again next tick; nothing in state moved.
+        print(f"head_skip: release {rid}: could not write rejected: {exc}", file=sys.stderr)
+        return
+    print(f"head_skip: release {rid} rejected: {why}", file=sys.stderr)
+    _remove_quietly(pending_path)
+
+
+def _write_applied(root: Path, journal: dict[str, Any], now: datetime) -> None:
+    """Write ``applied/<request_id>.json`` from a journal. Raises ``OSError`` on failure."""
+    rid = str(journal.get("request_id") or "")
+    _write_json_atomic(
+        root / _APPLIED / f"{rid}.json", {**journal, "audit_written_at": now.isoformat()}
+    )
+
+
+def _read_outcome(path: Path) -> dict[str, Any] | None:
+    """An ``applied`` / ``rejected`` file as an object, or ``None`` if it is not a regular file
+    holding a UTF-8 JSON object."""
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        # Not provably a regular file, so not an outcome (gate #701 r2 #2).
+        return None
+    f = _read_request_file(path)
+    return f.data if f.kind == _REQ_OK else None
+
+
+def _audit_complete(root: Path, journal: dict[str, Any]) -> bool:
+    """Whether ``applied/<request_id>.json`` is the audit of ``journal``: a regular file, a UTF-8
+    JSON object, and equal to the journal on every key the journal has (gate #701 r1 #5).
+
+    The one test of "this release is audited", used by recovery in :func:`_apply_releases` and by
+    ``commit-launch``'s refusal. A path that merely exists (empty, broken, a directory, another
+    release's content) is not an audit.
+    """
+    rid = journal.get("request_id")
+    if not isinstance(rid, str) or not _REQUEST_ID_RE.match(rid):
+        return False
+    audit = _read_outcome(root / _APPLIED / f"{rid}.json")
+    return audit is not None and all(k in audit and audit[k] == v for k, v in journal.items())
+
+
+#: The request fields a recorded outcome must repeat, each a ``str`` equal to the request's own
+#: value, before it counts as that request's disposition (gate #701 r2 #1).
+_DISPOSITION_KEYS = (
+    "request_id",
+    "thread_id",
+    "project",
+    "actor",
+    "reason",
+    "requested_at",
+    "expect_head_msg_id",
+)
+
+
+def _is_iso_str(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_complete_disposition(out: dict[str, Any] | None, req: dict[str, Any], sub: str) -> bool:
+    """Whether ``out`` (read from ``sub/<request_id>.json``) records the outcome of ``req``.
+
+    Every :data:`_DISPOSITION_KEYS` value is a ``str`` equal to ``req``'s, and:
+
+    - ``applied``: ``applied_at`` and ``audit_written_at`` are ISO strings and ``prior_record``
+      is an object -- what :func:`_write_applied` writes;
+    - ``rejected``: ``rejected_at`` is an ISO string and ``rejection_reason`` is a non-blank
+      string -- what :func:`_reject` writes with ``request=req``.
+
+    A matching id alone is correspondence, not a disposition. A ``rejected`` file that holds only
+    ``raw`` (a request that was never parsed) does not repeat the fields, so it is not one either.
+    """
+    if not isinstance(out, dict):
+        return False
+    for key in _DISPOSITION_KEYS:
+        value = out.get(key)
+        if not isinstance(value, str) or value != req.get(key):
+            return False
+    if sub == _APPLIED:
+        return (
+            _is_iso_str(out.get("applied_at"))
+            and _is_iso_str(out.get("audit_written_at"))
+            and isinstance(out.get("prior_record"), dict)
+        )
+    why = out.get("rejection_reason")
+    return _is_iso_str(out.get("rejected_at")) and isinstance(why, str) and bool(why.strip())
+
+
+def _outcome_settles(root: Path, rid: str, req: dict[str, Any]) -> bool | None:
+    """Whether a pending request already has its outcome on disk.
+
+    ``True``: ``applied/<rid>.json`` or ``rejected/<rid>.json`` holds a complete disposition of
+    this request (:func:`_is_complete_disposition`) -- the pending file is a leftover. ``False``:
+    neither path exists. ``None``: a path exists but does not hold one; the caller leaves the
+    pending file and the thread alone this tick, for the operator to resolve (gate #701 r2 #1).
+    """
+    for sub in (_APPLIED, _REJECTED):
+        path = root / sub / f"{rid}.json"
+        if path.exists():
+            return True if _is_complete_disposition(_read_outcome(path), req, sub) else None
+    return False
+
+
+class _ReleaseAuditError(Exception):
+    """An applied release whose audit file could not be written: decide must exit 1."""
+
+
+def _apply_releases(
+    *,
+    project: str,
+    thread_ids: list[str],
+    state: dict[str, Record],
+    root: Path,
+    now: datetime,
+) -> tuple[dict[str, Record], list[str]]:
+    """Complete unaudited releases, then apply at most one pending request per thread.
+
+    Runs before the candidates are evaluated, on the state ``decide`` is about to write once.
+    Returns the new state and the thread ids whose release was applied in it (their ``applied``
+    files are written by :func:`_finish_releases` AFTER the state write). Raises
+    :class:`_ReleaseAuditError` when an earlier release's audit file cannot be written: the
+    caller exits 1 without writing state, and the journal stays for the next tick.
+
+    Only ``thread_ids`` (this decide's candidates, i.e. not held or quarantined) are touched, each
+    once however often it is listed (gate #701 r1 #1). Recovery reads only ``state`` -- what is
+    saved on disk -- never a journal made in this call, so no audit is written before the state
+    write that carries its release.
+    """
+    new_state = dict(state)
+    applied_now: list[str] = []
+    mine_by_thread: dict[str, list[tuple[str, str, Path, dict[str, Any]]]] = {}
+    #: Threads with a request whose judging raised: none of their requests is applied this tick.
+    held_threads: set[str] = set()
+    for f in _read_request_dir(root, _PENDING):
+        # One file's failure never stops the others (gate #701 r2 #2, Bohr msg-12249 F3). The
+        # guard covers only reading and judging a request file, not step 1 or the release itself.
+        try:
+            if f.kind == _REQ_UNREADABLE:
+                # Possibly a passing lock: keep it and read it again next tick (gate #701 r1 #2).
+                print(
+                    f"head_skip: release: {f.path} left pending, unreadable: {f.why}",
+                    file=sys.stderr,
+                )
+                continue
+            if f.kind == _REQ_MALFORMED or f.data is None:
+                _reject(root, f.path, f.why, now, raw=f.raw)
+                continue
+            req = f.data
+            owner = req.get("project")
+            if isinstance(owner, str) and owner.strip() and owner != project:
+                continue  # another project's decide judges it
+            why = validate_release_request(req, f.path.stem)
+            if why is not None:
+                _reject(root, f.path, why, now, request=req)
+                continue
+            mine_by_thread.setdefault(req["thread_id"], []).append(
+                (req["requested_at"], f.path.stem, f.path, req)
+            )
+        except Exception as exc:  # see the comment above the try
+            tid = f.data.get("thread_id") if isinstance(f.data, dict) else None
+            if isinstance(tid, str):
+                held_threads.add(tid)
+            print(
+                f"head_skip: release: {f.path} left pending, judging it raised "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+    for thread_id in dict.fromkeys(thread_ids):
+        rec = state.get(thread_id)
+        # 1. An earlier release saved in state but not yet audited: audit it from its journal.
+        #    Never re-applied -- the journal keeps the first prior_record and applied_at.
+        if rec is not None and rec.release_journal is not None:
+            journal = rec.release_journal
+            rid = journal.get("request_id")
+            if not isinstance(rid, str) or not _REQUEST_ID_RE.match(rid):
+                raise _ReleaseAuditError(f"release journal on {thread_id} has no valid request_id")
+            if not _audit_complete(root, journal):
+                try:
+                    _write_applied(root, journal, now)
+                except OSError as exc:
+                    raise _ReleaseAuditError(
+                        f"release {rid} on {thread_id}: audit file not written: {exc}"
+                    ) from exc
+            _remove_quietly(root / _PENDING / f"{rid}.json")
+        # 2. At most one new request per thread per state write (msg-11801 D2), and only once
+        #    the previous journal is audited (step 1 returned, so it is).
+        if thread_id in held_threads:
+            print(
+                f"head_skip: release: {thread_id} not released this tick, one of its requests "
+                "could not be judged",
+                file=sys.stderr,
+            )
+            continue
+        for _at, rid, path, req in sorted(mine_by_thread.get(thread_id, []), key=lambda t: t[:2]):
+            try:
+                if not path.exists():
+                    continue
+                settled = _outcome_settles(root, rid, req)
+            except Exception as exc:  # one request file, as in the intake loop
+                print(
+                    f"head_skip: release {rid}: left pending, checking its outcome raised "
+                    f"{type(exc).__name__}: {exc}; {thread_id} not released this tick",
+                    file=sys.stderr,
+                )
+                break
+            if settled is None:
+                print(
+                    f"head_skip: release {rid}: an outcome file exists but does not match the "
+                    f"request; left pending, {thread_id} not released this tick",
+                    file=sys.stderr,
+                )
+                break
+            if settled:
+                _remove_quietly(path)
+                continue
+            why = release_precondition_failure(rec, req["expect_head_msg_id"])
+            if why is not None:
+                _reject(root, path, why, now, request=req)
+                continue
+            assert rec is not None  # release_precondition_failure rejects a missing record
+            prior_journal = rec.release_journal
+            journal = {
+                "request_id": rid,
+                "project": project,
+                "thread_id": thread_id,
+                "actor": req["actor"],
+                "reason": req["reason"],
+                "requested_at": req["requested_at"],
+                "expect_head_msg_id": req["expect_head_msg_id"],
+                "applied_at": now.isoformat(),
+                # The previous release, if any, by id only: its own audit is complete (step 1),
+                # so nesting its journal here would only copy history (gate #701 r1 #8).
+                "prior_record": record_to_json(replace(rec, release_journal=None)),
+                "prior_release_request_id": (
+                    prior_journal.get("request_id") if prior_journal is not None else None
+                ),
+            }
+            new_state[thread_id] = operator_release(record=rec, journal=journal)
+            applied_now.append(thread_id)
+            break
+    return new_state, applied_now
+
+
+def _finish_releases(
+    *, applied_now: list[str], state: dict[str, Record], root: Path, now: datetime
+) -> list[str]:
+    """After the state write: write each new release's audit file, then drop its request.
+
+    Returns the errors; any error means decide exits 1 (the wrapper then aborts the tick, and
+    ``commit-launch`` refuses the thread regardless), and the next decide completes the audit
+    from the journal. A pending file that cannot be removed is not an error: the audit is
+    complete, and the next decide removes it.
+    """
+    errors: list[str] = []
+    for thread_id in applied_now:
+        rec = state.get(thread_id)
+        if rec is None or rec.release_journal is None:
+            continue
+        rid = str(rec.release_journal.get("request_id") or "")
+        try:
+            _write_applied(root, rec.release_journal, now)
+        except OSError as exc:
+            errors.append(f"release {rid} on {thread_id}: audit file not written: {exc}")
+            continue
+        print(
+            f"head_skip: release {rid} applied to {thread_id} "
+            f"(actor={rec.release_journal.get('actor')})",
+            file=sys.stderr,
+        )
+        _remove_quietly(root / _PENDING / f"{rid}.json")
+    return errors
+
+
 def _main_decide(args: argparse.Namespace) -> int:
     # Candidates: file or stdin. Both must be JSON arrays.
     try:
@@ -532,6 +1029,28 @@ def _main_decide(args: argparse.Namespace) -> int:
     state_path = Path(args.state_file)
     state = _load_state(state_path)
     now = _resolve_now(args.now_iso)
+    is_live = args.mode != REPORT_MODE_VALUE
+
+    # Operator releases (design v3.1). Applied here, before evaluation, so the released record is
+    # what this tick decides on and the release lands in the same single write. Report mode
+    # applies nothing and writes nothing.
+    # Not in this release: while ``RELEASES_SHIPPED`` is False nothing below runs, so pending /
+    # applied / rejected and the records' release fields are left exactly as they are.
+    release_root = _release_dir_of(args)
+    applied_now: list[str] = []
+    if is_live and RELEASES_SHIPPED:
+        thread_ids = [
+            str(c.get("thread_id") or "")
+            for c in candidates
+            if isinstance(c, dict) and c.get("thread_id")
+        ]
+        try:
+            state, applied_now = _apply_releases(
+                project=args.project, thread_ids=thread_ids, state=state, root=release_root, now=now
+            )
+        except _ReleaseAuditError as exc:
+            print(f"head_skip: decide failed: {exc}", file=sys.stderr)
+            return 1
 
     new_state, verdicts = asyncio.run(
         _decide_all(
@@ -544,8 +1063,15 @@ def _main_decide(args: argparse.Namespace) -> int:
         )
     )
 
-    if args.mode != REPORT_MODE_VALUE:
+    if is_live:
         _save_state(state_path, new_state)
+        errors = _finish_releases(
+            applied_now=applied_now, state=new_state, root=release_root, now=now
+        )
+        if errors:
+            for err in errors:
+                print(f"head_skip: decide failed: {err}", file=sys.stderr)
+            return 1
 
     print(
         json.dumps(
@@ -584,7 +1110,9 @@ def _main_commit_launch(args: argparse.Namespace) -> int:
         # sweep is the state file's single writer, so nothing moves between this read and the
         # commit below.
         prior_record = _load_state(state_path).get(str(payload.get("thread_id") or ""))
-        new_record = _apply_commit_launch(state_path=state_path, payload=payload, now=now)
+        new_record = _apply_commit_launch(
+            state_path=state_path, payload=payload, now=now, release_dir=_release_dir_of(args)
+        )
     except ValueError as exc:
         print(f"head_skip: commit-launch failed: {exc}", file=sys.stderr)
         return 1
@@ -670,6 +1198,88 @@ def _main_commit_terminal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _main_request_release(args: argparse.Namespace) -> int:
+    """Drop one release request into ``pending/``. Never writes ``head_skip.json``.
+
+    Refused (exit 2, before the payload is read, nothing created) while ``RELEASES_SHIPPED`` is
+    False.
+    """
+    if not RELEASES_SHIPPED:
+        print(
+            "head_skip: request-release refused: operator release is not available in this "
+            "release; nothing was written",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        if args.payload_file:
+            payload_raw = Path(args.payload_file).read_text(encoding="utf-8")
+        else:
+            payload_raw = args.payload or sys.stdin.read()
+        payload = json.loads(payload_raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"head_skip: request-release payload unreadable: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(payload, dict):
+        print("head_skip: request-release payload must be a JSON object", file=sys.stderr)
+        return 1
+    wrong_type = [k for k in _REQUIRED_STR_FIELDS if not isinstance(payload.get(k, ""), str)]
+    if wrong_type:
+        print(f"head_skip: request-release: field(s) not a string: {wrong_type}", file=sys.stderr)
+        return 1
+    fields = {k: str(payload.get(k, "")).strip() for k in _REQUIRED_STR_FIELDS}
+    fields["reason"] = sanitize_release_reason(fields["reason"])
+    missing = [k for k, v in fields.items() if not v]
+    if missing:
+        print(f"head_skip: request-release: required field(s) empty: {missing}", file=sys.stderr)
+        return 1
+    # An early, read-only check so a wrong head fails at the operator's prompt. decide judges it
+    # again when it applies the request; this read decides nothing.
+    record = _load_state(Path(args.state_file)).get(fields["thread_id"])
+    why = release_precondition_failure(record, fields["expect_head_msg_id"])
+    if why is not None:
+        print(f"head_skip: request-release refused: {why}", file=sys.stderr)
+        return 1
+    now = _resolve_now(args.now_iso)
+    request = {"request_id": new_ulid(), "requested_at": now.isoformat(), **fields}
+    # The same rule decide applies before it uses a request (gate #701 r1 #4).
+    invalid = validate_release_request(request, request["request_id"])
+    if invalid is not None:
+        print(f"head_skip: request-release: invalid request: {invalid}", file=sys.stderr)
+        return 1
+    path = _release_dir_of(args) / _PENDING / f"{request['request_id']}.json"
+    try:
+        _write_json_atomic(path, request)
+    except OSError as exc:
+        print(f"head_skip: request-release: could not write {path}: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"mode": "request-release", "request": request}, ensure_ascii=True))
+    return 0
+
+
+def _main_list_releases(args: argparse.Namespace) -> int:
+    """Print pending / applied / rejected requests. Read-only; never fails on a bad file."""
+    root = _release_dir_of(args)
+    out: dict[str, Any] = {"mode": "list-releases"}
+    for sub in (_PENDING, _APPLIED, _REJECTED):
+        entries: list[dict[str, Any]] = []
+        for f in _read_request_dir(root, sub):
+            try:
+                if f.kind == _REQ_OK and f.data is not None:
+                    # Checked here, so one entry the encoder refuses cannot fail the whole print.
+                    json.dumps(f.data, ensure_ascii=True)
+                    entries.append(f.data)
+                elif f.kind == _REQ_UNREADABLE:
+                    entries.append({"file": f.path.name, "unreadable": True, "error": f.why})
+                else:
+                    entries.append({"file": f.path.name, "malformed": f.why})
+            except Exception as exc:  # one bad file never fails the listing
+                entries.append({"file": f.path.name, "error": f"{type(exc).__name__}: {exc}"})
+        out[sub] = entries
+    print(json.dumps(out, ensure_ascii=True))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="")
@@ -686,14 +1296,32 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         default="decide",
-        choices=("decide", "commit-launch", "revert-launch", "commit-terminal", REPORT_MODE_VALUE),
+        choices=(
+            "decide",
+            "commit-launch",
+            "revert-launch",
+            "commit-terminal",
+            "request-release",
+            "list-releases",
+            REPORT_MODE_VALUE,
+        ),
         help=(
-            "decide: batch-evaluate, emit verdicts, refresh observation only (never touch "
-            "launch baseline); commit-launch: apply launch baseline for one thread; "
+            "decide: batch-evaluate, emit verdicts, refresh observation; it would first apply "
+            "a queued operator release for a candidate (reset launches_same_head to 0 and clear "
+            "the terminal stop), but operator release is not available in this release, so "
+            "decide applies none; commit-launch: apply launch "
+            "baseline for one thread; "
             "revert-launch: undo one commit-launch whose session never started; "
             "commit-terminal: record (or clear) one thread's terminal stop after the session "
-            "returns; report: dry-run decide (never touch state)"
+            "returns; request-release: refused in this release (exit 2, writes nothing); "
+            "list-releases: print release requests; "
+            "report: dry-run decide (never touch state)"
         ),
+    )
+    parser.add_argument(
+        "--release-dir",
+        default=None,
+        help="operator release requests (default: head_skip-release-requests beside --state-file)",
     )
     parser.add_argument(
         "--url", default=None, help="magickit MCP URL (default: in-code/env default)"
@@ -724,6 +1352,10 @@ def main() -> int:
         return _main_revert_launch(args)
     if args.mode == "commit-terminal":
         return _main_commit_terminal(args)
+    if args.mode == "request-release":
+        return _main_request_release(args)
+    if args.mode == "list-releases":
+        return _main_list_releases(args)
     # decide (default) or report
     if not args.project:
         print("head_skip: --project is required in decide/report mode", file=sys.stderr)

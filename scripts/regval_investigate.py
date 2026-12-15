@@ -68,6 +68,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Iterable, Iterator
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
@@ -95,6 +96,12 @@ _SHAPES: dict[str, re.Pattern[str]] = {
     "time": re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+\-]\d{2}:\d{2}|Z)$"),
     "uuid": re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
     "tag": re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{0,40}$"),
+    # A guard pattern's kind name (registry §5.1 first column): words separated by single spaces.
+    # Printed only through ``pattern_kind``, which also requires the name to be one the registry
+    # defines, and as ``kind_enc``: each space becomes ``%20`` so a ROW keeps one field per column.
+    # ``kind`` has no ``%``, so decoding (``%20`` -> space) is unambiguous.
+    "kind": re.compile(r"^[A-Za-z][A-Za-z0-9_\-]*(?: [A-Za-z0-9_\-]+)*$"),
+    "kind_enc": re.compile(r"^[A-Za-z][A-Za-z0-9_\-]*(?:%20[A-Za-z0-9_\-]+)*$"),
 }
 
 _OUT: TextIO | None = None  # copy of fd 1 taken by _quiet(); None outside main
@@ -357,6 +364,21 @@ class _MemText:
         return "<registry-blob>"
 
 
+def pattern_kind(kind: str, names: AbstractSet[str]) -> str:
+    """The kind name of a pattern finding, ``kind_enc``-encoded, or REDACTED (改訂 10 §2 (i)).
+
+    Allow-list, not deny-list: ``kind`` is returned only when it is EXACTLY one of ``names`` (the
+    pattern names of the registry the scan used, i.e. ``Registry.patterns``) AND has the ``kind``
+    shape (at most 64 characters).  Spaces come back as ``%20`` (改訂 16).  The matched text and
+    the line around it are never inputs, so neither can be printed.
+    Pinned by tests/test_regval_investigate.py::test_pattern_kind_redacts_names_not_in_registry
+    and tests/test_regval_investigate_evidence.py::test_table_row_never_carries_the_matched_text.
+    """
+    if kind not in names or len(kind) > 64 or not _SHAPES["kind"].fullmatch(kind):
+        return "REDACTED"
+    return kind.replace(" ", "%20")
+
+
 def item_of(kind: str) -> tuple[str, str]:
     """('value', NAME) for a registry-value finding, ('pattern', kind) for a pattern finding."""
     m = re.match(r"^registered as \{\{([A-Z][A-Z0-9_]*)\}\}$", kind)
@@ -485,8 +507,14 @@ def cmd_table(a: argparse.Namespace) -> None:
                     }
                 )
     rows.sort(key=lambda r: (r["committer"], r["sha"], r["path"], r["line"]))
+    pattern_names = frozenset(name for name, _ in registry.patterns)
     for i, r in enumerate(rows, 1):
         r["n"] = i
+        item: tuple[str, object] = (
+            ("kind_enc", pattern_kind(r["item"], pattern_names))
+            if r["cls"] == "pattern"
+            else ("item", r["item"])
+        )
         emit(
             T("ROW"),
             ("int", i),
@@ -496,7 +524,7 @@ def cmd_table(a: argparse.Namespace) -> None:
             ("path", r["path"]),
             ("int", r["line"]),
             T(r["cls"]),
-            ("item", r["item"]),
+            item,
             ("time", r["author"]),
             ("time", r["committer"]),
         )

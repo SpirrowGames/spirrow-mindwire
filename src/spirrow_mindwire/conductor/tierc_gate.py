@@ -306,6 +306,14 @@ def bounced_msg_id(content: str) -> str | None:
     return match.group("msg_id") if match is not None else None
 
 
+#: T-discretion-precedents-inject-into-role-turns D-4 (Bohr msg-11553 Obj-1-5): the one line the
+#: bounce notice adds about precedents. A bullet, so it is never a line-start control line.
+PRECEDENTS_BOUNCE_LINE = (
+    "- 次のターンに『裁量の判例』ブロックがあれば、それも見てください。"
+    "無ければ判例は無いものとして、Tier-C に当たらない件は自分で決めてください。"
+)
+
+
 def render_bounce_body(*, author: str, decision: AdmissionDecision, bounced_msg_id: str) -> str:
     """The bounce notice posted under ``conductor-relay``, ending ``NEXT: <author>``.
 
@@ -331,6 +339,9 @@ def render_bounce_body(*, author: str, decision: AdmissionDecision, bounced_msg_
         "- どれかの種類に当たるなら、`NEXT: human` のすぐ上の行に `TIER-C: <label>` を書いて"
         "出し直してください。\n"
         "- どれにも当たらないなら、人に上げずに自分で決めて進めてください。\n"
+        # T-discretion-precedents-inject-into-role-turns D-4 (rev.2 Obj-1-5): true whether or not
+        # the next turn carries a precedents block, since the bounce cannot know which it will be.
+        f"{PRECEDENTS_BOUNCE_LINE}\n"
         f"{_retry_bullet(decision.bounce_reason)}\n\n"
         f"RETRY: {retry_uuid}\n\n"
         "この post は conductor の書き戻しです (author: `conductor-relay`、role: なし。"
@@ -392,6 +403,7 @@ def render_jev_bounce_body(
 
 
 __all__ = [
+    "PRECEDENTS_BOUNCE_LINE",
     "TIERC_BOUNCE_HEADER",
     "TierCGate",
     "bounce_retry_uuid",

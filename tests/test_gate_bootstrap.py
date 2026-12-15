@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,15 +27,20 @@ import pytest
 from spirrow_mindwire.gate_bootstrap import (
     ALERT_TAGS,
     DEFAULT_SWEEPER_OWNER,
+    SELF_CLOSE_MARKER,
     THREAD_ID_PREFIX,
     CloseResult,
     GateBootstrapCloseError,
     GateStatus,
     OpenResult,
+    RepoInspection,
+    _format_close_decide,
     _normalize_repo_dir,
     close_alert,
+    format_self_close_trailer,
     inspect_gate,
     open_alert,
+    self_close_evidence_or_none,
     should_alert,
     thread_id_for,
 )
@@ -109,6 +115,45 @@ def _init_repo(repo_dir: Path) -> None:
     _git(repo_dir, "config", "user.email", "tests@spirrow-mindwire.invalid")
     _git(repo_dir, "config", "user.name", "gate-bootstrap tests")
     _git(repo_dir, "config", "commit.gpgsign", "false")
+
+
+def _declared_repo(repo_dir: Path) -> str:
+    """Make ``repo_dir`` a git repo whose worktree carries a committed gate.
+
+    ``inspect_gate`` classifies it DECLARED with a resolvable ``HEAD`` sha, so
+    the tick reaches the close path. Returns that sha.
+    """
+    _init_repo(repo_dir)
+    (repo_dir / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    _git(repo_dir, "add", ".mindwire-gate")
+    _git(repo_dir, "commit", "-q", "-m", "declare gate")
+    head = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return head.stdout.strip()
+
+
+def _declared(
+    project: str,
+    repo_dir: Path = _TEST_REPO_DIR,
+    *,
+    status: GateStatus = GateStatus.DECLARED,
+    upstream_ref: str | None = None,
+    sha: str | None = "a" * 40,
+) -> RepoInspection:
+    """A hand-built inspection for driving :func:`close_alert` directly."""
+    return RepoInspection(
+        project=project,
+        repo_dir=repo_dir,
+        status=status,
+        upstream_ref=upstream_ref,
+        reason="test",
+        upstream_sha=sha,
+        inspected_at=datetime(2026, 12, 11, 7, 2, 0, tzinfo=UTC),
+    )
 
 
 def test_inspect_gate_declared_when_gate_in_worktree(tmp_path: Path) -> None:
@@ -851,7 +896,7 @@ async def test_close_alert_prechecks_then_closes_with_current_schema() -> None:
         mcp,
         project=project,
         repo_dir=_TEST_REPO_DIR,
-        merge_commit_sha="deadbeef",
+        inspection=_declared(project, sha="d" * 40),
     )
     assert result == CloseResult(thread_id=thread_id, was_open=True)
 
@@ -869,8 +914,8 @@ async def test_close_alert_prechecks_then_closes_with_current_schema() -> None:
     # ``gate-bootstrap`` — matches what open_alert already commits to.
     assert set(args["tags"]) == set(ALERT_TAGS)
     assert "system-alert" in args["tags"]
-    # merge_commit_sha lands in the summary body (evidence for the fact-sync).
-    assert "deadbeef" in args["summary_content"]
+    # The inspection's sha lands in the summary body (evidence for the fact-sync).
+    assert "d" * 40 in args["summary_content"]
     # Old field names (the msg-2024 mismatch) MUST NOT appear.
     assert "owner" not in args
     assert "decide_content" not in args
@@ -900,7 +945,9 @@ async def test_close_alert_precheck_not_found_makes_no_close_call() -> None:
             ),
         }
     )
-    result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+    result = await close_alert(
+        mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+    )
     assert result == CloseResult(thread_id=thread_id, was_open=False)
     # Load-bearing: the write-shaped call was never issued.
     close_calls = [name for name, _ in mcp.calls if name == "chatroom_close_thread"]
@@ -932,7 +979,9 @@ async def test_close_alert_precheck_resolved_skips_close_entirely() -> None:
             ),
         }
     )
-    result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+    result = await close_alert(
+        mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+    )
     assert result == CloseResult(thread_id=thread_id, was_open=False, resolved_by_msg="msg-429")
     # Load-bearing: NO write-shaped call was issued.
     close_calls = [name for name, _ in mcp.calls if name == "chatroom_close_thread"]
@@ -958,7 +1007,9 @@ async def test_close_alert_precheck_resolved_without_resolved_by_msg_surfaces_no
             "chatroom_get_thread": _thread_summary_ok(project, thread_id, status="resolved"),
         }
     )
-    result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+    result = await close_alert(
+        mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+    )
     assert result == CloseResult(thread_id=thread_id, was_open=False, resolved_by_msg=None)
 
 
@@ -994,7 +1045,9 @@ async def test_close_alert_race_resolved_between_precheck_and_close_swallows() -
             ),
         }
     )
-    result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+    result = await close_alert(
+        mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+    )
     assert result == CloseResult(thread_id=thread_id, was_open=False, resolved_by_msg="msg-777")
     # Load-bearing: two reads happened (precheck + recheck) and one close.
     reads = [name for name, _ in mcp.calls if name == "chatroom_get_thread"]
@@ -1024,7 +1077,9 @@ async def test_close_alert_raises_when_recheck_sees_active_after_refusal() -> No
         }
     )
     with pytest.raises(GateBootstrapCloseError) as excinfo:
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
     # The raise must NAME the observed post-refusal state so the operator can
     # distinguish "target unreached" (this test) from "target reached but
     # refusal fired" (which is impossible — read-back returning 'resolved'
@@ -1067,7 +1122,9 @@ async def test_close_alert_raises_when_recheck_cannot_confirm_state_after_refusa
         }
     )
     with pytest.raises(GateBootstrapCloseError) as excinfo:
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
     assert "state=unavailable" in str(excinfo.value)
 
 
@@ -1099,7 +1156,9 @@ async def test_close_alert_raises_close_refused_on_precheck_permission_fault() -
         }
     )
     with pytest.raises(GateBootstrapCloseError, match="precheck refused"):
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
     # Load-bearing: because the precheck raised, the write-shaped call was never
     # issued — the invariant does not weaken to "close_thread only".
     close_calls = [name for name, _ in mcp.calls if name == "chatroom_close_thread"]
@@ -1108,7 +1167,9 @@ async def test_close_alert_raises_close_refused_on_precheck_permission_fault() -
     # the operator can read the underlying error type — same shape as the
     # close-boundary wrap below.
     try:
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
     except GateBootstrapCloseError as wrapped:
         assert isinstance(wrapped.__cause__, MagickitMcpError)
         assert "read access denied" in str(wrapped.__cause__)
@@ -1141,7 +1202,9 @@ async def test_close_alert_raises_close_refused_on_role_check_denial() -> None:
         }
     )
     with pytest.raises(GateBootstrapCloseError, match="closeable_roles"):
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
 
 
 @pytest.mark.anyio
@@ -1173,7 +1236,9 @@ async def test_precheck_not_swallowed_when_permission_error_text_contains_not_fo
         }
     )
     with pytest.raises(GateBootstrapCloseError, match="precheck refused"):
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
     close_calls = [name for name, _ in mcp.calls if name == "chatroom_close_thread"]
     assert close_calls == []
 
@@ -1200,7 +1265,9 @@ async def test_close_boundary_not_swallowed_when_permission_error_text_contains_
         }
     )
     with pytest.raises(GateBootstrapCloseError, match="closeable_roles"):
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
 
 
 def _elevated(payload: dict[str, Any]) -> MagickitMcpError:
@@ -1346,7 +1413,9 @@ async def test_close_alert_precheck_and_close_boundaries_both_surface_the_forger
     # ``_is_thread_not_found_envelope`` returning False → re-raise → wrap.
     at_precheck = _FakeMcp(results={"chatroom_get_thread": forged})
     with pytest.raises(GateBootstrapCloseError, match="precheck refused"):
-        await close_alert(at_precheck, project="x", repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            at_precheck, project="x", repo_dir=_TEST_REPO_DIR, inspection=_declared("x")
+        )
     assert [name for name, _ in at_precheck.calls] == ["chatroom_get_thread"]
 
     # Close boundary: precheck succeeds → close is issued → close fails →
@@ -1363,7 +1432,7 @@ async def test_close_alert_precheck_and_close_boundaries_both_surface_the_forger
         }
     )
     with pytest.raises(GateBootstrapCloseError, match="chatroom_close_thread refused"):
-        await close_alert(at_close, project="x", repo_dir=_TEST_REPO_DIR)
+        await close_alert(at_close, project="x", repo_dir=_TEST_REPO_DIR, inspection=_declared("x"))
 
 
 # --- N-1..N-6 (S-2-prime / S-4-prime regression pins) -------------------------------------------
@@ -1409,7 +1478,9 @@ async def test_close_alert_swallows_when_random_error_type_and_readback_sees_res
             ),
         }
     )
-    result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+    result = await close_alert(
+        mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+    )
     assert result == CloseResult(thread_id=thread_id, was_open=False, resolved_by_msg="msg-99")
 
 
@@ -1446,7 +1517,9 @@ async def test_close_alert_readback_runs_regardless_of_error_type() -> None:
                 ),
             }
         )
-        result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        result = await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
         assert result.was_open is False
         return mcp
 
@@ -1491,7 +1564,9 @@ async def test_close_alert_readback_failure_at_recheck_boundary_raises() -> None
         }
     )
     with pytest.raises(GateBootstrapCloseError) as excinfo:
-        await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+        await close_alert(
+            mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+        )
     assert "state=unavailable" in str(excinfo.value)
 
 
@@ -1513,7 +1588,9 @@ async def test_close_alert_precheck_open_status_active_proceeds_to_close() -> No
             "chatroom_close_thread": {"ok": True},
         }
     )
-    result = await close_alert(mcp, project=project, repo_dir=_TEST_REPO_DIR)
+    result = await close_alert(
+        mcp, project=project, repo_dir=_TEST_REPO_DIR, inspection=_declared(project)
+    )
     assert result == CloseResult(thread_id=thread_id, was_open=True, resolved_by_msg=None)
     closes = [name for name, _ in mcp.calls if name == "chatroom_close_thread"]
     assert closes == ["chatroom_close_thread"]
@@ -1550,7 +1627,7 @@ async def test_cli_run_tick_declared_calls_close_only(tmp_path: Path) -> None:
     """
     project = "spirrow-example"
     thread_id = thread_id_for(project, tmp_path)
-    (tmp_path / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    _declared_repo(tmp_path)
     fake = _FakeMcp(
         results={
             "chatroom_get_thread": _thread_summary_ok(project, thread_id),
@@ -1562,7 +1639,6 @@ async def test_cli_run_tick_declared_calls_close_only(tmp_path: Path) -> None:
         tmp_path,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha="deadbeef",
         mcp_factory=lambda _url: fake,
     )
     assert exit_code == 0
@@ -1607,7 +1683,7 @@ async def test_cli_run_tick_declared_skips_close_when_precheck_sees_resolved(
     """
     project = "spirrow-playproof"
     thread_id = thread_id_for(project, tmp_path)
-    (tmp_path / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    _declared_repo(tmp_path)
     fake = _FakeMcp(
         results={
             "chatroom_get_thread": _thread_summary_ok(
@@ -1620,7 +1696,6 @@ async def test_cli_run_tick_declared_skips_close_when_precheck_sees_resolved(
         tmp_path,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: fake,
     )
     assert exit_code == 0
@@ -1651,7 +1726,7 @@ async def test_cli_run_tick_declared_skips_close_when_alert_thread_absent(
     """
     project = "spirrow-example"
     thread_id = thread_id_for(project, tmp_path)
-    (tmp_path / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    _declared_repo(tmp_path)
     fake = _FakeMcp(
         results={
             "chatroom_get_thread": _error_envelope(
@@ -1665,7 +1740,6 @@ async def test_cli_run_tick_declared_skips_close_when_alert_thread_absent(
         tmp_path,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: fake,
     )
     assert exit_code == 0
@@ -1695,7 +1769,6 @@ async def test_cli_run_tick_new_repo_opens_alert(tmp_path: Path) -> None:
         tmp_path,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: fake,
     )
     assert exit_code == 0
@@ -1721,7 +1794,7 @@ async def test_cli_run_tick_empty_repo_dir_makes_no_mcp_call(
     place a gate in the CWD deliberately to reproduce the attack condition,
     then assert the fake MCP records NO calls at all.
     """
-    (tmp_path / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    _declared_repo(tmp_path)
     monkeypatch.chdir(tmp_path)
     fake = _FakeMcp()
     exit_code, out = await _CLI._run_tick(
@@ -1729,7 +1802,6 @@ async def test_cli_run_tick_empty_repo_dir_makes_no_mcp_call(
         Path(""),
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: fake,
     )
     assert exit_code == 0
@@ -1757,3 +1829,309 @@ def test_cli_main_reports_unusable_and_exits_zero(tmp_path: Path, capsys: Any) -
     assert out["action"] == "no_action"
     assert out["thread_id"] is None
     assert out["error"] is None
+
+
+# --- system-alert self-close (T-sweeper-cannot-close-its-own-system-alerts) ---------------- #
+#
+# Design: Bohr msg-11937 (v0.2). Magickit's carve-out admits the sweeper's
+# close of its own system-alert thread only on a trailer of the fixed form
+# below. The regex here is written out independently of the builder: it is
+# the form the Magickit issue specifies, so a builder drift reds this file.
+
+_MAGICKIT_TRAILER_RE = re.compile(
+    r"^\[system-alert-self-close\] author=(?P<author>\S+) kind=(?P<kind>gate-bootstrap) "
+    r"verdict=(?P<verdict>declared|stale_worktree) "
+    r"ref=(?P<ref>worktree|origin/HEAD|origin/main|origin/develop) "
+    r"sha=(?P<sha>[0-9a-f]{40})$"
+)
+
+_FIXTURE_PATH = Path(__file__).parent / "fixtures" / "system_alert_self_close_payload.json"
+
+
+@pytest.mark.parametrize(
+    ("status", "upstream_ref", "expected_ref"),
+    [
+        (GateStatus.DECLARED, None, "worktree"),
+        (GateStatus.STALE_WORKTREE, "origin/HEAD", "origin/HEAD"),
+        (GateStatus.STALE_WORKTREE, "origin/main", "origin/main"),
+        (GateStatus.STALE_WORKTREE, "origin/develop", "origin/develop"),
+    ],
+)
+def test_self_close_trailer_matches_magickit_form(
+    status: GateStatus, upstream_ref: str | None, expected_ref: str
+) -> None:
+    """The trailer matches the carve-out's form, field for field, from the inspection."""
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    inspection = _declared("spirrow-x", status=status, upstream_ref=upstream_ref, sha=sha)
+    trailer = format_self_close_trailer(author=DEFAULT_SWEEPER_OWNER, inspection=inspection)
+    m = _MAGICKIT_TRAILER_RE.fullmatch(trailer)
+    assert m is not None, trailer
+    assert m["author"] == DEFAULT_SWEEPER_OWNER
+    assert m["kind"] == "gate-bootstrap"
+    assert m["verdict"] == status.value
+    assert m["ref"] == expected_ref
+    assert m["sha"] == sha
+    assert self_close_evidence_or_none(inspection) == (expected_ref, sha)
+
+
+@pytest.mark.parametrize(
+    ("status", "upstream_ref", "sha"),
+    [
+        (GateStatus.DECLARED, None, None),
+        (GateStatus.DECLARED, None, "none"),
+        (GateStatus.DECLARED, None, "a" * 39),
+        (GateStatus.DECLARED, None, "A" * 40),
+        (GateStatus.DECLARED, None, "a" * 41),
+        (GateStatus.STALE_WORKTREE, None, "a" * 40),
+        (GateStatus.STALE_WORKTREE, "origin/feature", "a" * 40),
+        (GateStatus.STALE_WORKTREE, "origin/main", None),
+        (GateStatus.MISSING, "origin/main", "a" * 40),
+        (GateStatus.NEW_REPO, None, "a" * 40),
+        (GateStatus.UNUSABLE, None, "a" * 40),
+    ],
+)
+def test_self_close_trailer_refuses_unrecordable_evidence(
+    status: GateStatus, upstream_ref: str | None, sha: str | None
+) -> None:
+    """No trailer (ValueError) without a closing verdict, an allowed ref and a full sha."""
+    inspection = _declared("spirrow-x", status=status, upstream_ref=upstream_ref, sha=sha)
+    assert self_close_evidence_or_none(inspection) is None
+    with pytest.raises(ValueError):
+        format_self_close_trailer(author=DEFAULT_SWEEPER_OWNER, inspection=inspection)
+
+
+@pytest.mark.parametrize("author", ["", "orche strator", "a=b", "orchestrator\n"])
+def test_self_close_trailer_refuses_unwritable_author(author: str) -> None:
+    """An author that would split the trailer's field is refused, not written."""
+    with pytest.raises(ValueError):
+        format_self_close_trailer(author=author, inspection=_declared("spirrow-x"))
+
+
+@pytest.mark.parametrize(
+    ("status", "upstream_ref"),
+    [(GateStatus.DECLARED, None), (GateStatus.STALE_WORKTREE, "origin/main")],
+)
+def test_close_decide_trailer_is_the_only_marker_line(
+    status: GateStatus, upstream_ref: str | None
+) -> None:
+    """The trailer is the last non-empty line and the only line with the marker."""
+    inspection = _declared("spirrow-x", status=status, upstream_ref=upstream_ref)
+    body = _format_close_decide(author=DEFAULT_SWEEPER_OWNER, inspection=inspection)
+    lines = [line for line in body.split("\n") if line.strip()]
+    assert lines[-1] == format_self_close_trailer(
+        author=DEFAULT_SWEEPER_OWNER, inspection=inspection
+    )
+    assert sum(SELF_CLOSE_MARKER in line for line in body.split("\n")) == 1
+    assert _MAGICKIT_TRAILER_RE.fullmatch(lines[-1]) is not None
+    # The body names the verdict, ref, sha and judgement time.
+    assert f"`{status.value}`" in body
+    assert "a" * 40 in body
+    assert "2026-12-11T07:02:00Z" in body
+    # The retired wording is gone (msg-11935 §2).
+    assert "no `closeable_role` is claimed" not in body
+
+
+def _mismatched(kind: str) -> tuple[str, Any, RepoInspection]:
+    project = "spirrow-x"
+    if kind == "project":
+        return project, _TEST_REPO_DIR, _declared("spirrow-other")
+    if kind == "repo_dir":
+        return project, _TEST_REPO_DIR, _declared(project, Path("/tmp/another-repo"))
+    if kind == "no-sha":
+        return project, _TEST_REPO_DIR, _declared(project, sha=None)
+    status = GateStatus(kind)
+    return project, _TEST_REPO_DIR, _declared(project, status=status, upstream_ref="origin/main")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kind", ["missing", "new_repo", "unusable", "project", "repo_dir", "no-sha"]
+)
+async def test_close_alert_refuses_before_any_mcp_call(kind: str) -> None:
+    """A verdict that cannot justify the close raises before ANY read or write."""
+    project, repo_dir, inspection = _mismatched(kind)
+    mcp = _FakeMcp(results={})
+    with pytest.raises(ValueError):
+        await close_alert(mcp, project=project, repo_dir=repo_dir, inspection=inspection)
+    assert mcp.calls == []
+
+
+@pytest.mark.anyio
+async def test_close_alert_refuses_unwritable_owner_before_any_mcp_call() -> None:
+    mcp = _FakeMcp(results={})
+    with pytest.raises(ValueError):
+        await close_alert(
+            mcp,
+            project="spirrow-x",
+            repo_dir=_TEST_REPO_DIR,
+            inspection=_declared("spirrow-x"),
+            owner="not one token",
+        )
+    assert mcp.calls == []
+
+
+@pytest.mark.anyio
+async def test_cli_run_tick_declared_without_sha_makes_no_mcp_call(tmp_path: Path) -> None:
+    """DECLARED with no resolvable HEAD sha → no_action + close_skipped, zero MCP traffic."""
+    (tmp_path / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    factory_calls: list[Any] = []
+
+    def _factory(url: Any) -> Any:
+        factory_calls.append(url)
+        return _FakeMcp(results={})
+
+    exit_code, out = await _CLI._run_tick(
+        "spirrow-x",
+        tmp_path,
+        owner=DEFAULT_SWEEPER_OWNER,
+        mcp_url=None,
+        mcp_factory=_factory,
+    )
+    assert exit_code == 0
+    assert out["status"] == GateStatus.DECLARED.value
+    assert out["action"] == "no_action"
+    assert out["upstream_sha"] is None
+    assert "close_skipped" in out
+    assert factory_calls == []
+
+
+def test_inspect_gate_declared_records_head_sha(tmp_path: Path) -> None:
+    head = _declared_repo(tmp_path)
+    result = inspect_gate("spirrow-x", tmp_path)
+    assert result.status == GateStatus.DECLARED
+    assert result.upstream_sha == head
+    assert self_close_evidence_or_none(result) == ("worktree", head)
+    assert result.inspected_at is not None
+
+
+def test_inspect_gate_stale_worktree_records_upstream_sha(tmp_path: Path) -> None:
+    origin = tmp_path / "origin"
+    origin_head = _declared_repo(origin)
+    _git(origin, "branch", "-M", "main")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+    _git(clone, "config", "user.email", "tests@spirrow-mindwire.invalid")
+    _git(clone, "config", "user.name", "gate-bootstrap tests")
+    _git(clone, "config", "commit.gpgsign", "false")
+    _git(clone, "checkout", "-q", "-b", "old-branch")
+    (clone / ".mindwire-gate").unlink()
+    _git(clone, "commit", "-q", "-am", "drop gate on old-branch")
+
+    result = inspect_gate("spirrow-x", clone)
+    assert result.status == GateStatus.STALE_WORKTREE
+    assert result.upstream_sha == origin_head
+    evidence = self_close_evidence_or_none(result)
+    assert evidence is not None and evidence[1] == origin_head
+
+
+def _stale_clone(tmp_path: Path) -> tuple[Path, str]:
+    """A clone parked on a gate-less branch while ``origin/main`` carries the gate."""
+    origin = tmp_path / "origin"
+    origin_head = _declared_repo(origin)
+    _git(origin, "branch", "-M", "main")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+    _git(clone, "config", "user.email", "tests@spirrow-mindwire.invalid")
+    _git(clone, "config", "user.name", "gate-bootstrap tests")
+    _git(clone, "config", "commit.gpgsign", "false")
+    _git(clone, "checkout", "-q", "-b", "old-branch")
+    (clone / ".mindwire-gate").unlink()
+    _git(clone, "commit", "-q", "-am", "drop gate on old-branch")
+    return clone, origin_head
+
+
+def test_inspect_gate_stale_worktree_sha_is_the_commit_checked(tmp_path: Path) -> None:
+    """PR #690 gate round 1: the ref moves between resolution and the gate check.
+
+    A real-git runner moves the upstream ref to a gate-less commit right
+    after the gate check (a concurrent fetch). The verdict and the
+    recorded sha must still name the same commit — the one that carries the
+    gate — never the gate-less commit the ref now points at.
+    """
+    clone, origin_head = _stale_clone(tmp_path)
+    # The gate-less commit B the "fetch" moves the refs to.
+    _git(clone, "update-ref", "refs/remotes/origin/moved", "HEAD")
+    gateless = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert gateless != origin_head
+
+    from spirrow_mindwire.gate_bootstrap import _GitRunner
+
+    class _MovingRefRunner(_GitRunner):
+        def ref_carries_gate(self, repo_dir: Path, ref: str) -> bool:
+            carries = super().ref_carries_gate(repo_dir, ref)
+            # The concurrent fetch lands right after the gate check. Code that
+            # resolves the sha only now would record the gate-less commit.
+            # origin/HEAD is symbolic to origin/main, so this moves both.
+            _git(repo_dir, "update-ref", "refs/remotes/origin/main", gateless)
+            return carries
+
+    result = inspect_gate("spirrow-x", clone, git=_MovingRefRunner())
+    assert result.status == GateStatus.STALE_WORKTREE
+    assert result.upstream_sha == origin_head
+    # The ref really did move: judging the ref name now would find no gate.
+    assert not _GitRunner().ref_carries_gate(clone, "origin/main")
+    # The recorded sha is the commit that carries the gate.
+    assert _GitRunner().ref_carries_gate(clone, result.upstream_sha)
+
+
+def test_inspect_gate_stale_worktree_unresolved_sha_records_none(tmp_path: Path) -> None:
+    """An unresolvable sha keeps the verdict but records no sha, so no close is issued."""
+    clone, _ = _stale_clone(tmp_path)
+
+    from spirrow_mindwire.gate_bootstrap import _GitRunner
+
+    class _NoShaRunner(_GitRunner):
+        def resolve_sha(self, repo_dir: Path, ref: str) -> str | None:
+            return None
+
+    result = inspect_gate("spirrow-x", clone, git=_NoShaRunner())
+    assert result.status == GateStatus.STALE_WORKTREE
+    assert result.upstream_sha is None
+    assert self_close_evidence_or_none(result) is None
+
+
+def _fixture_cases() -> list[dict[str, Any]]:
+    data = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
+    cases: list[dict[str, Any]] = data["cases"]
+    return cases
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", _fixture_cases(), ids=lambda c: str(c["name"]))
+async def test_close_payload_matches_golden_fixture(case: dict[str, Any]) -> None:
+    """The payload ``close_alert`` sends equals the shared golden fixture, byte for byte.
+
+    The same JSON is attached to the Magickit issue: the carve-out's contract
+    test feeds it to an isolated store with the carve-out enabled and expects
+    ``resolved`` (msg-11937 §2 / §4-3). A change here must be mirrored there.
+    """
+    inputs = case["inputs"]
+    project = inputs["project"]
+    repo_dir = Path(inputs["repo_dir"])
+    inspection = RepoInspection(
+        project=project,
+        repo_dir=repo_dir,
+        status=GateStatus(inputs["verdict"]),
+        upstream_ref=inputs["upstream_ref"],
+        reason="fixture",
+        upstream_sha=inputs["sha"],
+        inspected_at=datetime.fromisoformat(inputs["inspected_at"]),
+    )
+    thread_id = thread_id_for(project, repo_dir)
+    mcp = _FakeMcp(
+        results={
+            "chatroom_get_thread": _thread_summary_ok(project, thread_id),
+            "chatroom_close_thread": {"ok": True},
+        }
+    )
+    await close_alert(
+        mcp, project=project, repo_dir=repo_dir, inspection=inspection, owner=inputs["author"]
+    )
+    assert mcp.args_for("chatroom_close_thread") == case["payload"]
+    trailer = case["payload"]["summary_content"].rstrip("\n").split("\n")[-1]
+    assert _MAGICKIT_TRAILER_RE.fullmatch(trailer) is not None

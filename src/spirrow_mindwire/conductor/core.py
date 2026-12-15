@@ -117,6 +117,7 @@ from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..magickit.client import McpToolCaller, ThreadResolvedError
 from ..naysayer.review_rounds import render_review_round_line
+from ..precedents import PrecedentsInjector, PreparedPrecedents
 from ..repo_projects import PrProject, RepoProjectMap
 from ..routing import (
     GuardIClosure,
@@ -197,7 +198,9 @@ from .gate_records import (
     render_ci_route_marker,
     render_merge_self_line,
     render_mergeable_unknown_marker,
+    verdict_base,
     verdict_heads,
+    verdict_heads_on_base,
 )
 from .gate_resume import (
     MergeFactsSource,
@@ -235,7 +238,15 @@ from .human_identity import is_human_identity
 from .retry_notice import RetryOf, retry_notice_for
 from .roster import RoleResolutionError, derive_identity_by_role
 from .run_budget import PHASE_PR_GATE, RunPhase, emit_budget_yield, enter_phase
-from .session_board import END_REASON_RUN_ENDED, SessionBoard, SessionClaim
+from .session_board import (
+    END_REASON_RUN_ENDED,
+    ROW_OPEN_CLEANUP_INCOMPLETE,
+    ROW_OPEN_END_UNCONFIRMED,
+    ROW_OPEN_EXIT_UNCONFIRMED,
+    ROW_OPEN_SPAWN_UNCONFIRMED,
+    SessionBoard,
+    SessionClaim,
+)
 from .spawn_refused import SpawnRefusedRecord, spawn_refused_record
 from .spawn_timeout import (
     SPAWN_ATTEMPTS,
@@ -394,6 +405,12 @@ def _operator_fault_notice(fault: OperatorFault) -> str:
     )
 
 
+#: Upper bound, in seconds, on the session-board end attempt of a run whose rounds raised
+#: (T-session-board-rows-leak-without-host-crash D-1). Past it the attempt is abandoned and the
+#: claims it did not reach are reported as left open.
+BOARD_CLEANUP_TIMEOUT_S = 30.0
+
+
 class ConductorDispatcher(Protocol):
     """The slice of :class:`~spirrow_mindwire.dispatcher.core.Dispatcher` the conductor drives.
 
@@ -489,6 +506,17 @@ class StopReason(StrEnum):
     SETTLED = "none"  # NEXT: none — thread settled
     NO_HANDOFF = "no_handoff_to_human"  # Obj3: missing / unparseable NEXT → human fallback
     NO_PROGRESS = "no_progress_to_human"  # dispatched role posted nothing new → human fallback
+    # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741 and
+    # approved by Einstein's review of v3): the session board claim did not clear (duplicate, stale
+    # read or a board fault), so no role was spawned. Until then these stops were NO_PROGRESS, which
+    # is terminal: the thread stayed parked after the blocking row was closed, because a terminal
+    # stop is only lifted when the head moves. Whether a claim clears is decided by the board, not
+    # by the head, so this reason is not in head_skip's TERMINAL_STOP_REASONS (pinned by
+    # tests/test_claim_refused_stop.py::test_claim_refused_is_not_terminal) and its launch is not
+    # counted by the stall watchdog (pinned by
+    # tests/test_claim_refused_stop.py::test_claim_refused_launch_is_not_counted_toward_stall). The
+    # stop line carries ``claim_verdict=`` and, on a duplicate, ``claim_holder=``.
+    CLAIM_REFUSED = "claim_refused"
     # The head's handoff names its own author (``author == next``). Design §6.1: this used to be
     # discovered one layer down, in the adapter's ``deliver_event`` self-filter, which returned in
     # silence — the session was spawned, ``query()`` never ran, no reply was posted, and the round
@@ -764,6 +792,7 @@ class Conductor:
         clone_retreat_log_path: Path | None = None,
         references_index_path: Path | None = None,
         session_board: SessionBoard | None = None,
+        precedents_injector: PrecedentsInjector | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -811,6 +840,11 @@ class Conductor:
         # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: the per-tick index of
         # cross-thread references. Prompt content only; nothing routes on it. ``None`` = not wired.
         self._references_index_path = references_index_path
+        # T-discretion-precedents-inject-into-role-turns D-1: read and checked once per dispatched
+        # turn (never cached across turns, so a withdrawal reaches the next turn that starts).
+        # Prompt content and a post marker only; nothing routes on it. ``None`` = not wired: no
+        # block, no marker, no log row.
+        self._precedents_injector = precedents_injector
         self._clone_retreat_checked = False
         # T-dirty-clone-check-disagreement (PR #590 gate Obj-3): the unpushed notice for a
         # re-admitted relay, attached to the next implementer dispatch and cleared once sent.
@@ -865,6 +899,8 @@ class Conductor:
         # source IS wired but cannot read (see ``_admit``), so "admission is off" and "admission
         # could not see" produce the same, already-shipped behaviour rather than two new ones.
         self._rollup_source = rollup_source
+        #: (pr slug, base) read by R6 in ``_admit`` this run; reused so one run reads it once.
+        self._admitted_base: tuple[str, str | None] | None = None
         # Gate resume (:mod:`.gate_resume`, msg-6316 / msg-6318): the reviews read that checks a
         # REQUEST_CHANGES relay left at the head, and the login whose reviews count as the gate's.
         # ``None`` makes every RC resume CONTRADICTED (fall through to ``_route``), never VERIFIED.
@@ -990,6 +1026,9 @@ class Conductor:
         # this run, for the ``run_ended`` declaration at the end of :meth:`run`.
         self._session_board = session_board
         self._board_claims: dict[str, SessionClaim] = {}
+        # Identities whose spawn was refused before start on its first attempt: no process was
+        # ever started under that claim, so its row can be ended without exit evidence.
+        self._board_refused: set[str] = set()
         self._board_dispatcher: BoardDispatcher | None = None
         if session_board is not None:
             if not isinstance(dispatcher, BoardDispatcher):
@@ -1044,8 +1083,15 @@ class Conductor:
         The rounds are :meth:`_run_rounds`. When they return an outcome (any stop reason), each
         session this run claimed on the session board is halted, and its row is ended with
         ``run_ended`` only if the adapter then reports ``exit_confirmed is True`` (design v8
-        §2-2). When the rounds raise or are cancelled, nothing is ended: the rows stay open for a
-        person to check (design v4, Obj-10-1).
+        §2-2). When the rounds raise or are cancelled, the same end is attempted under a bounded
+        timeout (:data:`BOARD_CLEANUP_TIMEOUT_S`) and the original exception is re-raised
+        unchanged; a timeout, error or second cancel inside that attempt is swallowed
+        (T-session-board-rows-leak-without-host-crash D-1, replacing design v4 Obj-10-1's "a
+        raised run ends nothing"). Either way every claimed row that was not confirmed ended is
+        reported through :meth:`SessionBoard.report_row_open` (D-2). Pinned by
+        tests/test_conductor_session_board_wiring.py::test_raised_run_ends_confirmed_and_reraises,
+        ::test_cancelled_run_ends_and_reraises_cancel and
+        ::test_cleanup_timeout_reports_and_reraises_original.
 
         A turn the remaining budget cannot hold is not started (:class:`_BudgetYield`, raised from
         the one place each kind of turn is dispatched) and the run stops on
@@ -1054,13 +1100,50 @@ class Conductor:
         """
         sessions: dict[str, SessionHandle] = {}
         try:
-            outcome = await self._run_rounds(sessions)
-        except _BudgetYield as y:
-            outcome = self._stop(
-                y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
-            )
-        await self._end_board_sessions(sessions)
+            try:
+                outcome = await self._run_rounds(sessions)
+            except _BudgetYield as y:
+                outcome = self._stop(
+                    y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
+                )
+        except BaseException:
+            await self._end_board_sessions_after_raise(sessions)
+            raise
+        try:
+            await self._end_board_sessions(sessions)
+        finally:
+            self._report_unresolved_claims()
         return outcome
+
+    async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
+        """The end attempt of a run whose rounds raised (D-1). Never raises.
+
+        Runs in place (no separate task, so nothing outlives the run). Whatever stops it — the
+        timeout, an exception, a second cancel — is logged by type only and swallowed so the
+        caller re-raises the run's own exception; claims it did not reach are reported as
+        ``cleanup_incomplete``.
+        """
+        try:
+            async with asyncio.timeout(BOARD_CLEANUP_TIMEOUT_S):
+                await self._end_board_sessions(sessions)
+        except BaseException as exc:
+            logger.warning(
+                "session_board.cleanup_incomplete thread=%s (%s)",
+                self._thread_ref.thread_id,
+                type(exc).__name__,
+            )
+        finally:
+            self._report_unresolved_claims()
+
+    def _report_unresolved_claims(self) -> None:
+        """Report every claim :meth:`_end_board_sessions` did not settle, and drop it."""
+        board = self._session_board
+        claims, self._board_claims = self._board_claims, {}
+        self._board_refused.clear()
+        if board is None:
+            return
+        for claim in claims.values():
+            board.report_row_open(claim, ROW_OPEN_CLEANUP_INCOMPLETE)
 
     async def _run_rounds(self, sessions: dict[str, SessionHandle]) -> ConductorOutcome:
         """The rounds of :meth:`run`; ``sessions`` is filled with the identities spawned here.
@@ -1560,9 +1643,9 @@ class Conductor:
                     if handle is None:
                         spawned = await self._spawn(author_role, author_identity)
                         if isinstance(spawned, SpawnClaimRefused):
-                            return self._stop(
+                            return self._claim_refused_stop(
                                 round_index,
-                                StopReason.NO_PROGRESS,
+                                spawned,
                                 latest_msg_id,
                                 forced,
                                 forced_saveable,
@@ -1687,9 +1770,9 @@ class Conductor:
             if handle is None:
                 spawned = await self._spawn(target_role, target_identity)
                 if isinstance(spawned, SpawnClaimRefused):
-                    return self._stop(
+                    return self._claim_refused_stop(
                         round_index,
-                        StopReason.NO_PROGRESS,
+                        spawned,
                         latest_msg_id,
                         forced,
                         forced_saveable,
@@ -4198,6 +4281,21 @@ class Conductor:
         relay_bodies = [_content(msg) for msg in messages if _author(msg) == RELAY_AUTHOR]
         now = datetime.now(UTC)
         unknown_since = mergeable_unknown_since(relay_bodies, rollup.head_sha, rollup.base_sha, now)
+        # R6 is keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1): a
+        # verdict on this head counts only if it was given against the PR's base as it is now,
+        # so a PR whose base moved is reviewed again against the new base. The base is read only
+        # when some verdict names this head. An UNREAD base keeps the head-only R6: what R6 does
+        # then is a note to the human or the merge wait, and the one R6 path that can reach a
+        # merge (advisory promotion) re-reads the base and goes to the merge wait when it cannot
+        # (tests/test_verdict_base_key.py).
+        reviewed = verdict_heads(relay_bodies)
+        self._admitted_base = None
+        if normalize_sha(rollup.head_sha) in reviewed:
+            current_base = await self._read_pr_base_ref(pr.slug)
+            # One read per run: the R6 note and the advisory promotion reuse it.
+            self._admitted_base = (pr.slug, current_base)
+            if current_base is not None:
+                reviewed = verdict_heads_on_base(relay_bodies, current_base)
         decision = gate_admission(
             rollup=rollup.rows,
             head_sha=normalize_sha(rollup.head_sha),
@@ -4205,7 +4303,7 @@ class Conductor:
             head_pushed_at=rollup.head_pushed_at,
             now=now,
             nomination_is_self=not self._is_human(_author(latest)),
-            verdict_heads=verdict_heads(relay_bodies),
+            verdict_heads=reviewed,
             implementer_routed_heads=ci_route_heads(relay_bodies),
             head_conflicting=rollup.head_conflicting,
             mergeable_unknown_since=unknown_since,
@@ -4391,6 +4489,9 @@ class Conductor:
         Anything else goes to the human, as before.
         """
         head = normalize_sha(rollup.head_sha)
+        # R6 fired, so some relay names this head on the current base; read that base again to
+        # pick the same relay (None, an unread base, keeps the pre-base choice: newest on head).
+        base_now = await self._read_pr_base_ref(pr_ref)
         merge_wait = False
         promote_from: dict[str, Any] | None = None
         seen_latest = False
@@ -4405,7 +4506,9 @@ class Conductor:
             if promoted is not None:
                 merge_wait = promoted == ADVISORY_PROMOTED_MERGE_WAIT
                 break
-            if head in verdict_heads([body]):
+            if head in verdict_heads([body]) and (
+                base_now is None or verdict_base(body) == base_now
+            ):
                 merge_wait = is_merge_wait_relay(body)
                 if seen_latest and self._advisory_triaged_by(body, latest):
                     promote_from = msg
@@ -4549,6 +4652,9 @@ class Conductor:
         base. Any exception counts as unread too. ``None`` routes the promotion to the merge wait,
         never to a merge (``decide_relay_route``'s ``base_ref is None`` row).
         """
+        cached = self._admitted_base
+        if cached is not None and cached[0] == pr_ref:
+            return cached[1]
         reader = getattr(self._orchestrator, "read_base_ref", None)
         if reader is None:
             return None
@@ -4654,6 +4760,7 @@ class Conductor:
         review_round: int | None = None,
         review_round_notice: str | None = None,
         conditional_proceed_notice: str | None = None,
+        precedents: PreparedPrecedents | None = None,
     ) -> ChatroomEvent:
         """Build the event for ``msg``, carrying the thread as ground truth (D-3).
 
@@ -4695,7 +4802,27 @@ class Conductor:
             # built in handoff.py from the same roster resolve_handoff reads.
             roster_notice=build_roster_notice(self._roster),
             references_notice=self._references_notice(),
+            precedents_notice=precedents.notice if precedents is not None else None,
+            precedents_marker=precedents.marker if precedents is not None else None,
         )
+
+    def _prepare_precedents(self, role: Role, msg: dict[str, Any]) -> PreparedPrecedents | None:
+        """D-1: this turn's precedents, fetched and checked now. Never raises, never gates."""
+        injector = self._precedents_injector
+        if injector is None:
+            return None
+        try:
+            return injector.prepare(
+                project=self._thread_ref.project_id,
+                thread_id=self._thread_ref.thread_id,
+                trigger_msg_id=_msg_id(msg),
+                role=role,
+            )
+        except Exception:
+            # prepare() already maps source/check/write failures to a state; this is the guard
+            # for a bug in it. No block and no marker: the turn goes ahead as before.
+            logger.warning("precedents: prepare failed; dispatching without", exc_info=True)
+            return None
 
     def _references_notice(self) -> str | None:
         """D-2 (msg-9729): this thread's observed cross-thread references from the per-tick index.
@@ -4745,8 +4872,10 @@ class Conductor:
         Session board first (design v6/v8): when a board is wired and ``role``'s adapter reports
         exit evidence, the session is declared and compared before any process exists. A claim
         that does not clear returns :class:`SpawnClaimRefused` and spawns nothing; the caller
-        stops on ``StopReason.NO_PROGRESS`` and posts nothing to the thread (design v2 §2-2,
-        v5 §2-1). A clear claim's uuid is the one the CLI session starts on.
+        stops on ``StopReason.CLAIM_REFUSED`` through :meth:`_claim_refused_stop` and posts
+        nothing to the thread (design v2 §2-2, v5 §2-1; the reason was ``NO_PROGRESS`` until
+        T-session-board-recover-without-claim-store D-1). A clear claim's uuid is the one the CLI
+        session starts on.
 
         Returns the handle, or :class:`~.spawn_timeout.SpawnGaveUp` when every attempt timed out
         and the notice saying so landed in the thread; the caller then stops on
@@ -4776,6 +4905,7 @@ class Conductor:
             if not claim.may_spawn:
                 return SpawnClaimRefused(claim=claim)
             self._board_claims[identity] = claim
+            self._board_refused.discard(identity)
             spawn_kwargs["cc_session_uuid"] = claim.cc_session_uuid
         for attempt in range(1, SPAWN_ATTEMPTS + 1):
             try:
@@ -4789,6 +4919,9 @@ class Conductor:
                 self._any_role_spawned = True
                 return handle
             except SpawnRefusedBeforeStart as refused:
+                if attempt == 1 and identity in self._board_claims:
+                    # No earlier attempt of this claim timed out, so no process exists under it.
+                    self._board_refused.add(identity)
                 if (
                     not self._any_role_spawned
                     and not self._spawn_start_unknown
@@ -4843,19 +4976,28 @@ class Conductor:
 
         Per claim: halt the session (idempotent, so the daemon's later ``aclose`` halt is a
         no-op), read its health, and declare ``run_ended`` only on ``exit_confirmed is True``.
-        A claim with no session (the spawn gave up or raised), a health read that raised, or
-        any other ``exit_confirmed`` leaves the row open and logs the uuid for a person to
-        check. Pinned by tests/test_conductor_session_board_wiring.py.
+        A claim whose spawn was refused before start (no process ever existed) is ended without
+        exit evidence. A claim whose spawn raised otherwise, a health read that raised, any other
+        ``exit_confirmed``, or an end the board did not confirm leaves the row open and is
+        reported (D-2). Each claim leaves ``_board_claims`` only once it is settled one way or
+        the other, so a claim this loop never reached is still there for
+        :meth:`_report_unresolved_claims`. Pinned by
+        tests/test_conductor_session_board_wiring.py.
         """
         board = self._session_board
         dispatcher = self._board_dispatcher
         if board is None or dispatcher is None:
             return
-        claims, self._board_claims = self._board_claims, {}
-        for identity, claim in claims.items():
+        for identity, claim in list(self._board_claims.items()):
             handle = sessions.get(identity)
             confirmed: bool | None = None
-            if handle is not None:
+            if handle is None:
+                if identity not in self._board_refused:
+                    board.report_row_open(claim, ROW_OPEN_SPAWN_UNCONFIRMED)
+                    self._board_claims.pop(identity, None)
+                    continue
+                confirmed = True
+            else:
                 try:
                     await dispatcher.halt(handle)
                 except Exception as exc:
@@ -4877,18 +5019,11 @@ class Conductor:
                         type(exc).__name__,
                         exc,
                     )
-            if confirmed is True:
-                await board.end(claim, END_REASON_RUN_ENDED)
-                continue
-            logger.warning(
-                "session_board.row_left_open uuid=%s thread=%s identity=%s spawned=%s "
-                "exit_confirmed=%s — needs a person to check",
-                claim.cc_session_uuid,
-                claim.thread_id,
-                identity,
-                handle is not None,
-                confirmed,
-            )
+            if confirmed is not True:
+                board.report_row_open(claim, ROW_OPEN_EXIT_UNCONFIRMED, confirmed)
+            elif not await board.end(claim, END_REASON_RUN_ENDED):
+                board.report_row_open(claim, ROW_OPEN_END_UNCONFIRMED, confirmed)
+            self._board_claims.pop(identity, None)
 
     async def _dispatch_recording(
         self,
@@ -4992,6 +5127,7 @@ class Conductor:
                         conditional_proceed_notice=(
                             self._conditional_proceed_notice if role is Role.NAYSAYER else None
                         ),
+                        precedents=self._prepare_precedents(role, msg),
                     ),
                 )
         except asyncio.CancelledError:
@@ -5222,9 +5358,9 @@ class Conductor:
         if handle is None:
             spawned = await self._spawn(self._implementer_role, implementer_identity)
             if isinstance(spawned, SpawnClaimRefused):
-                return self._stop(
+                return self._claim_refused_stop(
                     round_index,
-                    StopReason.NO_PROGRESS,
+                    spawned,
                     _msg_id(trigger),
                     forced,
                     forced_saveable,
@@ -5277,6 +5413,34 @@ class Conductor:
             forced_saveable=forced_saveable,
         )
 
+    def _claim_refused_stop(
+        self,
+        rounds: int,
+        refused: SpawnClaimRefused,
+        last_msg_id: str | None,
+        forced: int,
+        forced_saveable: int,
+    ) -> ConductorOutcome:
+        """Stop on :attr:`StopReason.CLAIM_REFUSED` for a claim that did not clear (msg-11737 D-1).
+
+        The stop line names the board's verdict (``claim_verdict=``) so the sweep's notice says
+        why the claim failed, and on a duplicate the first holder's uuid (``claim_holder=``), the
+        row an operator would look at. Both are closed-vocabulary tokens: an enum value and a
+        uuid4 string. The private token is never on the line (pinned by
+        tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
+        """
+        claim = refused.claim
+        holder = claim.holders[0] if claim.holders else None
+        return self._stop(
+            rounds,
+            StopReason.CLAIM_REFUSED,
+            last_msg_id,
+            forced,
+            forced_saveable,
+            claim_verdict=claim.verdict.value,
+            claim_holder=holder,
+        )
+
     def _stop(
         self,
         rounds: int,
@@ -5288,7 +5452,11 @@ class Conductor:
         stop_class: StopClass | None = None,
         yield_to: str | None = None,
         blocked_target: str | None = None,
+        claim_verdict: str | None = None,
+        claim_holder: str | None = None,
     ) -> ConductorOutcome:
+        # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
+        # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
         # after ``last_msg=``: the wrapper reads each ``key=`` with its own match
         # (Get-ConductorVerdict), so a field it does not know is ignored. Summon (v1.5 / v1.6):
@@ -5299,13 +5467,15 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
             forced_saveable,
             last_msg_id,
             f" blocked_target={blocked_target}" if blocked_target else "",
+            f" claim_verdict={claim_verdict}" if claim_verdict else "",
+            f" claim_holder={claim_holder}" if claim_holder else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",
