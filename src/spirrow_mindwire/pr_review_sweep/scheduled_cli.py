@@ -26,6 +26,12 @@ Files, all under ``--state-dir`` (default ``<data_dir>/state/pr_review_sweep_sch
   after the run record is appended. A run that finds one left behind knows the previous
   run did not finish (killed by the bounded probe, say): it sets the latch with
   ``run <id> did not finish`` and runs dry (gate round 3 #3).
+* **the last run record** is read before every run. A stopped run whose latch could not be
+  written says so with ``latch_missing: true``; the next run that finds that record (or
+  finds the last record unreadable) sets the latch naming it and runs dry. So a stopped run
+  whose marker and latch both failed still makes the next run dry, and ``clear-latch`` is
+  the recovery: after it, the latest record is the run that set the latch, so nothing
+  re-latches (PR #709 gate round 2 #1, :func:`last_record`).
 * ``lock`` -- an OS lock (:class:`StateLock`, ``stall_ledger.lock.LedgerLock``) held for
   the whole of ``run`` and of ``clear-latch``, so a run's latch set and a clear never
   interleave (gate round 3 #8, round 4 #4). The OS releases it when the holder dies.
@@ -171,9 +177,10 @@ def read_latch(state_dir: Path) -> dict[str, Any] | None:
 def _append_line(path: Path, record: dict[str, Any]) -> None:
     """Append one JSON line, flushed and fsynced.
 
-    A file whose last byte is not a newline ends in a fragment an interrupted append left:
-    the fragment is kept as its own (unreadable) line and the new record starts on a fresh
-    one, so it stays independently parseable (PR #709 gate round 1 #3; pinned by
+    A file whose last byte is not a newline ends in a potentially incomplete line an
+    interrupted append left (a truncated fragment, or a whole record missing only its
+    newline): that tail is kept as its own line and the new record starts on a fresh one,
+    so it stays independently parseable (PR #709 gate round 1 #3; pinned by
     ``tests/test_pr_review_sweep_scheduled_cli.py::test_append_after_a_truncated_tail_starts_a_new_line``).
     A failure raises ``OSError`` and may leave a complete or partial line behind.
     """
@@ -344,6 +351,49 @@ def append_record(state_dir: Path, record: dict[str, Any], started_at: datetime)
     return path
 
 
+def last_record(state_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """The latest run record and ``None``, or ``None`` and why it could not be read.
+
+    The latest record is the last non-blank line of the latest ``runs/*.jsonl``. No record
+    at all is ``(None, None)``. Pinned by
+    ``tests/test_pr_review_sweep_scheduled_cli.py::test_unreadable_last_record_latches_and_makes_the_run_dry``.
+    """
+    try:
+        files = sorted(p for p in (state_dir / RUNS_DIR).glob("*.jsonl") if p.is_file())
+    except OSError as exc:
+        return None, f"run records unreadable: {exc}"
+    for path in reversed(files):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return None, f"{path.name}: unreadable: {exc}"
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            continue
+        try:
+            record = json.loads(lines[-1])
+        except json.JSONDecodeError:
+            return None, f"{path.name}: last record is not JSON"
+        if not isinstance(record, dict):
+            return None, f"{path.name}: last record is not an object"
+        return record, None
+    return None, None
+
+
+def _previous_run_stops(state_dir: Path) -> list[str]:
+    """The stop the last run record calls for: its latch was never written, or it cannot
+    be read (fail-closed). Records without ``latch_missing`` (written before PR #709) call
+    for none. Pinned by
+    ``tests/test_pr_review_sweep_scheduled_cli.py::test_marker_and_latch_failures_together_make_the_next_run_dry``.
+    """
+    previous, problem = last_record(state_dir)
+    if problem is not None:
+        return [f"last run record unreadable: {problem}"]
+    if previous is not None and previous.get("latch_missing") is True:
+        return [f"run {previous.get('run_id', '?')} stopped but its latch was not written"]
+    return []
+
+
 # --- one run -------------------------------------------------------------------------------
 
 #: A tick fills the :class:`Phase2Report` it is given, in place. ``run_once`` owns that
@@ -382,6 +432,9 @@ async def run_once(
     * a ``running.json`` left by an earlier run sets the latch and makes this run dry; this
       run writes its own before the tick and removes it only after its record is appended
       (#3, ``::test_leftover_marker_latches_and_makes_the_run_dry``);
+    * a last run record that says its stop's latch was not written, or that cannot be
+      read, sets the latch and makes this run dry (PR #709 gate round 2 #1,
+      ``::test_marker_and_latch_failures_together_make_the_next_run_dry``);
     * a failed retry-state write is a stop, and the latch and the record are each attempted
       on their own; what failed is in ``record["persist_errors"]`` (#2,
       ``::test_latch_and_record_failures_are_each_attempted_and_exit_nonzero``). ``path``
@@ -429,13 +482,16 @@ async def _run_once_locked(
     marker = state_dir / RUNNING_FILE
     # The stops the latch on disk already carries for this run (set before the tick).
     latched_stops: list[str] = []
+    pre_stops: list[str] = []
     if marker.exists():
         # The lock is ours, so the run that wrote this marker is not running: it died.
-        unfinished = f"run {_read_marker_run_id(marker)} did not finish"
-        stops.append(unfinished)
+        pre_stops.append(f"run {_read_marker_run_id(marker)} did not finish")
+    pre_stops.extend(_previous_run_stops(state_dir))
+    if pre_stops:
+        stops.extend(pre_stops)
         try:
-            set_latch(state_dir, run_id, started_at, [unfinished])
-            latched_stops = [unfinished]
+            set_latch(state_dir, run_id, started_at, list(pre_stops))
+            latched_stops = list(pre_stops)
         except OSError as exc:
             persist_errors.append(f"latch write failed: {exc}")
     latched = read_latch(state_dir)
@@ -491,6 +547,8 @@ async def _run_once_locked(
             latch_ok = True
         except OSError as exc:
             persist_errors.append(f"latch write failed: {exc}")
+    # Read by the next run before it may close (PR #709 gate round 2 #1).
+    record["latch_missing"] = not latch_ok
     record["persist_errors"] = list(persist_errors)
     path: Path | None
     try:
@@ -565,6 +623,8 @@ def digest_lines(
             lines.append(f"  closed {c.get('project')}/{c.get('thread_id')} {c.get('pr')} {head}")
         for stop in r.get("stops") or []:
             lines.append(f"  STOP: {stop}")
+        if r.get("latch_missing"):
+            lines.append("  LATCH NOT WRITTEN: the next run sets it and runs dry")
         if r.get("enable_refused"):  # only records written by #683 carry it
             lines.append(f"  enable refused: {r['enable_refused']}")
     latch = read_latch(state_dir)

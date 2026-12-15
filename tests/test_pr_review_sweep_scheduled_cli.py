@@ -704,3 +704,74 @@ def test_append_after_a_truncated_tail_starts_a_new_line(tmp_path: Path) -> None
     assert lines[-2] == '{"action": "set", "run_'
     last = json.loads(lines[-1])
     assert last["action"] == "clear" and last["reason"] == "after a torn write"
+
+
+def test_marker_and_latch_failures_together_make_the_next_run_dry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #709 gate round 2 #1: a stopped run whose marker and latch both failed, but whose
+    record was appended, still makes the next healthy enabled run dry; ``clear-latch`` is
+    the recovery, and after it runs close again without re-latching."""
+
+    def failing(path: Path, text: str) -> None:
+        if path.name in (cli.RUNNING_FILE, cli.LATCH_FILE):
+            raise OSError("create disk said no")
+        atomic_write_text(path, text)
+
+    monkeypatch.setattr(cli, "atomic_write_text", failing)
+    first, path = _run(_Tick(aborted=True), tmp_path)
+    assert first["stopped"] is True and first["latch_missing"] is True
+    assert json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["latch_missing"] is True
+    assert cli.read_latch(tmp_path) is None
+    assert not (tmp_path / cli.RUNNING_FILE).exists()
+    monkeypatch.undo()
+
+    tick = _Tick()
+    second, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False and second["closed"] == []
+    reason = f"run {first['run_id']} stopped but its latch was not written"
+    assert second["stops"] == [reason] and second["latch_missing"] is False
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and latch["reasons"] == [reason]
+    assert [x["action"] for x in _log(tmp_path)] == ["set"]
+    assert "  LATCH NOT WRITTEN: the next run sets it and runs dry" in cli.digest_lines(
+        tmp_path, _NOW
+    )
+
+    cli.clear_latch(tmp_path, "op", "storage fixed", _NOW)
+    tick = _Tick()
+    third, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is True and third["closed"]
+    assert third["stops"] == [] and cli.read_latch(tmp_path) is None
+
+
+def test_record_without_latch_missing_calls_for_no_stop(tmp_path: Path) -> None:
+    """A stopped record written before PR #709 (no ``latch_missing``) whose latch an
+    operator cleared does not re-latch."""
+    runs = tmp_path / cli.RUNS_DIR
+    runs.mkdir(parents=True)
+    old = {"run_id": "20261209T220000Z-683683aa", "started_at": _NOW.isoformat(), "stopped": True}
+    (runs / "2026-12-09.jsonl").write_text(json.dumps(old) + "\n", encoding="utf-8")
+    tick = _Tick()
+    record, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is True and record["stops"] == []
+
+
+@pytest.mark.parametrize("tail", ['{"run_id": "x", "stopp', "[1, 2]"])
+def test_unreadable_last_record_latches_and_makes_the_run_dry(tmp_path: Path, tail: str) -> None:
+    """PR #709 gate round 2 #1: a last record that cannot be read could be a stopped run
+    whose latch was lost, so it latches (fail-closed). The next record starts on its own
+    line, so after ``clear-latch`` runs close again."""
+    _run(_Tick(), tmp_path, enable=False)
+    record_file = next((tmp_path / cli.RUNS_DIR).glob("*.jsonl"))
+    with record_file.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(tail)
+    tick = _Tick()
+    record, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False
+    assert record["stops"][0].startswith("last run record unreadable: ")
+    assert cli.read_latch(tmp_path) is not None
+    cli.clear_latch(tmp_path, "op", "checked the torn record", _NOW)
+    tick = _Tick()
+    _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is True
