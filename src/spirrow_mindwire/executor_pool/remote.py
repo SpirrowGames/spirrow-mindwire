@@ -144,7 +144,8 @@ def record_problem(rec: InflightRemote) -> str | None:
     carry ``"delivered": "false"`` (truthy) or an outcome missing a field — and the driver acks
     a terminal record before reading its outcome. Every field is therefore checked by type,
     the settlement flags must be real booleans, a non-terminal record carries no outcome and
-    no settlement, and a terminal record's outcome has exactly its state's form. Pinned by
+    no settlement, and a terminal record's outcome has exactly its state's form (a posted
+    outcome's ``result`` also passes :func:`result_problem` with ``ok`` true). Pinned by
     ``tests/test_executor_remote.py::test_malformed_terminal_record_raises_before_any_ack``.
     """
     for name in _STR_FIELDS:
@@ -167,6 +168,14 @@ def record_problem(rec: InflightRemote) -> str | None:
     for key, types in form.items():
         if not isinstance(out[key], types):
             return f"{rec.state} outcome field {key} has the wrong type"
+    if rec.state == "posted":
+        # Only a successful result of the documented shape is ever posted (``_post`` routes
+        # a failed or malformed one elsewhere), so a saved one that is not must not be acked.
+        problem = result_problem(out["result"])
+        if problem is not None:
+            return f"posted outcome result: {problem}"
+        if out["result"]["ok"] is not True:
+            return "posted outcome result is not a successful one"
     return None
 
 
@@ -500,8 +509,10 @@ class RemoteTurnDriver:
 
         The record is removed when Magickit's row needs no ack; otherwise it is kept as
         delivered, and the next :meth:`step` sends the ack and removes it (returning
-        :class:`Idle`, or :class:`Pending` while Magickit is unreachable). Settling a request
-        that is no longer in flight does nothing (a repeated settle). Pinned by
+        :class:`Idle`, or :class:`Pending` while the ack is not confirmed — Magickit
+        unreachable, the ack refused, or an answer that does not report ``acked``; pinned by
+        ``tests/test_executor_remote.py::test_unconfirmed_ack_still_delivers_and_stays_owed``).
+        Settling a request that is no longer in flight does nothing (a repeated settle). Pinned by
         ``tests/test_executor_remote.py::test_outcome_is_redelivered_until_settled``.
         """
         rec = self._store.load()

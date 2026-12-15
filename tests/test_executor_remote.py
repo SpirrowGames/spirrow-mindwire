@@ -907,6 +907,11 @@ _POSTED_OUT = {
         {**_REC, "state": "parked", "outcome": {"code": "x", "reason": "y", "body": 3}},
         {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "kind": "posted"}},
         {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "replayed": "no"}},
+        # The saved result inside a posted outcome is validated too (round-3 finding 1).
+        {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "result": {}}},
+        {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "result": {"ok": True, "body": 42}}},
+        {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "result": {"ok": False}}},
+        {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "result": {"ok": 1, "body": "x"}}},
         # Non-terminal records carry no outcome and no settlement.
         {**_REC, "state": "posting", "acked": True},
         {**_REC, "state": "claimed", "delivered": True},
