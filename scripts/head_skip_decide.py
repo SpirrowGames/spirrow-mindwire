@@ -1024,7 +1024,8 @@ def _journal_ids(state: dict[str, Record]) -> dict[str, str]:
     settle a pending file against an outcome the journal does not record. Pinned by
     ``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected``
     (malformed and invalid parameters) and
-    ``::test_r2a_reserved_pending_is_not_settled_against_a_foreign_audit``.
+    ``::test_r2a_reserved_pending_is_not_settled_against_a_foreign_audit`` (``ok`` and
+    ``fails`` first-read parameters).
     """
     out: dict[str, str] = {}
     for thread_id, rec in state.items():
@@ -1099,7 +1100,7 @@ def _apply_releases(
                 # _settle_pending may succeed and match a foreign audit, so it is left for step 1,
                 # which settles it against the journal's own audit (gate #705 r3 #1). Pinned by
                 # tests/test_head_skip_release.py
-                # ::test_r2a_reserved_first_read_fails_not_settled_on_foreign_audit
+                # ::test_r2a_reserved_pending_is_not_settled_against_a_foreign_audit[fails]
                 if (
                     f.path.stem not in conflicted
                     and f.path.stem not in reserved
