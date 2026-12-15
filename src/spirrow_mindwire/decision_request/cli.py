@@ -499,6 +499,11 @@ def _parked_lane_extras(head_body: str) -> dict[str, str]:
 _HUMAN_STOP_KEYS: tuple[str, ...] = ("human_stop", "human_stop_pr_ref")
 
 
+def _is_human_stop_key(key: str) -> bool:
+    """True for a reserved human-stop key in any letter case (see the merge in :func:`main`)."""
+    return key.casefold() in _HUMAN_STOP_KEYS
+
+
 def _human_stop_extras(head_author: str, head_body: str) -> dict[str, str]:
     """Classify the head the composer read into the envelope's human-stop extras.
 
@@ -932,9 +937,13 @@ def main(argv: list[str] | None = None) -> int:
         merged.update(parked_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The human-stop keys (_HUMAN_STOP_KEYS) are this CLI's alone, like the parked-lane keys: a
-    # same-named key from the composer is dropped, and with no head read none is sent.
-    if human_stop_extras or any(k in envelope.extras for k in _HUMAN_STOP_KEYS):
-        merged = {k: v for k, v in envelope.extras.items() if k not in _HUMAN_STOP_KEYS}
+    # same-named key from the composer is dropped, and with no head read none is sent. The match
+    # is case-insensitive: the wrapper reads the envelope with PowerShell property lookup, which
+    # ignores case, so a composer ``Human_Stop`` would otherwise reach the PUT as ``human_stop``
+    # (PR #684 gate round 1, Obj-1-1). Pinned by tests/test_decision_request.py::
+    # TestCliHumanStopExtras::test_mixed_case_composer_keys_are_dropped.
+    if human_stop_extras or any(_is_human_stop_key(k) for k in envelope.extras):
+        merged = {k: v for k, v in envelope.extras.items() if not _is_human_stop_key(k)}
         merged.update(human_stop_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The rules-hash keys (_RULES_HASH_KEYS) are this CLI's alone, like the parked-lane keys: drop

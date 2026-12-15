@@ -1285,6 +1285,84 @@ class TestCliHumanStopExtras:
         extras = self._run(monkeypatch, capsys, _failing_fetch, composer_extras=bogus)
         assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
 
+    @staticmethod
+    def _no_human_stop_key(extras: dict[str, str]) -> bool:
+        return not any(k.casefold() in ("human_stop", "human_stop_pr_ref") for k in extras)
+
+    def test_mixed_case_composer_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-1: the wrapper's PowerShell property lookup ignores case, so
+        # a composer ``Human_Stop`` must not survive the CLI's ownership filter either — on an
+        # unrelated head, on a failed fetch, and against a head that does carry a kind.
+        bogus = {
+            "Human_Stop": "already_reviewed",
+            "HUMAN_STOP_PR_REF": "x/y#1",
+            "backend": "b",
+        }
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("Bohr", "decide\n\nNEXT: human"),
+            composer_extras=bogus,
+        )
+        assert self._no_human_stop_key(extras)
+        assert extras["backend"] == "b"
+        extras = self._run(monkeypatch, capsys, _failing_fetch, composer_extras=bogus)
+        assert self._no_human_stop_key(extras)
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("conductor-relay", self._guard_i_body()),
+            composer_extras=bogus,
+        )
+        assert extras["human_stop"] == "guard_i_redirect"
+        assert [k for k in extras if k.casefold().startswith("human_stop")] == ["human_stop"]
+
+    def _guard_i_body(self) -> str:
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+
+        return f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\nNEXT: human"
+
+    def test_r6_handoff_beyond_the_cap_is_still_classified(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-2: the final ``NEXT: human`` sits past --body-cap (4000), so
+        # only the pre-cap body carries it; classifying the capped tail body would lose the kind.
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        body = f"{r6}{'x' * 5000}\n\nNEXT: human"
+        fetch = _fetch_head("pr-gate-relay", body)
+        capped = body[:4000] + "… (省略)"  # what _fetch_head hands the tail at --body-cap 4000
+        assert "NEXT: human" not in capped  # the fixture really puts the handoff past the cap
+        from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+        assert classify_human_stop("pr-gate-relay", capped).kind is None  # capped body loses it
+        extras = self._run(monkeypatch, capsys, fetch)
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+
+    def test_promotion_marker_beyond_the_cap_still_excludes(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-2: the human handoff is inside the cap but the promotion
+        # marker is past it; the pre-cap body still excludes the note.
+        from spirrow_mindwire.conductor.gate_records import render_advisory_promoted_marker
+
+        head = "0123456789abcdef0123456789abcdef01234567"
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        body = f"{r6}NEXT: human\n\n{'x' * 5000}\n\n" + render_advisory_promoted_marker(
+            head=head, route="merge_wait"
+        )
+        fetch = _fetch_head("pr-gate-relay", body)
+        capped = body[:4000] + "… (省略)"  # what _fetch_head hands the tail at --body-cap 4000
+        assert "NEXT: human" in capped and "advisory-promoted" not in capped
+        from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+        # The capped body alone would pass as an ordinary R6 note: the test discriminates.
+        assert classify_human_stop("pr-gate-relay", capped).kind == "already_reviewed"
+        extras = self._run(monkeypatch, capsys, fetch)
+        assert self._no_human_stop_key(extras)
+
     def test_fetch_side_kind_wins_over_composer(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:

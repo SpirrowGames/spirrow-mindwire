@@ -410,15 +410,17 @@ def admission_heading_pr_ref(body: str) -> str | None:
 def render_admission_line(admission: GateAdmission, rule: str) -> str:
     """The ``ADMISSION:`` line every admission post carries directly under its heading.
 
-    One writer for the string, read back by :func:`admission_line` (the decision material's stop
-    kind, :mod:`.stop_kind`). The five admission posts in ``conductor.core`` all write
+    One writer for the string, read back by :func:`admission_line` (the decision material's
+    human-stop kind, :mod:`.human_stop`). The five admission posts in ``conductor.core`` all write
     ``{heading}\n\n{this line}\n\n...``.
     """
     return f"{_ADMISSION_LINE_PREFIX}{admission.value} (rule={rule})"
 
 
 _ADMISSION_LINE_PREFIX = "ADMISSION: "
-_ADMISSION_LINE_RE = re.compile(r"^ADMISSION: ([a-z_]+) \(rule=([^()\s]+)\)$")
+_ADMISSION_LINE_RE = re.compile(
+    "^" + re.escape(_ADMISSION_LINE_PREFIX) + r"([a-z_]+) \(rule=([^()\s]+)\)$"
+)
 
 
 def admission_line(body: str) -> tuple[str, str] | None:
