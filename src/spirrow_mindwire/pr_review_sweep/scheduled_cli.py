@@ -357,7 +357,9 @@ def last_record(state_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
     The latest record is the last non-blank line of the latest ``runs/*.jsonl``. No
     ``runs/`` directory, or no record in it, is ``(None, None)``; a ``runs/`` that exists
     but cannot be listed is a problem, not an empty history (PR #709 gate round 3 #1:
-    ``Path.glob`` swallows scanning errors, ``os.scandir`` does not). Only the last line is
+    ``Path.glob`` swallows scanning errors, ``os.scandir`` does not); file names match
+    ``*.jsonl`` with the platform's case rule, as ``Path.glob`` did (round 4 #1, pinned by
+    ``::test_record_discovery_matches_glob_case_rule``). Only the last line is
     decoded, so a damaged byte earlier in the file does not hide a later record (round 3
     #2). Pinned by
     ``tests/test_pr_review_sweep_scheduled_cli.py::test_unreadable_last_record_latches_and_makes_the_run_dry``
@@ -366,7 +368,11 @@ def last_record(state_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
     runs = state_dir / RUNS_DIR
     try:
         with os.scandir(runs) as it:
-            files = sorted(Path(e.path) for e in it if e.name.endswith(".jsonl") and e.is_file())
+            # ``Path.match`` keeps ``Path.glob``'s platform case rule: on Windows a
+            # ``2026-12-09.JSONL`` is a record too (PR #709 gate round 4 #1).
+            files = sorted(
+                Path(e.path) for e in it if Path(e.name).match("*.jsonl") and e.is_file()
+            )
     except FileNotFoundError:
         return None, None
     except OSError as exc:
