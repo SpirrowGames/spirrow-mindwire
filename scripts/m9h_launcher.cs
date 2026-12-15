@@ -25,7 +25,8 @@
 // Configuration comes from the environment (the SDK passes ``env`` through):
 //   M9H_DIR, M9H_NONCE, M9H_TARGET, M9H_TARGET_ARGS (a command-line fragment inserted verbatim
 //   after the target), M9H_ACK_TIMEOUT_MS (default 10000), M9H_TEST_FAIL_TERMINATE=1 (inject a
-//   TerminateJobObject failure), M9H_SELFTEST=1 (run the decision-loop scenarios on an injected
+//   TerminateJobObject failure), M9H_TEST_FAIL=job_create|job_assign (inject those failures; no
+//   CLI is started), M9H_SELFTEST=1 (run the decision-loop scenarios on an injected
 //   clock and print them; nothing is launched).
 // Records carry pids, handle values, the nonce and clock readings only (C-42).
 
@@ -242,7 +243,10 @@ public static class M9hLauncher
         if (!string.IsNullOrEmpty(tms)) timeoutMs = long.Parse(tms);
 
         // 1. job: NULL security attributes -> the handle is not inheritable
-        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        // M9H_TEST_FAIL=job_create / job_assign injects those failures (E5, msg-12281 Obj-29-5):
+        // both return before any CreateProcess, so no CLI ever starts on them.
+        string fail = Env("M9H_TEST_FAIL") ?? "";
+        IntPtr job = fail == "job_create" ? IntPtr.Zero : CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) return EXIT_JOB_CREATE;
         var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -251,7 +255,8 @@ public static class M9hLauncher
         { CloseHandle(job); return EXIT_JOB_CREATE; }
 
         // 2. self into the job, before any child exists
-        if (!AssignProcessToJobObject(job, GetCurrentProcess())) { CloseHandle(job); return EXIT_JOB_ASSIGN; }
+        if (fail == "job_assign" || !AssignProcessToJobObject(job, GetCurrentProcess()))
+        { CloseHandle(job); return EXIT_JOB_ASSIGN; }
         long tJob = Stopwatch.GetTimestamp();
 
         // 3. the target, inheriting only the standard handles
