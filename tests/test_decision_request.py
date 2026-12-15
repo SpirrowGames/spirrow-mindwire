@@ -1165,6 +1165,21 @@ def _fetch_head(author: str, head_body: str) -> TailFetcher:
     return fetch
 
 
+def _recording(fetch: TailFetcher, seen: list[str]) -> TailFetcher:
+    """Wrap ``fetch`` and record the head body the CLI's tail actually received (post-cap).
+
+    PR #684 gate round 2 advisory: the over-cap tests read the truncation from the real call
+    (whatever ``body_cap`` the CLI passed), not from a hard-coded 4000.
+    """
+
+    async def wrapped(project: str, thread_id: str, count: int, body_cap: int) -> TailFetchResult:
+        result = await fetch(project, thread_id, count, body_cap)
+        seen.append(result[0][-1].body)
+        return result
+
+    return wrapped
+
+
 class TestCliHumanStopExtras:
     """magickit "判例による一次対応" §C: ``human_stop`` / ``human_stop_pr_ref`` on the envelope."""
 
@@ -1327,17 +1342,18 @@ class TestCliHumanStopExtras:
     def test_r6_handoff_beyond_the_cap_is_still_classified(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        # PR #684 gate round 1 Obj-1-2: the final ``NEXT: human`` sits past --body-cap (4000), so
+        # PR #684 gate round 1 Obj-1-2: the final ``NEXT: human`` sits past the CLI's --body-cap, so
         # only the pre-cap body carries it; classifying the capped tail body would lose the kind.
         r6 = self._r6_body().removesuffix("NEXT: human")
         body = f"{r6}{'x' * 5000}\n\nNEXT: human"
-        fetch = _fetch_head("pr-gate-relay", body)
-        capped = body[:4000] + "… (省略)"  # what _fetch_head hands the tail at --body-cap 4000
+        seen: list[str] = []
+        fetch = _recording(_fetch_head("pr-gate-relay", body), seen)
+        extras = self._run(monkeypatch, capsys, fetch)
+        (capped,) = seen  # the head body the tail really got, at the CLI's own --body-cap
         assert "NEXT: human" not in capped  # the fixture really puts the handoff past the cap
         from spirrow_mindwire.conductor.human_stop import classify_human_stop
 
         assert classify_human_stop("pr-gate-relay", capped).kind is None  # capped body loses it
-        extras = self._run(monkeypatch, capsys, fetch)
         assert extras["human_stop"] == "already_reviewed"
         assert extras["human_stop_pr_ref"] == "acme/widgets#7"
 
@@ -1353,14 +1369,15 @@ class TestCliHumanStopExtras:
         body = f"{r6}NEXT: human\n\n{'x' * 5000}\n\n" + render_advisory_promoted_marker(
             head=head, route="merge_wait"
         )
-        fetch = _fetch_head("pr-gate-relay", body)
-        capped = body[:4000] + "… (省略)"  # what _fetch_head hands the tail at --body-cap 4000
+        seen: list[str] = []
+        fetch = _recording(_fetch_head("pr-gate-relay", body), seen)
+        extras = self._run(monkeypatch, capsys, fetch)
+        (capped,) = seen  # the head body the tail really got, at the CLI's own --body-cap
         assert "NEXT: human" in capped and "advisory-promoted" not in capped
         from spirrow_mindwire.conductor.human_stop import classify_human_stop
 
         # The capped body alone would pass as an ordinary R6 note: the test discriminates.
         assert classify_human_stop("pr-gate-relay", capped).kind == "already_reviewed"
-        extras = self._run(monkeypatch, capsys, fetch)
         assert self._no_human_stop_key(extras)
 
     def test_fetch_side_kind_wins_over_composer(
