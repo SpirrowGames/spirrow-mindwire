@@ -881,3 +881,149 @@ def test_record_keeps_no_request_payload(tmp_path: Path) -> None:
     _start(_driver(tmp_path, FakeRequests(), FakePoster()))
     saved = json.loads((tmp_path / "executor-pool-inflight.json").read_text(encoding="utf-8"))
     assert "payload" not in saved["inflight"]
+
+
+# --- PR-gate round 2 ----------------------------------------------------------------------------
+
+_POSTED_OUT = {
+    "msg_id": "msg-7",
+    "body": BODY,
+    "result": {"ok": True, "body": BODY},
+    "replayed": False,
+}
+
+
+@pytest.mark.parametrize(
+    "inflight",
+    [
+        # Einstein PR #702 round 2 finding 1: a truthy string flag is not "settled".
+        {**_REC, "state": "posted", "outcome": _POSTED_OUT, "delivered": "false", "acked": False},
+        {**_REC, "state": "posted", "outcome": _POSTED_OUT, "acked": 0},
+        # An outcome missing its fields must not let the ack run before decoding fails.
+        {**_REC, "state": "posted", "outcome": {}},
+        {**_REC, "state": "parked", "outcome": {}},
+        # The state is the discriminator: an outcome of the other state's form is refused.
+        {**_REC, "state": "posted", "outcome": {"code": "x", "reason": "y", "body": None}},
+        {**_REC, "state": "parked", "outcome": {"code": "x", "reason": "y", "body": 3}},
+        {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "kind": "posted"}},
+        {**_REC, "state": "posted", "outcome": {**_POSTED_OUT, "replayed": "no"}},
+        # Non-terminal records carry no outcome and no settlement.
+        {**_REC, "state": "posting", "acked": True},
+        {**_REC, "state": "claimed", "delivered": True},
+        {**_REC, "state": "sent", "outcome": _POSTED_OUT},
+        {**_REC, "state": "sent", "request_id": 7},
+        {**_REC, "state": "posting", "post_options": "report"},
+    ],
+)
+def test_malformed_terminal_record_raises_before_any_ack(
+    tmp_path: Path, inflight: dict[str, Any]
+) -> None:
+    (tmp_path / "executor-pool-inflight.json").write_text(
+        json.dumps({"version": 1, "inflight": inflight}), encoding="utf-8"
+    )
+    req = FakeRequests(rows={"r1": _Row(state="done", result=_result())})
+    d = _driver(tmp_path, req, FakePoster())
+    with pytest.raises(ValueError):
+        _run(d.step())
+    assert req.calls == []
+    assert not req.rows["r1"].acked
+    assert (tmp_path / "executor-pool-inflight.json").exists()
+
+
+def test_well_formed_terminal_records_load(tmp_path: Path) -> None:
+    store = InflightStore(tmp_path)
+    for inflight in (
+        {**_REC, "state": "posted", "outcome": _POSTED_OUT},
+        {**_REC, "state": "parked", "outcome": {"code": "c", "reason": "r", "body": None}},
+        {
+            **_REC,
+            "state": "parked",
+            "outcome": {"code": "c", "reason": "r", "body": "b"},
+            "acked": True,
+        },
+    ):
+        store.path.write_text(json.dumps({"version": 1, "inflight": inflight}), encoding="utf-8")
+        rec = store.load()
+        assert rec is not None and rec.state == inflight["state"]
+
+
+def _ack_refused(req: FakeRequests) -> None:
+    async def refused(request_id: str) -> RequestRow | None:
+        req.calls.append("ack")
+        raise TurnRequestConflictError("not_completed")
+
+    req.ack = refused  # type: ignore[method-assign]
+
+
+def _ack_contradicts(req: FakeRequests) -> None:
+    async def completed(request_id: str) -> RequestRow | None:
+        req.calls.append("ack")
+        return RequestRow(request_id=request_id, status="completed", result=_result())
+
+    req.ack = completed  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("fault", [_ack_refused, _ack_contradicts])
+def test_unconfirmed_ack_still_delivers_and_stays_owed(
+    tmp_path: Path, fault: Callable[[FakeRequests], None]
+) -> None:
+    """Einstein PR #702 round 2 findings 2 and 3: a 409 ``not_completed`` ack, or a 200 ack
+    whose row is not ``acked``, neither holds back ``Posted`` nor counts as acknowledged; the
+    ack stays outstanding past ``settle`` and is re-sent until Magickit confirms it."""
+    req, poster = FakeRequests(), FakePoster()
+    d = _to_posting(tmp_path, req, poster)
+    real_ack = req.ack
+    fault(req)
+    first = _run(d.step())
+    assert isinstance(first, Posted)
+    assert not InflightStore(tmp_path).load().acked  # type: ignore[union-attr]
+    assert _run(d.step()) == first  # re-delivered; ack tried again, still unconfirmed
+    assert req.calls.count("ack") == 2
+    d.settle("r1")
+    rec = InflightStore(tmp_path).load()
+    assert rec is not None and rec.delivered and not rec.acked
+    assert isinstance(_run(d.step()), Pending)  # settled, ack still owed
+    req.ack = real_ack  # type: ignore[method-assign]
+    assert isinstance(_run(d.step()), Idle)
+    assert req.rows["r1"].acked and InflightStore(tmp_path).load() is None
+    assert len(poster.posts) == 1
+
+
+def test_unconfirmed_ack_still_delivers_a_park(tmp_path: Path) -> None:
+    req, poster = FakeRequests(), FakePoster()
+    d = _driver(tmp_path, req, poster)
+    _start(d)
+    req.claim("r1")
+    _run(d.step())
+    req.complete("r1", {"ok": False, "body": "", "error": "runner raised"})
+    _ack_refused(req)
+    out = _run(d.step())
+    assert isinstance(out, RemotePark) and out.code == "executor.turn_failed"
+    assert _run(d.step()) == out
+
+
+def test_acked_elsewhere_after_lost_post_answer_is_unknown(tmp_path: Path) -> None:
+    """Einstein PR #702 round 2 finding 4: the post landed but its answer was lost; someone
+    else then acks. The park must not claim the reply was never posted."""
+    req, poster = FakeRequests(), FakePoster(plan=["drop"])
+    d = _to_posting(tmp_path, req, poster)
+    assert isinstance(_run(d.step()), Pending)
+    assert InflightStore(tmp_path).load().state == "posting"  # type: ignore[union-attr]
+    assert len(poster.posts) == 1  # it landed
+    req.rows["r1"].acked = True
+    out = _run(d.step())
+    assert isinstance(out, RemotePark) and out.code == "executor.result_acked_elsewhere"
+    assert "unknown" in out.reason and "before this Conductor posted" not in out.reason
+    assert idempotency_key("r1") in out.reason
+
+
+def test_acked_elsewhere_before_any_post_says_none_was_posted(tmp_path: Path) -> None:
+    req, poster = FakeRequests(), FakePoster()
+    d = _driver(tmp_path, req, poster)
+    _start(d)
+    req.claim("r1")
+    _run(d.step())
+    req.complete("r1", _result())
+    req.rows["r1"].acked = True
+    out = _run(d.step())
+    assert isinstance(out, RemotePark) and "no reply was posted" in out.reason

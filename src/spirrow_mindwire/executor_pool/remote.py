@@ -96,10 +96,13 @@ class InflightRemote:
 
     * ``post_options`` — the poster's configuration-dependent arguments, fixed before the first
       send and reused on every re-send (:meth:`RemotePoster.post_options`).
-    * ``outcome`` — set with a terminal state: ``{"kind": "posted", "msg_id", "body", "result",
-      "replayed"}`` or ``{"kind": "park", "code", "reason", "body"}``.
+    * ``outcome`` — set with a terminal state, and its form is the state's (the state is the one
+      discriminator): ``posted`` → ``{"msg_id", "body", "result", "replayed"}``, ``parked`` →
+      ``{"code", "reason", "body"}`` (``body`` a string or ``null``). ``None`` otherwise.
     * ``acked`` — Magickit's row needs no (further) ``ack``.
     * ``delivered`` — the caller has settled the outcome; only the ack may remain.
+
+    ``acked`` and ``delivered`` are ``False`` in every non-terminal state.
     """
 
     request_id: str
@@ -117,13 +120,63 @@ class InflightRemote:
     delivered: bool = False
 
 
+_STR_FIELDS = (
+    "request_id",
+    "project",
+    "thread_id",
+    "executor",
+    "tag",
+    "handoff_msg_id",
+    "author",
+    "role",
+)
+#: The outcome form of each terminal state: key → the type(s) its value must have.
+_OUTCOME_FORMS: dict[str, dict[str, tuple[type, ...]]] = {
+    "posted": {"msg_id": (str,), "body": (str,), "result": (dict,), "replayed": (bool,)},
+    "parked": {"code": (str,), "reason": (str,), "body": (str, type(None))},
+}
+
+
+def record_problem(rec: InflightRemote) -> str | None:
+    """Why a loaded record is not well-formed, or ``None``.
+
+    The dataclass does not enforce its annotations, so a hand-edited or corrupted file could
+    carry ``"delivered": "false"`` (truthy) or an outcome missing a field — and the driver acks
+    a terminal record before reading its outcome. Every field is therefore checked by type,
+    the settlement flags must be real booleans, a non-terminal record carries no outcome and
+    no settlement, and a terminal record's outcome has exactly its state's form. Pinned by
+    ``tests/test_executor_remote.py::test_malformed_terminal_record_raises_before_any_ack``.
+    """
+    for name in _STR_FIELDS:
+        if not isinstance(getattr(rec, name), str):
+            return f"{name} is not a string"
+    if not isinstance(rec.acked, bool) or not isinstance(rec.delivered, bool):
+        return "acked / delivered are not booleans"
+    if rec.post_options is not None and not isinstance(rec.post_options, dict):
+        return "post_options is not an object"
+    form = _OUTCOME_FORMS.get(rec.state)
+    if form is None:
+        if rec.outcome is not None or rec.acked or rec.delivered:
+            return f"non-terminal state {rec.state} carries an outcome or a settlement"
+        return None
+    out = rec.outcome
+    if not isinstance(out, dict):
+        return f"terminal state {rec.state} without its outcome"
+    if set(out) != set(form):
+        return f"{rec.state} outcome has keys {sorted(out)}, expected {sorted(form)}"
+    for key, types in form.items():
+        if not isinstance(out[key], types):
+            return f"{rec.state} outcome field {key} has the wrong type"
+    return None
+
+
 class InflightStore:
     """``<state_dir>/executor-pool-inflight.json`` — written atomically before each step.
 
     A missing file is "nothing in flight", and so is a file whose ``inflight`` field is an
     explicit ``null`` (what :meth:`save` writes when clearing). Anything else that is not a
     well-formed record — unreadable JSON, another version, a missing ``inflight`` field, an
-    unknown state, a terminal state without its outcome — raises: the Conductor must not guess
+    unknown state, any field failing :func:`record_problem` — raises: the Conductor must not guess
     whether a remote turn is running (v2 §3, fail-closed). Pinned by
     ``tests/test_executor_remote.py::test_malformed_inflight_file_raises``.
     """
@@ -150,8 +203,9 @@ class InflightStore:
             loaded = InflightRemote(**rec)
         except TypeError as exc:
             raise ValueError(f"{self.path}: malformed inflight record: {exc}") from exc
-        if loaded.state in TERMINAL_STATES and not isinstance(loaded.outcome, dict):
-            raise ValueError(f"{self.path}: terminal inflight record without its outcome")
+        problem = record_problem(loaded)
+        if problem is not None:
+            raise ValueError(f"{self.path}: malformed inflight record: {problem}")
         return loaded
 
     def save(self, rec: InflightRemote | None) -> None:
@@ -541,8 +595,8 @@ class RemoteTurnDriver:
         # A ``lost`` row has no result to settle: no ack is sent.
         return await self._finish(
             rec,
+            "parked",
             {
-                "kind": "park",
                 "code": "executor.lost",
                 "reason": f"実行機喪失: {rec.executor} (request {rec.request_id})",
                 "body": None,
@@ -553,20 +607,31 @@ class RemoteTurnDriver:
     async def _park_acked_elsewhere(self, rec: InflightRemote) -> StepOutcome:
         # Only this module acks, and only from a terminal record that already holds the
         # outcome; a non-terminal record meeting ``acked`` means someone else acked the result.
+        # Whether the reply reached the thread depends on whether a send was attempted:
+        # ``post_options`` is saved before the first send, so without it no post was made; with
+        # it a post may have landed with its answer lost (posting is an uncertain state). Pinned
+        # by tests/test_executor_remote.py::test_acked_elsewhere_after_lost_post_answer_is_unknown.
+        if rec.post_options is None:
+            reason = (
+                f"remote result {rec.request_id} was acked elsewhere before this Conductor "
+                "posted it; no reply was posted"
+            )
+        else:
+            reason = (
+                f"remote result {rec.request_id} was acked elsewhere before this Conductor "
+                "confirmed its post; whether the reply reached the thread is unknown (look for "
+                f"idempotency key {idempotency_key(rec.request_id)})"
+            )
         logger.error(
-            "remote turn %s (state %s): Magickit says acked, but this Conductor did not ack it; "
-            "the result is gone",
+            "remote turn %s (state %s): Magickit says acked, but this Conductor did not ack it: %s",
             rec.request_id,
             rec.state,
+            reason,
         )
         return await self._finish(
             rec,
-            {
-                "kind": "park",
-                "code": "executor.result_acked_elsewhere",
-                "reason": f"remote result {rec.request_id} was acked before it was posted",
-                "body": None,
-            },
+            "parked",
+            {"code": "executor.result_acked_elsewhere", "reason": reason, "body": None},
             acked=True,
         )
 
@@ -596,8 +661,8 @@ class RemoteTurnDriver:
             # The turn failed on the executor. No reply exists to post; park with its error.
             return await self._finish(
                 rec,
+                "parked",
                 {
-                    "kind": "park",
                     "code": "executor.turn_failed",
                     "reason": f"remote turn failed on {rec.executor}: {result.get('error') or '-'}",
                     "body": None,
@@ -633,8 +698,8 @@ class RemoteTurnDriver:
             )
             return await self._finish(
                 rec,
+                "parked",
                 {
-                    "kind": "park",
                     "code": "executor.thread_resolved",
                     "reason": f"thread resolved before remote reply {rec.request_id} was posted",
                     "body": body,
@@ -650,8 +715,8 @@ class RemoteTurnDriver:
             return Pending(f"request {rec.request_id} post not confirmed")
         return await self._finish(
             rec,
+            "posted",
             {
-                "kind": "posted",
                 "msg_id": answer.msg_id,
                 "body": body,
                 "result": dict(result),
@@ -661,61 +726,82 @@ class RemoteTurnDriver:
         )
 
     async def _finish(
-        self, rec: InflightRemote, outcome: Mapping[str, Any], *, acked: bool
+        self,
+        rec: InflightRemote,
+        state: Literal["posted", "parked"],
+        outcome: Mapping[str, Any],
+        *,
+        acked: bool,
     ) -> StepOutcome:
         """Save the terminal outcome first, then deliver it (:meth:`_terminal`)."""
-        state: RemoteState = "posted" if outcome["kind"] == "posted" else "parked"
         terminal = replace(rec, state=state, outcome=dict(outcome), acked=acked)
+        problem = record_problem(terminal)
+        if problem is not None:  # a bug in this module, never a remote input
+            raise AssertionError(f"remote turn {rec.request_id}: {problem}")
         self._store.save(terminal)
         return await self._terminal(terminal)
 
     async def _terminal(self, rec: InflightRemote) -> StepOutcome:
         """``posted`` / ``parked``: never fetch the result again (v5 §2). Ack once (re-sent
-        until answered), and return the saved outcome until the caller settles it. An
-        unreachable ack does not hold back the outcome. Pinned by
-        ``tests/test_executor_remote.py::test_m_ack_answer_lost_still_delivers_posted``."""
-        if not rec.acked:
-            try:
-                await self._ack_request(rec)
-            except TurnRequestUnreachableError as exc:
-                logger.error("remote turn %s: ack not confirmed: %s", rec.request_id, exc)
-                if rec.delivered:
-                    return Pending(f"request {rec.request_id} settled; ack not confirmed")
-                return self._outcome(rec)
+        until confirmed), and return the saved outcome until the caller settles it. An ack that
+        is not confirmed — unreachable, refused with a 409, or answered with a row that is not
+        ``acked`` — does not hold back the outcome and stays outstanding. Pinned by
+        ``tests/test_executor_remote.py::test_m_ack_answer_lost_still_delivers_posted`` and
+        ``tests/test_executor_remote.py::test_unconfirmed_ack_still_delivers_and_stays_owed``."""
+        if not rec.acked and await self._ack_confirmed(rec):
             rec = replace(rec, acked=True)
-            self._store.save(None if rec.delivered else rec)
-        elif rec.delivered:
-            self._store.save(None)
+            if not rec.delivered:
+                self._store.save(rec)
         if rec.delivered:
-            return Idle()
+            if rec.acked:
+                self._store.save(None)
+                return Idle()
+            return Pending(f"request {rec.request_id} settled; ack not confirmed")
         return self._outcome(rec)
 
-    async def _ack_request(self, rec: InflightRemote) -> None:
+    async def _ack_confirmed(self, rec: InflightRemote) -> bool:
+        """Send the ack; ``True`` only when Magickit confirms nothing is left to ack: a row in
+        ``acked`` (Magickit's ack of an acked row answers it unchanged), or ``None`` (404, no
+        row). Anything else is logged at ERROR and leaves the ack outstanding."""
         try:
-            await self._requests.ack(rec.request_id)
+            row = await self._requests.ack(rec.request_id)
+        except TurnRequestUnreachableError as exc:
+            logger.error("remote turn %s: ack not confirmed: %s", rec.request_id, exc)
+            return False
         except TurnRequestConflictError as exc:
-            logger.error("remote turn %s: ack refused (%s)", rec.request_id, exc.error)
-            raise
-        # ``None`` (404) means Magickit has no row to settle; nothing is left to ack.
+            logger.error(
+                "remote turn %s: ack refused (%s); the ack stays outstanding",
+                rec.request_id,
+                exc.error,
+            )
+            return False
+        if row is not None and row.status != "acked":
+            logger.error(
+                "remote turn %s: ack answered with status %s, not acked; the ack stays outstanding",
+                rec.request_id,
+                row.status,
+            )
+            return False
+        return True
 
     @staticmethod
     def _outcome(rec: InflightRemote) -> Posted | RemotePark:
+        # The form was checked by record_problem (on load, and in _finish before the save).
         out = rec.outcome
-        assert out is not None  # InflightStore.load refuses a terminal record without one
-        if out["kind"] == "posted":
+        assert out is not None
+        if rec.state == "posted":
             return Posted(
                 request_id=rec.request_id,
-                msg_id=str(out["msg_id"]),
-                body=str(out["body"]),
+                msg_id=out["msg_id"],
+                body=out["body"],
                 result=out["result"],
-                replayed=bool(out["replayed"]),
+                replayed=out["replayed"],
             )
-        body = out.get("body")
         return RemotePark(
             request_id=rec.request_id,
-            code=str(out["code"]),
-            reason=str(out["reason"]),
-            body=body if isinstance(body, str) else None,
+            code=out["code"],
+            reason=out["reason"],
+            body=out["body"],
         )
 
 
@@ -743,5 +829,6 @@ __all__ = [
     "compose_remote_post",
     "idempotency_key",
     "new_request_id",
+    "record_problem",
     "result_problem",
 ]
