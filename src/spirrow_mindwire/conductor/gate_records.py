@@ -419,6 +419,21 @@ def relay_heading_pr_ref(body: str) -> str | None:
     return ref or None
 
 
+def relay_heading_head(body: str) -> str | None:
+    """The normalised ``@ <sha>`` a verdict relay's heading names, or ``None``.
+
+    ``None`` both when the first line is not the relay heading and when it is one written with
+    ``head=None`` by :func:`render_relay_heading`. First line only, like
+    :func:`relay_heading_pr_ref`. The round trip is pinned by
+    ``tests/test_pr_ownership.py::test_relay_heading_head_round_trips_render_relay_heading``.
+    """
+    line = _first_line(body)
+    if not line.startswith(_RELAY_HEADING_PREFIX):
+        return None
+    found = _RELAY_HEAD_RE.search(line)
+    return normalize_sha(found.group(1)) if found is not None else None
+
+
 def render_relay_heading(pr_ref: str, head: str | None) -> str:
     """The verdict relay's first line, naming the head when one is known.
 
