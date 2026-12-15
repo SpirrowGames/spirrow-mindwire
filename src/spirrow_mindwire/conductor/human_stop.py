@@ -9,8 +9,11 @@ drafts:
   re-nomination, ``NEXT: pr-review <ref>``; ``pr_ref`` carries ``<ref>`` exactly as the note's
   heading names it (the same string the note tells the human to write).
 - :attr:`HumanStop.GUARD_I_REDIRECT` — the guard (i) redirect relay
-  (``_format_guard_i_redirect_body``): a ``NEXT: <implementer>`` by a non-human author was held as
-  a design→implement Tier-C gate.
+  (``_format_guard_i_redirect_body``) addressed to the human: a ``NEXT: <implementer>`` by a
+  non-human author was held as a design→implement Tier-C gate.
+
+Only a post that actually ends ``NEXT: human`` is either: the R6 promotion note, the merge-wait
+R6 note and a relay sent back to its author are not classified (:func:`classify_human_stop`).
 
 magickit could only tell these apart by matching our prose, which we are free to respell. This
 module reads them from the strings their writers own instead — the admission heading and
@@ -23,7 +26,7 @@ one.
 Not a ``mindwire:stop`` marker (:mod:`.stop_marker`): the board files a marked head in the stalled
 lane, and these two are decisions. Not ``facts.stop_kind`` (:mod:`.stop_kind`) either: that
 vocabulary names why a card is in the ``stalled`` column, and both stops here are
-``StopReason.HUMAN`` (or ``MERGE_WAIT``), which it maps to no value. The value is a hint for
+``StopReason.HUMAN``, which it maps to no value. The value is a hint for
 drafting; nothing here changes how the conductor routes, and an absent value is how every head
 was sent before this module.
 """
@@ -34,7 +37,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ..gate_admission import GateAdmission
-from .gate_records import RELAY_AUTHOR, admission_heading_pr_ref, admission_line
+from .gate_records import (
+    RELAY_AUTHOR,
+    admission_heading_pr_ref,
+    admission_line,
+    has_advisory_promoted_marker,
+    is_merge_wait_relay,
+)
+from .handoff import HUMAN_TOKEN, parse_next_token
 
 
 class HumanStop(StrEnum):
@@ -61,13 +71,28 @@ def _first_line(body: str) -> str:
 def classify_human_stop(author: str, body: str) -> HumanStopClassification:
     """Classify a parked head by its ``author`` and (pre-cap) ``body``.
 
-    - ``already_reviewed``: posted by :data:`.gate_records.RELAY_AUTHOR`, first line the admission
-      heading, and the ``ADMISSION:`` line under it says ``already_reviewed``. Every R6 note is
-      one, including the merge-wait and advisory-promotion variants: the receiver reads
-      ``parked_lane`` (``merge_wait``) beside it to tell those apart.
-    - ``guard_i_redirect``: posted by :data:`.core.CONDUCTOR_RELAY_AUTHOR` with a first line that
-      starts with :data:`.core.GUARD_I_REDIRECT_TITLE`.
+    A kind is returned only when **every** condition holds (T-human-stop-classification-for-
+    decision-material design v0.3 D2); a single miss is ``None``:
+
+    - (ii) the post really stops on the human: the last ``NEXT:`` line, read by the conductor's
+      own reader (:func:`.handoff.parse_next_token`), is the reserved routing word
+      :data:`.handoff.HUMAN_TOKEN` (a routing word, not the ``human`` role). A guard (i) relay sent
+      back to its author, or an R6 post that ends ``NEXT: <implementer>`` (``MERGE-SELF:``), is not
+      a human stop, with or without its promotion marker.
+    - ``already_reviewed``: (i) posted by :data:`.gate_records.RELAY_AUTHOR`; first line the
+      admission heading, and the ``ADMISSION:`` line under it says ``already_reviewed``; and
+      (iii) neither an advisory promotion note (:func:`.gate_records.has_advisory_promoted_marker`)
+      nor a merge-wait post (:func:`.gate_records.is_merge_wait_relay`). A merge wait is not a
+      Tier-C decision, and the card's draft (``NEXT: pr-review <ref>``) would only park the same
+      head in the merge wait again.
+    - ``guard_i_redirect``: (i) posted by :data:`.core.CONDUCTOR_RELAY_AUTHOR` and (iv) a first
+      line that starts with :data:`.core.GUARD_I_REDIRECT_TITLE`.
+
+    Pinned row by row in ``tests/test_human_stop.py``.
     """
+    token = parse_next_token(body)
+    if token is None or token.casefold() != HUMAN_TOKEN:
+        return HumanStopClassification()
     if author == RELAY_AUTHOR:
         pr_ref = admission_heading_pr_ref(body)
         admission = admission_line(body)
@@ -75,6 +100,8 @@ def classify_human_stop(author: str, body: str) -> HumanStopClassification:
             pr_ref is not None
             and admission is not None
             and admission[0] == GateAdmission.ALREADY_REVIEWED.value
+            and not has_advisory_promoted_marker(body)
+            and not is_merge_wait_relay(body)
         ):
             return HumanStopClassification(kind=HumanStop.ALREADY_REVIEWED, pr_ref=pr_ref)
         return HumanStopClassification()

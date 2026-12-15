@@ -1223,6 +1223,53 @@ class TestCliHumanStopExtras:
         extras = self._run(monkeypatch, capsys, _fetch_head("Bohr", self._r6_body()))
         assert "human_stop" not in extras
 
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "promotion_merge_wait",
+            "promotion_merge",
+            "merge_wait_note",
+            "markerless_merge_self",
+            "guard_i_to_author",
+            "guard_i_other_author",
+        ],
+    )
+    def test_heads_that_are_no_human_stop_carry_no_keys(
+        self, case: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # T-human-stop-classification-for-decision-material v0.3 D4: every "both keys absent" row
+        # of the acceptance table, at the envelope boundary, from real post bodies.
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+        from spirrow_mindwire.conductor.gate_records import (
+            MERGE_WAIT_LINE,
+            render_advisory_promoted_marker,
+        )
+
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        head = "0123456789abcdef0123456789abcdef01234567"
+        guard = f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\n"
+        author, body = {
+            "promotion_merge_wait": (
+                "pr-gate-relay",
+                f"{r6}{MERGE_WAIT_LINE}\nNEXT: human\n\n"
+                + render_advisory_promoted_marker(head=head, route="merge_wait"),
+            ),
+            "promotion_merge": (
+                "pr-gate-relay",
+                f"{r6}MERGE-SELF: merge it\nNEXT: Heisenberg\n\n"
+                + render_advisory_promoted_marker(head=head, route="merge"),
+            ),
+            "merge_wait_note": ("pr-gate-relay", f"{r6}{MERGE_WAIT_LINE}\nNEXT: human"),
+            "markerless_merge_self": (
+                "pr-gate-relay",
+                f"{r6}MERGE-SELF: merge it\nNEXT: Heisenberg",
+            ),
+            "guard_i_to_author": ("conductor-relay", f"{guard}NEXT: Bohr"),
+            "guard_i_other_author": ("Bohr", f"{guard}NEXT: human"),
+        }[case]
+        extras = self._run(monkeypatch, capsys, _fetch_head(author, body))
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
     def test_composer_human_stop_keys_are_dropped(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:

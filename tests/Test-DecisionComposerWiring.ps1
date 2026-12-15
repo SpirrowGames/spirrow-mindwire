@@ -863,6 +863,12 @@ foreach ($shape in @('hashtable', 'pscustomobject')) {
     foreach ($k in @('human_stop', 'human_stop_pr_ref')) {
         CheckTrue "${shape}: empty $k is not sent" (-not ($keys -contains $k)) $json
     }
+    # v0.3 D4: a null value is not sent either (neither empty string nor null reaches the body).
+    $json = Invoke-ParkedPush (New-ParkedEnvelope $shape @{ human_stop = $null; human_stop_pr_ref = $null })
+    $keys = ($json | ConvertFrom-Json).PSObject.Properties.Name
+    foreach ($k in @('human_stop', 'human_stop_pr_ref')) {
+        CheckTrue "${shape}: null $k is not sent" (-not ($keys -contains $k)) $json
+    }
 }
 
 # --------- (b) fail-open: a throwing / 4xx / 5xx PUT does NOT change the notification --------

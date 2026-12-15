@@ -786,6 +786,25 @@ async def test_guard_i_redirect_posts_relay_when_already_consulted() -> None:
 async def test_the_guard_i_relay_written_is_the_human_stop_read() -> None:
     # magickit "判例による一次対応" §C: the decision material's ``human_stop`` is read from the
     # relay this writer posts. If the title or the author drifts, this is the test that fails.
+    # The relay addressed to the human (an author with no roster entry, msg-2540 §2-5) is the
+    # human stop; v0.3 D2 (ii).
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Einstein", content=_attested("review\n\nNEXT: Bohr"))
+    mcp.seed(author="SomeoneUnknown", content="please build\n\nNEXT: Heisenberg")
+    outcome = await _conductor(mcp, _ScriptedDispatcher(mcp, {})).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    relay = _last_post_by(mcp, CONDUCTOR_RELAY_AUTHOR)
+    assert relay is not None
+    assert parse_next_token(relay["content"]) == "human"
+    result = classify_human_stop(relay["author"], relay["content"])
+    assert result.kind is HumanStop.GUARD_I_REDIRECT
+    assert result.pr_ref is None
+
+
+@pytest.mark.anyio
+async def test_a_guard_i_relay_back_to_its_author_is_no_human_stop() -> None:
+    # v0.3 D2 (ii): the same writer's relay addressed to its author does not stop on the human,
+    # so the material carries no ``human_stop``.
     mcp = _FakeChatroomMcp()
     mcp.seed(author="Bohr", content="design\n\nNEXT: Einstein")
     mcp.seed(author="Einstein", content=_attested("review\n\nNEXT: Bohr"))
@@ -793,9 +812,9 @@ async def test_the_guard_i_relay_written_is_the_human_stop_read() -> None:
     await _conductor(mcp, _ScriptedDispatcher(mcp, {})).run()
     relay = _last_post_by(mcp, CONDUCTOR_RELAY_AUTHOR)
     assert relay is not None
+    assert parse_next_token(relay["content"]) == "Bohr"
     result = classify_human_stop(relay["author"], relay["content"])
-    assert result.kind is HumanStop.GUARD_I_REDIRECT
-    assert result.pr_ref is None
+    assert result.kind is None and result.pr_ref is None
 
 
 @pytest.mark.anyio

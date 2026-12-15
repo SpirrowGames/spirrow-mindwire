@@ -996,6 +996,16 @@ def advisory_promoted_route(body: str, head: str) -> str | None:
     return None
 
 
+def has_advisory_promoted_marker(body: str) -> bool:
+    """Does ``body`` carry a promotion marker (:func:`render_advisory_promoted_marker`), any head?
+
+    The head-agnostic read of the same marker :func:`advisory_promoted_route` reads, for a reader
+    that has the post but not the head it was written for (the decision material's human stop,
+    :mod:`.human_stop`).
+    """
+    return _ADVISORY_PROMOTED_RE.search(body) is not None
+
+
 def awaits_advisory_triage(body: str) -> bool:
     """Is ``body`` a verdict relay that sent an advisory APPROVE to the implementer for triage?
 
@@ -1069,6 +1079,7 @@ __all__ = [
     "ci_wait",
     "ci_wait_head",
     "decide_relay_route",
+    "has_advisory_promoted_marker",
     "is_merge_self_relay",
     "is_merge_wait_relay",
     "is_receiving_thread",

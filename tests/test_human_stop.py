@@ -12,15 +12,27 @@ import pytest
 
 from spirrow_mindwire.conductor.core import CONDUCTOR_RELAY_AUTHOR, GUARD_I_REDIRECT_TITLE
 from spirrow_mindwire.conductor.gate_records import (
+    ADVISORY_PROMOTED_MERGE,
+    ADVISORY_PROMOTED_MERGE_WAIT,
+    MERGE_WAIT_LINE,
     RELAY_AUTHOR,
     admission_line,
+    has_advisory_promoted_marker,
     render_admission_heading,
     render_admission_line,
+    render_advisory_promoted_marker,
 )
 from spirrow_mindwire.conductor.human_stop import HumanStop, classify_human_stop
 from spirrow_mindwire.gate_admission import GateAdmission
 
 REF = "acme/widgets#7"
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+#: Every rule the gate admission decides with (``gate_admission.py``); D3 crosses them with every
+#: ``GateAdmission`` value.
+_RULES = (
+    "R0-OVERRIDE", "R1a", "R1b", "R1c", "R1d", "R1e", "R1f", "R2", "R3", "R4", "R5", "R6", "R7",
+)  # fmt: skip
 
 
 def _admission_post(admission: GateAdmission, rule: str, ref: str = REF) -> str:
@@ -49,6 +61,23 @@ def test_render_admission_line_is_the_line_the_posts_carried() -> None:
         render_admission_line(GateAdmission.ROUTE_IMPLEMENTER, "R4")
         == "ADMISSION: route_implementer (rule=R4)"
     )
+
+
+@pytest.mark.parametrize("rule", _RULES)
+@pytest.mark.parametrize("admission", list(GateAdmission))
+def test_render_admission_line_matches_the_replaced_f_string_byte_for_byte(
+    admission: GateAdmission, rule: str
+) -> None:
+    # v0.3 D3: the five sites in conductor.core wrote
+    # ``f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"`` inline, with the
+    # heading line and a blank line before it. Rebuild both with the same surrounding concatenation
+    # and compare whole strings, not substrings.
+    heading = render_admission_heading(REF)
+    before = f"{heading}\n\nADMISSION: {admission.value} (rule={rule})\n\nreason\n\n"
+    after = f"{heading}\n\n{render_admission_line(admission, rule)}\n\nreason\n\n"
+    assert after == before
+    # And the reader reads the writer back (the round trip).
+    assert admission_line(after) == (admission.value, rule)
 
 
 @pytest.mark.parametrize("admission", list(GateAdmission))
@@ -103,10 +132,63 @@ def test_an_r6_note_by_another_author_has_no_kind() -> None:
 
 
 def test_guard_i_relay_is_guard_i_redirect() -> None:
-    for target in ("human", "Bohr"):
+    result = classify_human_stop(CONDUCTOR_RELAY_AUTHOR, _guard_i_relay("human"))
+    assert result.kind is HumanStop.GUARD_I_REDIRECT
+    assert result.pr_ref is None
+
+
+def test_guard_i_relay_back_to_its_author_has_no_kind() -> None:
+    # v0.3 D2 (ii): a relay addressed to its author does not stop on the human.
+    for target in ("Bohr", "Heisenberg"):
         result = classify_human_stop(CONDUCTOR_RELAY_AUTHOR, _guard_i_relay(target))
-        assert result.kind is HumanStop.GUARD_I_REDIRECT
-        assert result.pr_ref is None
+        assert result.kind is None and result.pr_ref is None
+
+
+# --- v0.3 D2: an R6 post that is not a human stop -------------------------------------------------
+
+
+def _r6(tail: str) -> str:
+    return (
+        f"{render_admission_heading(REF)}\n\n"
+        f"{render_admission_line(GateAdmission.ALREADY_REVIEWED, 'R6')}\n\nreason\n\n{tail}"
+    )
+
+
+@pytest.mark.parametrize("route", [ADVISORY_PROMOTED_MERGE, ADVISORY_PROMOTED_MERGE_WAIT])
+def test_a_promotion_note_has_no_kind(route: str) -> None:
+    marker = render_advisory_promoted_marker(head=HEAD, route=route)
+    tails = {
+        ADVISORY_PROMOTED_MERGE_WAIT: f"{MERGE_WAIT_LINE}\nNEXT: human\n\n{marker}",
+        # Even ending NEXT: human, a promotion marker keeps it out (D2 (iii)).
+        ADVISORY_PROMOTED_MERGE: f"NEXT: human\n\n{marker}",
+    }
+    result = classify_human_stop(RELAY_AUTHOR, _r6(tails[route]))
+    assert result.kind is None and result.pr_ref is None
+
+
+def test_a_merge_wait_r6_note_has_no_kind() -> None:
+    result = classify_human_stop(RELAY_AUTHOR, _r6(f"{MERGE_WAIT_LINE}\nNEXT: human"))
+    assert result.kind is None and result.pr_ref is None
+
+
+def test_a_markerless_merge_self_r6_post_has_no_kind() -> None:
+    # Obj-1-1: no promotion marker and no MERGE-WAIT line, but it hands to the implementer.
+    body = _r6(f"MERGE-SELF: merge {REF}\nNEXT: Heisenberg")
+    assert not has_advisory_promoted_marker(body)
+    result = classify_human_stop(RELAY_AUTHOR, body)
+    assert result.kind is None and result.pr_ref is None
+
+
+def test_an_r6_note_with_no_next_line_has_no_kind() -> None:
+    result = classify_human_stop(RELAY_AUTHOR, _r6("no handoff"))
+    assert result.kind is None
+
+
+def test_the_marker_reader_is_head_agnostic() -> None:
+    for head in (HEAD, "fedcba9876543210fedcba9876543210fedcba98"):
+        marker = render_advisory_promoted_marker(head=head, route=ADVISORY_PROMOTED_MERGE)
+        assert has_advisory_promoted_marker(f"x\n{marker}")
+    assert not has_advisory_promoted_marker("<!-- mindwire:advisory-promoted v1 -->")
 
 
 def test_guard_i_title_by_another_author_or_not_first_has_no_kind() -> None:
