@@ -8,7 +8,8 @@ does this script touch magickit.
 
 **LLM-free**: this script never calls a model. The propose_content is a
 fixed template (see :mod:`spirrow_mindwire.gate_bootstrap`) and the decide_content
-on close is likewise a fixed string. The *question* is universal ("declare a
+on close is a fixed template filled only from the inspection's verdict, ref and
+sha (plus the self-close trailer). The *question* is universal ("declare a
 green"); only the *answer* is repo-specific, and the answer is what the
 implementer writes.
 
@@ -25,11 +26,13 @@ Output contract (JSON on stdout, one object):
     "repo_dir":    "<path>",
     "status":      "declared" | "stale_worktree" | "missing" | "new_repo" | "unusable",
     "upstream_ref": "origin/HEAD" | "origin/main" | "origin/develop" | null,
+    "upstream_sha": "<40-hex sha the verdict was judged at>" | null,
     "reason":      "<human-readable summary>",
     "action":      "opened" | "already_open" | "closed" | "already_closed"
                     | "no_action" | "close_refused",
     "thread_id":   "T-gate-bootstrap-<project>" | null,
-    "error":       "<message>" | null
+    "error":       "<message>" | null,
+    "close_skipped": "<why a declared verdict did not close>"   (only when set)
   }
 
 Exit codes:
@@ -58,6 +61,7 @@ from spirrow_mindwire.gate_bootstrap import (
     close_alert,
     inspect_gate,
     open_alert,
+    self_close_evidence_or_none,
     should_alert,
     thread_id_for,
 )
@@ -105,7 +109,6 @@ async def _run_tick(
     *,
     owner: str,
     mcp_url: str | None,
-    merge_commit_sha: str | None,
     mcp_factory: Any = None,
     visibility: CloseFailureVisibility | None = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -129,6 +132,7 @@ async def _run_tick(
         "repo_dir": str(inspection.repo_dir),
         "status": inspection.status.value,
         "upstream_ref": inspection.upstream_ref,
+        "upstream_sha": inspection.upstream_sha,
         "reason": inspection.reason,
         "action": "no_action",
         "thread_id": None,
@@ -137,6 +141,20 @@ async def _run_tick(
 
     # UNUSABLE fails closed (msg-1963 D-6): no MCP call at all.
     if inspection.status == GateStatus.UNUSABLE:
+        return 0, out
+
+    # A declared verdict whose evidence cannot be recorded (no full 40-hex sha
+    # for the ref it was judged at) does not close: the system-alert self-close
+    # trailer needs it, so the tick is ``no_action`` with the reason, and NO
+    # MCP call is made (T-sweeper-cannot-close-its-own-system-alerts msg-11937
+    # §2). Pinned by
+    # ``tests/test_gate_bootstrap.py::test_cli_run_tick_declared_without_sha_makes_no_mcp_call``.
+    if not should_alert(inspection.status) and self_close_evidence_or_none(inspection) is None:
+        out["close_skipped"] = (
+            "verdict is declared but its ref/sha could not be resolved to a full "
+            f"40-hex sha (ref={inspection.upstream_ref!r}, sha={inspection.upstream_sha!r}); "
+            "the self-close needs that evidence, so the close is not issued"
+        )
         return 0, out
 
     # The mcp_factory seam exists for tests only: production always uses the
@@ -207,8 +225,8 @@ async def _run_tick(
             mcp,
             project=project,
             repo_dir=repo_dir,
+            inspection=inspection,
             owner=owner,
-            merge_commit_sha=merge_commit_sha,
         )
     except GateBootstrapCloseError as exc:
         # Loud surface for the msg-1968 obligation: if the close is refused,
@@ -282,15 +300,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="magickit MCP URL (default: in-code / MINDWIRE_MAGICKIT_MCP_URL env)",
     )
-    parser.add_argument(
-        "--merge-commit-sha",
-        default=None,
-        help=(
-            "Optional evidence sha to write into decide_content when closing. "
-            "Not required — the mechanism works without it — but including it "
-            "makes the close self-explanatory in the ledger."
-        ),
-    )
     return parser.parse_args(argv)
 
 
@@ -304,7 +313,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.repo_dir,
                 owner=args.owner,
                 mcp_url=args.url,
-                merge_commit_sha=args.merge_commit_sha,
                 visibility=visibility,
             )
         )

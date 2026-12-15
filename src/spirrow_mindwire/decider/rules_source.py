@@ -67,6 +67,17 @@ RulesVia = Literal["magickit", "clone", "clone-stale"]
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
+class RulesSourceLike(Protocol):
+    """What the Decider needs from a source: the startup clone check, one load per judgement,
+    and why Magickit was not used on the last load. :class:`TierCRulesSource` is the live one."""
+
+    last_magickit_error: str | None
+
+    def check_clone(self) -> str: ...
+
+    def load(self) -> LoadedRules: ...
+
+
 class TierCRulesSourceError(RuntimeError):
     """有効な版を 1 つも得られなかった / clone が無い。"""
 

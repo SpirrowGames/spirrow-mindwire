@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE
 
 from spirrow_mindwire.conductor.handoff import (
     _tier_c_label_above_last_next,
@@ -40,14 +41,13 @@ from spirrow_mindwire.decider.questions import (
     TIERC_ESCALATION_QUESTIONS_VERSION,
     TIERC_V2_PROCEED_QUESTIONS_VERSION,
     load_tierc_rules,
-    tierc_rules_template_path,
     tierc_v2_questions,
 )
 from spirrow_mindwire.tier_c_admission_gate import AdmissionVerdict
 from spirrow_mindwire.value_objects import Role
 
 ROOT = Path(__file__).resolve().parent.parent
-TEMPLATE = tierc_rules_template_path()
+TEMPLATE = TIERC_RULES_FIXTURE
 RULES = load_tierc_rules(TEMPLATE)
 ROSTER = {"Bohr": Role.PROPOSER, "Einstein": Role.NAYSAYER, "Heisenberg": Role.IMPLEMENTER}
 
