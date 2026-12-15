@@ -1095,7 +1095,16 @@ def _apply_releases(
                     f"head_skip: release: {f.path} left pending, unreadable: {f.why}",
                     file=sys.stderr,
                 )
-                if f.path.stem not in conflicted and _outcome_subs(root, f.path.stem):
+                # A reserved id (named by a saved journal) is never settled here: the reread in
+                # _settle_pending may succeed and match a foreign audit, so it is left for step 1,
+                # which settles it against the journal's own audit (gate #705 r3 #1). Pinned by
+                # tests/test_head_skip_release.py
+                # ::test_r2a_reserved_first_read_fails_not_settled_on_foreign_audit
+                if (
+                    f.path.stem not in conflicted
+                    and f.path.stem not in reserved
+                    and _outcome_subs(root, f.path.stem)
+                ):
                     _settle_pending(root, f.path, conflicted=conflicted)
                 continue
             if f.path.stem in conflicted:

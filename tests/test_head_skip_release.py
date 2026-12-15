@@ -1703,6 +1703,43 @@ def test_r2a_reserved_pending_is_not_settled_against_a_foreign_audit(
     assert _dir(state_path, "rejected") == []
 
 
+def test_r2a_reserved_first_read_fails_not_settled_on_foreign_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r3 #1: as the r2 #1 case, but intake's first read of the pending file fails (a passing
+    lock) and the reread inside settlement succeeds. The unreadable branch must not settle a
+    reserved id against the foreign audit; step 1 rewrites A's audit and B's bytes stay."""
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    _rewrite_pending(pending, "actor-B")
+    req_b = json.loads(pending.read_text(encoding="utf-8"))
+    foreign = {
+        **_complete_outcome(req_b, "applied"),
+        "request_sha256": hashlib.sha256(pending.read_bytes()).hexdigest(),
+    }
+    applied = _release_root(state_path) / "applied" / f"{rid}.json"
+    applied.parent.mkdir(parents=True, exist_ok=True)
+    applied.write_text(json.dumps(foreign), encoding="utf-8")
+    pending_before = pending.read_bytes()
+
+    real = _CLI._read_request_file
+    failed: list[Path] = []
+
+    def first_read_fails(path: Path) -> Any:
+        if path.stem == rid and path.parent.name == "pending" and not failed:
+            failed.append(path)
+            return _CLI._RequestFile(path, _CLI._REQ_UNREADABLE, why="simulated passing lock")
+        return real(path)
+
+    monkeypatch.setattr(_CLI, "_read_request_file", first_read_fails)
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert failed  # the unreadable branch was taken
+    assert pending.exists() and pending.read_bytes() == pending_before
+    audit = json.loads(applied.read_text(encoding="utf-8"))
+    assert audit["actor"] == "Fermi"  # rewritten from A's journal, not B's foreign audit
+    assert _dir(state_path, "rejected") == []
+
+
 def test_r3_an_unreadable_conflicted_file_still_blocks_other_threads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
