@@ -320,6 +320,20 @@ def test_in_repo_mapping_file_loads() -> None:
     assert isinstance(mapping.entries, dict)
 
 
+def test_in_repo_mapping_registers_lexora_syntax_units_api() -> None:
+    """The first production row (T-dispatcher-thread-spec-pin-mapping PR-2)."""
+    mapping = load_mapping(default_map_path())
+    entry = mapping.entry_for("spirrow-lexora", "T-syntax-units-api")
+    assert entry == SpecPinEntry(
+        project="spirrow-lexora",
+        thread="T-syntax-units-api",
+        spec_id="SPEC-2026-12-07-syntax-units-api",
+        repo="spirrow-lexora",
+        path="docs/design/syntax-units-spec.md",
+    )
+    assert mapping.entry_for("spirrow-mindwire", "T-syntax-units-api") is None
+
+
 def test_loader_refuses_unparseable_yaml(tmp_path: Path) -> None:
     path = tmp_path / "map.yaml"
     path.write_text("entries: [\n", encoding="utf-8")
