@@ -45,6 +45,12 @@ _NOT_SDK_BACKED: dict[str, str] = {
     "__init__.py": "package marker; defines no adapter",
     "_sdk_result.py": "parses an SDK result object; spawns nothing",
     "_session_isolation.py": "this module IS the policy",
+    "job_session.py": "the job launcher's kernel32 side (handles, capture, reclaim); no SDK use",
+    "job_launcher.py": (
+        "M-9i launcher entry: replaces cli_path / env / hooks on the options a role adapter "
+        "already built and isolated, and constructs no ClaudeAgentOptions; the isolation pair "
+        "is carried over (tests/test_job_launcher.py::test_on_entry_keeps_session_isolation)"
+    ),
     "_env_scrub.py": (
         "builds the env-override dict an adapter splats into its options.env; constructs no "
         "ClaudeAgentOptions and spawns nothing — isolation is applied by that adapter"
