@@ -44,7 +44,7 @@
 # msg-12270 §1-§2, msg-12272 §1-§2; Einstein approved it in the reply to msg-12272). decide puts a
 # `turn_class` on each verdict: `short` for a LAUNCH of a MERGE-SELF relay
 # (src/spirrow_mindwire/conductor/turn_class.py), `normal` for everything else. Inside the role
-# lane, and only there, the order alternates on one saved value, `last_worked_role_class`:
+# lane, and only there, the order alternates on one saved value, `last_served_role_class`:
 #   state `short`             -> normal (oldest first), then short (oldest first)
 #   state `normal`            -> short (oldest first), then normal (oldest first)
 #   missing / unknown / bad   -> the order as before (oldest launch_wait_since first, no class)
@@ -58,9 +58,17 @@
 # run of the class that did not go first, or any zero-round run under a missing / bad value (the
 # old order's age recovery already applies there). Admission, the gate-before-role invariant, the post-run
 # break and the number of worked role turns per tick (one) are unchanged: this is an order, not a
-# lane. Guarantee: while both classes keep a workable candidate AND every worked tick's value is
-# saved and read back, at most every other worked tick is short. A failed save loses that
-# guarantee until the next successful save (Save-RoleClassState logs
+# lane. The saved value names the class that was last SERVED: the class of the last role run that
+# worked, or of a first-going run that yielded with zero rounds (hence `last_served_role_class`,
+# PR #703 gate round 2 finding 2). Guarantee (narrowed in PR #703 gate round 2 finding 1, fix_cut):
+# while every served tick's value is saved and read back, neither class goes first on two served
+# ticks in a row (a served tick = one whose role run worked, or whose first-going class yielded).
+# Worked ticks alternate only when, in addition, both classes keep a workable candidate AND no
+# first-going role run ends with zero rounds: a zero-round yield of one class can sit between two
+# worked ticks of the other class (short works, the oldest normal spends the budget for zero
+# rounds and yields, short works again; the next tick puts normal first again). Pinned by
+# tests/Test-SweepFairness.ps1 "yield: three candidates". A failed save loses the guarantee
+# until the next successful save (Save-RoleClassState logs
 # `sweep.role_class_state.write_failed` and the tick goes on). Pinned by tests/Test-SweepFairness.ps1
 # "role-lane alternation" (i)-(vii).
 #
@@ -214,7 +222,7 @@ function Update-LaunchWaitFromVerdicts {
 }
 
 # --- role-lane alternation ---------------------------------------------------------------------------
-$script:RoleClassStateKey = 'last_worked_role_class'
+$script:RoleClassStateKey = 'last_served_role_class'
 
 # The verdict's turn class: 'short' only when decide said exactly `short`; anything else (missing,
 # an older decide, garbage) is 'normal', the side that keeps the old order.
@@ -315,14 +323,14 @@ function Get-RoleClassOldestWait {
 #      are only judged, never launched, so putting them first means a break among the launches can
 #      no longer misreport them as not-reached.
 #   2. gate-lane LAUNCHes, oldest launch_wait_since first
-#   3. role-lane LAUNCHes, oldest launch_wait_since first — or, when $LastWorkedRoleClass is
+#   3. role-lane LAUNCHes, oldest launch_wait_since first — or, when $LastServedRoleClass is
 #      'short' / 'normal', the other class's candidates first, then that class's, each oldest
 #      first (role-lane alternation, above)
 # Ties (and a missing wait value, read as $Now) fall back to sweep.json order. The sort is made
 # stable by sorting on (wait, index) explicitly; Sort-Object alone is not guaranteed stable.
 function Get-OrderedSweepCandidates {
     param([array]$Candidates, [hashtable]$Verdicts, [hashtable]$EvaluatedState, [datetime]$Now,
-          [hashtable]$SummonByKey = @{}, [AllowNull()][string]$LastWorkedRoleClass = $null)
+          [hashtable]$SummonByKey = @{}, [AllowNull()][string]$LastServedRoleClass = $null)
     $others = @(); $gates = @(); $roles = @(); $summons = @()
     for ($i = 0; $i -lt $Candidates.Count; $i++) {
         $c = $Candidates[$i]
@@ -349,8 +357,8 @@ function Get-OrderedSweepCandidates {
         # so the sort is exactly the old (wait, index) one.
         $cls = Get-SweepTurnClass -Verdict $v
         $rank = 0
-        if ($LastWorkedRoleClass -ceq 'normal' -and $cls -eq 'normal') { $rank = 1 }
-        elseif ($LastWorkedRoleClass -ceq 'short' -and $cls -eq 'short') { $rank = 1 }
+        if ($LastServedRoleClass -ceq 'normal' -and $cls -eq 'normal') { $rank = 1 }
+        elseif ($LastServedRoleClass -ceq 'short' -and $cls -eq 'short') { $rank = 1 }
         $item = [PSCustomObject]@{ Cand = $c; WaitTicks = $wait.Ticks; Index = $i; ClassRank = $rank }
         if ($lane -eq 'gate') { $gates += $item } else { $roles += $item }
     }

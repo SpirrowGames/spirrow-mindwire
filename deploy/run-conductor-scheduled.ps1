@@ -315,7 +315,7 @@ $quarantineHistoryPath = Join-Path $dataDir "state\quarantine-history.json"
 # NOT folded into quarantine.json — see the retry-pending block below the quarantine block.
 $retryPendingStatePath = Join-Path $dataDir "state\retry-pending.json"
 $evaluatedStatePath = Join-Path $dataDir "state\evaluated.json"
-# T-role-lane-starves-under-one-launch-per-tick (design v4): `last_worked_role_class`, the one value
+# T-role-lane-starves-under-one-launch-per-tick (design v4): `last_served_role_class`, the one value
 # the role-lane alternation keeps (deploy/lib/SweepFairness.ps1). Single writer: this sweep.
 $roleClassStatePath = Join-Path $dataDir "state\role-class.json"
 $digestStatePath = Join-Path $dataDir "state\digest.json"
@@ -8322,7 +8322,7 @@ try {
     $shortOver600 = 0
     $roleClassWorked = '-'
     $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
-        -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey -LastWorkedRoleClass $roleClassState
+        -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey -LastServedRoleClass $roleClassState
     $gateCandidateCount = @($candidates | Where-Object {
         $decideVerdicts.ContainsKey($_.key) -and
         (Get-SweepLane -Verdict $decideVerdicts[$_.key] -Summon $summonByKey[$_.key]) -eq 'gate' }).Count
