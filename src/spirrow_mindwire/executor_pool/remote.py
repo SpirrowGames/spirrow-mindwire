@@ -4,7 +4,7 @@ T-adr23-unit4-remote-executors-voxel-dev-and-proof-dev).
 One remote turn is one ``inflight_remote`` record, saved locally before every step that talks to
 Magickit, and moved through::
 
-    creating → sent → claimed → posting → posted → (record removed)
+    creating → sent → claimed → posting → posted | parked → (settled by the caller) → removed
 
 * ``creating`` (v3 §1): the id is minted and saved; whether the create reached Magickit is not
   known. Recovery never re-creates: it sends the idempotent ``withdraw`` and follows its answer
@@ -14,25 +14,37 @@ Magickit, and moved through::
   caller says the D5 pre-claim condition holds it sends ``withdraw`` and re-selects only on
   ``withdrawn``. ``rejected`` (a pre-claim refusal, msg-10850 §2) is re-selected like
   ``withdrawn``.
-* ``claimed``: ``status`` each tick. When the executor's report has expired the request is lost
-  (D5: park as 「実行機喪失」, never an automatic retry).
+* ``claimed``: ``status`` each tick. When the executor's report has expired the request is
+  declared lost (D5: park as 「実行機喪失」, never an automatic retry) — but only when Magickit
+  accepts the ``lost`` transition; a refused one means the row moved (e.g. it completed), and
+  the record stays ``claimed`` to be polled again.
 * ``posting`` (v6 §2): the result is fetched by ``status`` (it is in Magickit until ``ack``) and
   posted with ``idempotency_key = "remote:" + request_id``. A re-send after a crash is answered
   from the stored post; nothing is posted twice (Magickit #175). Unreachable → stay ``posting``.
-* ``posted`` (v5 §2): never fetch the result again; ``ack`` (idempotent) and remove the record.
+  A result that is not of the documented shape stays ``posting`` (not acked, not posted) and is
+  logged at ERROR on every tick.
+* ``posted`` / ``parked`` — terminal. The outcome (the posted msg-id and body, or the park code
+  and reason) is saved in the record *before* ``ack``, so neither a lost ack answer nor a crash
+  can drop it. :meth:`RemoteTurnDriver.step` returns the saved outcome on every tick, without
+  fetching the result again (v5 §2), until the caller has recorded it and calls
+  :meth:`RemoteTurnDriver.settle`; the ack is sent (and re-sent) independently of that delivery.
 
 The posted body is :func:`compose_remote_post` of the fetched result and the record only, so the
-re-sent call after a restart is byte-identical to the first one (msg-12065 §2). From a replayed
-answer only the msg-id is read; it carries no body (msg-12063 §2), and the handoff is read from
-the body this module composed (:attr:`Posted.body`).
+re-sent call after a restart carries the same body (msg-12065 §2). The poster's other
+configuration-dependent arguments (``msg_type``, ``disposition``) are fixed once, saved in the
+record before the first send, and reused on every re-send. From a replayed answer only the
+msg-id is read; it carries no body (msg-12063 §2), and the handoff is read from the body this
+module composed (:attr:`Posted.body`).
 
 **Chatroom producer (OBL-CHATROOM-PRODUCER-READER-SURFACE).** The post is the turn's reply; its
 reader is the thread's participants, and the Conductor's handoff reads its last line. When the
 thread is gone (:class:`~spirrow_mindwire.magickit.client.ThreadResolvedError`) the surface taken
-is (1), a durable operator log: the whole composed body is logged at ERROR with the request id,
-then the result is acked and the record removed, so one resolved thread cannot hold every other
-dispatch behind it. Pinned by
-``tests/test_executor_remote.py::test_resolved_thread_logs_body_acks_and_clears``.
+is (1), the operator log: the whole composed body is logged at ERROR with the request id, and
+the same body is carried in the :class:`RemotePark` the caller receives (it stays in the record
+until the caller settles it). Whether that ERROR line is *retained* is the deployment's logging
+configuration (the loop's tick log), which this module does not set up: the caller's park
+record is the copy this module guarantees. Pinned by
+``tests/test_executor_remote.py::test_resolved_thread_logs_body_and_parks_with_it``.
 """
 
 from __future__ import annotations
@@ -41,18 +53,20 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 from ..magickit.client import ThreadResolvedError
 from ..source_marker import append_executor_marker
 
 logger = logging.getLogger(__name__)
 
-RemoteState = Literal["creating", "sent", "claimed", "posting", "posted"]
-REMOTE_STATES: tuple[RemoteState, ...] = ("creating", "sent", "claimed", "posting", "posted")
+RemoteState = Literal["creating", "sent", "claimed", "posting", "posted", "parked"]
+REMOTE_STATES: tuple[RemoteState, ...] = get_args(RemoteState)
+#: The states whose outcome is decided and saved in the record (:attr:`InflightRemote.outcome`).
+TERMINAL_STATES: tuple[RemoteState, ...] = ("posted", "parked")
 
 INFLIGHT_FILENAME = "executor-pool-inflight.json"
 INFLIGHT_VERSION = 1
@@ -75,7 +89,18 @@ def new_request_id() -> str:
 
 @dataclass(frozen=True)
 class InflightRemote:
-    """The one remote turn in flight (phase 1 runs one thread at a time, design v1 §0)."""
+    """The one remote turn in flight (phase 1 runs one thread at a time, design v1 §0).
+
+    The request payload is not kept: recovery never re-creates a request (v3 §3), so only the
+    fields a later step reads are saved.
+
+    * ``post_options`` — the poster's configuration-dependent arguments, fixed before the first
+      send and reused on every re-send (:meth:`RemotePoster.post_options`).
+    * ``outcome`` — set with a terminal state: ``{"kind": "posted", "msg_id", "body", "result",
+      "replayed"}`` or ``{"kind": "park", "code", "reason", "body"}``.
+    * ``acked`` — Magickit's row needs no (further) ``ack``.
+    * ``delivered`` — the caller has settled the outcome; only the ack may remain.
+    """
 
     request_id: str
     project: str
@@ -86,15 +111,21 @@ class InflightRemote:
     author: str
     role: str
     state: RemoteState
-    payload: Mapping[str, Any] = field(default_factory=dict)
-    posted_msg_id: str | None = None
+    post_options: Mapping[str, Any] | None = None
+    outcome: Mapping[str, Any] | None = None
+    acked: bool = False
+    delivered: bool = False
 
 
 class InflightStore:
     """``<state_dir>/executor-pool-inflight.json`` — written atomically before each step.
 
-    A missing file is "nothing in flight". An unreadable file raises: the Conductor must not
-    guess whether a remote turn is running (v2 §3, fail-closed).
+    A missing file is "nothing in flight", and so is a file whose ``inflight`` field is an
+    explicit ``null`` (what :meth:`save` writes when clearing). Anything else that is not a
+    well-formed record — unreadable JSON, another version, a missing ``inflight`` field, an
+    unknown state, a terminal state without its outcome — raises: the Conductor must not guess
+    whether a remote turn is running (v2 §3, fail-closed). Pinned by
+    ``tests/test_executor_remote.py::test_malformed_inflight_file_raises``.
     """
 
     def __init__(self, state_dir: Path) -> None:
@@ -108,12 +139,20 @@ class InflightStore:
         data = json.loads(raw)
         if not isinstance(data, dict) or data.get("version") != INFLIGHT_VERSION:
             raise ValueError(f"{self.path}: unsupported inflight record (version != 1)")
-        rec = data.get("inflight")
+        if "inflight" not in data:
+            raise ValueError(f"{self.path}: inflight record has no 'inflight' field")
+        rec = data["inflight"]
         if rec is None:
             return None
         if not isinstance(rec, dict) or rec.get("state") not in REMOTE_STATES:
             raise ValueError(f"{self.path}: malformed inflight record")
-        return InflightRemote(**rec)
+        try:
+            loaded = InflightRemote(**rec)
+        except TypeError as exc:
+            raise ValueError(f"{self.path}: malformed inflight record: {exc}") from exc
+        if loaded.state in TERMINAL_STATES and not isinstance(loaded.outcome, dict):
+            raise ValueError(f"{self.path}: terminal inflight record without its outcome")
+        return loaded
 
     def save(self, rec: InflightRemote | None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +193,11 @@ WithdrawOutcome = Literal["withdrawn", "claimed", "completed"]
 
 
 class TurnRequestClient(Protocol):
-    """The Conductor's calls on Magickit's ``/v1/executor-pool/turn-requests`` (#158)."""
+    """The Conductor's calls on Magickit's ``/v1/executor-pool/turn-requests`` (#158).
+
+    Every row an implementation returns belongs to the request id it was asked about; an
+    answer about another id is a contract break the implementation raises on.
+    """
 
     async def create(
         self,
@@ -187,7 +230,14 @@ class PostAnswer:
 
 
 class RemotePoster(Protocol):
-    """Posts the remote turn's reply with an idempotency key (Magickit #175)."""
+    """Posts the remote turn's reply with an idempotency key (Magickit #175).
+
+    :meth:`post_options` returns the arguments that depend on the poster's configuration (JSON
+    values). The driver saves them before the first :meth:`post` and passes the saved ones on
+    every re-send, so a restart under another configuration re-sends what was stored.
+    """
+
+    def post_options(self, *, body: str) -> Mapping[str, Any]: ...
 
     async def post(
         self,
@@ -199,10 +249,25 @@ class RemotePoster(Protocol):
         body: str,
         reply_to: str,
         idempotency_key: str,
+        options: Mapping[str, Any],
     ) -> PostAnswer: ...
 
 
-# --- the composed post -------------------------------------------------------------------------
+# --- the result and the composed post ----------------------------------------------------------
+
+
+def result_problem(result: Mapping[str, Any]) -> str | None:
+    """Why a completed result is not of the documented shape, or ``None``.
+
+    ``ok`` must be a bool; a successful result (``ok`` true) must carry its ``body`` as a
+    string. Pinned by ``tests/test_executor_remote.py::test_malformed_result_is_kept_not_posted``.
+    """
+    ok = result.get("ok")
+    if not isinstance(ok, bool):
+        return f"'ok' is not a bool: {ok!r}"
+    if ok and not isinstance(result.get("body"), str):
+        return f"successful result has no string 'body': {result.get('body')!r}"
+    return None
 
 
 def compose_remote_post(result: Mapping[str, Any], rec: InflightRemote) -> str:
@@ -210,11 +275,12 @@ def compose_remote_post(result: Mapping[str, Any], rec: InflightRemote) -> str:
 
     A pure function of the fetched result and the saved record (msg-12065 §2): no clock, no
     hostname, nothing that differs after a restart. Pinned by
-    ``tests/test_executor_remote.py::test_compose_is_deterministic``.
+    ``tests/test_executor_remote.py::test_compose_is_deterministic``. A result without a string
+    ``body`` raises (:func:`result_problem` is checked first).
     """
     body = result.get("body")
     if not isinstance(body, str):
-        body = ""
+        raise TypeError(f"remote result body is not a string: {body!r}")
     return append_executor_marker(body, executor=rec.executor, request_id=rec.request_id)
 
 
@@ -242,9 +308,12 @@ class Reselect:
 
 @dataclass(frozen=True)
 class Posted:
-    """The reply is posted and acked; the record is gone. ``body`` is what was sent — the
-    handoff is read from it, never from a replayed answer (msg-12063 §2)."""
+    """The reply is posted. ``body`` is what was sent — the handoff is read from it, never from
+    a replayed answer (msg-12063 §2). Returned on every tick until the caller calls
+    :meth:`RemoteTurnDriver.settle` with ``request_id``; the caller must treat a repeat as the
+    same outcome."""
 
+    request_id: str
     msg_id: str
     body: str
     result: Mapping[str, Any]
@@ -253,10 +322,14 @@ class Posted:
 
 @dataclass(frozen=True)
 class RemotePark:
-    """Park the thread (D5 「実行機喪失」, a failed turn). The record is gone."""
+    """Park the thread (D5 「実行機喪失」, a failed turn, a resolved thread). Returned on every
+    tick until :meth:`RemoteTurnDriver.settle`. ``body`` is the composed reply when one exists
+    but could not be posted (the resolved thread)."""
 
+    request_id: str
     code: str
     reason: str
+    body: str | None = None
 
 
 StepOutcome = Idle | Pending | Reselect | Posted | RemotePark
@@ -269,7 +342,10 @@ class RemoteTurnDriver:
     """Moves the one ``inflight_remote`` record a step per tick.
 
     ``executor_live(name)`` answers whether the executor's report is fresh (§7 (a)); it decides
-    the D5 lost / re-route conditions. Pinned by ``tests/test_executor_remote.py``.
+    the D5 lost / re-route conditions. A terminal outcome (:class:`Posted`, :class:`RemotePark`)
+    is returned on every :meth:`step` until the caller, having recorded it durably, calls
+    :meth:`settle`; until then no new dispatch starts. Pinned by
+    ``tests/test_executor_remote.py::test_outcome_is_redelivered_until_settled``.
     """
 
     def __init__(
@@ -279,13 +355,11 @@ class RemoteTurnDriver:
         requests: TurnRequestClient,
         poster: RemotePoster,
         executor_live: Callable[[str], bool],
-        on_posted: Callable[[Posted, InflightRemote], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
         self._requests = requests
         self._poster = poster
         self._live = executor_live
-        self._on_posted = on_posted
 
     def inflight(self) -> InflightRemote | None:
         return self._store.load()
@@ -318,7 +392,6 @@ class RemoteTurnDriver:
             author=author,
             role=role,
             state="creating",
-            payload=dict(payload),
         )
         self._store.save(rec)
         try:
@@ -328,14 +401,15 @@ class RemoteTurnDriver:
                 thread_id=thread_id,
                 executor=executor,
                 tag=tag,
-                payload=rec.payload,
+                payload=payload,
             )
         except TurnRequestUnreachableError as exc:
             return Pending(f"create unanswered ({exc}); withdraw next tick")
         except TurnRequestConflictError as exc:
             if exc.error == "executor_reserved":
                 # Nothing was written (the reservation is judged before the insert): the
-                # executor is reserved (D13), an ordinary resource wait.
+                # executor is reserved (D13), an ordinary resource wait. Pinned by
+                # tests/test_executor_remote.py::test_reserved_executor_clears_and_reselects.
                 self._store.save(None)
                 return Reselect(f"executor {executor} is reserved (D13)")
             raise
@@ -355,7 +429,7 @@ class RemoteTurnDriver:
                 return await self._poll_claimed(rec)
             if rec.state == "posting":
                 return await self._post(rec)
-            return await self._ack(rec)
+            return await self._terminal(rec)
         except TurnRequestUnreachableError as exc:
             logger.error(
                 "remote turn %s (%s, state=%s): Magickit unreachable — no new dispatch until it "
@@ -366,6 +440,24 @@ class RemoteTurnDriver:
                 exc,
             )
             return Pending(f"Magickit unreachable in state {rec.state}")
+
+    def settle(self, request_id: str) -> None:
+        """The caller has durably recorded the terminal outcome of ``request_id``.
+
+        The record is removed when Magickit's row needs no ack; otherwise it is kept as
+        delivered, and the next :meth:`step` sends the ack and removes it (returning
+        :class:`Idle`, or :class:`Pending` while Magickit is unreachable). Settling a request
+        that is no longer in flight does nothing (a repeated settle). Pinned by
+        ``tests/test_executor_remote.py::test_outcome_is_redelivered_until_settled``.
+        """
+        rec = self._store.load()
+        if rec is None:
+            return
+        if rec.request_id != request_id:
+            raise ValueError(f"settle({request_id}): the request in flight is {rec.request_id}")
+        if rec.state not in TERMINAL_STATES:
+            raise ValueError(f"settle({request_id}): the request is still {rec.state}")
+        self._store.save(None if rec.acked else replace(rec, delivered=True))
 
     # -- per state --
 
@@ -425,38 +517,63 @@ class RemoteTurnDriver:
         if row.status == "claimed":
             if self._live(rec.executor):
                 return Pending(f"request {rec.request_id} running on {rec.executor}")
-            await self._requests.mark_lost(rec.request_id)
-            return self._park_lost(rec)
+            if not await self._requests.mark_lost(rec.request_id):
+                # The row left ``claimed`` between the status and the transition (it completed,
+                # most likely). Stay ``claimed``; the next tick reads what it became. Pinned by
+                # tests/test_executor_remote.py::test_completion_racing_mark_lost_is_posted.
+                return Pending(f"request {rec.request_id} changed before it could be marked lost")
+            return await self._park_lost(rec)
         return await self._on_finished(rec, row)
 
     async def _on_finished(self, rec: InflightRemote, row: RequestRow) -> StepOutcome:
         if row.status == "lost":
-            return self._park_lost(rec)
+            return await self._park_lost(rec)
         if row.status == "completed":
             posting = replace(rec, state="posting")
             self._store.save(posting)
             return await self._post(posting)
         if row.status == "acked":
-            # Only this Conductor acks, and only from ``posted``; reaching here means the record
-            # was older than the ack. The post exists (it preceded the ack): finish.
-            self._store.save(None)
-            return Pending(f"request {rec.request_id} already acked; record removed")
+            return await self._park_acked_elsewhere(rec)
         logger.error("remote turn %s: unexpected status %s", rec.request_id, row.status)
         return Pending(f"request {rec.request_id} in unexpected status {row.status}")
 
-    def _park_lost(self, rec: InflightRemote) -> RemotePark:
-        self._store.save(None)
-        return RemotePark(
-            code="executor.lost",
-            reason=f"実行機喪失: {rec.executor} (request {rec.request_id})",
+    async def _park_lost(self, rec: InflightRemote) -> StepOutcome:
+        # A ``lost`` row has no result to settle: no ack is sent.
+        return await self._finish(
+            rec,
+            {
+                "kind": "park",
+                "code": "executor.lost",
+                "reason": f"実行機喪失: {rec.executor} (request {rec.request_id})",
+                "body": None,
+            },
+            acked=True,
+        )
+
+    async def _park_acked_elsewhere(self, rec: InflightRemote) -> StepOutcome:
+        # Only this module acks, and only from a terminal record that already holds the
+        # outcome; a non-terminal record meeting ``acked`` means someone else acked the result.
+        logger.error(
+            "remote turn %s (state %s): Magickit says acked, but this Conductor did not ack it; "
+            "the result is gone",
+            rec.request_id,
+            rec.state,
+        )
+        return await self._finish(
+            rec,
+            {
+                "kind": "park",
+                "code": "executor.result_acked_elsewhere",
+                "reason": f"remote result {rec.request_id} was acked before it was posted",
+                "body": None,
+            },
+            acked=True,
         )
 
     async def _post(self, rec: InflightRemote) -> StepOutcome:
         row = await self._requests.status(rec.request_id)
         if row is not None and row.status == "acked":
-            # Acked before the record was removed (the failed-turn path): nothing left to post.
-            self._store.save(None)
-            return Pending(f"request {rec.request_id} already acked; record removed")
+            return await self._park_acked_elsewhere(rec)
         if row is None or row.status != "completed" or row.result is None:
             status = "missing" if row is None else row.status
             logger.error(
@@ -466,14 +583,33 @@ class RemoteTurnDriver:
             )
             return Pending(f"request {rec.request_id} result not fetchable ({status})")
         result = row.result
-        if result.get("ok") is False:
+        problem = result_problem(result)
+        if problem is not None:
+            # Not posted, not acked: the result stays in Magickit for the operator.
+            logger.error(
+                "remote turn %s: malformed result, kept unposted and unacked: %s",
+                rec.request_id,
+                problem,
+            )
+            return Pending(f"request {rec.request_id} has a malformed result ({problem})")
+        if result["ok"] is False:
             # The turn failed on the executor. No reply exists to post; park with its error.
-            await self._ack_and_clear(rec)
-            return RemotePark(
-                code="executor.turn_failed",
-                reason=f"remote turn failed on {rec.executor}: {result.get('error') or '-'}",
+            return await self._finish(
+                rec,
+                {
+                    "kind": "park",
+                    "code": "executor.turn_failed",
+                    "reason": f"remote turn failed on {rec.executor}: {result.get('error') or '-'}",
+                    "body": None,
+                },
+                acked=False,
             )
         body = compose_remote_post(result, rec)
+        options = rec.post_options
+        if options is None:
+            options = dict(self._poster.post_options(body=body))
+            rec = replace(rec, post_options=options)
+            self._store.save(rec)
         try:
             answer = await self._poster.post(
                 project=rec.project,
@@ -483,9 +619,11 @@ class RemoteTurnDriver:
                 body=body,
                 reply_to=rec.handoff_msg_id,
                 idempotency_key=idempotency_key(rec.request_id),
+                options=options,
             )
         except ThreadResolvedError:
-            # Fallback surface (1): the durable operator log. See the module docstring.
+            # Fallback surface (1): the operator log, and the body in the park outcome. See the
+            # module docstring.
             logger.error(
                 "remote turn %s: thread %s/%s is resolved; the reply is kept here instead:\n%s",
                 rec.request_id,
@@ -493,10 +631,15 @@ class RemoteTurnDriver:
                 rec.thread_id,
                 body,
             )
-            await self._ack_and_clear(rec)
-            return RemotePark(
-                code="executor.thread_resolved",
-                reason=f"thread resolved before remote reply {rec.request_id} was posted",
+            return await self._finish(
+                rec,
+                {
+                    "kind": "park",
+                    "code": "executor.thread_resolved",
+                    "reason": f"thread resolved before remote reply {rec.request_id} was posted",
+                    "body": body,
+                },
+                acked=False,
             )
         except TurnRequestUnreachableError:
             raise
@@ -505,32 +648,82 @@ class RemoteTurnDriver:
             # same key (v6 §2: 届かない場合は posting のまま、次の tick で同じ key で送り直す).
             logger.error("remote turn %s: post not confirmed: %s", rec.request_id, exc)
             return Pending(f"request {rec.request_id} post not confirmed")
-        posted = replace(rec, state="posted", posted_msg_id=answer.msg_id)
-        self._store.save(posted)
-        outcome = Posted(msg_id=answer.msg_id, body=body, result=result, replayed=answer.replayed)
-        if self._on_posted is not None:
-            await self._on_posted(outcome, posted)
-        await self._ack_and_clear(posted)
-        return outcome
+        return await self._finish(
+            rec,
+            {
+                "kind": "posted",
+                "msg_id": answer.msg_id,
+                "body": body,
+                "result": dict(result),
+                "replayed": answer.replayed,
+            },
+            acked=False,
+        )
 
-    async def _ack(self, rec: InflightRemote) -> StepOutcome:
-        """``posted``: never fetch the result again (v5 §2); ack and remove the record."""
-        await self._ack_and_clear(rec)
-        return Pending(f"request {rec.request_id} acked after restart")
+    async def _finish(
+        self, rec: InflightRemote, outcome: Mapping[str, Any], *, acked: bool
+    ) -> StepOutcome:
+        """Save the terminal outcome first, then deliver it (:meth:`_terminal`)."""
+        state: RemoteState = "posted" if outcome["kind"] == "posted" else "parked"
+        terminal = replace(rec, state=state, outcome=dict(outcome), acked=acked)
+        self._store.save(terminal)
+        return await self._terminal(terminal)
 
-    async def _ack_and_clear(self, rec: InflightRemote) -> None:
+    async def _terminal(self, rec: InflightRemote) -> StepOutcome:
+        """``posted`` / ``parked``: never fetch the result again (v5 §2). Ack once (re-sent
+        until answered), and return the saved outcome until the caller settles it. An
+        unreachable ack does not hold back the outcome. Pinned by
+        ``tests/test_executor_remote.py::test_m_ack_answer_lost_still_delivers_posted``."""
+        if not rec.acked:
+            try:
+                await self._ack_request(rec)
+            except TurnRequestUnreachableError as exc:
+                logger.error("remote turn %s: ack not confirmed: %s", rec.request_id, exc)
+                if rec.delivered:
+                    return Pending(f"request {rec.request_id} settled; ack not confirmed")
+                return self._outcome(rec)
+            rec = replace(rec, acked=True)
+            self._store.save(None if rec.delivered else rec)
+        elif rec.delivered:
+            self._store.save(None)
+        if rec.delivered:
+            return Idle()
+        return self._outcome(rec)
+
+    async def _ack_request(self, rec: InflightRemote) -> None:
         try:
             await self._requests.ack(rec.request_id)
         except TurnRequestConflictError as exc:
             logger.error("remote turn %s: ack refused (%s)", rec.request_id, exc.error)
             raise
         # ``None`` (404) means Magickit has no row to settle; nothing is left to ack.
-        self._store.save(None)
+
+    @staticmethod
+    def _outcome(rec: InflightRemote) -> Posted | RemotePark:
+        out = rec.outcome
+        assert out is not None  # InflightStore.load refuses a terminal record without one
+        if out["kind"] == "posted":
+            return Posted(
+                request_id=rec.request_id,
+                msg_id=str(out["msg_id"]),
+                body=str(out["body"]),
+                result=out["result"],
+                replayed=bool(out["replayed"]),
+            )
+        body = out.get("body")
+        return RemotePark(
+            request_id=rec.request_id,
+            code=str(out["code"]),
+            reason=str(out["reason"]),
+            body=body if isinstance(body, str) else None,
+        )
 
 
 __all__ = [
     "IDEMPOTENCY_PREFIX",
     "INFLIGHT_FILENAME",
+    "REMOTE_STATES",
+    "TERMINAL_STATES",
     "Idle",
     "InflightRemote",
     "InflightStore",
@@ -550,4 +743,5 @@ __all__ = [
     "compose_remote_post",
     "idempotency_key",
     "new_request_id",
+    "result_problem",
 ]

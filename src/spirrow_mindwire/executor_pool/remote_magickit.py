@@ -26,9 +26,12 @@ Two adapters, one per boundary of :class:`~.remote.RemoteTurnDriver`:
   sends the key (v6 §4); :class:`~spirrow_mindwire.magickit.gateway.MagickitChatroomGateway`
   is unchanged.
 
-The row's ``id`` is read as :attr:`~.remote.RequestRow.request_id`; ``status`` is Magickit's
-caller-facing name (``pending``, ``claimed``, ``completed``, ``acked``, ``rejected``,
-``withdrawn``, ``lost``), read as-is.
+The row's ``id`` is read as :attr:`~.remote.RequestRow.request_id` and must be the id the call
+was about: a row for another request is a :class:`TurnRequestProtocolError` on every call that
+returns one (create, withdrawal, status, ack). Pinned by
+``tests/test_executor_remote_magickit.py::test_row_for_another_request_is_a_protocol_error``.
+``status`` is Magickit's caller-facing name (``pending``, ``claimed``, ``completed``, ``acked``,
+``rejected``, ``withdrawn``, ``lost``), read as-is.
 """
 
 from __future__ import annotations
@@ -76,13 +79,17 @@ class TurnRequestProtocolError(RuntimeError):
     code, a malformed body). Not retried: the two sides disagree about the API."""
 
 
-def _row(data: Any) -> RequestRow:
+def _row(data: Any, expected_id: str) -> RequestRow:
     if not isinstance(data, Mapping):
         raise TurnRequestProtocolError(f"turn request row is not an object: {data!r}")
     request_id = data.get("id")
     status = data.get("status")
     if not isinstance(request_id, str) or not isinstance(status, str):
         raise TurnRequestProtocolError(f"turn request row lacks id/status: {data!r}")
+    if request_id != expected_id:
+        raise TurnRequestProtocolError(
+            f"asked about turn request {expected_id}, answered with {request_id}"
+        )
     result = data.get("result")
     if result is not None and not isinstance(result, Mapping):
         raise TurnRequestProtocolError(f"turn request result is not an object: {result!r}")
@@ -182,7 +189,7 @@ class HttpTurnRequestClient:
             },
         )
         if response.status_code in (200, 201):
-            return _row(_json(response))
+            return _row(_json(response), request_id)
         if response.status_code == 409:
             raise _conflict(response)
         raise _unexpected(response)
@@ -203,7 +210,7 @@ class HttpTurnRequestClient:
         outcome = data.get("outcome") if isinstance(data, Mapping) else None
         if outcome not in _WITHDRAW_OUTCOMES:
             raise TurnRequestProtocolError(f"withdrawal answered an unknown outcome: {data!r}")
-        return cast(WithdrawOutcome, outcome), _row(data.get("turn_request"))
+        return cast(WithdrawOutcome, outcome), _row(data.get("turn_request"), request_id)
 
     async def status(self, request_id: str) -> RequestRow | None:
         response = await self._send("GET", f"/{request_id}", None)
@@ -211,7 +218,7 @@ class HttpTurnRequestClient:
             return None
         if response.status_code != 200:
             raise _unexpected(response)
-        return _row(_json(response))
+        return _row(_json(response), request_id)
 
     async def ack(self, request_id: str) -> RequestRow | None:
         response = await self._send("POST", f"/{request_id}/ack", None)
@@ -221,7 +228,7 @@ class HttpTurnRequestClient:
             raise _conflict(response)
         if response.status_code != 200:
             raise _unexpected(response)
-        return _row(_json(response))
+        return _row(_json(response), request_id)
 
     async def mark_lost(self, request_id: str) -> bool:
         response = await self._send("POST", f"/{request_id}/lost", None)
@@ -248,11 +255,14 @@ class MagickitRemotePoster:
     The arguments are the ones :class:`~spirrow_mindwire.magickit.gateway.MagickitChatroomGateway`
     sends for a role's reply (``msg_type``, ``author``, ``content``, ``reply_to``, ``role``,
     ``disposition``), plus the key. Magickit hashes the arguments under the key and refuses a
-    retry whose arguments differ (``IdempotencyKeyReused``), so every argument must be a pure
-    function of what the driver passes: the disposition is computed with ``posted_at=None``
-    (no clock; a legacy ``NEXT: none`` then carries none — the loud side, the same answer on
-    every retry). Pinned by
-    ``tests/test_executor_remote_magickit.py::test_poster_arguments_are_identical_on_retry``.
+    retry whose arguments differ (``IdempotencyKeyReused``), so every argument must be a function
+    of what the driver passes: the two that depend on this poster's configuration
+    (``msg_type`` and ``disposition``) come from :meth:`post_options`, which the driver saves
+    before the first send and passes back on every re-send — a restart with another
+    ``reply_msg_type`` or without a roster re-sends what was stored. The disposition is computed
+    with ``posted_at=None`` (no clock; a legacy ``NEXT: none`` then carries none). Pinned by
+    ``tests/test_executor_remote_magickit.py::test_poster_arguments_are_identical_on_retry`` and
+    ``::test_saved_options_survive_a_restart_with_another_configuration``.
 
     A refused disposition is answered as the gateway answers it: the post is sent again without
     the field (:data:`RETRY_WITHOUT_DISPOSITION`). A refused call writes nothing, so a retry
@@ -273,6 +283,16 @@ class MagickitRemotePoster:
         self._reply_msg_type = reply_msg_type
         self._roster = roster
 
+    def post_options(self, *, body: str) -> Mapping[str, Any]:
+        """``msg_type`` and the ``disposition`` (``None`` when there is no roster or the body
+        has none) — JSON values, saved by the driver before the first send."""
+        disposition = (
+            body_disposition(body, self._roster, posted_at=None)
+            if self._roster is not None
+            else None
+        )
+        return {"msg_type": self._reply_msg_type, "disposition": disposition}
+
     async def post(
         self,
         *,
@@ -283,11 +303,15 @@ class MagickitRemotePoster:
         body: str,
         reply_to: str,
         idempotency_key: str,
+        options: Mapping[str, Any],
     ) -> PostAnswer:
+        msg_type = options.get("msg_type")
+        if not isinstance(msg_type, str) or not msg_type:
+            raise ValueError(f"remote reply {idempotency_key}: options carry no msg_type")
         arguments: dict[str, Any] = {
             "project": project,
             "thread_id": thread_id,
-            "msg_type": self._reply_msg_type,
+            "msg_type": msg_type,
             "author": author,
             "content": body,
             "reply_to": reply_to,
@@ -295,11 +319,7 @@ class MagickitRemotePoster:
         }
         if role:
             arguments["role"] = role
-        disposition = (
-            body_disposition(body, self._roster, posted_at=None)
-            if self._roster is not None
-            else None
-        )
+        disposition = options.get("disposition")
         if disposition is None:
             return _answer(await self._mcp.call_tool("chatroom_post_message", arguments))
         try:

@@ -184,6 +184,28 @@ def test_contract_breaks_are_protocol_errors_not_retried(code: int, body: Any) -
         _run(_client(_answer(_Seen(), code, body)).ack("r1"))
 
 
+OTHER = {**ROW, "id": "r2"}
+
+
+@pytest.mark.parametrize("call", ["create", "withdraw", "status", "ack"])
+def test_row_for_another_request_is_a_protocol_error(call: str) -> None:
+    """Einstein PR #702 finding 7: every row-returning call checks the row's id."""
+    if call == "withdraw":
+        client = _client(_answer(_Seen(), 200, {"outcome": "completed", "turn_request": OTHER}))
+        coro: Any = client.withdraw(request_id="r1", project="p", thread_id="t", executor="e")
+    elif call == "create":
+        client = _client(_answer(_Seen(), 201, OTHER))
+        coro = client.create(
+            request_id="r1", project="p", thread_id="t", executor="e", tag="g", payload={}
+        )
+    elif call == "status":
+        coro = _client(_answer(_Seen(), 200, OTHER)).status("r1")
+    else:
+        coro = _client(_answer(_Seen(), 200, OTHER)).ack("r1")
+    with pytest.raises(TurnRequestProtocolError):
+        _run(coro)
+
+
 def test_empty_base_url_is_refused() -> None:
     with pytest.raises(ValueError):
         HttpTurnRequestClient("")
@@ -235,7 +257,9 @@ BODY = "did the work\n\nNEXT: Bohr"
 STOP_BODY = "all done\n\nSTOP: done"
 
 
-def _post(poster: MagickitRemotePoster, body: str = BODY) -> Any:
+def _post(
+    poster: MagickitRemotePoster, body: str = BODY, options: dict[str, Any] | None = None
+) -> Any:
     return _run(
         poster.post(
             project="spirrow-playproof",
@@ -245,6 +269,7 @@ def _post(poster: MagickitRemotePoster, body: str = BODY) -> Any:
             body=body,
             reply_to="msg-9",
             idempotency_key="remote:r1",
+            options=dict(poster.post_options(body=body)) if options is None else options,
         )
     )
 
@@ -307,6 +332,35 @@ def test_other_refusals_and_resolved_thread_propagate() -> None:
     gone.resolved = True
     with pytest.raises(ThreadResolvedError):
         _post(MagickitRemotePoster(gone, roster=ROSTER))
+
+
+def test_post_options_are_json_and_carry_the_disposition() -> None:
+    poster = MagickitRemotePoster(FakeMcp(), roster=ROSTER)
+    assert poster.post_options(body=BODY) == {"msg_type": "report", "disposition": None}
+    opts = poster.post_options(body=STOP_BODY)
+    assert opts == {"msg_type": "report", "disposition": {"kind": "done"}}
+    assert json.loads(json.dumps(opts)) == opts
+    bare = MagickitRemotePoster(FakeMcp(), reply_msg_type="comment")
+    assert bare.post_options(body=STOP_BODY) == {"msg_type": "comment", "disposition": None}
+
+
+def test_saved_options_survive_a_restart_with_another_configuration() -> None:
+    """Einstein PR #702 finding 8: the first post carried a disposition; after a restart with
+    no roster and another reply type, the saved options reach the stored post."""
+    mcp = FakeMcp()
+    first_poster = MagickitRemotePoster(mcp, roster=ROSTER)
+    saved = dict(first_poster.post_options(body=STOP_BODY))
+    first = _post(first_poster, STOP_BODY, saved)
+    restarted = MagickitRemotePoster(mcp, reply_msg_type="comment", roster=None)
+    again = _post(restarted, STOP_BODY, saved)
+    assert (again.msg_id, again.replayed) == (first.msg_id, True)
+    assert mcp.calls[0] == mcp.calls[1]
+    assert len(mcp.stored) == 1
+
+
+def test_options_without_msg_type_are_refused() -> None:
+    with pytest.raises(ValueError):
+        _post(MagickitRemotePoster(FakeMcp()), BODY, {"disposition": None})
 
 
 def test_answer_without_msg_id_is_an_error() -> None:

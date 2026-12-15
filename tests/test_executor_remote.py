@@ -10,6 +10,7 @@ memory carries over.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from spirrow_mindwire.executor_pool.remote import (
     RemoteTurnDriver,
     RequestRow,
     Reselect,
+    TurnRequestConflictError,
     TurnRequestUnreachableError,
     WithdrawOutcome,
     compose_remote_post,
@@ -164,6 +166,11 @@ class FakePoster:
     by_key: dict[tuple[str, str], str] = field(default_factory=dict)
     plan: list[str] = field(default_factory=list)
     calls: int = 0
+    msg_type: str = "report"
+    seen_options: list[dict[str, Any]] = field(default_factory=list)
+
+    def post_options(self, *, body: str) -> Mapping[str, Any]:
+        return {"msg_type": self.msg_type, "disposition": None}
 
     def human_post(self, body: str) -> None:
         self.posts.append({"msg_id": f"msg-{len(self.posts) + 1}", "body": body, "key": None})
@@ -187,8 +194,10 @@ class FakePoster:
         body: str,
         reply_to: str,
         idempotency_key: str,
+        options: Mapping[str, Any],
     ) -> PostAnswer:
         self.calls += 1
+        self.seen_options.append(dict(options))
         fault = self.plan.pop(0) if self.plan else None
         if fault == "unreachable":
             raise TurnRequestUnreachableError("post")
@@ -263,6 +272,8 @@ def test_full_cycle_posts_once_acks_and_clears(tmp_path: Path) -> None:
         "<!-- source: executor=sg-proof-dev-01 · request_id=r1 -->"
     )
     assert req.rows["r1"].acked and req.rows["r1"].result is None
+    assert d.inflight().state == "posted"  # type: ignore[union-attr]
+    d.settle("r1")
     assert d.inflight() is None
     assert isinstance(_run(d.step()), Idle)
 
@@ -421,7 +432,35 @@ def test_claimed_and_report_expired_parks_executor_lost_without_retry(tmp_path: 
     assert "実行機喪失" in out.reason
     assert req.rows["r1"].state == "lost"
     assert req.calls.count("create") == 1
+    assert "ack" not in req.calls
+    d.settle("r1")
     assert d.inflight() is None
+
+
+def test_completion_racing_mark_lost_is_posted(tmp_path: Path) -> None:
+    """Einstein PR #702 finding 1: the executor completes between ``status`` (claimed) and
+    ``mark_lost``; the refused transition keeps ``claimed`` and the result is posted."""
+    req, poster = FakeRequests(), FakePoster()
+    live = {"up": True}
+    d = _driver(tmp_path, req, poster, live=lambda _n: live["up"])
+    _start(d)
+    req.claim("r1")
+    _run(d.step())
+    live["up"] = False
+    original = req.mark_lost
+
+    async def complete_first(request_id: str) -> bool:
+        req.complete(request_id, _result())
+        return await original(request_id)
+
+    req.mark_lost = complete_first  # type: ignore[method-assign]
+    out = _run(d.step())
+    assert isinstance(out, Pending)
+    assert d.inflight().state == "claimed"  # type: ignore[union-attr]
+    assert req.rows["r1"].state == "done"
+    out = _run(d.step())
+    assert isinstance(out, Posted) and len(poster.posts) == 1
+    assert req.rows["r1"].acked
 
 
 # --- posting / posted (v5 (l)(m), v6 (j')(k')(n)) -----------------------------------------------
@@ -498,26 +537,94 @@ def test_n_restart_between_post_and_posted_replays_without_body_same_handoff(
     assert InflightStore(tmp_path).load().state == "posting"  # type: ignore[union-attr]
     first_body = poster.posts[0]["body"]
 
-    seen_states: list[str] = []
-
-    async def on_posted(posted: Posted, rec: InflightRemote) -> None:
-        seen_states.append(rec.state)
-
-    restarted = RemoteTurnDriver(
-        store=InflightStore(tmp_path),
-        requests=req,
-        poster=poster,
-        executor_live=lambda _n: True,
-        on_posted=on_posted,
-    )
+    restarted = _driver(tmp_path, req, poster)
     out = _run(restarted.step())
     assert isinstance(out, Posted) and out.replayed
     assert len(poster.posts) == 1
     assert out.msg_id == poster.posts[0]["msg_id"]
     assert parse_next_token(out.body) == parse_next_token(first_body) == "Bohr"
     assert out.body == first_body
-    assert seen_states == ["posted"]
+    assert InflightStore(tmp_path).load().state == "posted"  # type: ignore[union-attr]
+    restarted.settle("r1")
     assert InflightStore(tmp_path).load() is None
+
+
+def test_crash_after_posted_saved_redelivers_posted(tmp_path: Path) -> None:
+    """Einstein PR #702 finding 3: the process dies right after ``posted`` is saved (before
+    the caller sees the outcome); the restarted driver returns the same ``Posted`` without
+    fetching or posting again."""
+    req, poster = FakeRequests(), FakePoster()
+    d = _to_posting(tmp_path, req, poster)
+    original_ack = req.ack
+
+    async def die(request_id: str) -> RequestRow | None:
+        raise _Crash
+
+    req.ack = die  # type: ignore[method-assign]
+    with pytest.raises(_Crash):
+        _run(d.step())
+    req.ack = original_ack  # type: ignore[method-assign]
+    req.calls.clear()
+    out = _run(_driver(tmp_path, req, poster).step())
+    assert isinstance(out, Posted) and out.msg_id == poster.posts[0]["msg_id"]
+    assert parse_next_token(out.body) == "Bohr"
+    assert out.result["body"] == BODY
+    assert req.calls == ["ack"] and len(poster.posts) == 1
+
+
+def test_outcome_is_redelivered_until_settled(tmp_path: Path) -> None:
+    req, poster = FakeRequests(), FakePoster()
+    d = _to_posting(tmp_path, req, poster)
+    first = _run(d.step())
+    assert isinstance(first, Posted)
+    req.calls.clear()
+    again = _run(_driver(tmp_path, req, poster).step())
+    assert again == first
+    assert req.calls == [] and poster.calls == 1  # acked already: no Magickit call
+    with pytest.raises(RuntimeError):
+        _start(d, request_id="r2")
+    with pytest.raises(ValueError):
+        d.settle("r2")
+    d.settle("r1")
+    d.settle("r1")  # repeated settle: nothing in flight, nothing to do
+    assert isinstance(_run(d.step()), Idle)
+
+
+def test_settle_before_the_ack_is_answered_acks_then_clears(tmp_path: Path) -> None:
+    req, poster = FakeRequests(plan={"ack": ["unreachable", "unreachable"]}), FakePoster()
+    d = _to_posting(tmp_path, req, poster)
+    assert isinstance(_run(d.step()), Posted)
+    d.settle("r1")
+    rec = d.inflight()
+    assert rec is not None and rec.delivered and not rec.acked
+    assert isinstance(_run(d.step()), Pending)  # ack unreachable again
+    assert isinstance(_run(d.step()), Idle)
+    assert req.rows["r1"].acked and d.inflight() is None
+    assert len(poster.posts) == 1
+
+
+def test_settle_refuses_a_request_still_running(tmp_path: Path) -> None:
+    d = _driver(tmp_path, FakeRequests(), FakePoster())
+    _start(d)
+    with pytest.raises(ValueError):
+        d.settle("r1")
+
+
+def test_post_options_are_saved_before_the_first_send_and_reused(tmp_path: Path) -> None:
+    """Einstein PR #702 finding 8: a restart under another poster configuration re-sends the
+    options saved before the first send."""
+    req = FakeRequests()
+    poster = FakePoster(plan=["drop"], msg_type="report")
+    d = _to_posting(tmp_path, req, poster)
+    assert isinstance(_run(d.step()), Pending)
+    assert d.inflight().post_options == {  # type: ignore[union-attr]
+        "msg_type": "report",
+        "disposition": None,
+    }
+    other = FakePoster(msg_type="comment", by_key=poster.by_key, posts=poster.posts)
+    out = _run(_driver(tmp_path, req, other).step())
+    assert isinstance(out, Posted) and out.replayed
+    assert other.seen_options == [{"msg_type": "report", "disposition": None}]
 
 
 def test_compose_is_deterministic() -> None:
@@ -556,20 +663,27 @@ def test_l_ack_succeeded_then_stopped_does_not_fetch_again(tmp_path: Path) -> No
     req.ack = original_ack  # type: ignore[method-assign]
     req.calls.clear()
     out = _run(_driver(tmp_path, req, poster).step())
-    assert isinstance(out, Pending)
-    assert req.calls == ["ack"]
-    assert InflightStore(tmp_path).load() is None
+    assert isinstance(out, Posted)
+    assert req.calls == ["ack"]  # the result is not fetched again (v5 §2)
+    assert InflightStore(tmp_path).load().acked  # type: ignore[union-attr]
     assert len(poster.posts) == 1
 
 
-def test_m_ack_answer_lost_is_resent_and_never_reposts(tmp_path: Path) -> None:
+def test_m_ack_answer_lost_still_delivers_posted(tmp_path: Path) -> None:
+    """Einstein PR #702 finding 4: a lost ack answer neither holds back nor erases ``Posted``;
+    the ack is re-sent and nothing is posted again."""
     req, poster = FakeRequests(plan={"ack": ["drop"]}), FakePoster()
     d = _to_posting(tmp_path, req, poster)
-    assert isinstance(_run(d.step()), Pending)  # posted, ack answer lost
-    assert InflightStore(tmp_path).load().state == "posted"  # type: ignore[union-attr]
-    _run(d.step())
-    assert InflightStore(tmp_path).load() is None
+    first = _run(d.step())  # posted, ack answer lost
+    assert isinstance(first, Posted)
+    rec = InflightStore(tmp_path).load()
+    assert rec is not None and rec.state == "posted" and not rec.acked
+    again = _run(d.step())  # the ack is re-sent; the same outcome is returned
+    assert again == first
+    assert InflightStore(tmp_path).load().acked  # type: ignore[union-attr]
     assert len(poster.posts) == 1 and poster.calls == 1
+    d.settle("r1")
+    assert InflightStore(tmp_path).load() is None
 
 
 def test_failed_turn_parks_and_acks_without_posting(tmp_path: Path) -> None:
@@ -581,11 +695,37 @@ def test_failed_turn_parks_and_acks_without_posting(tmp_path: Path) -> None:
     req.complete("r1", {"ok": False, "body": "", "error": "runner raised"})
     out = _run(d.step())
     assert isinstance(out, RemotePark) and out.code == "executor.turn_failed"
+    assert "runner raised" in out.reason
     assert poster.posts == [] and req.rows["r1"].acked
+    d.settle("r1")
     assert d.inflight() is None
 
 
-def test_resolved_thread_logs_body_acks_and_clears(
+@pytest.mark.parametrize("path", ["turn_failed", "thread_resolved"])
+def test_ack_answer_lost_on_a_park_still_delivers_the_park(tmp_path: Path, path: str) -> None:
+    """Einstein PR #702 finding 2: the ack takes effect and its answer is lost; the park code
+    was saved before the ack, so every later tick (and a restart) still returns it."""
+    req = FakeRequests(plan={"ack": ["drop"]})
+    poster = FakePoster(plan=["resolved"] if path == "thread_resolved" else [])
+    d = _driver(tmp_path, req, poster)
+    _start(d)
+    req.claim("r1")
+    _run(d.step())
+    if path == "turn_failed":
+        req.complete("r1", {"ok": False, "body": "", "error": "runner raised"})
+    else:
+        req.complete("r1", _result())
+    first = _run(d.step())
+    assert isinstance(first, RemotePark) and first.code == f"executor.{path}"
+    assert req.rows["r1"].acked
+    req.calls.clear()
+    again = _run(_driver(tmp_path, req, poster).step())
+    assert again == first
+    assert req.calls == ["ack"]  # the ack is re-sent; the result is never fetched again
+    assert poster.posts == []
+
+
+def test_resolved_thread_logs_body_and_parks_with_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     req, poster = FakeRequests(), FakePoster(plan=["resolved"])
@@ -594,8 +734,95 @@ def test_resolved_thread_logs_body_acks_and_clears(
         out = _run(d.step())
     assert isinstance(out, RemotePark) and out.code == "executor.thread_resolved"
     assert "Did the work." in caplog.text and "r1" in caplog.text
+    assert out.body is not None and out.body.startswith("Did the work.")
     assert poster.posts == [] and req.rows["r1"].acked
+    d.settle("r1")
     assert d.inflight() is None
+
+
+@pytest.mark.parametrize("result", [{"ok": True, "body": 42}, {}, {"ok": "yes", "body": "b"}])
+def test_malformed_result_is_kept_not_posted(
+    tmp_path: Path, result: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Einstein PR #702 finding 6: a completed result of the wrong shape is neither posted nor
+    acked; the record stays ``posting`` and the error is logged."""
+    req, poster = FakeRequests(), FakePoster()
+    d = _driver(tmp_path, req, poster)
+    _start(d)
+    req.claim("r1")
+    _run(d.step())
+    req.complete("r1", result)
+    with caplog.at_level(logging.ERROR):
+        out = _run(d.step())
+    assert isinstance(out, Pending) and "malformed" in out.detail
+    assert "malformed result" in caplog.text
+    assert poster.posts == [] and not req.rows["r1"].acked
+    assert d.inflight().state == "posting"  # type: ignore[union-attr]
+
+
+def test_compose_refuses_a_non_string_body() -> None:
+    rec = InflightRemote(
+        request_id="r1",
+        project=PROJECT,
+        thread_id=THREAD,
+        executor=EXECUTOR,
+        tag="executor/v1",
+        handoff_msg_id="msg-100",
+        author="implementer-1",
+        role="implementer",
+        state="posting",
+    )
+    with pytest.raises(TypeError):
+        compose_remote_post({"ok": True, "body": 42}, rec)
+
+
+def test_acked_elsewhere_parks_instead_of_dropping(tmp_path: Path) -> None:
+    req, poster = FakeRequests(), FakePoster()
+    d = _driver(tmp_path, req, poster)
+    _start(d)
+    req.claim("r1")
+    _run(d.step())
+    req.complete("r1", _result())
+    req.rows["r1"].acked = True
+    out = _run(d.step())
+    assert isinstance(out, RemotePark) and out.code == "executor.result_acked_elsewhere"
+    assert poster.posts == []
+
+
+def test_reserved_executor_clears_and_reselects(tmp_path: Path) -> None:
+    """Einstein PR #702 finding 9: ``executor_reserved`` clears the saved ``creating`` record,
+    returns ``Reselect``, sends no withdraw on the next tick, and a fresh id dispatches."""
+    req = FakeRequests()
+    original = req.create
+
+    async def reserved(**kw: Any) -> RequestRow:
+        req.calls.append("create")
+        raise TurnRequestConflictError("executor_reserved")
+
+    req.create = reserved  # type: ignore[method-assign]
+    d = _driver(tmp_path, req, FakePoster())
+    out = _start(d)
+    assert isinstance(out, Reselect) and "reserved" in out.detail
+    assert d.inflight() is None
+    assert isinstance(_run(d.step()), Idle)
+    assert "withdraw" not in req.calls
+    req.create = original  # type: ignore[method-assign]
+    assert isinstance(_start(d, request_id="r2"), Pending)
+    assert d.inflight().request_id == "r2"  # type: ignore[union-attr]
+    assert list(req.rows) == ["r2"]
+
+
+def test_other_create_conflicts_propagate_and_keep_creating(tmp_path: Path) -> None:
+    req = FakeRequests()
+
+    async def occupied(**kw: Any) -> RequestRow:
+        raise TurnRequestConflictError("thread_occupied")
+
+    req.create = occupied  # type: ignore[method-assign]
+    d = _driver(tmp_path, req, FakePoster())
+    with pytest.raises(TurnRequestConflictError):
+        _start(d)
+    assert d.inflight().state == "creating"  # type: ignore[union-attr]
 
 
 def test_magickit_unreachable_holds_the_record(tmp_path: Path) -> None:
@@ -614,7 +841,43 @@ def test_start_refuses_a_second_inflight(tmp_path: Path) -> None:
         _start(d, request_id="r2")
 
 
-def test_unreadable_inflight_file_raises(tmp_path: Path) -> None:
-    (tmp_path / "executor-pool-inflight.json").write_text("{}", encoding="utf-8")
+_REC = {
+    "request_id": "r1",
+    "project": PROJECT,
+    "thread_id": THREAD,
+    "executor": EXECUTOR,
+    "tag": "executor/v1",
+    "handoff_msg_id": "msg-100",
+    "author": "implementer-1",
+    "role": "implementer",
+}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {},
+        {"version": 2, "inflight": None},
+        {"version": 1},  # Einstein PR #702 finding 5: a missing field is not "idle"
+        {"version": 1, "inflight": {**_REC, "state": "flying"}},
+        {"version": 1, "inflight": {**_REC, "state": "posted"}},  # terminal without outcome
+        {"version": 1, "inflight": {**_REC, "state": "sent", "extra": 1}},
+    ],
+)
+def test_malformed_inflight_file_raises(tmp_path: Path, content: dict[str, Any]) -> None:
+    (tmp_path / "executor-pool-inflight.json").write_text(json.dumps(content), encoding="utf-8")
     with pytest.raises(ValueError):
         InflightStore(tmp_path).load()
+
+
+def test_explicit_null_inflight_is_idle(tmp_path: Path) -> None:
+    store = InflightStore(tmp_path)
+    store.save(None)
+    assert json.loads(store.path.read_text(encoding="utf-8")) == {"inflight": None, "version": 1}
+    assert store.load() is None
+
+
+def test_record_keeps_no_request_payload(tmp_path: Path) -> None:
+    _start(_driver(tmp_path, FakeRequests(), FakePoster()))
+    saved = json.loads((tmp_path / "executor-pool-inflight.json").read_text(encoding="utf-8"))
+    assert "payload" not in saved["inflight"]
