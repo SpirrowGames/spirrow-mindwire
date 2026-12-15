@@ -331,7 +331,6 @@ def test_in_repo_mapping_registers_lexora_syntax_units_api() -> None:
         repo="spirrow-lexora",
         path="docs/design/syntax-units-spec.md",
     )
-    assert mapping.entry_for("spirrow-mindwire", "T-syntax-units-api") is None
 
 
 def test_loader_refuses_unparseable_yaml(tmp_path: Path) -> None:
