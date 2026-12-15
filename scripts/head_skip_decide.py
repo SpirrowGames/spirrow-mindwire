@@ -114,7 +114,11 @@ assumption, and with temp files cleaned up only while offline, no supported oper
 republishes a settled or withdrawn name, so the bytes ``_settle_pending`` verified are the bytes
 it removes. INV-R2a: an id that a saved journal names and ``rejected/`` also holds is not
 reconciled -- no audit written, nothing settled, the journal's thread gets no new release, one
-stderr line per tick (:func:`_journal_conflicts`). ``commit-launch`` refuses a thread whose
+stderr line per tick (:func:`_journal_conflicts`). The sweep does not make one itself: intake
+never judges a pending file whose id a saved journal names (:func:`_journal_ids`), and no audit
+is written over a rejection that appeared before it (pinned by
+``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected`` and
+``::test_r2a_rejection_before_finish_writes_no_audit``). ``commit-launch`` refuses a thread whose
 journal has no matching ``applied`` audit (:func:`_audit_complete`), so no launch runs on an
 unaudited release.
 ``list-releases`` prints all three directories, read-only.
@@ -736,16 +740,7 @@ def _outcome_subs(root: Path, stem: str) -> list[str]:
     other than "not found") counts as present: the caller then writes nothing for that id and
     leaves its pending file alone.
     """
-    found: list[str] = []
-    for sub in (_APPLIED, _REJECTED):
-        try:
-            (root / sub / f"{stem}.json").lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            pass
-        found.append(sub)
-    return found
+    return [sub for sub in (_APPLIED, _REJECTED) if _name_taken(root / sub, stem)]
 
 
 def _reject(
@@ -1017,6 +1012,24 @@ def _journal_conflicts(state: dict[str, Record], root: Path, *, report: bool) ->
     return out
 
 
+def _journal_ids(state: dict[str, Record]) -> dict[str, str]:
+    """Every request id a saved ``release_journal`` names, mapped to its thread (gate #705 r1 #1).
+
+    Intake never judges a pending file with one of these names: it is only settled against the
+    journal's audit (:func:`_settle_pending`, hash-checked) or left for a later tick, so the sweep
+    can never write a rejection for a release it has already applied (INV-R2). Pinned by
+    ``tests/test_head_skip_release.py::test_r2a_journal_pending_malformed_is_not_rejected`` and
+    ``::test_r2a_journal_pending_invalid_is_not_rejected``.
+    """
+    out: dict[str, str] = {}
+    for thread_id, rec in state.items():
+        journal = rec.release_journal if rec is not None else None
+        rid = journal.get("request_id") if journal is not None else None
+        if isinstance(rid, str) and _REQUEST_ID_RE.match(rid):
+            out[rid] = thread_id
+    return out
+
+
 class _ReleaseAuditError(Exception):
     """An applied release whose audit file could not be written: decide must exit 1."""
 
@@ -1056,6 +1069,7 @@ def _apply_releases(
     """
     new_state = dict(state)
     conflicted = _journal_conflicts(state, root, report=True)
+    reserved = _journal_ids(state)
     applied_now: list[str] = []
     mine_by_thread: dict[str, list[tuple[str, str, Path, dict[str, Any], str]]] = {}
     #: Threads with a request that could not be judged or settled: none applied this tick.
@@ -1067,17 +1081,28 @@ def _apply_releases(
         # guard covers only reading, judging and settling a request file, not step 1 or the
         # release itself.
         try:
-            if f.path.stem in conflicted:
-                continue  # INV-R2a: not settled, rejected or applied; reported above
             if f.kind == _REQ_UNREADABLE:
                 # Possibly a passing lock: keep it and read it again next tick (gate #701 r1 #2).
+                # Registered before the INV-R2a skip below, so an unreadable file holds every new
+                # release even when its id is conflicted (INV-R3, gate #705 r1 #3).
                 scan_blocked.append(f.path.name)
                 print(
                     f"head_skip: release: {f.path} left pending, unreadable: {f.why}",
                     file=sys.stderr,
                 )
-                if _outcome_subs(root, f.path.stem):
+                if f.path.stem not in conflicted and _outcome_subs(root, f.path.stem):
                     _settle_pending(root, f.path, conflicted=conflicted)
+                continue
+            if f.path.stem in conflicted:
+                continue  # INV-R2a: not settled, rejected or applied; reported above
+            if f.path.stem in reserved:
+                # A saved journal names this id: never judged or rejected here, whatever its bytes
+                # (gate #705 r1 #1). Settled against the audit once there is one; until then step 1
+                # writes the audit and settles it. A file it cannot settle holds the thread.
+                if _outcome_subs(root, f.path.stem) and not _settle_pending(
+                    root, f.path, conflicted=conflicted
+                ):
+                    held_threads.add(reserved[f.path.stem])
                 continue
             if f.kind == _REQ_OK and f.data is not None:
                 owner = f.data.get("project")
@@ -1137,13 +1162,21 @@ def _apply_releases(
                 raise _ReleaseAuditError(f"release journal on {thread_id} has no valid request_id")
             if rid in conflicted:
                 pass  # INV-R2a: never written over a rejection; reported above
-            elif not _audit_complete(root, journal):
-                try:
-                    _write_applied(root, journal, now)
-                except OSError as exc:
-                    raise _ReleaseAuditError(
-                        f"release {rid} on {thread_id}: audit file not written: {exc}"
-                    ) from exc
+            else:
+                if not _audit_complete(root, journal):
+                    try:
+                        _write_applied(root, journal, now)
+                    except OSError as exc:
+                        raise _ReleaseAuditError(
+                            f"release {rid} on {thread_id}: audit file not written: {exc}"
+                        ) from exc
+                # Intake left this id's pending file alone (reserved); settle it now against
+                # the audit, hash-checked (INV-R1). One it cannot settle holds the thread.
+                pending = root / _PENDING / f"{rid}.json"
+                if _name_taken(root / _PENDING, rid) and not _settle_pending(
+                    root, pending, conflicted=conflicted
+                ):
+                    held_threads.add(thread_id)
         # 2. At most one new request per thread per state write (msg-11801 D2), and only once
         #    the previous journal is audited (step 1 returned, so it is).
         if thread_id in held_threads:
@@ -1234,6 +1267,18 @@ def _finish_releases(
         if rec is None or rec.release_journal is None:
             continue
         rid = str(rec.release_journal.get("request_id") or "")
+        if rid in conflicted:
+            # A rejection appeared between the decision and this audit: INV-R2a writes no audit
+            # over it (gate #705 r1 #2). Journal and files stay; decide exits 1. Pinned by
+            # tests/test_head_skip_release.py::test_r2a_rejection_before_finish_writes_no_audit.
+            print(
+                f"head_skip: release {rid}: journal and rejection both present; not reconciled",
+                file=sys.stderr,
+            )
+            errors.append(
+                f"release {rid} on {thread_id}: audit not written, a rejection names it (INV-R2a)"
+            )
+            continue
         try:
             _write_applied(root, rec.release_journal, now)
         except OSError as exc:
@@ -1453,8 +1498,9 @@ def _publish_request(pending_dir: Path, rid: str, request: dict[str, Any]) -> in
     ``list-releases`` never see it), is flushed, fsynced and closed, and is then published with
     ``os.link``, which fails if the target exists. A successful link is the commit point
     (msg-12326 Obj-8-1): before it, any ``OSError`` returns 2 with "request not published" and a
-    best-effort removal of the temp file; after it, the request is printed and 0 is returned
-    whatever removing the temp file does (one stderr warning at most). Pinned by
+    best-effort removal of the temp file if this call created it; after it, the request is
+    printed and 0 is returned whatever removing the temp file does (one stderr warning at most).
+    Pinned by
     ``tests/test_head_skip_release.py::test_w_temp_removed_before_link_is_not_published``,
     ``::test_w_temp_removed_after_link_still_exits_0`` and
     ``::test_w_permission_error_after_link_still_exits_0``.
@@ -1462,9 +1508,14 @@ def _publish_request(pending_dir: Path, rid: str, request: dict[str, Any]) -> in
     final = pending_dir / f"{rid}.json"
     tmp = pending_dir / f".{rid}.tmp"
     blob = (json.dumps(request, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+    #: Set only once ``open(tmp, "xb")`` has succeeded: a temp file this call did not create is
+    #: never removed by it (gate #705 r1 #4). Pinned by
+    #: ``tests/test_head_skip_release.py::test_w_existing_temp_is_not_removed``.
+    created = False
     try:
         pending_dir.mkdir(parents=True, exist_ok=True)
         with open(tmp, "xb") as fh:
+            created = True
             fh.write(blob)
             fh.flush()
             os.fsync(fh.fileno())
@@ -1475,7 +1526,8 @@ def _publish_request(pending_dir: Path, rid: str, request: dict[str, Any]) -> in
             file=sys.stderr,
         )
         try:
-            tmp.unlink()
+            if created:
+                tmp.unlink()
         except FileNotFoundError:
             pass
         except OSError as cleanup_exc:

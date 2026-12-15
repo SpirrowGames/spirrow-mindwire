@@ -1080,11 +1080,12 @@ _BIG_INT = '{"x": ' + "9" * 5000 + "}"
 _F_CASES = [pytest.param(_DEEP, id="nesting-100000"), pytest.param(_BIG_INT, id="int-5000-digits")]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _pinned_int_digit_limit() -> Any:
     """``_BIG_INT`` is undecodable only under a digit limit below 5000. The limit is configurable
     (``PYTHONINTMAXSTRDIGITS``, 0 = off), so pin CPython's default for each test and restore the
-    caller's afterwards (gate #701 r3 advisory 4)."""
+    caller's afterwards (gate #701 r3 advisory 4). Used only by the tests that decode
+    ``_BIG_INT`` (gate #705 r1 advisory 6)."""
     before = sys.get_int_max_str_digits()
     sys.set_int_max_str_digits(4300)
     try:
@@ -1093,6 +1094,7 @@ def _pinned_int_digit_limit() -> Any:
         sys.set_int_max_str_digits(before)
 
 
+@pytest.mark.usefixtures("_pinned_int_digit_limit")
 @pytest.mark.parametrize("content", _F_CASES)
 def test_f_a_decoder_limit_file_is_rejected_and_a_neighbour_still_applies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
@@ -1110,6 +1112,7 @@ def test_f_a_decoder_limit_file_is_rejected_and_a_neighbour_still_applies(
     assert _read_state(state_path)[_TID].launches_same_head == 0
 
 
+@pytest.mark.usefixtures("_pinned_int_digit_limit")
 def test_f_list_releases_lists_decoder_limit_files_as_malformed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1126,6 +1129,7 @@ def test_f_list_releases_lists_decoder_limit_files_as_malformed(
     assert "malformed" in by_file["DEEP.json"] and "malformed" in by_file["BIGINT.json"]
 
 
+@pytest.mark.usefixtures("_pinned_int_digit_limit")
 @pytest.mark.parametrize("content", _F_CASES)
 def test_f_a_decoder_limit_audit_is_rewritten_from_the_journal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
@@ -1600,6 +1604,101 @@ def test_r2a_settle_pending_refuses_a_conflicted_stem(
     assert not pending.exists()
 
 
+# --- gate #705 round 1: the sweep itself never puts a rejection next to a journal ---------------
+
+
+@pytest.mark.parametrize("content", ["{not json", "invalid"])
+def test_r2a_journal_pending_malformed_is_not_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    """r1 #1: journal saved, audit missing, its pending file then malformed or invalid. Intake
+    must not reject it before step 1 writes the audit: one outcome, the applied one."""
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    if content == "invalid":
+        body = json.loads(pending.read_text(encoding="utf-8"))
+        body["actor"] = ""
+        pending.write_text(json.dumps(body), encoding="utf-8")
+    else:
+        pending.write_text(content, encoding="utf-8")
+    pending_before = pending.read_bytes()
+
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    root = _release_root(state_path)
+    assert not (root / "rejected" / f"{rid}.json").exists()
+    assert (root / "applied" / f"{rid}.json").exists()
+    assert pending.read_bytes() == pending_before  # not its bytes: left for the operator
+    assert _read_state(state_path)[_TID].release_journal is not None
+    assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=11)) == 0
+
+
+def test_r2a_journal_pending_untouched_is_settled_by_step_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reserved id is still settled in the recovery tick, against the audit step 1 wrote."""
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert (_release_root(state_path) / "applied" / f"{rid}.json").exists()
+    assert not pending.exists()
+    assert _dir(state_path, "rejected") == []
+
+
+def test_r2a_rejection_before_finish_writes_no_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """r1 #2: a rejection that appears after the state write and before the audit."""
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    (req,) = _dir(state_path, "pending")
+    rid = req["request_id"]
+    pending = _pending_file(state_path, rid)
+    real_finish = _CLI._finish_releases
+    made: list[Path] = []
+
+    def reject_then_finish(**kwargs: Any) -> list[str]:
+        made.append(_matching_rejection(state_path, rid, pending))
+        return list(real_finish(**kwargs))
+
+    monkeypatch.setattr(_CLI, "_finish_releases", reject_then_finish)
+    pending_before = pending.read_bytes()
+    capsys.readouterr()
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 1
+    assert len(made) == 1
+    rejected_before = made[0].read_bytes()
+    assert f"release {rid}: journal and rejection both present" in capsys.readouterr().err
+    assert not (_release_root(state_path) / "applied" / f"{rid}.json").exists()
+    assert pending.read_bytes() == pending_before
+    assert made[0].read_bytes() == rejected_before
+    assert _read_state(state_path)[_TID].release_journal is not None
+    assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=6)) == 1
+
+
+def test_r3_an_unreadable_conflicted_file_still_blocks_other_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r1 #3: INV-R3 holds for an unreadable pending file even when its id is conflicted."""
+    state_path = tmp_path / "head_skip.json"
+    rid_a, pending_a = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    state = _read_state(state_path)
+    rec_b = _parked(count=2)
+    rec_b.head_msg_id_at_launch = "msg-b1"
+    rec_b.terminal_head_msg_id = "msg-b1"
+    state["T-b"] = rec_b
+    _write_state(state_path, state)
+    assert _request(monkeypatch, state_path, thread_id="T-b", expect="msg-b1") == 0
+    _matching_rejection(state_path, rid_a, pending_a)
+    _unreadable_for(monkeypatch, {rid_a}, "unreadable")
+    pending_before = pending_a.read_bytes()
+
+    assert _decide_two(monkeypatch, state_path) == 0
+    assert _dir(state_path, "applied") == []
+    assert _read_state(state_path)["T-b"].launches_same_head == 2
+    assert _read_state(state_path)["T-b"].release_journal is None
+    assert pending_a.read_bytes() == pending_before
+
+
 # --- INV-W (Bohr msg-12324 / msg-12326): ids made by request-release, published without replace --
 
 
@@ -1708,6 +1807,22 @@ def test_w_temp_removed_before_link_is_not_published(
     assert captured.out == ""
     pending_dir = _release_root(state_path) / "pending"
     assert list(pending_dir.iterdir()) == []
+
+
+def test_w_existing_temp_is_not_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """r1 #4: a temp file this call did not create survives its failed publication."""
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    tmp = _release_root(state_path) / "pending" / ".deadbeef.tmp"
+    tmp.parent.mkdir(parents=True)
+    tmp.write_bytes(b"another publisher's payload")
+    monkeypatch.setattr(_CLI, "_new_request_id", lambda: "deadbeef")
+    assert _request(monkeypatch, state_path) == 2
+    assert "request not published" in capsys.readouterr().err
+    assert tmp.read_bytes() == b"another publisher's payload"
+    assert not _pending_file(state_path, "deadbeef").exists()
 
 
 def _tmp_unlink_patched(monkeypatch: pytest.MonkeyPatch, exc: type[OSError]) -> list[str]:
