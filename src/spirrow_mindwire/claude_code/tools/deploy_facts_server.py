@@ -143,7 +143,11 @@ _PUSH_OUTCOME = {
 # that occurrence is the wrapper's own; when it occurs more than once the field is withheld
 # (``None``), never guessed. Pinned by ``tests/test_deploy_facts_server.py::
 # test_a_field_token_inside_a_diagnostic_is_never_taken_for_the_field``.
-_HEAD_AT_START_RE = re.compile(r"\A head=(msg-\d{1,12})(?= )")
+# One spelling of the message id for both prefix readers below, so ``head`` and ``rules_commit``
+# accept the same ids (#694 PR-gate round 4 advisory, Bohr msg-12211). Pinned by
+# ``tests/test_deploy_facts_server.py::test_head_and_rules_commit_accept_the_same_message_ids``.
+_MSG_ID = r"msg-\d{1,12}"
+_HEAD_AT_START_RE = re.compile(rf"\A head=({_MSG_ID})(?= )")
 _RULES_HASH_ANCHOR = " rules_hash="
 _RULES_HASH_VALUE_RE = re.compile(
     r"([0-9a-f]{8,128}|absent)(?= \(rules_hash_error: | rules_snapshot=| rules_commit=| rules=)"
@@ -165,7 +169,7 @@ _RULES_HASH_VALUE_RE = re.compile(
 # and ends at `` rules=``. Cost, accepted (Bohr msg-12188): a line with a real Jev lookup failure
 # also has its commit withheld; it stays on the judgement log and annotation (#695).
 _RULES_COMMIT_PREFIX_RE = re.compile(
-    r"\A head=msg-\d{1,12}(?: replaced=\S+)? jev=(?:present|absent)(?= rules_hash=)"
+    rf"\A head={_MSG_ID}(?: replaced=\S+)? jev=(?:present|absent)(?= rules_hash=)"
 )
 _RULES_COMMIT_RUN_RE = re.compile(
     r"(?:[0-9a-f]{8,128}|absent)"

@@ -14,6 +14,11 @@ or ``decision=split`` (exit 3); see :mod:`spirrow_mindwire.naysayer.pr_diff_size
 settled-disposition carve-out would close; ``--tick`` is the sweep's call and does nothing unless
 ``sweep.json``'s ``settled_close.enabled`` is true. See :mod:`spirrow_mindwire.settled_close`.
 
+``mindwire pr-ownership --pr o/r#N [--pr ...] --projects a,b`` (T-out-of-loop-develop-prs-have-no-
+merger) prints, read-only, the evidence rows of every unresolved loop thread whose latest message
+carries the PR (``confirmed`` / ``reviewing`` / ``handed_to_human`` with the relay's head) and an
+``unread`` flag; see :mod:`spirrow_mindwire.pr_ownership`.
+
 ``mindwire clone-check --repo-dir <dir>`` (T-clone-guard-pin-ignored-only-in-mindwire, design
 v2.1 D-3c, Bohr msg-6162 / msg-6164) re-judges a shared clone the sweep wrapper has parked after a
 dirty-clone exit 8. It runs exactly what the dispatcher runs before a dispatch —
@@ -152,6 +157,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .settled_close.__main__ import add_arguments as add_settled_close_arguments
 
     add_settled_close_arguments(settled)
+    own = sub.add_parser(
+        "pr-ownership",
+        help="which unresolved loop threads carry a PR on their latest message (read only, JSON)",
+    )
+    from .pr_ownership import add_arguments as add_pr_ownership_arguments
+
+    add_pr_ownership_arguments(own)
     drift = sub.add_parser(
         "ledger-drift",
         help="ledger_drift: where the task ledger lags merged PRs / open threads (read only)",
@@ -223,6 +235,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .settled_close.__main__ import run as run_settled_close
 
         raise SystemExit(run_settled_close(args))
+    if args.command == "pr-ownership":
+        from .pr_ownership import run as run_pr_ownership
+
+        raise SystemExit(run_pr_ownership(args))
     if args.command == "ledger-drift":
         from .ledger_drift.__main__ import run as run_ledger_drift
 
