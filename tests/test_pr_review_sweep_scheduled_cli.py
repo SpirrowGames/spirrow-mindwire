@@ -757,14 +757,15 @@ def test_record_without_latch_missing_calls_for_no_stop(tmp_path: Path) -> None:
     assert tick.seen[0][1].enabled is True and record["stops"] == []
 
 
-@pytest.mark.parametrize("tail", ['{"run_id": "x", "stopp', "[1, 2]"])
-def test_unreadable_last_record_latches_and_makes_the_run_dry(tmp_path: Path, tail: str) -> None:
+@pytest.mark.parametrize("tail", [b'{"run_id": "x", "stopp', b"[1, 2]", b"\xff"])
+def test_unreadable_last_record_latches_and_makes_the_run_dry(tmp_path: Path, tail: bytes) -> None:
     """PR #709 gate round 2 #1: a last record that cannot be read could be a stopped run
     whose latch was lost, so it latches (fail-closed). The next record starts on its own
-    line, so after ``clear-latch`` runs close again."""
+    line, so after ``clear-latch`` runs close again — also when the damaged line is not
+    UTF-8 (gate round 3 #2: only the last line is decoded)."""
     _run(_Tick(), tmp_path, enable=False)
     record_file = next((tmp_path / cli.RUNS_DIR).glob("*.jsonl"))
-    with record_file.open("a", encoding="utf-8", newline="\n") as fh:
+    with record_file.open("ab") as fh:
         fh.write(tail)
     tick = _Tick()
     record, _ = _run(tick, tmp_path)
@@ -775,3 +776,39 @@ def test_unreadable_last_record_latches_and_makes_the_run_dry(tmp_path: Path, ta
     tick = _Tick()
     _run(tick, tmp_path)
     assert tick.seen[0][1].enabled is True
+
+
+def test_unlistable_runs_dir_latches_and_makes_the_run_dry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #709 gate round 3 #1: a ``runs/`` that exists but cannot be listed is not an
+    empty history. With an unresolved ``latch_missing`` record behind it and no marker or
+    latch, the run latches and stays dry; a missing ``runs/`` is still no history."""
+    assert cli.last_record(tmp_path) == (None, None)
+
+    def failing(path: Path, text: str) -> None:
+        if path.name in (cli.RUNNING_FILE, cli.LATCH_FILE):
+            raise OSError("create disk said no")
+        atomic_write_text(path, text)
+
+    monkeypatch.setattr(cli, "atomic_write_text", failing)
+    first, _ = _run(_Tick(aborted=True), tmp_path)
+    assert first["latch_missing"] is True and cli.read_latch(tmp_path) is None
+    monkeypatch.undo()
+
+    runs = tmp_path / cli.RUNS_DIR
+    real_scandir = os.scandir
+
+    def denied(path: Any) -> Any:
+        if Path(path) == runs:
+            raise PermissionError(13, "listing denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    record, problem = cli.last_record(tmp_path)
+    assert record is None and problem is not None and "listing denied" in problem
+    tick = _Tick()
+    second, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False and second["closed"] == []
+    assert second["stops"][0].startswith("last run record unreadable: run records unreadable")
+    assert cli.read_latch(tmp_path) is not None

@@ -354,24 +354,35 @@ def append_record(state_dir: Path, record: dict[str, Any], started_at: datetime)
 def last_record(state_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
     """The latest run record and ``None``, or ``None`` and why it could not be read.
 
-    The latest record is the last non-blank line of the latest ``runs/*.jsonl``. No record
-    at all is ``(None, None)``. Pinned by
-    ``tests/test_pr_review_sweep_scheduled_cli.py::test_unreadable_last_record_latches_and_makes_the_run_dry``.
+    The latest record is the last non-blank line of the latest ``runs/*.jsonl``. No
+    ``runs/`` directory, or no record in it, is ``(None, None)``; a ``runs/`` that exists
+    but cannot be listed is a problem, not an empty history (PR #709 gate round 3 #1:
+    ``Path.glob`` swallows scanning errors, ``os.scandir`` does not). Only the last line is
+    decoded, so a damaged byte earlier in the file does not hide a later record (round 3
+    #2). Pinned by
+    ``tests/test_pr_review_sweep_scheduled_cli.py::test_unreadable_last_record_latches_and_makes_the_run_dry``
+    and ``::test_unlistable_runs_dir_latches_and_makes_the_run_dry``.
     """
+    runs = state_dir / RUNS_DIR
     try:
-        files = sorted(p for p in (state_dir / RUNS_DIR).glob("*.jsonl") if p.is_file())
+        with os.scandir(runs) as it:
+            files = sorted(Path(e.path) for e in it if e.name.endswith(".jsonl") and e.is_file())
+    except FileNotFoundError:
+        return None, None
     except OSError as exc:
         return None, f"run records unreadable: {exc}"
     for path in reversed(files):
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            data = path.read_bytes()
+        except OSError as exc:
             return None, f"{path.name}: unreadable: {exc}"
-        lines = [line for line in text.splitlines() if line.strip()]
+        lines = [line for line in data.split(b"\n") if line.strip()]
         if not lines:
             continue
         try:
-            record = json.loads(lines[-1])
+            record = json.loads(lines[-1].decode("utf-8"))
+        except UnicodeDecodeError:
+            return None, f"{path.name}: last record is not UTF-8"
         except json.JSONDecodeError:
             return None, f"{path.name}: last record is not JSON"
         if not isinstance(record, dict):
