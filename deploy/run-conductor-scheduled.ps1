@@ -8314,6 +8314,8 @@ try {
     # Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick): the saved class orders
     # the role lane; missing / bad state keeps the old order. Read once, at the start of the tick.
     $roleClassState = ConvertTo-RoleClassState (Get-JsonState -Path $roleClassStatePath)
+    # The value as of the current run: moves only when a save this tick succeeds.
+    $roleClassCurrent = $roleClassState
     $roleClassOldest = Get-RoleClassOldestWait -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
         -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey
     $shortLaunched = 0
@@ -9502,20 +9504,22 @@ try {
                 -RawFallback $rawFallback -BlockedTarget $phraseDetail
         }
 
-        if ($lane -eq 'role' -and $turnClass -eq 'short' -and
-            (Get-SweepElapsedSeconds -Since $runStartedUtc -Now (Get-SweepNowUtc)) -gt 600) { $shortOver600++ }
+        if (Test-ShortDurationOver -Lane $lane -TurnClass $turnClass `
+                -ElapsedSeconds (Get-SweepElapsedSeconds -Since $runStartedUtc -Now (Get-SweepNowUtc))) { $shortOver600++ }
+        # Role-lane alternation: the lib decides the transition for every launched run (a worked role
+        # run, or a zero-round run of the class that went first this tick, which then yields).
+        $roleClassStep = Get-RoleClassTransition -Current $roleClassCurrent -TickStart $roleClassState `
+            -Lane $lane -Rounds ([int]$verdict.rounds) -TurnClass $turnClass
+        if ($roleClassStep.Save) {
+            $roleClassSaved = Save-RoleClassState -Value $roleClassStep.Value `
+                -Write { param($st) Save-JsonState -Path $roleClassStatePath -State $st } `
+                -Log { param($m) Confirm-LogWorthKeeping; Write-Log "WARN $m" }
+            if ($roleClassSaved) { $roleClassCurrent = $roleClassStep.Value }
+        }
         if ($verdict.rounds -gt 0) {
             $dispositions[$cand.key] = 'worked'
             $didWork = $true
-            # Role-lane alternation: a worked role run rewrites the saved class (and only that does).
-            if ($lane -eq 'role') {
-                $roleClassWorked = $turnClass
-                $nextRoleClass = Get-NextRoleClassState -Current $roleClassState -Lane $lane `
-                    -Rounds $verdict.rounds -TurnClass $turnClass
-                $null = Save-RoleClassState -Value $nextRoleClass `
-                    -Write { param($st) Save-JsonState -Path $roleClassStatePath -State $st } `
-                    -Log { param($m) Confirm-LogWorthKeeping; Write-Log "WARN $m" }
-            }
+            if ($lane -eq 'role') { $roleClassWorked = $turnClass }
             # Gate lane: work does not end the sweep (msg-5586 §2). Role lane: it does, as before.
             if ((Get-PostRunAction -Lane $lane -Rounds $verdict.rounds) -eq 'break') {
                 Write-Log "thread did work (rounds=$($verdict.rounds), reason=$($verdict.reason)) — sweep done"

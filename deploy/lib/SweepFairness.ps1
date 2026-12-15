@@ -48,9 +48,15 @@
 #   state `short`             -> normal (oldest first), then short (oldest first)
 #   state `normal`            -> short (oldest first), then normal (oldest first)
 #   missing / unknown / bad   -> the order as before (oldest launch_wait_since first, no class)
-# The value is rewritten only when a role-lane candidate ends with rounds > 0, to that candidate's
-# class (Get-NextRoleClassState); a gate-only, Summon-only, budget-cut, empty, all-rounds-0,
-# not-launched or aborted tick keeps it. Admission, the gate-before-role invariant, the post-run
+# The value is rewritten when a role-lane candidate ends with rounds > 0, to that candidate's class,
+# and also when a role-lane candidate of the class that went FIRST this tick (the class the
+# tick-start value preferred) ends with rounds = 0: the preferred class then yields first place to
+# the other class on the next tick (Get-RoleClassTransition; PR #703 gate round 1 finding 1: without
+# the yield, a preferred candidate that spends the budget for zero rounds every tick would keep
+# first place forever, overriding the age-based recovery the old order had). A gate-only,
+# Summon-only, budget-cut, empty, not-launched or aborted tick keeps it, and so does a zero-round
+# run of the class that did not go first, or any zero-round run under a missing / bad value (the
+# old order's age recovery already applies there). Admission, the gate-before-role invariant, the post-run
 # break and the number of worked role turns per tick (one) are unchanged: this is an order, not a
 # lane. Guarantee: while both classes keep a workable candidate AND every worked tick's value is
 # saved and read back, at most every other worked tick is short. A failed save loses that
@@ -212,11 +218,16 @@ $script:RoleClassStateKey = 'last_worked_role_class'
 
 # The verdict's turn class: 'short' only when decide said exactly `short`; anything else (missing,
 # an older decide, garbage) is 'normal', the side that keeps the old order.
+# The raw value must itself be a string: string interpolation would turn a one-element array
+# `["short"]` into "short" (PR #703 gate round 1 finding 2). Pinned by tests/Test-SweepFairness.ps1
+# "turn class: a non-string turn_class (array, number, object) is normal".
 function Get-SweepTurnClass {
     param($Verdict)
-    if ($null -ne $Verdict -and $Verdict.PSObject.Properties.Name -contains 'turn_class' -and
-        "$($Verdict.turn_class)" -ceq 'short') { return 'short' }
-    if ($Verdict -is [hashtable] -and "$($Verdict['turn_class'])" -ceq 'short') { return 'short' }
+    if ($null -eq $Verdict) { return 'normal' }
+    $raw = $null
+    if ($Verdict -is [hashtable]) { $raw = $Verdict['turn_class'] }
+    elseif ($Verdict.PSObject.Properties.Name -contains 'turn_class') { $raw = $Verdict.turn_class }
+    if ($raw -is [string] -and $raw -ceq 'short') { return 'short' }
     return 'normal'
 }
 
@@ -232,16 +243,36 @@ function ConvertTo-RoleClassState {
     return $null
 }
 
-# The state after one candidate's run. Rewritten only by a role-lane run that did work (rounds > 0),
-# to that run's class; every other run keeps $Current (which may be $null).
-function Get-NextRoleClassState {
-    param([AllowNull()][string]$Current, [string]$Lane, [int]$Rounds, [string]$TurnClass)
-    if ($Lane -eq 'role' -and $Rounds -gt 0) {
-        if ($TurnClass -ceq 'short') { return 'short' }
-        return 'normal'
+# The state transition after one launched candidate's run, and the one place that decides it (the
+# wrapper calls this after EVERY launched run and saves only when Save is true; the test simulator
+# does the same). $TickStart is the value read at the start of the tick (it ordered this tick);
+# $Current is the value as of this run (equal to $TickStart until a save this tick succeeded).
+#   not the role lane                                  -> keep, no save
+#   role, rounds > 0                                   -> that run's class, save
+#   role, rounds = 0, $TickStart valid, and the run's
+#     class is the one that went first this tick       -> that run's class (yield), save if changed
+#   role, rounds = 0, otherwise                        -> keep, no save
+# Returns @{ Value = 'short'|'normal'|$null; Save = $true|$false }.
+function Get-RoleClassTransition {
+    param([AllowNull()][string]$Current, [AllowNull()][string]$TickStart, [string]$Lane, [int]$Rounds,
+          [string]$TurnClass)
+    $keep = if ([string]::IsNullOrEmpty($Current)) { $null } else { $Current }
+    if ($Lane -ne 'role') { return @{ Value = $keep; Save = $false } }
+    $cls = if ($TurnClass -ceq 'short') { 'short' } else { 'normal' }
+    if ($Rounds -gt 0) { return @{ Value = $cls; Save = $true } }
+    $start = if ($TickStart -ceq 'short' -or $TickStart -ceq 'normal') { $TickStart } else { $null }
+    if ($null -ne $start -and $cls -cne $start) {
+        return @{ Value = $cls; Save = ($cls -cne $keep) }
     }
-    if ([string]::IsNullOrEmpty($Current)) { return $null }
-    return $Current
+    return @{ Value = $keep; Save = $false }
+}
+
+# short_duration_gt_600s: a role-lane short run whose own wall time is strictly over the threshold.
+# Rounds play no part (a zero-round short run counts too). Pinned by tests/Test-SweepFairness.ps1
+# "short duration: ...".
+function Test-ShortDurationOver {
+    param([string]$Lane, [string]$TurnClass, [double]$ElapsedSeconds, [double]$ThresholdSeconds = 600)
+    return ($Lane -eq 'role' -and $TurnClass -ceq 'short' -and $ElapsedSeconds -gt $ThresholdSeconds)
 }
 
 # Save the state through the caller's writer. The one I/O-shaped helper here, and it does no I/O

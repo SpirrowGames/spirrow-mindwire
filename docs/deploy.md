@@ -773,8 +773,11 @@ relay (the column-zero `MERGE-SELF:` line) naming a persona, `normal` for everyt
 (`src/spirrow_mindwire/conductor/turn_class.py`). On a head-cache hit the class comes from the
 head_skip record's `last_observed_merge_self` for that same head. Inside the role lane only, the
 order alternates on one saved value, `last_worked_role_class` in `state\role-class.json`:
-`short` → normal first, `normal` → short first, missing or unreadable → the order as before. Only a
-role-lane run that did work (`rounds > 0`) rewrites it. Admission, the gate-before-role rule, the
+`short` → normal first, `normal` → short first, missing or unreadable → the order as before. A
+role-lane run that did work (`rounds > 0`) rewrites it to its class. A zero-round role-lane run of
+the class that went first this tick also rewrites it to its class, so that class yields first place
+on the next tick (otherwise a preferred candidate that spends the budget for zero rounds every tick
+would keep first place forever). Nothing else rewrites it. Admission, the gate-before-role rule, the
 post-run break and the one worked role turn per tick are unchanged. A failed save is logged as
 `sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
 alternation is not guaranteed. Every tick logs one line:
