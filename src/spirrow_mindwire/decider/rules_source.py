@@ -49,8 +49,8 @@ from typing import Any, Literal, Protocol
 
 from spirrow_mindwire.decider.questions import TierCRules, TierCRulesError, parse_tierc_rules
 
-DEFAULT_DOCS_PATH = "spirrow-mindwire/spec/tierc_rules.toml"
-"""spirrow-docs 内の正本のパス (Bohr msg-11809 Obj-1-7)。"""
+DEFAULT_DOCS_PATH = "docs/platform/tierc_rules.toml"
+"""spirrow-docs 内の正本のパス (Bohr msg-11809 Obj-1-7、msg-12211 §2 で変更)。"""
 
 DEFAULT_CLONE_DIRNAME = "spirrow-docs-ro"
 """``<data_dir>`` 直下の既定の clone 名 (``git clone --no-checkout`` で作る、§3)。"""

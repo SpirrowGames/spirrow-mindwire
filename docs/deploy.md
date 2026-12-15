@@ -441,7 +441,7 @@ Three rules are load-bearing:
 ### Tier-C rules (six articles) — read from spirrow-docs
 
 T-tierc-rules-source-in-spirrow-docs (Fermi msg-11806 D-1…D-6, Bohr msg-11809 rev.2, Einstein
-msg-11810). The canonical text of the six articles is `spirrow-mindwire/spec/tierc_rules.toml` on
+msg-11810). The canonical text of the six articles is `docs/platform/tierc_rules.toml` on
 spirrow-docs `main`. It changes only through a spirrow-docs PR that Takahito merges. The conductor
 no longer has a local rules file: `<data_dir>/config/tierc_rules.toml`, `[decider.tierc].rules_path`,
 the packaged template and `mindwire init-config tierc-rules` are gone.
@@ -477,7 +477,7 @@ its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
    (no write access). Point the clone's SSH at it.
 2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
 3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present.
-4. Order: the spirrow-docs PR that adds `spirrow-mindwire/spec/tierc_rules.toml` must be merged
+4. Order: the spirrow-docs PR that adds `docs/platform/tierc_rules.toml` must be merged
    **before** this code is deployed. If it is not, the clone has no file and the conductor refuses
    to start. That is safe, but it does not run.
 5. Restart the conductor and check its startup log for

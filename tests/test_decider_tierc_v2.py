@@ -503,7 +503,7 @@ def test_config_defaults(tmp_path: Path) -> None:
     s = MindwireSettings()
     assert s.decider.tierc.questions == "tierc-v2"
     assert s.decider.tierc.rules_path is None
-    assert s.decider.tierc.source.docs_path == "spirrow-mindwire/spec/tierc_rules.toml"
+    assert s.decider.tierc.source.docs_path == "docs/platform/tierc_rules.toml"
     assert s.decider.tierc.source.fetch_min_interval_s == 300.0
 
 

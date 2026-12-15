@@ -731,3 +731,29 @@ def test_rules_commit_is_read_only_after_the_closed_vocabulary_prefix() -> None:
     # (c) a head that is not msg-N is withheld.
     dash = f" head=- jev=present rules_hash={RULES_SHA} rules_commit={other} rules=absent"
     assert _rules_commit_field(dash) is None
+
+
+@pytest.mark.parametrize(
+    ("head", "ok"),
+    [
+        ("msg-7", True),
+        ("msg-123456789012", True),
+        ("msg-1234567890123", False),
+        ("msg-", False),
+        ("msg-x", False),
+        ("-", False),
+        ("MSG-7", False),
+    ],
+)
+def test_head_and_rules_commit_accept_the_same_message_ids(head: str, ok: bool) -> None:
+    """#694 PR-gate round 4 advisory (Bohr msg-12211): ``head`` and ``rules_commit`` are read
+    behind one shared message-id fragment, so for the same line they accept or reject together."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        _push_fields,
+        _rules_commit_field,
+    )
+
+    commit = "e" * 40
+    rest = f" head={head} jev=present rules_hash={RULES_SHA} rules_commit={commit} rules=absent"
+    assert (_push_fields(rest)[0] == head) is ok
+    assert (_rules_commit_field(rest) == commit) is ok
