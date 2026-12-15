@@ -507,6 +507,16 @@ def test_config_defaults(tmp_path: Path) -> None:
     assert s.decider.tierc.source.fetch_min_interval_s == 300.0
 
 
+def test_config_docs_path_default_is_the_rules_source_default() -> None:
+    """PR-gate #706 advisory 1: the canonical path is written in ``config.py`` and in
+    ``rules_source.DEFAULT_DOCS_PATH``. ``config`` does not import ``decider``, so the two literals
+    stay separate; this test makes a migration that updates only one of them red."""
+    from spirrow_mindwire.config import DeciderTierCSourceConfig
+    from spirrow_mindwire.decider.rules_source import DEFAULT_DOCS_PATH
+
+    assert DeciderTierCSourceConfig().docs_path == DEFAULT_DOCS_PATH
+
+
 # --------------------------------------------------------------------------- hook
 
 

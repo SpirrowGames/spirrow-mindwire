@@ -476,7 +476,11 @@ its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
 1. Register a **read-only** deploy key for spirrow-docs and place its private key on the executor
    (no write access). Point the clone's SSH at it.
 2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
-3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present.
+3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present. Also check
+   `[decider.tierc.source].docs_path`: if it is set to the earlier default
+   `spirrow-mindwire/spec/tierc_rules.toml`, remove it (or set it to
+   `docs/platform/tierc_rules.toml`). An override is kept across the upgrade, and the old path
+   is not where the file lives on spirrow-docs: the same outcome as step 4.
 4. Order: the spirrow-docs PR that adds `docs/platform/tierc_rules.toml` must be merged
    **before** this code is deployed. If it is not, the clone has no file and the conductor refuses
    to start. That is safe, but it does not run.
