@@ -1018,6 +1018,14 @@ Check "(ii) state short: normal (oldest first) then short" ($ordS -eq 'p/T-n1,p/
 $stOld = @{ 'p/T-s2' = @{ launch_wait_since = $t0.AddHours(-2).ToString('o') } }
 $ordW = @((Get-OrderedSweepCandidates -Candidates $cAlt -Verdicts $vAlt -EvaluatedState $stOld -Now $t0 -LastServedRoleClass 'normal') | ForEach-Object { $_.key }) -join ','
 Check "(i) inside a class, oldest launch_wait_since first" ($ordW -eq 'p/T-s2,p/T-s1,p/T-n1,p/T-n2') "got=$ordW"
+# With only one class queued, the saved value cannot put the other class first: that class goes
+# first on every tick (PR #703 gate round 3 finding 1, the single-class case of the guarantee).
+$cOneN = @((New-Cand 'p/T-n1'), (New-Cand 'p/T-n2'))
+$ordOneN = @((Get-OrderedSweepCandidates -Candidates $cOneN -Verdicts $vAlt -EvaluatedState @{} -Now $t0 -LastServedRoleClass 'normal') | ForEach-Object { $_.key }) -join ','
+Check "single class: only normals queued under state normal, normal still goes first" ($ordOneN -eq 'p/T-n1,p/T-n2') "got=$ordOneN"
+$cOneS = @((New-Cand 'p/T-s1'), (New-Cand 'p/T-s2'))
+$ordOneS = @((Get-OrderedSweepCandidates -Candidates $cOneS -Verdicts $vAlt -EvaluatedState @{} -Now $t0 -LastServedRoleClass 'short') | ForEach-Object { $_.key }) -join ','
+Check "single class: only shorts queued under state short, short still goes first" ($ordOneS -eq 'p/T-s1,p/T-s2') "got=$ordOneS"
 
 # (iii) both classes wait for 6 ticks, a role works every tick: normal works at least 3 times, and
 # no two worked ticks in a row are both short.
