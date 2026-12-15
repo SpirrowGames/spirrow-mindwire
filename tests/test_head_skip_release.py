@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,16 +78,9 @@ def _fake_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_CLI, "StreamableHttpChatroomMcp", lambda *_a, **_k: fake)
 
 
-#: The module's own value, read before any fixture patches it (gate #701 round 3, msg-12256).
+#: The module's own value, read at import (follow-up to #701, Bohr msg-12322 Obj-6-3). No fixture
+#: patches it: every test runs on the production value unless it opts out itself.
 _RELEASES_SHIPPED_AS_IMPORTED: Any = _CLI.RELEASES_SHIPPED
-
-
-@pytest.fixture(autouse=True)
-def _releases_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Operator release is off in this release; the tests below exercise the code as it will run
-    once the follow-up turns it on. The ``test_off_*`` tests opt out by restoring the module's own
-    value."""
-    monkeypatch.setattr(_CLI, "RELEASES_SHIPPED", True)
 
 
 def _parked(count: int = 2, terminal_head: str = _HEAD) -> Record:
@@ -1048,6 +1042,7 @@ def test_g_positive_control_a_real_rejection_settles_the_pending_request(
         _T0,
         request=req,
         request_sha256=hashlib.sha256(body).hexdigest(),
+        conflicted=frozenset(),
     )
     assert not pending.exists()
     pending.write_bytes(body)
@@ -1198,11 +1193,12 @@ def test_f_a_raising_judgement_leaves_that_file_pending_and_the_neighbour_applie
     assert state["T-b"].launches_same_head == 0
 
 
-# --- gate #701 round 3 (Bohr msg-12256): operator release is off in this release ---------------
+# --- the RELEASES_SHIPPED switch (gate #701 r3 msg-12256; follow-up msg-12322 Obj-6-3) ----------
 
 
 def _releases_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_CLI, "RELEASES_SHIPPED", _RELEASES_SHIPPED_AS_IMPORTED)
+    """Explicit opt-in to the switched-off configuration; the module itself ships with ``True``."""
+    monkeypatch.setattr(_CLI, "RELEASES_SHIPPED", False)
 
 
 def _tree(root: Path) -> dict[str, bytes]:
@@ -1211,8 +1207,26 @@ def _tree(root: Path) -> dict[str, bytes]:
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-def test_off_i_the_module_ships_with_release_turned_off() -> None:
-    assert _RELEASES_SHIPPED_AS_IMPORTED is False
+def test_off_i_the_module_ships_with_release_turned_on() -> None:
+    assert _RELEASES_SHIPPED_AS_IMPORTED is True
+    assert _CLI.RELEASES_SHIPPED is True
+
+
+def test_on_request_release_and_decide_work_with_the_real_constant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive control: no monkeypatch of the switch anywhere on this path."""
+    assert _CLI.RELEASES_SHIPPED is True
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    (req,) = _dir(state_path, "pending")
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=1)) == 0
+    assert _dir(state_path, "pending") == []
+    (applied,) = _dir(state_path, "applied")
+    assert applied["request_id"] == req["request_id"]
+    rec = _read_state(state_path)[_TID]
+    assert rec.launches_same_head == 0 and rec.terminal_stop_reason == ""
 
 
 def test_off_ii_request_release_exits_2_and_creates_nothing(
@@ -1245,6 +1259,7 @@ def test_off_iii_decide_applies_nothing_and_touches_no_release_file(
     assert rec.launches_same_head == 2
     assert rec.terminal_stop_reason == "no_progress_to_human"
     assert rec.release_journal is None
+
 
 # --- gate #701 round 3 (Bohr msg-12254): INV-R1 / INV-R2 / INV-R3 -------------------------------
 
@@ -1474,3 +1489,273 @@ def test_r3_positive_control_recovery_still_runs_while_a_file_is_unreadable(
         (_release_root(state_path) / "applied" / f"{rid}.json").read_text(encoding="utf-8")
     )
     assert audit["applied_at"] == t1.isoformat()
+
+
+# --- INV-R2a (Bohr msg-12322 / msg-12324): a journal next to a rejection is not reconciled ------
+
+
+def _journal_with_pending(
+    monkeypatch: pytest.MonkeyPatch, state_path: Path, *, audit: str
+) -> tuple[str, Path]:
+    """A release saved in state whose pending file is still there; its audit missing or present."""
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    (req,) = _dir(state_path, "pending")
+    rid = req["request_id"]
+    with monkeypatch.context() as m:
+        m.setattr(_CLI, "_remove_quietly", lambda _p: None)
+        if audit == "missing":
+            _fail_applied(m)
+            assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 1
+        else:
+            assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=5)) == 0
+    assert _read_state(state_path)[_TID].release_journal is not None
+    return rid, _pending_file(state_path, rid)
+
+
+def _matching_rejection(state_path: Path, rid: str, pending: Path) -> Path:
+    """A complete rejection of the pending bytes, as ``_reject(request=...)`` would write it."""
+    req = json.loads(pending.read_text(encoding="utf-8"))
+    body = {
+        **_complete_outcome(req, "rejected"),
+        "request_sha256": hashlib.sha256(pending.read_bytes()).hexdigest(),
+    }
+    path = _release_root(state_path) / "rejected" / f"{rid}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def test_r2a_journal_and_rejection_without_audit_keep_everything_and_refuse_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    rejected = _matching_rejection(state_path, rid, pending)
+    pending_before, rejected_before = pending.read_bytes(), rejected.read_bytes()
+    capsys.readouterr()
+
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert f"release {rid}: journal and rejection both present" in capsys.readouterr().err
+    assert pending.read_bytes() == pending_before
+    assert rejected.read_bytes() == rejected_before
+    assert not (_release_root(state_path) / "applied" / f"{rid}.json").exists()
+    assert _read_state(state_path)[_TID].release_journal is not None
+    before = state_path.read_bytes()
+    assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=11)) == 1
+    assert state_path.read_bytes() == before
+
+
+def test_r2a_journal_and_rejection_with_an_incomplete_audit_keep_everything_and_refuse_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="missing")
+    applied = _release_root(state_path) / "applied" / f"{rid}.json"
+    applied.parent.mkdir(parents=True, exist_ok=True)
+    applied.write_text("{}", encoding="utf-8")
+    rejected = _matching_rejection(state_path, rid, pending)
+    pending_before, rejected_before = pending.read_bytes(), rejected.read_bytes()
+
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert pending.read_bytes() == pending_before
+    assert rejected.read_bytes() == rejected_before
+    assert applied.read_text(encoding="utf-8") == "{}"
+    assert _read_state(state_path)[_TID].release_journal is not None
+    assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=11)) == 1
+
+
+def test_r2a_journal_and_rejection_with_a_complete_audit_keep_everything_and_allow_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    rid, pending = _journal_with_pending(monkeypatch, state_path, audit="present")
+    applied = _release_root(state_path) / "applied" / f"{rid}.json"
+    applied_before = applied.read_bytes()
+    rejected = _matching_rejection(state_path, rid, pending)
+    pending_before, rejected_before = pending.read_bytes(), rejected.read_bytes()
+    capsys.readouterr()
+
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=10)) == 0
+    assert f"release {rid}: journal and rejection both present" in capsys.readouterr().err
+    assert pending.read_bytes() == pending_before
+    assert rejected.read_bytes() == rejected_before
+    assert applied.read_bytes() == applied_before
+    assert _commit_launch(monkeypatch, state_path, _T0 + timedelta(minutes=11)) == 0
+
+
+def test_r2a_settle_pending_refuses_a_conflicted_stem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second check at the deletion point: a caller that skipped the intake guard still
+    cannot remove a conflicted pending file, even with a complete matching outcome."""
+    state_path = tmp_path / "head_skip.json"
+    req = _pending_request(monkeypatch, state_path)
+    pending = _pending_file(state_path, req["request_id"])
+    _matching_rejection(state_path, req["request_id"], pending)
+    root = _release_root(state_path)
+    assert not _CLI._settle_pending(root, pending, conflicted={req["request_id"]})
+    assert pending.exists()
+    assert _CLI._settle_pending(root, pending, conflicted=frozenset())
+    assert not pending.exists()
+
+
+# --- INV-W (Bohr msg-12324 / msg-12326): ids made by request-release, published without replace --
+
+
+def _request_payload(state_path: Path, **extra: Any) -> list[str]:
+    payload = {
+        "thread_id": _TID,
+        "project": _PROJECT,
+        "expect_head_msg_id": _HEAD,
+        "actor": "Fermi",
+        "reason": "duplicate session-board row closed (msg-11728)",
+        **extra,
+    }
+    return [
+        "--state-file",
+        str(state_path),
+        "--mode",
+        "request-release",
+        "--payload",
+        json.dumps(payload),
+        "--now-iso",
+        _T0.isoformat(),
+    ]
+
+
+def test_w_a_caller_supplied_request_id_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    argv = _request_payload(state_path, request_id="caller-chosen")
+    assert _run(monkeypatch, *argv) == 2
+    assert "carries request_id" in capsys.readouterr().err
+    assert not _release_root(state_path).exists()
+
+
+def test_w_two_identical_submissions_get_two_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    assert _request(monkeypatch, state_path) == 0
+    assert _request(monkeypatch, state_path) == 0
+    rids = [p["request_id"] for p in _dir(state_path, "pending")]
+    assert len(rids) == 2 and rids[0] != rids[1]
+    assert all(len(r) == 32 and int(r, 16) >= 0 for r in rids)
+
+
+@pytest.mark.parametrize("sub", ["pending", "applied", "rejected"])
+def test_w_a_generated_id_already_present_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sub: str
+) -> None:
+    """The public interface cannot republish an occupied name, even if the generator repeats."""
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    taken = _release_root(state_path) / sub / "deadbeef.json"
+    taken.parent.mkdir(parents=True)
+    taken.write_bytes(b'{"occupied": true}')
+    root_before = _tree(_release_root(state_path))
+    monkeypatch.setattr(_CLI, "_new_request_id", lambda: "deadbeef")
+    assert _request(monkeypatch, state_path) == 2
+    assert _tree(_release_root(state_path)) == root_before
+
+
+def test_w_a_request_is_invisible_to_decide_until_it_is_linked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    real_link = os.link
+    linked: list[str] = []
+
+    def decide_then_link(src: Any, dst: Any) -> None:
+        linked.append(Path(dst).name)
+        assert Path(src).name.endswith(".tmp") and Path(src).exists()
+        assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=1)) == 0
+        assert _dir(state_path, "applied") == [] and _dir(state_path, "rejected") == []
+        real_link(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(_CLI.os, "link", decide_then_link)
+        assert _request(monkeypatch, state_path) == 0
+    assert len(linked) == 1  # published through the link, not by a replace
+    assert _read_state(state_path)[_TID].launches_same_head == 2
+    assert len(_dir(state_path, "pending")) == 1
+    assert _decide(monkeypatch, state_path, now=_T0 + timedelta(minutes=2)) == 0
+    assert len(_dir(state_path, "applied")) == 1
+    assert _read_state(state_path)[_TID].launches_same_head == 0
+
+
+def test_w_temp_removed_before_link_is_not_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    real_link = os.link
+
+    def cleanup_then_link(src: Any, dst: Any) -> None:
+        Path(src).unlink()
+        real_link(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(_CLI.os, "link", cleanup_then_link)
+        assert _request(monkeypatch, state_path) == 2
+    captured = capsys.readouterr()
+    assert "request not published" in captured.err
+    assert captured.out == ""
+    pending_dir = _release_root(state_path) / "pending"
+    assert list(pending_dir.iterdir()) == []
+
+
+def _tmp_unlink_patched(monkeypatch: pytest.MonkeyPatch, exc: type[OSError]) -> list[str]:
+    real_unlink = Path.unlink
+    hits: list[str] = []
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".tmp"):
+            hits.append(self.name)
+            if exc is FileNotFoundError:
+                real_unlink(self)  # an operator's live cleanup got there first
+            raise exc(f"simulated {exc.__name__}")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    return hits
+
+
+def test_w_temp_removed_after_link_still_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    capsys.readouterr()
+    with monkeypatch.context() as m:
+        hits = _tmp_unlink_patched(m, FileNotFoundError)
+        assert _request(monkeypatch, state_path) == 0
+    captured = capsys.readouterr()
+    rid = json.loads(captured.out)["request"]["request_id"]
+    assert hits == [f".{rid}.tmp"]  # the post-link cleanup ran and found its file gone
+    published = json.loads(_pending_file(state_path, rid).read_text(encoding="utf-8"))
+    assert published["request_id"] == rid and published["actor"] == "Fermi"
+    assert len([ln for ln in captured.err.splitlines() if ln.strip()]) <= 1
+    assert list((_release_root(state_path) / "pending").glob("*.tmp")) == []
+
+
+def test_w_permission_error_after_link_still_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "head_skip.json"
+    _write_state(state_path, {_TID: _parked(count=2)})
+    capsys.readouterr()
+    with monkeypatch.context() as m:
+        _tmp_unlink_patched(m, PermissionError)
+        assert _request(monkeypatch, state_path) == 0
+    captured = capsys.readouterr()
+    rid = json.loads(captured.out)["request"]["request_id"]
+    assert _pending_file(state_path, rid).exists()
+    assert "was not removed" in captured.err
+    left = list((_release_root(state_path) / "pending").glob(".*.tmp"))
+    assert [p.name for p in left] == [f".{rid}.tmp"]

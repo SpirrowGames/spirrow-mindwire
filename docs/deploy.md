@@ -1501,11 +1501,6 @@ on a duplicate, `claim_holder=<uuid of the other row>`.
 
 ### Releasing a park by hand (T-terminal-stop-clear-keeps-same-head-launch-count)
 
-**Not available in this release.** `--mode request-release` refuses every request (exit 2, nothing
-written) and the sweep's `decide` applies none, until the follow-up PR to
-SpirrowGames/spirrow-mindwire#701 lands. Until then a terminal park cannot be released this way;
-the rest of this section describes the mechanism that PR turns on.
-
 When the cause of a park has been removed outside the thread (2026-12-09: a duplicate session
 board row), do **not** run `--mode commit-terminal` by hand and do not edit `head_skip.json`: it
 has one writer, the sweep, and a hand-run commit-terminal also kept `launches_same_head`, so the
@@ -1564,6 +1559,35 @@ uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_ski
   Anything less (a matching id alone, an outcome in both directories, a pending file edited after
   its outcome was written, even by one added field) leaves the pending file where it is, with a
   stderr line, and that thread is not released while it stays; resolve it by hand.
+- **A journal next to a rejection is not reconciled.** If a thread's `release_journal` names a
+  request id that also has a file in `rejected/` (only possible by hand: a file created or
+  restored there), the sweep writes no `applied/` file for it, keeps the journal, leaves every
+  file for that id as it is (the pending file too), applies no new release to that thread, and
+  prints `release <id>: journal and rejection both present; not reconciled` on every tick. While
+  `applied/<id>.json` is missing or incomplete `commit-launch` keeps refusing the thread; if it is
+  complete, the release was applied and audited and the thread may launch. Recover by hand:
+  remove the stray `rejected/<id>.json` (the sweep then completes the audit from the journal).
+- **How requests are written (INV-W).** Supported: submit with `--mode request-release`; withdraw
+  a request by deleting its `pending/<id>.json`; resubmit with `--mode request-release`, which
+  always gets a new id. `request-release` makes the id itself (`secrets.token_hex(16)`, 128 bits
+  from the OS random source) and refuses (exit 2, nothing written) a payload that carries a
+  `request_id`, or an id already present in `pending/`, `applied/` or `rejected/`. It writes the
+  whole request to `pending/.<id>.tmp`, closes it, and publishes it with `os.link` to
+  `pending/<id>.json`, which never replaces an existing file; the sweep never reads the `.tmp`
+  name. A successful link is the commit point: before it, any failure exits 2 with "request not
+  published" and nothing is queued (retrying is safe); after it, the command prints the request
+  and exits 0 even if removing the `.tmp` file then fails (one stderr warning). **Unsupported:**
+  creating, copying, restoring or editing a file in `pending/` by hand, and deleting
+  `pending/.*.tmp` files while the sweep or any `request-release` is running.
+- **Leftover `pending/.*.tmp` files** (a crash, or a failed post-link cleanup) are harmless and
+  ignored. Delete them only as offline maintenance, with the sweep and every `request-release`
+  stopped.
+- **The id is assumed never to repeat.** The existence check catches a new id equal to a name
+  still in `pending/`, `applied/` or `rejected/`; a collision with a withdrawn id is not detected.
+  At 128 random bits that risk is negligible and accepted; no record of withdrawn ids is kept.
+  Under that assumption, and with `.tmp` files cleaned only offline, no supported operation
+  republishes a settled or withdrawn name, so the bytes the sweep checked before removing a pending
+  file are the bytes it removes.
 - `--mode list-releases` prints pending / applied / rejected, read-only; an unreadable or
   malformed file is listed as such instead of failing the command, and it always exits 0.
 
