@@ -17,8 +17,13 @@ For each PR ref this returns:
 * ``unread`` — ``True`` when any thread that had to be read could not be (the listing of a
   project, or one thread). Evidence read from the other threads is still returned.
 * ``evidence`` — one row per thread, ``{project, thread, route, evidence_head}``, never collapsed
-  to one route: magickit drops the rows whose ``evidence_head`` is not the current head *before*
-  it ranks the routes, so a stale row in one thread cannot hide a live one in another.
+  to one route, so a stale row in one thread cannot hide a live one in another. The consumer's
+  head filter (msg-12302 §3, magickit's side) applies to ``confirmed`` and ``handed_to_human``
+  rows only: such a row whose ``evidence_head`` is not the current head — a different sha, or
+  ``None`` because the relay heading carried no sha — is set aside as unconfirmed evidence
+  *before* the routes are ranked. ``reviewing`` rows always carry ``None`` and are **not**
+  head-filtered: they are kept and ranked as they are. A ``None`` on a relay row means "head
+  unknown", not "stale head"; msg-12302 shows both as "no confirmed route for the current head".
 
 Only the **latest message** of each **unresolved** thread is read — the message the conductor
 reads to decide whose turn it is (ADR-2026-10-09-23 is the conductor model; its body was not read
@@ -218,8 +223,10 @@ async def read_threads(mcp: ToolCaller, projects: Iterable[str]) -> list[ThreadR
     """Every unresolved, non-skipped thread of ``projects`` with its latest message.
 
     A :class:`MagickitMcpError` from the listing yields one failed read for the project, and one
-    from a thread read (or a malformed payload) a failed read for that thread, so ``unread`` is
-    set (``tests/test_pr_ownership.py::test_listing_failure_sets_unread``,
+    from a thread read (or a payload :func:`thread_read_from_payload` cannot interpret) a failed
+    read for that thread, so ``unread`` is set
+    (``tests/test_pr_ownership.py::test_listing_failure_sets_unread``,
+    ``::test_malformed_thread_sets_unread_without_stale_evidence_and_keeps_healthy``,
     ``::test_unreadable_thread_in_pass_sets_unread_and_keeps_the_rest``). Other exceptions are
     not caught here. A thread that reads back as finished (closed between the listing and the
     read) is dropped (``::test_thread_resolved_at_read_time_is_dropped``).
@@ -247,14 +254,38 @@ async def _read_one(mcp: ToolCaller, project: str, thread_id: str) -> ThreadRead
         )
     except MagickitMcpError:
         return ThreadRead(project, thread_id, None, failed=True)
-    thread = payload.get("thread") if isinstance(payload, dict) else None
-    messages = payload.get("messages") if isinstance(payload, dict) else None
+    return thread_read_from_payload(project, thread_id, payload)
+
+
+def thread_read_from_payload(project: str, thread_id: str, payload: Any) -> ThreadRead:
+    """Turn one ``chatroom_get_thread`` payload into a :class:`ThreadRead` (pure).
+
+    "Could not establish" is kept apart from "established there is nothing": any payload this
+    cannot interpret is a **failed** read, never a clean absence and never an older message
+    promoted to the tail (``tests/test_pr_ownership.py::test_malformed_payload_is_a_failed_read``).
+    Failed: a non-dict envelope; ``thread`` not a dict; ``thread.status`` not a non-empty string;
+    ``messages`` not a list; a last element that is not a dict or whose ``content`` is not a
+    string. A finished status is a clean drop; an empty ``messages`` list is a clean "no
+    latest message" (``::test_empty_message_list_is_a_clean_absence``).
+    """
+    failed = ThreadRead(project, thread_id, None, failed=True)
+    if not isinstance(payload, dict):
+        return failed
+    thread = payload.get("thread")
+    messages = payload.get("messages")
     if not isinstance(thread, dict) or not isinstance(messages, list):
-        return ThreadRead(project, thread_id, None, failed=True)
-    if thread.get("status") in FINISHED_STATUSES:
+        return failed
+    status = thread.get("status")
+    if not isinstance(status, str) or not status.strip():
+        return failed
+    if status in FINISHED_STATUSES:
         return ThreadRead(project, thread_id, None)
-    rows = [m for m in messages if isinstance(m, dict)]
-    return ThreadRead(project, thread_id, rows[-1] if rows else None)
+    if not messages:
+        return ThreadRead(project, thread_id, None)
+    latest = messages[-1]
+    if not isinstance(latest, dict) or not isinstance(latest.get("content"), str):
+        return failed
+    return ThreadRead(project, thread_id, latest)
 
 
 async def ownership(

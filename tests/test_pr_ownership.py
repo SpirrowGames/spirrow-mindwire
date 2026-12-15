@@ -28,6 +28,7 @@ from spirrow_mindwire.pr_ownership import (
     collect,
     ownership,
     tail_evidence,
+    thread_read_from_payload,
 )
 from spirrow_mindwire.value_objects import Role
 
@@ -196,8 +197,10 @@ class FakeMcp:
         *,
         broken: frozenset[str] = frozenset(),
         listing_fails: bool = False,
+        raw: dict[str, Any] | None = None,
     ) -> None:
         self.threads = threads
+        self.raw = raw or {}
         self.broken = broken
         self.listing_fails = listing_fails
         self.calls: list[str] = []
@@ -207,10 +210,12 @@ class FakeMcp:
         if name == "chatroom_list_threads":
             if self.listing_fails:
                 raise MagickitMcpError("down")
-            items = [{"thread_id": t} for t in self.threads]
+            items = [{"thread_id": t} for t in [*self.threads, *self.raw]]
             return {"items": items if arguments.get("offset", 0) == 0 else [], "total": len(items)}
         if name == "chatroom_get_thread":
             tid = arguments["thread_id"]
+            if tid in self.raw:
+                return self.raw[tid]
             if tid in self.broken:
                 raise MagickitMcpError("read failed")
             status, messages = self.threads[tid]
@@ -284,3 +289,64 @@ def test_the_pass_calls_only_read_tools() -> None:
     assert "chatroom_post_message" not in READ_TOOLS
     with pytest.raises(ReadOnlyViolationError):
         asyncio.run(guarded.call_tool("chatroom_post_message", {}))
+
+
+# --- malformed payloads (PR-gate round 1, Obj-1..3) --------------------------------------------
+
+_GOOD_RELAY = relay(PR, HEAD_A, "NEXT: Heisenberg")
+_MALFORMED: dict[str, Any] = {
+    "envelope-not-dict": ["not", "a", "dict"],
+    "envelope-none": None,
+    "thread-missing": {"messages": [_GOOD_RELAY]},
+    "thread-not-dict": {"thread": "active", "messages": [_GOOD_RELAY]},
+    "messages-not-list": {"thread": {"status": "active"}, "messages": {"0": _GOOD_RELAY}},
+    "status-missing": {"thread": {}, "messages": [_GOOD_RELAY]},
+    "status-empty": {"thread": {"status": "  "}, "messages": [_GOOD_RELAY]},
+    "status-unhashable": {"thread": {"status": []}, "messages": [_GOOD_RELAY]},
+    "status-not-str": {"thread": {"status": 3}, "messages": [_GOOD_RELAY]},
+    "tail-none-after-relay": {"thread": {"status": "active"}, "messages": [_GOOD_RELAY, None]},
+    "tail-none-only": {"thread": {"status": "active"}, "messages": [None]},
+    "tail-not-dict": {"thread": {"status": "active"}, "messages": [_GOOD_RELAY, "x"]},
+    "tail-content-missing": {
+        "thread": {"status": "active"},
+        "messages": [_GOOD_RELAY, {"author": "Bohr"}],
+    },
+    "tail-content-not-str": {
+        "thread": {"status": "active"},
+        "messages": [_GOOD_RELAY, {"author": "Bohr", "content": 7}],
+    },
+}
+
+
+@pytest.mark.parametrize("case", sorted(_MALFORMED))
+def test_malformed_payload_is_a_failed_read(case: str) -> None:
+    got = thread_read_from_payload("spirrow-mindwire", "T-x", _MALFORMED[case])
+    assert got.failed
+    assert got.latest is None
+
+
+@pytest.mark.parametrize("case", sorted(_MALFORMED))
+def test_malformed_thread_sets_unread_without_stale_evidence_and_keeps_healthy(case: str) -> None:
+    mcp = FakeMcp(
+        {"T-healthy": ("active", [relay(PR, HEAD_B, "NEXT: Heisenberg")])},
+        raw={"T-broken": _MALFORMED[case]},
+    )
+    unread, rows = run_pass(mcp)
+    assert unread
+    assert [(r.thread, r.evidence_head) for r in rows] == [("T-healthy", HEAD_B)]
+
+
+def test_empty_message_list_is_a_clean_absence() -> None:
+    got = thread_read_from_payload(
+        "spirrow-mindwire", "T-x", {"thread": {"status": "active"}, "messages": []}
+    )
+    assert not got.failed
+    assert got.latest is None
+
+
+def test_finished_status_is_a_clean_drop_even_with_a_malformed_tail() -> None:
+    got = thread_read_from_payload(
+        "spirrow-mindwire", "T-x", {"thread": {"status": "resolved"}, "messages": [None]}
+    )
+    assert not got.failed
+    assert got.latest is None
