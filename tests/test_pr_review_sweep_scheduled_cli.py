@@ -828,6 +828,10 @@ def test_record_discovery_matches_glob_case_rule(tmp_path: Path) -> None:
     }
     (runs / "2026-12-09.JSONL").write_text(json.dumps(unresolved) + "\n", encoding="utf-8")
     globbed = list(runs.glob("*.jsonl"))
+    if os.name == "nt":
+        # Windows matches case-insensitively, so the record must be found there
+        # (PR #709 gate round 5 advisory: the Windows-only test folded in here).
+        assert globbed
     record, problem = cli.last_record(tmp_path)
     assert problem is None
     assert (record == unresolved) == bool(globbed)
@@ -836,18 +840,3 @@ def test_record_discovery_matches_glob_case_rule(tmp_path: Path) -> None:
     assert tick.seen[0][1].enabled is (not globbed)
     if globbed:
         assert second["closed"] == [] and cli.read_latch(tmp_path) is not None
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive name matching")
-def test_upper_case_record_extension_is_found_on_windows(tmp_path: Path) -> None:
-    """PR #709 gate round 4 #1 on Windows: the upper-case ``.JSONL`` record is found and
-    its unresolved ``latch_missing`` makes the next enabled run dry and latch."""
-    runs = tmp_path / cli.RUNS_DIR
-    runs.mkdir(parents=True)
-    unresolved = {"run_id": "r", "started_at": _NOW.isoformat(), "latch_missing": True}
-    (runs / "2026-12-09.JSONL").write_text(json.dumps(unresolved) + "\n", encoding="utf-8")
-    assert cli.last_record(tmp_path) == (unresolved, None)
-    tick = _Tick()
-    second, _ = _run(tick, tmp_path)
-    assert tick.seen[0][1].enabled is False and second["closed"] == []
-    assert cli.read_latch(tmp_path) is not None
