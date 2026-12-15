@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -494,7 +495,15 @@ def test_latch_and_record_failures_are_each_attempted_and_exit_nonzero(
     assert record["persist_errors"] == ["latch write failed: latch disk said no"]
     on_disk = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
     assert on_disk["persist_errors"] == record["persist_errors"]
+    # Gate round 1 #1: no latch was set, so the marker stays and the next run is dry.
+    assert cli.read_latch(tmp_path) is None
+    assert (tmp_path / cli.RUNNING_FILE).exists()
     monkeypatch.undo()
+    tick = _Tick()
+    record, _ = _run(tick, tmp_path)
+    assert tick.seen[0][1].enabled is False and record["closed"] == []
+    latch = cli.read_latch(tmp_path)
+    assert latch is not None and "did not finish" in latch["reasons"][0]
 
     def failing_append(*_: Any) -> Path:
         raise OSError("record disk said no")
@@ -527,6 +536,9 @@ def test_leftover_marker_latches_and_makes_the_run_dry(tmp_path: Path) -> None:
     assert "run 20261209T000000Z-deadbeef did not finish" in latch["reasons"]
     assert path.exists()
     assert not (tmp_path / cli.RUNNING_FILE).exists()
+    # Gate round 1 #5: a clean recovery sets the latch once, not twice.
+    log = [json.loads(x) for x in (tmp_path / cli.LATCH_LOG_FILE).read_text().splitlines()]
+    assert [x["action"] for x in log] == ["set"]
 
 
 def test_unwritable_marker_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -542,7 +554,24 @@ def test_unwritable_marker_fails_closed(tmp_path: Path, monkeypatch: pytest.Monk
     record, _ = _run(tick, tmp_path)
     assert tick.seen[0][1].enabled is False and record["closed"] == []
     assert record["stops"][0].startswith("run marker write failed")
+    assert record["persist_errors"][0].startswith("run marker write failed")
     assert cli.read_latch(tmp_path) is not None
+
+
+def test_unwritable_marker_exits_4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR #709 gate round 1 #2: a marker write failure is a persist failure through ``main``."""
+
+    def failing(path: Path, text: str) -> None:
+        if path.name == cli.RUNNING_FILE:
+            raise OSError("marker disk said no")
+        atomic_write_text(path, text)
+
+    monkeypatch.setattr(cli, "atomic_write_text", failing)
+    argv = ["--state-dir", str(tmp_path / "s"), "run", "--config", str(_write_config(tmp_path))]
+    assert cli.main([*argv, "--enable"], tick=_Tick()) == 4
+    assert "run marker write failed: marker disk said no" in capsys.readouterr().err
 
 
 def test_marker_is_present_while_the_tick_runs(tmp_path: Path) -> None:
@@ -627,7 +656,7 @@ def test_set_and_clear_serialize_in_either_order(tmp_path: Path, order: str) -> 
         assert log[-1]["reason"] == "after the run"
 
 
-@pytest.mark.parametrize("fail_at", ["log-append", "latch-replace"])
+@pytest.mark.parametrize("fail_at", ["log-append", "log-fsync", "latch-replace"])
 def test_clear_latch_write_failure_keeps_the_latch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: str
 ) -> None:
@@ -640,6 +669,12 @@ def test_clear_latch_write_failure_keeps_the_latch(
             raise OSError("log disk said no")
 
         monkeypatch.setattr(cli, "_append_line", failing_append)
+    elif fail_at == "log-fsync":
+
+        def failing_fsync(fd: int) -> None:
+            raise OSError("fsync said no")
+
+        monkeypatch.setattr(os, "fsync", failing_fsync)
     else:
 
         def failing_write(path: Path, text: str) -> None:
@@ -651,5 +686,21 @@ def test_clear_latch_write_failure_keeps_the_latch(
     monkeypatch.undo()
     assert (tmp_path / cli.LATCH_FILE).read_bytes() == latch_before
     assert cli.read_latch(tmp_path) is not None
+    # A failed fsync comes after the write: the clear line may be there, the latch is set.
     actions = [x["action"] for x in _log(tmp_path)]
     assert actions == (["set"] if fail_at == "log-append" else ["set", "clear"])
+
+
+def test_append_after_a_truncated_tail_starts_a_new_line(tmp_path: Path) -> None:
+    """PR #709 gate round 1 #3: a fragment an interrupted append left is kept on its own
+    line, and the next clear's entry is an independently parseable line."""
+    _run(_Tick(aborted=True), tmp_path)
+    log_path = tmp_path / cli.LATCH_LOG_FILE
+    with log_path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write('{"action": "set", "run_')
+    cli.clear_latch(tmp_path, "op", "after a torn write", _NOW)
+    assert cli.read_latch(tmp_path) is None
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert lines[-2] == '{"action": "set", "run_'
+    last = json.loads(lines[-1])
+    assert last["action"] == "clear" and last["reason"] == "after a torn write"

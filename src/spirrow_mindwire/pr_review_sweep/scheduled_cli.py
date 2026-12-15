@@ -169,9 +169,27 @@ def read_latch(state_dir: Path) -> dict[str, Any] | None:
 
 
 def _append_line(path: Path, record: dict[str, Any]) -> None:
+    """Append one JSON line, flushed and fsynced.
+
+    A file whose last byte is not a newline ends in a fragment an interrupted append left:
+    the fragment is kept as its own (unreadable) line and the new record starts on a fresh
+    one, so it stays independently parseable (PR #709 gate round 1 #3; pinned by
+    ``tests/test_pr_review_sweep_scheduled_cli.py::test_append_after_a_truncated_tail_starts_a_new_line``).
+    A failure raises ``OSError`` and may leave a complete or partial line behind.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
+    line = json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n"
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if size:
+        with path.open("rb") as fh:
+            fh.seek(size - 1)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
 
@@ -187,9 +205,11 @@ def clear_latch(state_dir: Path, by: str, reason: str, now: datetime) -> dict[st
 
     Under :class:`StateLock` (:class:`LockHeldError` when held), so a latch a run sets
     cannot be lost to an interleaved clear: read, append the clear line (flushed and
-    fsynced), and only then replace the latch. A failed append raises ``OSError`` with the
-    latch still set and no clear line; a failed replace raises with the line written and
-    the latch still set (round 4 #4, msg-12384). Pinned by
+    fsynced), and only then replace the latch. Any failure raises ``OSError`` with the
+    latch still set. The log may then hold a complete or partial clear line with no clear
+    behind it (a failed fsync comes after the write; a failed replace after the append);
+    the latch file, not the log, says whether runs are dry (round 4 #4, msg-12384;
+    PR #709 gate round 1 #4). Pinned by
     ``tests/test_pr_review_sweep_scheduled_cli.py::test_clear_latch_write_failure_keeps_the_latch``
     and ``::test_set_and_clear_serialize_in_either_order``.
     """
@@ -407,12 +427,15 @@ async def _run_once_locked(
     stops: list[str] = []
     persist_errors: list[str] = []
     marker = state_dir / RUNNING_FILE
+    # The stops the latch on disk already carries for this run (set before the tick).
+    latched_stops: list[str] = []
     if marker.exists():
         # The lock is ours, so the run that wrote this marker is not running: it died.
         unfinished = f"run {_read_marker_run_id(marker)} did not finish"
         stops.append(unfinished)
         try:
             set_latch(state_dir, run_id, started_at, [unfinished])
+            latched_stops = [unfinished]
         except OSError as exc:
             persist_errors.append(f"latch write failed: {exc}")
     latched = read_latch(state_dir)
@@ -422,7 +445,9 @@ async def _run_once_locked(
             json.dumps({"run_id": run_id, "started_at": _iso(started_at)}, ensure_ascii=True),
         )
     except OSError as exc:
+        # A stop and a persist failure: exit 4 (PR #709 gate round 1 #2).
         stops.append(f"run marker write failed: {exc}")
+        persist_errors.append(f"run marker write failed: {exc}")
     enabled = SCHEDULED_CLOSE_SHIPPED and requested_enable and latched is None and not stops
     projects = tuple(e.project for e in config.entries)
     settings = Phase2Settings(
@@ -457,9 +482,13 @@ async def _run_once_locked(
         stops=stops,
         warnings=warnings,
     )
-    if stops:
+    # A stopped run must leave a latch. Skip the second write when the latch set before the
+    # tick already names every stop (gate round 1 #5).
+    latch_ok = not stops or stops == latched_stops
+    if stops and not latch_ok:
         try:
             set_latch(state_dir, run_id, ended_at, stops)
+            latch_ok = True
         except OSError as exc:
             persist_errors.append(f"latch write failed: {exc}")
     record["persist_errors"] = list(persist_errors)
@@ -469,7 +498,10 @@ async def _run_once_locked(
     except OSError as exc:
         path = None
         persist_errors.append(f"record append failed: {exc}")
-    if path is not None:
+    # The marker goes only when the record is on disk AND a stopped run's latch is set:
+    # otherwise the next run finds it, latches and runs dry (PR #709 gate round 1 #1;
+    # ``::test_latch_and_record_failures_are_each_attempted_and_exit_nonzero``).
+    if path is not None and latch_ok:
         try:
             marker.unlink(missing_ok=True)
         except OSError as exc:
