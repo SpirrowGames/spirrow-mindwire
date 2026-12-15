@@ -600,7 +600,7 @@ class DeciderTierCSourceConfig(_StrictModel):
     """
 
     docs_clone: Path | None = None
-    docs_path: str = "spirrow-mindwire/spec/tierc_rules.toml"
+    docs_path: str = "docs/platform/tierc_rules.toml"
     fetch_min_interval_s: float = Field(default=300.0, ge=0.0)
 
 
