@@ -1151,6 +1151,248 @@ class TestCliParkedLaneExtras:
         assert "protocol_violation" not in extras
 
 
+def _fetch_head(author: str, head_body: str) -> TailFetcher:
+    """Like :func:`_fetch_of`, with the head's author chosen (the human stop reads it)."""
+
+    async def fetch(project: str, thread_id: str, count: int, body_cap: int) -> TailFetchResult:
+        capped = head_body if len(head_body) <= body_cap else head_body[:body_cap] + "… (省略)"
+        msgs = (
+            ThreadTailMessage(msg_id="msg-1", author="Heisenberg", body="earlier"),
+            ThreadTailMessage(msg_id="msg-2", author=author, body=capped),
+        )
+        return msgs, 2, sum(len(m.body) for m in msgs), capped != head_body, head_body
+
+    return fetch
+
+
+def _recording(fetch: TailFetcher, seen: list[str]) -> TailFetcher:
+    """Wrap ``fetch`` and record the head body the CLI's tail actually received (post-cap).
+
+    PR #684 gate round 2 advisory: the over-cap tests read the truncation from the real call
+    (whatever ``body_cap`` the CLI passed), not from a hard-coded 4000.
+    """
+
+    async def wrapped(project: str, thread_id: str, count: int, body_cap: int) -> TailFetchResult:
+        result = await fetch(project, thread_id, count, body_cap)
+        seen.append(result[0][-1].body)
+        return result
+
+    return wrapped
+
+
+class TestCliHumanStopExtras:
+    """magickit "判例による一次対応" §C: ``human_stop`` / ``human_stop_pr_ref`` on the envelope."""
+
+    def _run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        fetch: TailFetcher,
+        *,
+        composer_extras: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        return TestCliParkedLaneExtras()._run(
+            monkeypatch, capsys, fetch, composer_extras=composer_extras
+        )
+
+    def _r6_body(self) -> str:
+        from spirrow_mindwire.conductor.gate_records import (
+            render_admission_heading,
+            render_admission_line,
+        )
+        from spirrow_mindwire.gate_admission import GateAdmission
+
+        return (
+            f"{render_admission_heading('acme/widgets#7')}\n\n"
+            f"{render_admission_line(GateAdmission.ALREADY_REVIEWED, 'R6')}\n\n"
+            "reason\n\nNEXT: human"
+        )
+
+    def test_r6_head_carries_kind_and_pr_ref(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(monkeypatch, capsys, _fetch_head("pr-gate-relay", self._r6_body()))
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+        assert extras["parked_lane"] == "decision"  # the lane is classified independently
+
+    def test_guard_i_head_carries_kind_only(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+
+        body = f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\nNEXT: human"
+        extras = self._run(monkeypatch, capsys, _fetch_head("conductor-relay", body))
+        assert extras["human_stop"] == "guard_i_redirect"
+        assert "human_stop_pr_ref" not in extras
+
+    def test_plain_head_carries_no_human_stop_keys(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(monkeypatch, capsys, _fetch_head("Bohr", "decide\n\nNEXT: human"))
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
+    def test_r6_text_by_another_author_carries_no_kind(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(monkeypatch, capsys, _fetch_head("Bohr", self._r6_body()))
+        assert "human_stop" not in extras
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "promotion_merge_wait",
+            "promotion_merge",
+            "merge_wait_note",
+            "markerless_merge_self",
+            "guard_i_to_author",
+            "guard_i_other_author",
+        ],
+    )
+    def test_heads_that_are_no_human_stop_carry_no_keys(
+        self, case: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # T-human-stop-classification-for-decision-material v0.3 D4: every "both keys absent" row
+        # of the acceptance table, at the envelope boundary, from real post bodies.
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+        from spirrow_mindwire.conductor.gate_records import (
+            MERGE_WAIT_LINE,
+            render_advisory_promoted_marker,
+        )
+
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        head = "0123456789abcdef0123456789abcdef01234567"
+        guard = f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\n"
+        author, body = {
+            "promotion_merge_wait": (
+                "pr-gate-relay",
+                f"{r6}{MERGE_WAIT_LINE}\nNEXT: human\n\n"
+                + render_advisory_promoted_marker(head=head, route="merge_wait"),
+            ),
+            "promotion_merge": (
+                "pr-gate-relay",
+                f"{r6}MERGE-SELF: merge it\nNEXT: Heisenberg\n\n"
+                + render_advisory_promoted_marker(head=head, route="merge"),
+            ),
+            "merge_wait_note": ("pr-gate-relay", f"{r6}{MERGE_WAIT_LINE}\nNEXT: human"),
+            "markerless_merge_self": (
+                "pr-gate-relay",
+                f"{r6}MERGE-SELF: merge it\nNEXT: Heisenberg",
+            ),
+            "guard_i_to_author": ("conductor-relay", f"{guard}NEXT: Bohr"),
+            "guard_i_other_author": ("Bohr", f"{guard}NEXT: human"),
+        }[case]
+        extras = self._run(monkeypatch, capsys, _fetch_head(author, body))
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
+    def test_composer_human_stop_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        bogus = {"human_stop": "already_reviewed", "human_stop_pr_ref": "x/y#1", "backend": "b"}
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("Bohr", "decide\n\nNEXT: human"),
+            composer_extras=bogus,
+        )
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+        assert extras["backend"] == "b"
+        extras = self._run(monkeypatch, capsys, _failing_fetch, composer_extras=bogus)
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
+    @staticmethod
+    def _no_human_stop_key(extras: dict[str, str]) -> bool:
+        return not any(k.casefold() in ("human_stop", "human_stop_pr_ref") for k in extras)
+
+    def test_mixed_case_composer_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-1: the wrapper's PowerShell property lookup ignores case, so
+        # a composer ``Human_Stop`` must not survive the CLI's ownership filter either — on an
+        # unrelated head, on a failed fetch, and against a head that does carry a kind.
+        bogus = {
+            "Human_Stop": "already_reviewed",
+            "HUMAN_STOP_PR_REF": "x/y#1",
+            "backend": "b",
+        }
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("Bohr", "decide\n\nNEXT: human"),
+            composer_extras=bogus,
+        )
+        assert self._no_human_stop_key(extras)
+        assert extras["backend"] == "b"
+        extras = self._run(monkeypatch, capsys, _failing_fetch, composer_extras=bogus)
+        assert self._no_human_stop_key(extras)
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("conductor-relay", self._guard_i_body()),
+            composer_extras=bogus,
+        )
+        assert extras["human_stop"] == "guard_i_redirect"
+        assert [k for k in extras if k.casefold().startswith("human_stop")] == ["human_stop"]
+
+    def _guard_i_body(self) -> str:
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+
+        return f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\nNEXT: human"
+
+    def test_r6_handoff_beyond_the_cap_is_still_classified(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-2: the final ``NEXT: human`` sits past the CLI's --body-cap, so
+        # only the pre-cap body carries it; classifying the capped tail body would lose the kind.
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        body = f"{r6}{'x' * 5000}\n\nNEXT: human"
+        seen: list[str] = []
+        fetch = _recording(_fetch_head("pr-gate-relay", body), seen)
+        extras = self._run(monkeypatch, capsys, fetch)
+        (capped,) = seen  # the head body the tail really got, at the CLI's own --body-cap
+        assert "NEXT: human" not in capped  # the fixture really puts the handoff past the cap
+        from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+        assert classify_human_stop("pr-gate-relay", capped).kind is None  # capped body loses it
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+
+    def test_promotion_marker_beyond_the_cap_still_excludes(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-2: the human handoff is inside the cap but the promotion
+        # marker is past it; the pre-cap body still excludes the note.
+        from spirrow_mindwire.conductor.gate_records import render_advisory_promoted_marker
+
+        head = "0123456789abcdef0123456789abcdef01234567"
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        body = f"{r6}NEXT: human\n\n{'x' * 5000}\n\n" + render_advisory_promoted_marker(
+            head=head, route="merge_wait"
+        )
+        seen: list[str] = []
+        fetch = _recording(_fetch_head("pr-gate-relay", body), seen)
+        extras = self._run(monkeypatch, capsys, fetch)
+        (capped,) = seen  # the head body the tail really got, at the CLI's own --body-cap
+        assert "NEXT: human" in capped and "advisory-promoted" not in capped
+        from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+        # The capped body alone would pass as an ordinary R6 note: the test discriminates.
+        assert classify_human_stop("pr-gate-relay", capped).kind == "already_reviewed"
+        assert self._no_human_stop_key(extras)
+
+    def test_fetch_side_kind_wins_over_composer(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("pr-gate-relay", self._r6_body()),
+            composer_extras={"human_stop": "guard_i_redirect", "human_stop_pr_ref": "x/y#1"},
+        )
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+
+
 # --------------------------------------------------------------------------- #
 # T-material-put-sends-rules-hash: extras.rules_hash / rules_hash_error / rules_snapshot
 # (Bohr msg-9992 §1-§4, msg-9994 Obj-1-1..1-3; Einstein msg-9993 / approved)
