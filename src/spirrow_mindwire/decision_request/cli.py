@@ -493,6 +493,37 @@ def _parked_lane_extras(head_body: str) -> dict[str, str]:
     return out
 
 
+#: The envelope extras keys carrying the conductor human stop of the head the composer read
+#: (:mod:`spirrow_mindwire.conductor.human_stop`; magickit "判例による一次対応" §C). Only
+#: :func:`main` writes them, like the parked-lane keys.
+_HUMAN_STOP_KEYS: tuple[str, ...] = ("human_stop", "human_stop_pr_ref")
+
+
+def _is_human_stop_key(key: str) -> bool:
+    """True for a reserved human-stop key in any letter case (see the merge in :func:`main`)."""
+    return key.casefold() in _HUMAN_STOP_KEYS
+
+
+def _human_stop_extras(head_author: str, head_body: str) -> dict[str, str]:
+    """Classify the head the composer read into the envelope's human-stop extras.
+
+    Empty for every head that is neither an R6 note nor a guard (i) redirect, so those envelopes
+    carry no key (the receiver then has NULL, which is how every head was sent before).
+    ``human_stop_pr_ref`` is present only for ``already_reviewed``. The wrapper maps the keys to
+    the material PUT's ``human_stop`` / ``human_stop_pr_ref`` (``Get-HumanStopFields`` in
+    ``deploy/run-conductor-scheduled.ps1``).
+    """
+    from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+    result = classify_human_stop(head_author, head_body)
+    if result.kind is None:
+        return {}
+    out: dict[str, str] = {"human_stop": result.kind.value}
+    if result.pr_ref:
+        out["human_stop_pr_ref"] = result.pr_ref
+    return out
+
+
 #: The envelope extras keys carrying the v2 Tier-C rule file hash (T-material-put-sends-rules-hash,
 #: Bohr msg-9992 §1-§2 / msg-9994, Einstein msg-9993 / approved). Only :func:`main` writes them:
 #: a same-named key from the composer is dropped, then the CLI's own values are put in.
@@ -814,6 +845,7 @@ def main(argv: list[str] | None = None) -> int:
     # Parked-lane keys (_PARKED_LANE_KEYS): written AFTER the composer-extras merge below so the
     # tail fetch is their only source (Bohr msg-6236 §4).
     parked_extras: dict[str, str] = {}
+    human_stop_extras: dict[str, str] = {}
     if args.tail > 0:
         try:
             (
@@ -871,6 +903,12 @@ def main(argv: list[str] | None = None) -> int:
                 parked_extras = _parked_lane_extras(
                     head_body_raw if head_body_raw is not None else fetched_tail[-1].body
                 )
+                # The human stop of the same head (magickit "判例による一次対応" §C), from the
+                # same pre-cap body and the head's author.
+                human_stop_extras = _human_stop_extras(
+                    fetched_tail[-1].author,
+                    head_body_raw if head_body_raw is not None else fetched_tail[-1].body,
+                )
 
     composer = _build_composer(
         args.backend,
@@ -897,6 +935,16 @@ def main(argv: list[str] | None = None) -> int:
     if parked_extras or any(k in envelope.extras for k in _PARKED_LANE_KEYS):
         merged = {k: v for k, v in envelope.extras.items() if k not in _PARKED_LANE_KEYS}
         merged.update(parked_extras)
+        envelope = dataclasses.replace(envelope, extras=merged)
+    # The human-stop keys (_HUMAN_STOP_KEYS) are this CLI's alone, like the parked-lane keys: a
+    # same-named key from the composer is dropped, and with no head read none is sent. The match
+    # is case-insensitive: the wrapper reads the envelope with PowerShell property lookup, which
+    # ignores case, so a composer ``Human_Stop`` would otherwise reach the PUT as ``human_stop``
+    # (PR #684 gate round 1, Obj-1-1). Pinned by tests/test_decision_request.py::
+    # TestCliHumanStopExtras::test_mixed_case_composer_keys_are_dropped.
+    if human_stop_extras or any(_is_human_stop_key(k) for k in envelope.extras):
+        merged = {k: v for k, v in envelope.extras.items() if not _is_human_stop_key(k)}
+        merged.update(human_stop_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The rules-hash keys (_RULES_HASH_KEYS) are this CLI's alone, like the parked-lane keys: drop
     # any the composer returned, then put in the values computed here (Obj-1-3, msg-9994).
