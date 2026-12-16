@@ -840,3 +840,10 @@ def test_record_discovery_matches_glob_case_rule(tmp_path: Path) -> None:
     assert tick.seen[0][1].enabled is (not globbed)
     if globbed:
         assert second["closed"] == [] and cli.read_latch(tmp_path) is not None
+
+
+def test_run_passes_every_configured_repo_to_the_tick(tmp_path: Path) -> None:
+    # msg-12597 S-2: the tick's foreign-repo check reads the config's owner/repo pairs.
+    tick = _Tick()
+    _run(tick, tmp_path, enable=False)
+    assert tick.seen[0][0].repos == frozenset({("spirrowgames", _P)})

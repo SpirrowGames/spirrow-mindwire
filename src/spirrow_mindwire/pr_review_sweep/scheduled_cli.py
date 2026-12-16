@@ -79,7 +79,7 @@ from .phase2 import (
     dump_state,
     load_state,
 )
-from .scheduled import ScheduledInputs, stop_reasons
+from .scheduled import ScheduledInputs, repo_key, stop_reasons
 
 #: msg-11654 §4: at most 10 closes per run. This is the ceiling, not only the default: a
 #: scheduled run refuses any cap outside 1..10 (:func:`check_scheduled_cap`).
@@ -527,7 +527,9 @@ async def _run_once_locked(
         enabled=enabled, max_attempts=max_attempts, author=author, role=role, run_id=run_id
     )
     inputs = ScheduledInputs(
-        projects, frozenset((d.project, d.thread_id) for d in config.design_threads)
+        projects,
+        frozenset((d.project, d.thread_id) for d in config.design_threads),
+        repos=frozenset(repo_key(e.owner, e.repo) for e in config.entries),
     )
     state, warnings = read_state(state_dir, projects)
     report = Phase2Report(settings=settings, now=started_at, rows=[])

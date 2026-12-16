@@ -25,7 +25,11 @@ What one tick does
    * every other tagged thread is judged like an ``--only`` entry
      (:func:`~spirrow_mindwire.pr_review_sweep.allowlist.judge_ledger`): the PR comes
      from the title and must agree with the id (msg-11703 §1 item 1), then (G) and (V).
-     A PR GitHub reports as open is ``open``.
+     A PR GitHub reports as open is ``open``;
+   * a ledger that would otherwise be ``pass`` but whose PR repository is no configured
+     project's ``owner/repo`` is ``foreign-repo`` (msg-12597 S-2, :func:`exclude_foreign`).
+     Only a pass is checked, so every earlier rule (including the stop on a title that
+     names more or fewer than one PR) is unchanged.
 
 3. **If even one thread is unclassifiable, nothing closes** (msg-11684 condition 2).
 4. Otherwise the ``pass`` ledgers are closed under the cap, the breaker and the backoff,
@@ -41,7 +45,7 @@ Closing happens only when the CLI's ``run --enable`` asks for it and the latch i
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -58,6 +62,7 @@ from .allowlist import (
     entry_to_json,
     judge_ledger,
     read_ledger_thread,
+    ref_from_slug,
     title_refs,
 )
 from .phase0 import INTAKE_STATUSES
@@ -196,12 +201,60 @@ async def classify_listed(
     )
 
 
+def repo_key(owner: str, repo: str) -> tuple[str, str]:
+    """A repository's identity for :func:`exclude_foreign`: ``owner`` and ``repo`` casefolded,
+    the normalisation the title-vs-id check uses (``allowlist._same``)."""
+    return (owner.casefold(), repo.casefold())
+
+
+def exclude_foreign(entry: EntryResult, repos: frozenset[tuple[str, str]]) -> EntryResult:
+    """``entry`` unchanged, or ``foreign-repo`` for a pass whose PR repo is not in ``repos``.
+
+    msg-12597 S-2 (Obj-75-2, the cut): only a ``pass`` is looked at, so a ledger that is
+    unclassifiable, a design thread or any other class keeps its class and its stop. The
+    PR is compared as the full ``owner/repo`` against every configured project's, so a
+    ledger filed under one configured project for another configured project's repo still
+    passes. A pass whose PR cannot be read back is unclassifiable (fail-closed).
+    Pinned in ``tests/test_pr_review_sweep_scheduled.py`` by
+    ``::test_foreign_repo_ledger_is_never_attempted``,
+    ``::test_configured_repo_filed_under_another_configured_project_still_passes``,
+    ``::test_ambiguous_title_with_a_foreign_reference_still_stops`` and
+    ``::test_exclude_foreign_leaves_every_other_class_alone``.
+    """
+    if entry.cls is not EntryClass.PASS:
+        return entry
+    ref = ref_from_slug(entry.pr)
+    if ref is None:
+        return EntryResult(
+            entry.project,
+            entry.thread_id,
+            EntryClass.UNCLASSIFIABLE,
+            f"passing ledger has no readable PR ({entry.pr!r})",
+            entry.pr,
+        )
+    if repo_key(ref.owner, ref.repo) in repos:
+        return entry
+    return EntryResult(
+        entry.project,
+        entry.thread_id,
+        EntryClass.FOREIGN_REPO,
+        f"{ref.owner}/{ref.repo} is not the repository of any configured project",
+        entry.pr,
+    )
+
+
 @dataclass(frozen=True)
 class ScheduledInputs:
-    """What one scheduled tick needs besides its clients."""
+    """What one scheduled tick needs besides its clients.
+
+    ``repos`` is every configured project's :func:`repo_key`. It has no default: a tick
+    built without it would read every pass as ``foreign-repo``, so leaving it out is a
+    ``TypeError``, not a silent change of what may close.
+    """
 
     projects: tuple[str, ...]
     design_threads: frozenset[tuple[str, str]] = frozenset()
+    repos: frozenset[tuple[str, str]] = field(kw_only=True)
 
 
 async def run_scheduled_tick(
@@ -251,7 +304,7 @@ async def run_scheduled_tick(
     for project, t in listed:
         entry = await classify_listed(read_mcp, github, project, t, inputs.design_threads)
         if entry is not None:
-            entries.append(entry)
+            entries.append(exclude_foreign(entry, inputs.repos))
     report.preclassified = [entry_to_json(e) for e in entries]
     passed = [e.row for e in entries if e.cls is EntryClass.PASS and e.row is not None]
     report.rows = list(passed)
@@ -313,7 +366,9 @@ __all__ = [
     "IncompleteListingError",
     "ScheduledInputs",
     "classify_listed",
+    "exclude_foreign",
     "list_threads_strict",
+    "repo_key",
     "run_scheduled_tick",
     "stop_reasons",
 ]
