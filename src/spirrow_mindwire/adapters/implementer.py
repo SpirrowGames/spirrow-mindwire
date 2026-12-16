@@ -201,6 +201,10 @@ def _exit_shutdown_unconfirmed(what: str, job_state: JobState | None) -> NoRetur
         with contextlib.suppress(Exception):
             _sdk_job_hook.terminate_and_confirm_exit(job_state)
     with contextlib.suppress(Exception):
+        # The stall summary was logged at the cutoff; make sure it reaches the sink first.
+        for h in logging.getLogger().handlers + logger.handlers:
+            h.flush()
+    with contextlib.suppress(Exception):
         sys.stdout.write(
             f"conductor stopped: reason=adapter_error error_code={SHUTDOWN_UNCONFIRMED_CODE} "
             f"unconfirmed={what}\n"
@@ -209,36 +213,74 @@ def _exit_shutdown_unconfirmed(what: str, job_state: JobState | None) -> NoRetur
     os._exit(RUN_KILL_UNCONFIRMED_EXIT_CODE)
 
 
+async def _confirm_cancelled(
+    task: asyncio.Future[Any], on_unconfirmed: Callable[[], NoReturn]
+) -> None:
+    """Cancel ``task`` and wait at most :data:`_DRAIN_CANCEL_CONFIRM_S` for it to end.
+
+    The wait is shielded: a further cancel of the caller does not cut the confirmation short
+    (Obj-1-1 of PR #713). When ``task`` has not ended inside the window, ``on_unconfirmed`` is
+    called (it does not return). Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_external_cancel_of_stubborn_drain_calls_unconfirmed.
+    """
+    task.cancel()
+    waiter = asyncio.ensure_future(asyncio.wait({task}, timeout=_DRAIN_CANCEL_CONFIRM_S))
+    while not waiter.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(waiter)
+    if not task.done():
+        on_unconfirmed()
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
+async def _run_bounded(
+    aw: Any,
+    *,
+    timeout_s: float,
+    on_unconfirmed: Callable[[], NoReturn],
+    on_expired: Callable[[], None] = lambda: None,
+    what: str = "SDK turn",
+) -> Any:
+    """Run ``aw`` as its own task, bounded by ``timeout_s`` (v6 §2, v12 B-1).
+
+    Returns the task's result, or re-raises what it raised. When the budget fires,
+    ``on_expired`` runs first (it freezes the stall observation at the cutoff), then the task is
+    cancelled and confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
+    :class:`SdkTurnTimeoutError`. A cancel of the caller also goes through the same
+    confirmation before it propagates. Pinned by tests/test_implementer_shutdown_unconfirmed.py.
+    """
+    task = asyncio.ensure_future(aw)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=max(timeout_s, 0.0))
+    except BaseException:
+        on_expired()
+        await _confirm_cancelled(task, on_unconfirmed)
+        raise
+    if task in done:
+        return task.result()
+    on_expired()
+    await _confirm_cancelled(task, on_unconfirmed)
+    raise SdkTurnTimeoutError(f"{what} did not finish inside {timeout_s:.1f}s")
+
+
 async def _drain_reply_bounded(
     client: _SdkClient,
     *,
     turn_timeout_seconds: float,
     on_init: Callable[[str], None],
     on_unconfirmed: Callable[[], NoReturn],
+    on_expired: Callable[[], None] = lambda: None,
 ) -> str:
-    """Run the turn drain as its own task under the turn budget (v6 §2, v12 B-1).
-
-    Returns the drain's result, or re-raises what the drain raised. When the budget fires the
-    drain is cancelled and given :data:`_DRAIN_CANCEL_CONFIRM_S` to finish; if it ends inside
-    that window the turn raises :class:`SdkTurnTimeoutError` as before, and if it does not,
-    ``on_unconfirmed`` is called (it does not return). Pinned by
-    tests/test_implementer_shutdown_unconfirmed.py.
-    """
-    task = asyncio.ensure_future(_drain_reply(client, on_init=on_init))
-    try:
-        done, _ = await asyncio.wait({task}, timeout=turn_timeout_seconds)
-    except BaseException:
-        task.cancel()
-        raise
-    if task in done:
-        return task.result()
-    task.cancel()
-    done, _ = await asyncio.wait({task}, timeout=_DRAIN_CANCEL_CONFIRM_S)
-    if task not in done:
-        on_unconfirmed()
-    with contextlib.suppress(BaseException):
-        task.result()
-    raise SdkTurnTimeoutError(f"SDK turn did not finish inside {turn_timeout_seconds}s")
+    """The turn drain under :func:`_run_bounded`."""
+    result: str = await _run_bounded(
+        _drain_reply(client, on_init=on_init),
+        timeout_s=turn_timeout_seconds,
+        on_unconfirmed=on_unconfirmed,
+        on_expired=on_expired,
+    )
+    return result
 
 
 logger = logging.getLogger(__name__)
@@ -283,6 +325,32 @@ def has_control_line(body: str) -> bool:
     if parse_next_token(body) is not None:
         return True
     return isinstance(terminal_form_roster_free(body), StopLine)
+
+
+#: The line prefixes a D4 repair answer may consist of (blank lines aside).
+_CONTROL_LINE_PREFIXES = (
+    "NEXT: ",
+    "STOP: ",
+    "CONTINUE: ",
+    "BLOCKED-ON: ",
+    "TIER-C: ",
+    "TIER-C-CHECK: ",
+    "ASK: ",
+    "HUMAN-TASK: ",
+    "SECURITY-BASIS: ",
+)
+
+
+def is_control_line_only(addition: str) -> bool:
+    """Is ``addition`` nothing but control lines, ending in one the conductor reads?
+
+    The D4 acceptance check (PR #713 Obj-1-6): every non-blank line starts with one of
+    :data:`_CONTROL_LINE_PREFIXES`, and the whole ends in a ``NEXT:`` / ``STOP: done`` line.
+    """
+    lines = [ln for ln in addition.strip().splitlines() if ln.strip()]
+    if not lines or not all(ln.startswith(_CONTROL_LINE_PREFIXES) for ln in lines):
+        return False
+    return has_control_line("\n".join(lines))
 
 
 #: D4's dedicated prompt (v2): asks only for the missing control line, not a new reply.
@@ -1153,26 +1221,23 @@ class ImplementerSdkAdapter:
         # ``adapter.turn_timeout``.
         observed_uuid: list[str] = []
         try:
+            # One monotonic deadline for the whole turn (PR #713 Obj-1-2): the absolute cutoff
+            # the prompt advertises, the query and the drain are all measured from ``started``.
             started = time.monotonic()
+            deadline_mono = started + self._turn_timeout_seconds
             deadline = datetime.now(UTC) + timedelta(seconds=self._turn_timeout_seconds)
             prompt = _build_prompt(event, session.own_role) + "\n\n" + turn_deadline_block(deadline)
             log_prompt(event, prompt, session.telemetry)
-            await session.client.query(prompt)
             job_state = session.job_state
             observer = StallObserver(session=handle.session_id)
-            observer.start()
-            try:
-                body = await _drain_reply_bounded(
-                    _ObservedClient(session.client, observer),
-                    turn_timeout_seconds=self._turn_timeout_seconds,
-                    on_init=observed_uuid.append,
-                    on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
-                )
-                completed = True
-            except BaseException:
-                completed = False
-                raise
-            finally:
+            finalized: list[bool] = []
+
+            def _finalize(completed: bool) -> None:
+                # Once only, at the cutoff or at the end of the drain — before any
+                # shutdown-unconfirmed exit can skip ``finally`` (PR #713 Obj-1-3/1-4).
+                if finalized:
+                    return
+                finalized.append(True)
                 observer.close(completed=completed)
                 activity = job_activity_fields(getattr(job_state, "handle", None))
                 if activity is not None:
@@ -1182,10 +1247,31 @@ class ImplementerSdkAdapter:
                         handle.session_id,
                         " ".join(f"{k}={v}" for k, v in activity.items()),
                     )
+
+            def _unconfirmed() -> NoReturn:
+                self._on_shutdown_unconfirmed("drain", job_state)
+
+            await _run_bounded(
+                session.client.query(prompt),
+                timeout_s=deadline_mono - time.monotonic(),
+                on_unconfirmed=_unconfirmed,
+                what="SDK query",
+            )
+            observer.start()
+            try:
+                body = await _drain_reply_bounded(
+                    _ObservedClient(session.client, observer),
+                    turn_timeout_seconds=deadline_mono - time.monotonic(),
+                    on_init=observed_uuid.append,
+                    on_unconfirmed=_unconfirmed,
+                    on_expired=lambda: _finalize(False),
+                )
+            except BaseException:
+                _finalize(False)
+                raise
+            _finalize(True)
             if self._control_line_repair and not has_control_line(body):
-                remaining = self._turn_timeout_seconds - (time.monotonic() - started)
-                if remaining > 0:
-                    body = await self._repair_control_line(session, body, remaining, job_state)
+                body = await self._repair_control_line(session, body, deadline_mono, _unconfirmed)
             await log_context_usage(session.client, session.telemetry)
             await session.ctx.on_reply(
                 ReplyDraft(
@@ -1223,30 +1309,45 @@ class ImplementerSdkAdapter:
         session.state = SessionState.IDLE
 
     async def _repair_control_line(
-        self, session: _Session, body: str, remaining_s: float, job_state: JobState | None
+        self,
+        session: _Session,
+        body: str,
+        deadline_mono: float,
+        on_unconfirmed: Callable[[], NoReturn],
     ) -> str:
         """D4: one short follow-up query on a live session whose reply had no control line.
 
         Runs after a normal ``ResultMessage`` and before the session is halted (Einstein msg-11887:
-        D4 before shutdown). One attempt only; the answer is appended to the original body, which
-        is kept whole. A failed repair returns the original body unchanged. Off by default
-        (``control_line_repair``), pinned by
+        D4 before shutdown), inside the turn's one deadline: the query and the drain are each
+        bounded by the time left at their start (PR #713 Obj-1-2). One attempt only. The answer
+        is appended only when it is nothing but control lines (:func:`is_control_line_only`);
+        anything else, a failure, or a confirmed timeout returns the original body unchanged
+        (tests/test_implementer_stall_observer.py::test_control_line_repair_rejects_prose,
+        ::test_control_line_repair_timeout_keeps_original_body). An unconfirmed cancel still
+        takes the exit-7 path. Off by default (``control_line_repair``), pinned by
         tests/test_implementer_stall_observer.py::test_control_line_repair_off_by_default.
         """
         try:
-            await session.client.query(CONTROL_LINE_REPAIR_PROMPT)
+            await _run_bounded(
+                session.client.query(CONTROL_LINE_REPAIR_PROMPT),
+                timeout_s=deadline_mono - time.monotonic(),
+                on_unconfirmed=on_unconfirmed,
+                what="control-line repair query",
+            )
             addition = await _drain_reply_bounded(
                 session.client,
-                turn_timeout_seconds=remaining_s,
+                turn_timeout_seconds=deadline_mono - time.monotonic(),
                 on_init=lambda _uuid: None,
-                on_unconfirmed=lambda: self._on_shutdown_unconfirmed("drain", job_state),
+                on_unconfirmed=on_unconfirmed,
             )
         except SdkTurnTimeoutError:
-            raise
+            logger.warning("implementer.control_line_repair timed out; original reply kept")
+            return body
         except Exception:
             logger.warning("implementer.control_line_repair failed", exc_info=True)
             return body
-        if not addition.strip():
+        if not is_control_line_only(addition):
+            logger.warning("implementer.control_line_repair rejected: not control lines only")
             return body
         return f"{body.rstrip()}\n\n{addition.strip()}"
 

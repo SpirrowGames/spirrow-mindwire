@@ -15,7 +15,10 @@ built on v4 (msg-11884) and v5 (msg-11886). Cases 1-8 are v6's reproduction list
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -40,7 +43,12 @@ from test_implementer_v12_lifecycle import (
 )
 
 from spirrow_mindwire.adapters import implementer as impl
-from spirrow_mindwire.adapters._stall_observer import StallObserver, spawn_env_has_api_key
+from spirrow_mindwire.adapters._stall_observer import (
+    StallObserver,
+    job_activity_fields,
+    job_activity_from_info,
+    spawn_env_has_api_key,
+)
 from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
 from spirrow_mindwire.value_objects import ReplyDraft, Role
 
@@ -243,9 +251,8 @@ def _adapter(tmp_path: Path, client: _FakeClient, **kw: Any) -> ImplementerSdkAd
         inference_base_url="http://lx",
         client_factory=_factory(ref, client),
         spawn_timeout_seconds=5.0,
-        turn_timeout_seconds=5.0,
         job_module=_FakeJobModule(),
-        **kw,
+        **{"turn_timeout_seconds": 5.0, **kw},
     )
 
 
@@ -316,3 +323,183 @@ def test_production_wiring_leaves_repair_off() -> None:
     from spirrow_mindwire import loop_runner
 
     assert "control_line_repair" not in inspect.getsource(loop_runner)
+
+
+# --------------------------------------------------------------------------- #
+# PR #713 round 1
+# --------------------------------------------------------------------------- #
+
+
+def test_observation_frozen_after_close(caplog: pytest.LogCaptureFixture) -> None:
+    """Obj-1-3: what streams during cancellation grace is not measured."""
+    obs, clock = _observer()
+    _feed(obs, clock, [(5.0, _text("working"))])
+    clock.now = 600.0
+    obs.close(completed=False)
+    _feed(obs, clock, [(608.0, _text("late", "m2"))])
+    clock.now = 610.0
+    obs.close(completed=False)
+    assert obs.max_silence_s == pytest.approx(5.0)
+    assert obs.would_stop is False
+
+
+def test_censored_pending_tool_is_a_wait_not_silence(caplog: pytest.LogCaptureFixture) -> None:
+    """Obj-1-5: a tool pending at the cutoff is a censored wait, never censored silence."""
+    obs, clock = _observer()
+    call = AssistantMessage(content=[_tool("b1", timeout=7_200_000)], model="m", message_id="m1")
+    with caplog.at_level(logging.INFO):
+        _feed(obs, clock, [(1.0, call)])
+        clock.now = 1800.0
+        obs.close(completed=False)
+    assert "implementer.stall_watch silence_s" not in caplog.text
+    assert "tool_use_id=b1" in caplog.text
+    assert "declared_timeout_ms=7200000" in caplog.text
+    assert "waited_s=1799.0 censored=true" in caplog.text
+
+
+def test_job_activity_from_pywin32_shape() -> None:
+    """Obj-1-8: the dict pywin32 returns for JobObjectBasicAndIoAccountingInformation."""
+    info = {
+        "BasicInfo": {
+            "TotalUserTime": 2_500_000,
+            "TotalKernelTime": 700_000,
+            "ThisPeriodTotalUserTime": 2_500_000,
+            "ThisPeriodTotalKernelTime": 700_000,
+            "TotalPageFaultCount": 10,
+            "TotalProcesses": 3,
+            "ActiveProcesses": 2,
+            "TotalTerminatedProcesses": 0,
+        },
+        "IoInfo": {
+            "ReadOperationCount": 4,
+            "WriteOperationCount": 5,
+            "OtherOperationCount": 6,
+            "ReadTransferCount": 100,
+            "WriteTransferCount": 200,
+            "OtherTransferCount": 300,
+        },
+    }
+    assert job_activity_from_info(info) == {
+        "cpu_user_100ns": 2_500_000,
+        "cpu_kernel_100ns": 700_000,
+        "io_ops": 15,
+        "active_processes": 2,
+    }
+    with pytest.raises(KeyError):
+        job_activity_from_info({"BasicInfo": info["BasicInfo"]})
+
+
+def test_job_activity_unreadable_handle_is_none() -> None:
+    assert job_activity_fields(None) is None
+    assert job_activity_fields(object()) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("win"), reason="needs win32job")
+def test_job_activity_live_job_object() -> None:
+    import win32job
+
+    handle = win32job.CreateJobObject(None, "")
+    fields = job_activity_fields(handle)
+    assert fields is not None
+    assert fields["active_processes"] == 0
+    assert all(isinstance(v, int) for v in fields.values())
+
+
+def test_is_control_line_only() -> None:
+    assert impl.is_control_line_only("NEXT: Bohr") is True
+    assert impl.is_control_line_only("CONTINUE: x\nNEXT: Heisenberg") is True
+    assert impl.is_control_line_only("I need more information") is False
+    assert impl.is_control_line_only("rewritten answer\nNEXT: Bohr") is False
+    assert impl.is_control_line_only("NEXT: Bohr\nmore prose") is False
+
+
+@pytest.mark.anyio
+async def test_control_line_repair_rejects_prose(tmp_path: Path) -> None:
+    """Obj-1-6: a repair answer that is not only control lines leaves the body alone."""
+    client = _RecordingClient(
+        [[_text("work done"), _final()], [_text("new answer\nNEXT: Bohr", "m9"), _final()]]
+    )
+    captured = await _run(_adapter(tmp_path, client, control_line_repair=True))
+    assert [d.body for d in captured] == ["work done"]
+
+
+class _RepairHangsClient(_RecordingClient):
+    def receive_response(self) -> Any:
+        if len(self.prompts) >= 2:
+            return self._hang()
+        return super().receive_response()
+
+    async def _hang(self) -> Any:
+        await asyncio.sleep(60)
+        yield None
+
+
+@pytest.mark.anyio
+async def test_control_line_repair_timeout_keeps_original_body(tmp_path: Path) -> None:
+    """Obj-1-7: a confirmed repair timeout still delivers the completed reply."""
+    client = _RepairHangsClient([[_text("work done"), _final()], []])
+    adapter = _adapter(tmp_path, client, control_line_repair=True, turn_timeout_seconds=0.5)
+    captured = await _run(adapter)
+    assert [d.body for d in captured] == ["work done"]
+
+
+class _SlowQueryClient(_RecordingClient):
+    def __init__(self, turns: list[list[Any]], query_s: float) -> None:
+        super().__init__(turns)
+        self._query_s = query_s
+
+    async def query(self, prompt: str) -> None:
+        await asyncio.sleep(self._query_s)
+        await super().query(prompt)
+
+
+@pytest.mark.anyio
+async def test_query_time_counts_against_the_one_deadline(tmp_path: Path) -> None:
+    """Obj-1-2: a slow query shortens the drain; a hanging query is bounded too."""
+    client = _SlowQueryClient([[_text("x\nNEXT: Bohr"), _final()]], query_s=0.3)
+    client._receive_hang = 0.6
+    adapter = _adapter(tmp_path, client, turn_timeout_seconds=0.6)
+    started = time.monotonic()
+    with pytest.raises(impl.ImplementerSdkTurnTimeoutError):
+        await _run(adapter)
+    assert time.monotonic() - started < 0.85
+
+    hanging = _SlowQueryClient([[_final()]], query_s=60)
+    adapter = _adapter(tmp_path, hanging, turn_timeout_seconds=0.3)
+    with pytest.raises(impl.ImplementerSdkTurnTimeoutError):
+        await _run(adapter)
+
+
+@pytest.mark.anyio
+async def test_cutoff_logs_summary_before_unconfirmed_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Obj-1-4: the cut-off turn's observation is out before the exit-7 hook runs."""
+    seen_at_hook: list[str] = []
+
+    class _ExitError(Exception):
+        pass
+
+    def _hook(_what: str, _state: Any) -> Any:
+        seen_at_hook.append(caplog.text)
+        raise _ExitError
+
+    monkeypatch.setattr(impl, "_DRAIN_CANCEL_CONFIRM_S", 0.05)
+    client = _RecordingClient([[_final()]])
+    adapter = _adapter(tmp_path, client, turn_timeout_seconds=0.2, on_shutdown_unconfirmed=_hook)
+    gate = asyncio.Event()
+
+    async def _never(_client: Any, **_kw: Any) -> str:
+        while not gate.is_set():
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                continue
+        return "late"
+
+    monkeypatch.setattr(impl, "_drain_reply", _never)
+    with caplog.at_level(logging.INFO), pytest.raises(impl.ImplementerSdkDeliveryError):
+        await _run(adapter)
+    assert seen_at_hook and "implementer.stall_watch_summary completed=false" in seen_at_hook[0]
+    gate.set()
+    await asyncio.sleep(0)

@@ -69,7 +69,7 @@ async def test_drain_that_ignores_cancel_calls_unconfirmed(
     async def _stubborn(_client: Any, **_kw: Any) -> str:
         while not release.is_set():
             try:
-                await asyncio.sleep(60)
+                await release.wait()
             except asyncio.CancelledError:
                 continue
         return "late"
@@ -85,6 +85,75 @@ async def test_drain_that_ignores_cancel_calls_unconfirmed(
         )
     release.set()
     await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+async def test_external_cancel_of_stubborn_drain_calls_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #713 Obj-1-1: a cancel of the caller must not orphan a drain that ignores it."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _stubborn(_client: Any, **_kw: Any) -> str:
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+        return "late"
+
+    monkeypatch.setattr(impl, "_drain_reply", _stubborn)
+    monkeypatch.setattr(impl, "_DRAIN_CANCEL_CONFIRM_S", 0.05)
+    expired: list[bool] = []
+    outer = asyncio.ensure_future(
+        impl._drain_reply_bounded(
+            object(),  # type: ignore[arg-type]
+            turn_timeout_seconds=60.0,
+            on_init=lambda _u: None,
+            on_unconfirmed=_raise_unconfirmed,
+            on_expired=lambda: expired.append(True),
+        )
+    )
+    await started.wait()
+    outer.cancel()
+    with pytest.raises(_UnconfirmedError):
+        await outer
+    assert expired == [True]
+    release.set()
+    await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+async def test_external_cancel_of_cooperative_drain_propagates_after_confirm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    inner_done: list[bool] = []
+
+    async def _coop(_client: Any, **_kw: Any) -> str:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            inner_done.append(True)
+        return "never"
+
+    monkeypatch.setattr(impl, "_drain_reply", _coop)
+    outer = asyncio.ensure_future(
+        impl._drain_reply_bounded(
+            object(),  # type: ignore[arg-type]
+            turn_timeout_seconds=60.0,
+            on_init=lambda _u: None,
+            on_unconfirmed=_raise_unconfirmed,
+        )
+    )
+    await started.wait()
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert inner_done == [True]
 
 
 @pytest.mark.anyio

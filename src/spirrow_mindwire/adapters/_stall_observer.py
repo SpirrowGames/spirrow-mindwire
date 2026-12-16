@@ -74,6 +74,7 @@ class StallObserver:
     partial_events_seen: int = 0
     tool_waits: list[tuple[str, str, int | None, float]] = field(default_factory=list)
     api_key_source: str | None = None
+    closed: bool = False
 
     def start(self) -> None:
         """Mark the turn start (the prompt was sent): the first silence is measured from here."""
@@ -100,7 +101,14 @@ class StallObserver:
         self._last_activity = now
 
     def observe(self, msg: Any) -> None:
-        """Record one stream message. Never raises: an observer must not break the turn."""
+        """Record one stream message. Never raises: an observer must not break the turn.
+
+        After :meth:`close` it records nothing: what streams during cancellation grace past the
+        cutoff is not part of the measurement (PR #713 Obj-1-3), pinned by
+        tests/test_implementer_stall_observer.py::test_observation_frozen_after_close.
+        """
+        if self.closed:
+            return
         try:
             self._observe(msg)
         except Exception:  # pragma: no cover - defensive
@@ -170,18 +178,37 @@ class StallObserver:
             self._activity(now)
 
     def close(self, *, completed: bool) -> None:
-        """End of turn: log the summary, and the open gap as ``censored`` when it was cut off."""
+        """End of turn: log the summary, and the open measurements of a cut-off turn as censored.
+
+        Idempotent. A censored silence is logged only when no tool is pending (silence is
+        defined as a no-tool-pending gap); each still-pending tool gets its own censored
+        ``tool_wait`` line instead (PR #713 Obj-1-5), pinned by
+        tests/test_implementer_stall_observer.py::test_censored_pending_tool_is_a_wait_not_silence.
+        """
+        if self.closed:
+            return
+        self.closed = True
         now = self.clock()
-        open_gap = None if self._last_activity is None else now - self._last_activity
         censored = not completed
-        if censored and open_gap is not None:
+        if censored and self._pending:
+            for tool_use_id, tool in self._pending.items():
+                self.log.info(
+                    "implementer.tool_wait tool=%s tool_use_id=%s declared_timeout_ms=%s "
+                    "waited_s=%.1f censored=true session=%s",
+                    tool.name,
+                    tool_use_id,
+                    tool.declared_timeout_ms,
+                    now - tool.started,
+                    self.session,
+                )
+        elif censored and self._last_activity is not None:
+            open_gap = now - self._last_activity
             self.log.info(
                 "implementer.stall_watch silence_s=%.1f threshold_s=%.1f would_stop=%s "
-                "censored=true pending_tools=%d session=%s",
+                "censored=true pending_tools=0 session=%s",
                 open_gap,
                 self.silence_s,
-                "true" if (open_gap >= self.silence_s and not self._pending) else "false",
-                len(self._pending),
+                "true" if open_gap >= self.silence_s else "false",
                 self.session,
             )
         self.log.info(
@@ -214,21 +241,33 @@ def job_activity_fields(job_handle: Any) -> dict[str, int] | None:
     try:
         import win32job
 
-        basic = win32job.QueryInformationJobObject(
+        info = win32job.QueryInformationJobObject(
             job_handle, win32job.JobObjectBasicAndIoAccountingInformation
         )
-        acct = basic.get("BasicInfo", basic)
-        io = basic.get("IoInfo", {})
-        return {
-            "cpu_user_100ns": int(acct.get("TotalUserTime", 0)),
-            "cpu_kernel_100ns": int(acct.get("TotalKernelTime", 0)),
-            "io_ops": int(io.get("ReadOperationCount", 0))
-            + int(io.get("WriteOperationCount", 0))
-            + int(io.get("OtherOperationCount", 0)),
-            "active_processes": int(acct.get("ActiveProcesses", 0)),
-        }
+        return job_activity_from_info(info)
     except Exception:
+        logger.debug("implementer.job_activity unreadable", exc_info=True)
         return None
+
+
+def job_activity_from_info(info: Mapping[str, Any]) -> dict[str, int]:
+    """Convert pywin32's ``JobObjectBasicAndIoAccountingInformation`` dict to log counters.
+
+    pywin32 returns ``{"BasicInfo": {...}, "IoInfo": {...}}`` with plain ``int`` values; the
+    CPU times are in 100 ns units. A missing key raises (no silent zero), and the caller turns
+    that into "unreadable". Pinned by
+    tests/test_implementer_stall_observer.py::test_job_activity_from_pywin32_shape.
+    """
+    acct = info["BasicInfo"]
+    io = info["IoInfo"]
+    return {
+        "cpu_user_100ns": int(acct["TotalUserTime"]),
+        "cpu_kernel_100ns": int(acct["TotalKernelTime"]),
+        "io_ops": int(io["ReadOperationCount"])
+        + int(io["WriteOperationCount"])
+        + int(io["OtherOperationCount"]),
+        "active_processes": int(acct["ActiveProcesses"]),
+    }
 
 
 def spawn_env_has_api_key(env: Mapping[str, str]) -> bool:
