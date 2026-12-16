@@ -193,11 +193,14 @@ from .gate_records import (
     mergeable_unknown_since,
     normalize_sha,
     render_admission_heading,
+    render_admission_line,
     render_advisory_promoted_marker,
     render_ci_route_marker,
     render_merge_self_line,
     render_mergeable_unknown_marker,
+    verdict_base,
     verdict_heads,
+    verdict_heads_on_base,
 )
 from .gate_resume import (
     MergeFactsSource,
@@ -896,6 +899,8 @@ class Conductor:
         # source IS wired but cannot read (see ``_admit``), so "admission is off" and "admission
         # could not see" produce the same, already-shipped behaviour rather than two new ones.
         self._rollup_source = rollup_source
+        #: (pr slug, base) read by R6 in ``_admit`` this run; reused so one run reads it once.
+        self._admitted_base: tuple[str, str | None] | None = None
         # Gate resume (:mod:`.gate_resume`, msg-6316 / msg-6318): the reviews read that checks a
         # REQUEST_CHANGES relay left at the head, and the login whose reviews count as the gate's.
         # ``None`` makes every RC resume CONTRADICTED (fall through to ``_route``), never VERIFIED.
@@ -4276,6 +4281,21 @@ class Conductor:
         relay_bodies = [_content(msg) for msg in messages if _author(msg) == RELAY_AUTHOR]
         now = datetime.now(UTC)
         unknown_since = mergeable_unknown_since(relay_bodies, rollup.head_sha, rollup.base_sha, now)
+        # R6 is keyed by (head, base) (T-enforce-develop-branch-flow-all-repos v0.2 Obj-1-1): a
+        # verdict on this head counts only if it was given against the PR's base as it is now,
+        # so a PR whose base moved is reviewed again against the new base. The base is read only
+        # when some verdict names this head. An UNREAD base keeps the head-only R6: what R6 does
+        # then is a note to the human or the merge wait, and the one R6 path that can reach a
+        # merge (advisory promotion) re-reads the base and goes to the merge wait when it cannot
+        # (tests/test_verdict_base_key.py).
+        reviewed = verdict_heads(relay_bodies)
+        self._admitted_base = None
+        if normalize_sha(rollup.head_sha) in reviewed:
+            current_base = await self._read_pr_base_ref(pr.slug)
+            # One read per run: the R6 note and the advisory promotion reuse it.
+            self._admitted_base = (pr.slug, current_base)
+            if current_base is not None:
+                reviewed = verdict_heads_on_base(relay_bodies, current_base)
         decision = gate_admission(
             rollup=rollup.rows,
             head_sha=normalize_sha(rollup.head_sha),
@@ -4283,7 +4303,7 @@ class Conductor:
             head_pushed_at=rollup.head_pushed_at,
             now=now,
             nomination_is_self=not self._is_human(_author(latest)),
-            verdict_heads=verdict_heads(relay_bodies),
+            verdict_heads=reviewed,
             implementer_routed_heads=ci_route_heads(relay_bodies),
             head_conflicting=rollup.head_conflicting,
             mergeable_unknown_since=unknown_since,
@@ -4320,7 +4340,7 @@ class Conductor:
         """
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired. This is a machine observation of CI, not a review.\n\n"
             f"{self._gate_tail(f'NEXT: {HUMAN_TOKEN}')}"
@@ -4469,6 +4489,9 @@ class Conductor:
         Anything else goes to the human, as before.
         """
         head = normalize_sha(rollup.head_sha)
+        # R6 fired, so some relay names this head on the current base; read that base again to
+        # pick the same relay (None, an unread base, keeps the pre-base choice: newest on head).
+        base_now = await self._read_pr_base_ref(pr_ref)
         merge_wait = False
         promote_from: dict[str, Any] | None = None
         seen_latest = False
@@ -4483,7 +4506,9 @@ class Conductor:
             if promoted is not None:
                 merge_wait = promoted == ADVISORY_PROMOTED_MERGE_WAIT
                 break
-            if head in verdict_heads([body]):
+            if head in verdict_heads([body]) and (
+                base_now is None or verdict_base(body) == base_now
+            ):
                 merge_wait = is_merge_wait_relay(body)
                 if seen_latest and self._advisory_triaged_by(body, latest):
                     promote_from = msg
@@ -4508,7 +4533,7 @@ class Conductor:
         )
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired: head {head[:12]} already has a gate verdict in this "
             f"thread, and that verdict's hand-off stands. To review again, push a new commit, or "
@@ -4610,7 +4635,7 @@ class Conductor:
         )
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired again: the advisory-only APPROVE on head {head[:12]} "
             f"({relay_id}) was triaged by the implementer, who handed it back in {latest_id}. "
@@ -4627,6 +4652,9 @@ class Conductor:
         base. Any exception counts as unread too. ``None`` routes the promotion to the merge wait,
         never to a merge (``decide_relay_route``'s ``base_ref is None`` row).
         """
+        cached = self._admitted_base
+        if cached is not None and cached[0] == pr_ref:
+            return cached[1]
         reader = getattr(self._orchestrator, "read_base_ref", None)
         if reader is None:
             return None
@@ -4654,7 +4682,7 @@ class Conductor:
             base = rollup.base_sha[:12] or "<unread>"
             body = (
                 f"{render_admission_heading(pr_ref)}\n\n"
-                f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+                f"{render_admission_line(decision.admission, decision.rule)}\n\n"
                 f"{rollup.head_sha[:12]} conflicts with its base (base {base}).\n\n"
                 f"{decision.reason}\n\n"
                 f"The gate was NOT fired — a conflicting head cannot be merged, so its CI is "
@@ -4675,7 +4703,7 @@ class Conductor:
         checks_line = ", ".join(failing) if failing else "<no named failing check>"
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"CI is red on {rollup.head_sha[:12]}: {checks_line}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired — there is no review verdict to act on. Fix CI and push; "

@@ -108,7 +108,18 @@
     "populated gate_active_since (the operator knew the activation date and had",
     "evidence to cite); spirrow-magickit OMITS the key entirely (the operator",
     "did not know the date — the sweep will lazily report UNDETERMINED only if",
-    "a review-condition-false B actually surfaces there)."
+    "a review-condition-false B actually surfaces there).",
+    "",
+    "----------------------------------------------------------------------------",
+    "Table 3 — design_threads[].{project, thread_id, reason} (optional)",
+    "  Design ref: T-pr-review-threads-outlive-their-prs msg-11703 §1 item 3.",
+    "  A thread tagged 'pr-review' whose title names no PR stops every scheduled",
+    "  sweep run (zero closes), because it cannot be told apart from a broken",
+    "  ledger. A thread listed here is passed over instead, but ONLY while its",
+    "  title names no PR; a listed thread whose title names a PR stops the run.",
+    "  'reason' is required and must cite why the thread is a design discussion",
+    "  and not a PR's ledger: being listed and having no PR in the title is not",
+    "  evidence by itself. The list changes only through a gated PR."
   ],
   "schema_version": 1,
   "projects": [
@@ -125,6 +136,13 @@
       "project": "spirrow-magickit",
       "owner": "spirrowgames",
       "repo": "spirrow-magickit"
+    }
+  ],
+  "design_threads": [
+    {
+      "project": "spirrow-mindwire",
+      "thread_id": "T-pr-review-threads-outlive-their-prs",
+      "reason": "the design thread of the PR-review sweep itself (msg-2016); tagged pr-review, maps to no PR"
     }
   ]
 }

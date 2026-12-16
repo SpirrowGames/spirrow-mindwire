@@ -126,6 +126,7 @@ from .conductor.stand_down import post_stand_down_notice, resolve_launch
 from .conductor.summon import ResumeNotice, parse_resume_notice
 from .conductor.tierc_gate import TierCGate
 from .config import (
+    TIERC_RULES_FILENAME,
     MindwireSettings,
     NaysayerGatingConfig,
     Stage3LoopConfig,
@@ -189,6 +190,7 @@ from .preflight import (
     emit_preflight_deferred_payload,
     emit_preflight_ok,
     emit_preflight_refused_payload,
+    preflight_develop_flow,
     preflight_gate,
 )
 from .repo_projects import load_repo_project_map
@@ -1337,6 +1339,13 @@ def build_conductor(
         )
     except ValueError as exc:
         raise SystemExit(f"decider misconfigured ([decider] in mindwire.toml): {exc}") from exc
+    # §5 (msg-11809): the local rules file is retired. Say once that it is not read, so nobody
+    # edits it believing it is live.
+    retired = settings.paths.config_dir / TIERC_RULES_FILENAME
+    if retired.exists():
+        logger.info(
+            "decider: %s is not read (the six articles come from spirrow-docs main)", retired
+        )
     # One INFO line each, on every start, whatever the value (DECIDED 2e-1b, the msg-4748
     # recurrence fix): the Decider sat at backend=off for days with nothing in the log to say so.
     # ``built`` is whether a Decider object exists — the only fact the hook acts on.
@@ -1537,12 +1546,20 @@ def build_session_board(
     ``tests/test_session_board_loop_wiring.py::test_store_only_when_isolation_checked``.
     """
     env = os.environ if environ is None else environ
-    store = ClaimStore(settings.paths.data_dir / "state") if isolation_checked else None
+    state_root = settings.paths.data_dir / "state"
+    # Best effort, so the claim line's strict resolver finds the run's own state dir on the
+    # first claim of a fresh data_dir with no store (ruling msg-12198 (ii)). On failure the
+    # line says ``state_root=-`` and recovery fails ``no_lease`` closed; the board is unchanged.
+    with suppress(OSError):
+        state_root.mkdir(parents=True, exist_ok=True)
+    store = ClaimStore(state_root) if isolation_checked else None
     repo_dir = settings.loop.repo_dir
     return SessionBoard(
         mcp,
         project=project,
         claim_store=store,
+        # Logged on every claim line, store or not (v3 Obj-2-2): the run's own lease store.
+        state_root=str(state_root),
         turn_id=(env.get(ENV_SLOT_TURN_ID) or "").strip() or None,
         repo_dir=str(repo_dir) if repo_dir is not None else None,
         holder_sink=print_holder_notice,
@@ -1860,6 +1877,10 @@ def _preflight(cfg: Stage3LoopConfig) -> None:
         return
     try:
         repos = preflight_gate(Path(cfg.repo_dir))
+        # P4 (T-enforce-develop-branch-flow-all-repos D2): develop exists on the remote (an
+        # ls-remote probe, then an explicit tracking fetch), the default branch is main, and no
+        # ruleset names develop. Same exits as P0-P3.
+        preflight_develop_flow(Path(cfg.repo_dir))
     except (PreflightError, PreflightDeferredError):
         # PreflightDeferredError: transiently unconfirmed, not a failure of the thread —
         # ``main`` maps it to exit PREFLIGHT_DEFERRED_EXIT_CODE (the role is still not started).

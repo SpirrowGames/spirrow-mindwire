@@ -1,10 +1,9 @@
 """Mindwire operator CLI.
 
-Only ``mindwire init-config tierc-rules`` exists today (T-decider-tierc-v2-all-escalations,
-Bohr msg-4382 Objection 3): it places the Tier-C rules file (五ヶ条) at its canonical path,
-``[decider.tierc].rules_path`` or ``<data_dir>/config/tierc_rules.toml``, by copying the template
-shipped in the package. An existing file is **never** overwritten — it is Takahito's edited copy.
-The status / debug commands are still deferred to a later phase.
+The former ``init-config`` command for the Tier-C rules file is gone
+(T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §5): the six articles are read from
+spirrow-docs ``main``, so there is no local copy to place. The status / debug commands are
+still deferred to a later phase.
 
 ``mindwire pr-diff-size --repo o/r --pr N [--head SHA]`` (T-fix-now-vs-followup-is-mechanical)
 measures a PR's diff exactly as the naysayer gate does and prints ``decision=fix-now`` (exit 0)
@@ -14,6 +13,11 @@ or ``decision=split`` (exit 3); see :mod:`spirrow_mindwire.naysayer.pr_diff_size
 (T-done-disposition-auto-close boundary 6) lists, read-only, which open threads magickit's
 settled-disposition carve-out would close; ``--tick`` is the sweep's call and does nothing unless
 ``sweep.json``'s ``settled_close.enabled`` is true. See :mod:`spirrow_mindwire.settled_close`.
+
+``mindwire pr-ownership --pr o/r#N [--pr ...] --projects a,b`` (T-out-of-loop-develop-prs-have-no-
+merger) prints, read-only, the evidence rows of every unresolved loop thread whose latest message
+carries the PR (``confirmed`` / ``reviewing`` / ``handed_to_human`` with the relay's head) and an
+``unread`` flag; see :mod:`spirrow_mindwire.pr_ownership`.
 
 ``mindwire clone-check --repo-dir <dir>`` (T-clone-guard-pin-ignored-only-in-mindwire, design
 v2.1 D-3c, Bohr msg-6162 / msg-6164) re-judges a shared clone the sweep wrapper has parked after a
@@ -56,35 +60,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import load_settings, resolve_tierc_rules_path
-from .decider.questions import tierc_rules_template_path
-
-
-def init_tierc_rules(dest: Path, *, template: Path | None = None) -> bool:
-    """Copy the packaged template to ``dest`` unless ``dest`` exists. ``True`` = written."""
-    if dest.exists():
-        return False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(template if template is not None else tierc_rules_template_path(), dest)
-    return True
+from .config import load_settings
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mindwire", description="Mindwire operator CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
-    init = sub.add_parser("init-config", help="place a config file from its packaged template")
-    init.add_argument("target", choices=["tierc-rules"], help="which config file to place")
-    init.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help="mindwire.toml to resolve the destination from (default: the standard location)",
-    )
     size = sub.add_parser(
         "pr-diff-size",
         help="measure a PR's diff as the naysayer gate does; decide fix-now (exit 0) or split (3)",
@@ -172,6 +157,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .settled_close.__main__ import add_arguments as add_settled_close_arguments
 
     add_settled_close_arguments(settled)
+    own = sub.add_parser(
+        "pr-ownership",
+        help="which unresolved loop threads carry a PR on their latest message (read only, JSON)",
+    )
+    from .pr_ownership import add_arguments as add_pr_ownership_arguments
+
+    add_pr_ownership_arguments(own)
     drift = sub.add_parser(
         "ledger-drift",
         help="ledger_drift: where the task ledger lags merged PRs / open threads (read only)",
@@ -229,13 +221,6 @@ def clone_check(repo_dir: Path) -> int:
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for the `mindwire` operator CLI."""
     args = _build_parser().parse_args(argv)
-    if args.command == "init-config" and args.target == "tierc-rules":
-        dest = resolve_tierc_rules_path(load_settings(args.config))
-        if init_tierc_rules(dest):
-            print(f"wrote {dest} (edit it, then restart the conductor)")
-        else:
-            print(f"{dest} already exists; left unchanged", file=sys.stderr)
-        return
     if args.command == "pr-diff-size":
         from .naysayer.pr_diff_size import run
 
@@ -250,6 +235,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .settled_close.__main__ import run as run_settled_close
 
         raise SystemExit(run_settled_close(args))
+    if args.command == "pr-ownership":
+        from .pr_ownership import run as run_pr_ownership
+
+        raise SystemExit(run_pr_ownership(args))
     if args.command == "ledger-drift":
         from .ledger_drift.__main__ import run as run_ledger_drift
 
