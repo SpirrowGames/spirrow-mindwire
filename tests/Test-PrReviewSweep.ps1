@@ -13,6 +13,12 @@
 #   * gate round 3 @ 9ceec257 (msg-12171): the digest carries a row for THIS run's outcome, even when
 #     `show` reports an older success (objection 7); the settings are read once and passed to both
 #     calls (advisory 10)
+#   * strict config (round 3 #5): a non-object root (a one-element array included) and a key in another
+#     case ("CLOSE", "ENABLED") are CONFIG ERRORs, through to the digest, with no --enable
+#   * header mode (msg-12384 item 4): dry run without --enable; with --enable, from THIS run's evidenced
+#     record, else 'mode unknown' (timeout, exit 4, show failing, only an older record); a record #683
+#     wrote (enable_refused) still reads
+#   * a held state lock (exit 3) is shown as this run's outcome
 #
 # Repo convention: plain pwsh with a Check helper, not Pester.
 
@@ -58,6 +64,10 @@ try {
         'enabled 1 + close true'       = @('{"pr_review_sweep_scheduled": {"enabled": 1, "close": true}}', 'enabled must be')
         'close null'                   = @('{"pr_review_sweep_scheduled": {"enabled": true, "close": null}}', 'close must be')
         'unknown key + close true'     = @('{"pr_review_sweep_scheduled": {"enabled": true, "close": true, "cap": 50}}', 'unknown key')
+        'root array of one object'     = @('[{"pr_review_sweep_scheduled": {"enabled": true, "close": true}}]', 'root is not an object')
+        'root scalar'                  = @('true', 'root is not an object')
+        'CLOSE in upper case'          = @('{"pr_review_sweep_scheduled": {"enabled": true, "CLOSE": true}}', 'unknown key')
+        'ENABLED in upper case'        = @('{"pr_review_sweep_scheduled": {"ENABLED": true, "close": true}}', 'unknown key')
     }
     foreach ($name in $cases.Keys) {
         $x = S $cases[$name][0]
@@ -119,7 +129,7 @@ try {
     Check 'outcome: timeout is not completed' ($null -ne $timedOut -and -not $timedOut.Completed)
     $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $timedOut -Invoke $okShow | ForEach-Object { $_ })
     Check 'outcome: timeout row shown before older history' ($lines[1] -like '*今回の実行: 完了せず (timed out after 900s)*' -and $lines[1] -notlike '*記録なし*') "got '$($lines[1])'"
-    Check 'close true: header still dry run (enable refused)' ($lines[0] -eq 'PR-review sweep (dry run):') "got '$($lines[0])'"
+    Check 'mode: timeout with --enable is unknown, not the older close' ($lines[0] -eq 'PR-review sweep (mode unknown):') "got '$($lines[0])'"
     Check 'outcome: older success still listed' ($lines[2] -like '*20261208T000000Z-aaaaaaaa*')
 
     $noRecord = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 2; stdout = ''; stderr = 'scheduled_cli: config missing' } }
@@ -133,6 +143,50 @@ try {
     $thrown = Invoke-PrReviewSweepScheduledRun -Settings $on -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) throw 'uv not found' }
     $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $thrown -Invoke $okShow | ForEach-Object { $_ })
     Check 'outcome: launch failure shown' ($lines[1] -like '*完了せず (uv not found)*') "got '$($lines[1])'"
+
+    # strict config through the digest (msg-12242 item 5): CONFIG ERROR header, no --enable
+    foreach ($text in @('[{"pr_review_sweep_scheduled": {"enabled": true, "close": true}}]', '{"pr_review_sweep_scheduled": {"enabled": true, "CLOSE": true}}')) {
+        $st = S $text
+        $script:invoked = @()
+        $o = Invoke-PrReviewSweepScheduledRun -Settings $st -PrReviewSweepConfigPath $cfg -Invoke $fake
+        $lines = @(Get-PrReviewSweepDigestLines -Settings $st -RunOutcome $o -Invoke $fake | ForEach-Object { $_ })
+        Check "config error through digest: $text -> no --enable" ($script:invoked.Count -eq 2 -and -not ((($script:invoked[0]) -join ' ') -like '*--enable*'))
+        Check "config error through digest: $text -> header" ($lines[0] -eq 'PR-review sweep (dry run, CONFIG ERROR):') "got '$($lines[0])'"
+        Check "config error through digest: $text -> error row" ($lines[1] -like '*設定エラー*')
+    }
+
+    # header mode (msg-12384 item 4). A close is simulated before each failure: the run printed closing=true.
+    $closed = '{"run_id": "20261209T000000Z-cccccccc", "closing": true, "stopped": false}'
+    $showThis = { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 0; stdout = "20261209T000000Z-cccccccc (close): closed 1, not closed 0`nrecords: x"; stderr = '' } }
+    $showFails = { param($a, $t, $l) return [PSCustomObject]@{ ok = $false; error = 'timed out after 120s' } }
+    function Mode { param($Settings, $Outcome, $Show) return @(Get-PrReviewSweepDigestLines -Settings $Settings -RunOutcome $Outcome -Invoke $Show | ForEach-Object { $_ })[0] }
+    function Out { param($Settings, [int]$Code, [string]$Stdout, [string]$Stderr = '') return Invoke-PrReviewSweepScheduledRun -Settings $Settings -PrReviewSweepConfigPath $cfg -Invoke { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = $Code; stdout = $Stdout; stderr = $Stderr } }.GetNewClosure() }
+    $dry = S '{"pr_review_sweep_scheduled": {"enabled": true}}'
+    Check 'mode: this run evidenced, closing true -> close' ((Mode $on (Out $on 0 $closed) $showThis) -eq 'PR-review sweep (close):')
+    Check 'mode: exit 4 after a close -> unknown' ((Mode $on (Out $on 4 $closed 'scheduled_cli: record append failed') $showThis) -eq 'PR-review sweep (mode unknown):')
+    Check 'mode: show failing after a close -> unknown' ((Mode $on (Out $on 0 $closed) $showFails) -eq 'PR-review sweep (mode unknown):')
+    Check 'mode: timeout after a close -> unknown' ((Mode $on $timedOut $showThis) -eq 'PR-review sweep (mode unknown):')
+    $other = '{"run_id": "20261209T000000Z-dddddddd", "closing": false, "stopped": false}'
+    Check 'mode: only an older record in show -> unknown' ((Mode $on (Out $on 0 $other) $okShow) -eq 'PR-review sweep (mode unknown):')
+    Check 'mode: record without closing -> unknown' ((Mode $on (Out $on 0 '{"run_id": "20261209T000000Z-cccccccc"}') $showThis) -eq 'PR-review sweep (mode unknown):')
+    Check 'mode: no --enable -> dry run, even when show fails' ((Mode $dry (Out $dry 0 '{"run_id": "20261209T000000Z-cccccccc", "closing": false}') $showFails) -eq 'PR-review sweep (dry run):')
+    Check 'mode: no run outcome without --enable -> dry run' ((Mode $dry $null $showThis) -eq 'PR-review sweep (dry run):')
+
+    # a record #683 wrote: closing false, enable_refused. Read for its row, and for this run's mode.
+    $refusedText = 'scheduled closing ships in the follow-up PR (T-pr-review-threads-outlive-their-prs round 3 #2/#3/#4/#5/#8)'
+    $hist = '{"run_id": "20261209T220000Z-683683aa", "requested_enable": true, "closing": false, "stopped": false, "enable_refused": "' + $refusedText + '"}'
+    $showHist = { param($a, $t, $l) return [PSCustomObject]@{ ok = $true; code = 0; stdout = "20261209T220000Z-683683aa (dry run): closed 0, not closed 0`n  enable refused: $refusedText`nrecords: x"; stderr = '' } }.GetNewClosure()
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome (Out $on 0 $hist) -Invoke $showHist | ForEach-Object { $_ })
+    Check 'historical #683 record: mode from its closing' ($lines[0] -eq 'PR-review sweep (dry run):') "got '$($lines[0])'"
+    Check 'historical #683 record: enable refused row still shown' (@($lines | Where-Object { $_ -eq "    enable refused: $refusedText" }).Count -eq 1)
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $dry -RunOutcome $null -Invoke $showHist | ForEach-Object { $_ })
+    Check 'historical #683 record: row shown independent of this run' (@($lines | Where-Object { $_ -like '*enable refused:*' }).Count -eq 1)
+
+    # a held state lock: exit 3, no record, stderr names it
+    $locked = Out $on 3 '' 'scheduled_cli: another run or clear holds the lock'
+    $lines = @(Get-PrReviewSweepDigestLines -Settings $on -RunOutcome $locked -Invoke $okShow | ForEach-Object { $_ })
+    Check 'lock held: outcome row names it' ($lines[1] -eq '  今回の実行: exit=3: scheduled_cli: another run or clear holds the lock') "got '$($lines[1])'"
+    Check 'lock held: mode unknown' ($lines[0] -eq 'PR-review sweep (mode unknown):')
 
     $wrapper = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1') -Raw -Encoding UTF8
     Check 'wiring: lib dot-sourced' ($wrapper -match "lib/PrReviewSweep\.ps1")

@@ -660,3 +660,16 @@ def test_strict_listing_rejects_a_repeated_thread_id() -> None:
     assert chat.closes == []
     assert report.aborted is not None and report.aborted[0] == _MK
     assert stop_reasons(report)
+
+
+def test_unclassifiable_ledger_keeps_its_retry_record() -> None:
+    """Gate round 3 #4: a refused ledger whose read now fails keeps its count and backoff."""
+    chat, gh = _with_one_pass()
+    head = gh.merged(_MW, 2)
+    chat.add(_MW, _tid(_MW, 2), _title(_MW, 2), head=head)
+    chat.read_fails.add(_tid(_MW, 2))
+    old = AttemptRecord(_NOW, 2, _NOW)
+    report = _tick(chat, gh, state={(_MW, _tid(_MW, 2)): old})
+    assert chat.closes == []
+    assert report.aborted is not None
+    assert report.state[(_MW, _tid(_MW, 2))] == old
