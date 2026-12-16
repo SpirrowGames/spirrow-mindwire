@@ -104,12 +104,17 @@ def title_refs(title: str) -> list[PrRef]:
     return refs
 
 
+def repo_key(owner: str, repo: str) -> tuple[str, str]:
+    """A repository's identity: ``owner`` and ``repo`` casefolded.
+
+    The one normalisation for both the title-vs-id check (:func:`_same`) and the scheduled
+    tick's repository membership (``scheduled.exclude_foreign``), so the two cannot drift
+    apart (PR #715 gate round 1 advisory)."""
+    return (owner.casefold(), repo.casefold())
+
+
 def _same(a: PrRef, b: PrRef) -> bool:
-    return (
-        a.owner.casefold() == b.owner.casefold()
-        and a.repo.casefold() == b.repo.casefold()
-        and a.number == b.number
-    )
+    return repo_key(a.owner, a.repo) == repo_key(b.owner, b.repo) and a.number == b.number
 
 
 def ref_from_slug(slug: str | None) -> PrRef | None:
@@ -415,6 +420,7 @@ __all__ = [
     "judge_ledger",
     "read_ledger_thread",
     "ref_from_slug",
+    "repo_key",
     "run_only_tick",
     "title_refs",
 ]

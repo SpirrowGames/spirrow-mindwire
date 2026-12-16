@@ -63,6 +63,7 @@ from .allowlist import (
     judge_ledger,
     read_ledger_thread,
     ref_from_slug,
+    repo_key,
     title_refs,
 )
 from .phase0 import INTAKE_STATUSES
@@ -199,12 +200,6 @@ async def classify_listed(
     return await judge_ledger(
         github, project, thread_id, thread, messages, None, open_is_known=True
     )
-
-
-def repo_key(owner: str, repo: str) -> tuple[str, str]:
-    """A repository's identity for :func:`exclude_foreign`: ``owner`` and ``repo`` casefolded,
-    the normalisation the title-vs-id check uses (``allowlist._same``)."""
-    return (owner.casefold(), repo.casefold())
 
 
 def exclude_foreign(entry: EntryResult, repos: frozenset[tuple[str, str]]) -> EntryResult:
