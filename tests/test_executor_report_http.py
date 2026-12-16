@@ -23,6 +23,7 @@ from spirrow_mindwire.executor_pool import (
 from spirrow_mindwire.executor_pool.executor_report import ExecutorReport, ProjectReport, SlotReport
 from spirrow_mindwire.executor_pool.report_http import (
     SYNC_FAILED_NO_DETAIL,
+    WITHHELD_DIAGNOSTIC,
     HttpReportPort,
     HttpReportReader,
     ReportNotPublishedError,
@@ -240,6 +241,71 @@ def test_reader_response_failure_log_carries_no_credentials(
     with caplog.at_level("ERROR"):
         assert reader.list_reports(60) == []
     assert "executor reports not read" in caplog.text
+    assert "secret" not in caplog.text
+
+
+# A credential URL with JSON-escaped slashes, which the redaction pattern cannot recognise.
+_ESCAPED_BODY = '{"detail":"https:\\/\\/operator:secret@mk.example"}'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _ESCAPED_BODY,
+        "https://operator:secret@mk.example",
+        "https:\\/\\/operator:secret\\u0040mk.example",
+        "https:\\/\\/operator:secret\\U0040mk.example",
+        "https%3A%2F%2Foperator:secret%40mk.example",
+    ],
+    ids=["json-escaped-slashes", "literal", "json-escaped-at", "json-escaped-at-upper", "percent"],
+)
+def test_response_diagnostic_withholds_any_at_spelling(text: str) -> None:
+    assert response_diagnostic(text) == WITHHELD_DIAGNOSTIC
+
+
+def test_response_diagnostic_keeps_a_plain_body() -> None:
+    assert response_diagnostic("upstream unavailable") == "upstream unavailable"
+    assert response_diagnostic("z" * 400) == "z" * 300
+
+
+def test_http_port_non_200_json_escaped_url_carries_no_credentials() -> None:
+    port, _ = _port(lambda r: httpx.Response(500, text=_ESCAPED_BODY))
+    with pytest.raises(ReportNotPublishedError) as info:
+        port.publish_report(_report(_project()))
+    assert "500" in str(info.value)
+    assert "secret" not in str(info.value)
+
+
+def test_reader_non_200_json_escaped_url_log_carries_no_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reader = HttpReportReader(
+        "http://mk:8000",
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(500, text=_ESCAPED_BODY))
+        ),
+    )
+    with caplog.at_level("ERROR"):
+        assert reader.list_reports(60) == []
+    assert "executor reports not read" in caplog.text
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"detail": "https://operator:secret@mk.example"},
+        {"detail": "https:\\/\\/operator:secret@mk.example"},
+        "https://operator:secret@mk.example",
+    ],
+    ids=["row-without-name", "row-escaped", "row-not-an-object"],
+)
+def test_rejected_row_warning_carries_no_credentials(
+    row: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING"):
+        assert observations_from_reports([row], _ledger()) == {}
+    assert "executor report not used" in caplog.text
     assert "secret" not in caplog.text
 
 

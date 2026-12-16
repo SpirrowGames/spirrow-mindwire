@@ -154,6 +154,7 @@ def test_magickit_url_refusal_does_not_echo_credentials() -> None:
             with pytest.raises(ValidationError) as info:
                 model(url)
             assert "secret" not in str(info.value)
+            assert "se/cret" not in str(info.value)
             assert info.value.__cause__ is None
 
 

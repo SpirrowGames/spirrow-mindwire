@@ -82,14 +82,25 @@ class ReportNotPublishedError(RuntimeError):
 DIAGNOSTIC_LIMIT = 300
 
 
-def response_diagnostic(text: str) -> str:
-    """Server-provided ``text`` fit for a log line or an alert: redacted first, then cut.
+#: Spellings of ``@`` a server body can carry: literal, JSON-escaped, percent-encoded.
+_AT_MARKERS = ("@", "\\u0040", "%40")
+WITHHELD_DIAGNOSTIC = "<server-provided text withheld: it may carry URL credentials>"
 
-    The order matters: cutting first can drop the ``@`` that ends a ``scheme://user:pass@``
-    authority and leave the password where :func:`redact_url_userinfo` no longer recognises it.
-    Pinned by
-    ``tests/test_executor_report_http.py::test_response_diagnostic_redacts_before_cutting``.
+
+def response_diagnostic(text: str) -> str:
+    """Server-provided ``text`` fit for a log line or an alert, or a fixed placeholder.
+
+    A URL password needs an ``@`` to end the userinfo, but a server can spell that URL in ways
+    :func:`redact_url_userinfo` does not recognise (JSON-escaped ``https:\\/\\/``, say). So a
+    ``text`` holding any spelling of ``@`` (literal, ``\\u0040`` in any case, ``%40``) is not
+    shown at all: :data:`WITHHELD_DIAGNOSTIC` stands in for it. Any other text is cut to
+    :data:`DIAGNOSTIC_LIMIT`. Pinned by
+    ``tests/test_executor_report_http.py::test_response_diagnostic_withholds_any_at_spelling``
+    and ``tests/test_executor_report_http.py::test_response_diagnostic_redacts_before_cutting``.
     """
+    lowered = text.lower()
+    if any(marker in lowered for marker in _AT_MARKERS):
+        return WITHHELD_DIAGNOSTIC
     return redact_url_userinfo(text)[:DIAGNOSTIC_LIMIT]
 
 
@@ -290,7 +301,12 @@ def observations_from_reports(rows: Iterable[Any], ledger: Ledger) -> dict[str, 
     for row in rows:
         verdict = observation_from_row(row, ledger)
         if verdict.observation is None:
-            logger.warning("executor report not used: %s", verdict.problem)
+            # verdict.problem can quote the server's row: it goes through response_diagnostic.
+            # Pinned by tests/test_executor_report_http.py::
+            #   test_rejected_row_warning_carries_no_credentials
+            logger.warning(
+                "executor report not used: %s", response_diagnostic(verdict.problem or "")
+            )
             continue
         out[verdict.observation.name] = verdict.observation
     return out
