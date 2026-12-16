@@ -1237,20 +1237,24 @@ Write-Host ''
 Write-Host "--- T-composer-entrypoint-missing-drops-decision-cards ---"
 
 Write-Host ''
-Write-Host "D-1' Get-ComposerCliArguments — venv python -m, never the entry-point exe, never a mid-tick sync"
+Write-Host "D-1' Get-ComposerCliArguments — python -m on the daemon's checked interpreter (r14), never the entry-point exe, never uv"
 $cliArgs = Get-ComposerCliArguments -Backend 'claude-code' -Identity 'Composer' -TailCount 5
-Check 'composer launch is run --no-sync python -m spirrow_mindwire.decision_request.cli' `
-    'run --no-sync python -m spirrow_mindwire.decision_request.cli --backend claude-code --identity "Composer" --tail 5' $cliArgs
+Check 'composer argv is -m spirrow_mindwire.decision_request.cli ...' `
+    '-m|spirrow_mindwire.decision_request.cli|--backend|claude-code|--identity|Composer|--tail|5' ($cliArgs -join '|')
 CheckTrue 'composer launch does not name the mindwire-compose-decision entry point' `
-    (-not $cliArgs.Contains('mindwire-compose-decision')) $cliArgs
+    (-not (($cliArgs -join ' ').Contains('mindwire-compose-decision'))) ($cliArgs -join ' ')
 Check 'no --tail when TailCount=0' `
-    'run --no-sync python -m spirrow_mindwire.decision_request.cli --backend stub --identity "Composer"' `
-    (Get-ComposerCliArguments -Backend 'stub' -Identity 'Composer' -TailCount 0)
+    '-m|spirrow_mindwire.decision_request.cli|--backend|stub|--identity|Composer' `
+    ((Get-ComposerCliArguments -Backend 'stub' -Identity 'Composer' -TailCount 0) -join '|')
+$composerFn = $functions | Where-Object { $_.Name -eq 'Invoke-ComposerCli' } | Select-Object -First 1
+CheckTrue 'the composer is started through Invoke-DaemonPythonBounded (Start-DaemonPython), not uv' `
+    ($composerFn.Extent.Text.Contains('Invoke-DaemonPythonBounded -Layout $daemonLayout') -and -not ($composerFn.Extent.Text -match "FileName\s*=\s*'uv'"))
 # The loop launch lives in deploy/run-conductor.ps1, which runs the daemon when executed, so its
 # argument list is pinned textually rather than by running it.
 $runConductor = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor.ps1') -Raw -Encoding utf8
-CheckTrue 'loop launch is uv run --no-sync python -m spirrow_mindwire.loop_runner' `
-    ($runConductor.Contains("@('run', '--no-sync', 'python', '-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor')"))
+CheckTrue 'loop launch is python -m spirrow_mindwire.loop_runner through the daemon layout' `
+    ($runConductor.Contains("-DaemonLayout `$daemonLayout") -and
+     $runConductor.Contains("@('-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor')"))
 CheckTrue 'loop launch no longer goes through the mindwire-loop entry point' `
     (-not ($runConductor -match "'run',\s*'mindwire-loop'"))
 

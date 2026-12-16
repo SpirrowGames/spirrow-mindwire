@@ -56,7 +56,16 @@ if ($env:MINDWIRE_STALL_LEDGER_GITHUB_TOKEN -and $env:MINDWIRE_STALL_LEDGER_GITH
     $env:MINDWIRE_GITHUB_TOKEN = $env:MINDWIRE_STALL_LEDGER_GITHUB_TOKEN
 }
 
-$tickArgs = @('run', 'python', (Join-Path $repoRoot 'scripts/stall_ledger_tick.py'), '--data-dir', $dataDir)
+# The daemon's Python (T-daemon-venv-editable-install-points-at-slot r14): venv-selecting variables
+# removed from this process, then the tick runs from the checked `.venv` python.exe through
+# Start-DaemonPython (lock -> no update marker -> readiness check -> start), never `uv run`, which
+# could choose and sync an environment on its own. A refused start writes one JSON line saying why
+# to the JSONL log and exits 3, so a stopped tick is visible where the heartbeats are read.
+. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
+$daemonLayout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $dataDir
+Remove-DaemonVenvEnv -VenvRoot $daemonLayout.Venv
+
+$tickArgs = @((Join-Path $repoRoot 'scripts/stall_ledger_tick.py'), '--data-dir', $dataDir)
 foreach ($r in $Repo) { $tickArgs += @('--repo', $r) }
 foreach ($p in $Project) { $tickArgs += @('--project', $p) }
 $sweepJson = Join-Path $dataDir "config\sweep.json"
@@ -66,11 +75,20 @@ $tickArgs += @('--sweep-json', $sweepJson, '--conductor-log-dir', $logDir)
 $plannedStop = if ($env:MINDWIRE_PLANNED_STOP_MARKER) { $env:MINDWIRE_PLANNED_STOP_MARKER } else { Join-Path $HOME "ops\weekly-reboot\conductor-stopped.txt" }
 $tickArgs += @('--planned-stop-marker', $plannedStop)
 
-Push-Location $repoRoot
-try {
-    & uv @tickArgs 1>> $outLog 2>> $errLog
-    $code = $LASTEXITCODE
-} finally {
-    Pop-Location
+# Between T_TICK_MAX (10 min, stall_ledger/timing.py) and the launcher's kill (T_LOCK_STALE 14 min
+# minus its 30 s margin, deploy/Register-StallLedgerTask.ps1); those stay the outer backstops.
+$tickTimeoutSeconds = 720
+$r = Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments $tickArgs -TimeoutSeconds $tickTimeoutSeconds `
+    -Label 'stall-ledger-tick' -WorkingDirectory $repoRoot -LockTimeoutMs 60000
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+if ($r.stdout) { [System.IO.File]::AppendAllText($outLog, $r.stdout, $utf8) }
+if ($r.stderr) { [System.IO.File]::AppendAllText($errLog, $r.stderr, $utf8) }
+if (-not $r.ok) {
+    $line = [ordered]@{
+        kind = 'tick_not_run'; at = (Get-Date).ToUniversalTime().ToString('o')
+        status = "$($r.status)"; timed_out = [bool]$r.timedOut; reason = "$($r.error)"
+    } | ConvertTo-Json -Compress
+    [System.IO.File]::AppendAllText($outLog, $line + "`n", $utf8)
+    exit 3
 }
-exit $code
+exit $r.code

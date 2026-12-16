@@ -265,6 +265,11 @@ else {
         if (-not $fn) { throw "function not found in sweep script: $name" }
         Invoke-Expression $fn.Extent.Text
     }
+    # r14 (T-daemon-venv-editable-install-points-at-slot): Invoke-BoundedUvProbe's default is now the
+    # daemon's checked python (Start-DaemonPython), which needs a deployed daemon checkout. This real run
+    # executes the scripts of THIS tree, so it passes the pre-r14 `uv run python` launcher explicitly.
+    $realBoundedProbe = (Get-Item function:Invoke-BoundedUvProbe).ScriptBlock
+    function Invoke-BoundedUvProbe { & $realBoundedProbe -Launcher @('uv', 'run', 'python') @args }
     $HeadSkipProbeTimeoutSeconds = 120
     $ProbeKillGraceMs = 5000
     $ProbeInputFilePrefix = 'mindwire-probe-'

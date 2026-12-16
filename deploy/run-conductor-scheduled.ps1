@@ -359,6 +359,17 @@ $preLoopBudgetStatePath = Join-Path $dataDir "state\preloop-budget.json"
 $tailCacheDir = Join-Path $dataDir "state\tail-cache"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
+# --- the daemon's Python (T-daemon-venv-editable-install-points-at-slot r14) --------------------
+# Every daemon Python this wrapper starts — the probes (Invoke-BoundedUvProbe's default launcher),
+# the composer, and the tick through run-conductor.ps1 — goes through Start-DaemonPython. And the
+# venv-selecting variables are removed from THIS process first, so nothing started from here (the
+# conductor, and through it every agent turn in a clone slot) inherits the daemon venv: that
+# inheritance is how a slot's `uv run --active` re-installed the slot into the daemon venv on
+# 2026-12-14. See deploy/DaemonPython.ps1 for the rules.
+. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
+$daemonLayout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $dataDir
+Remove-DaemonVenvEnv -VenvRoot $daemonLayout.Venv
+
 # --- library dot-sources -------------------------------------------------------------------------
 # Small, PURE helpers that both this runner and its tests need. Kept out of this file because this
 # file cannot be dot-sourced by a test — reading it launches the sweep (see the try/catch/finally
@@ -1007,11 +1018,15 @@ function Invoke-BoundedUvProbe {
         [Parameter(Mandatory)][string]$Label,
         [int]$KillGraceMs = $ProbeKillGraceMs,
         [string]$WorkingDirectory = $repoRoot,
-        # The command prefix. Production always uses the default; tests substitute a fake probe
-        # launcher (e.g. pwsh -File) so the bound and the tree kill run without uv.
-        [string[]]$Launcher = @('uv', 'run', 'python'),
-        # uv's own options, inserted between `uv run` and `python` (see Get-BoundedProbeCommandLine).
-        # Empty by default: a caller that does not pass it gets exactly the argv it got before.
+        # The command prefix. Empty (the production default) = the daemon's own checked python.exe,
+        # started by Start-DaemonPython (deploy/DaemonPython.ps1; T-daemon-venv-editable-install-
+        # points-at-slot r14): lock -> no update marker -> Test-DaemonImportReady -> python -I ...
+        # Tests substitute a fake launcher (e.g. pwsh -File) so the bound and the tree kill run
+        # without a daemon checkout; Invoke-SummonGit passes `git`.
+        [string[]]$Launcher = @(),
+        # uv's own options, inserted between `uv run` and the interpreter (see
+        # Get-BoundedProbeCommandLine). Only meaningful with an explicit `uv run` launcher (tests);
+        # ignored on the daemon-python path, where uv is not involved.
         [string[]]$UvOptions = @(),
         # Extra environment variables for the child (name -> value). Empty by default, so every
         # existing caller's environment is unchanged.
@@ -1021,6 +1036,11 @@ function Invoke-BoundedUvProbe {
     $result = @{
         ok = $false; timedOut = $false; killConfirmed = $false; code = $null
         stdout = ''; stderr = ''; elapsedSec = 0.0; pid = $null; error = $null
+    }
+    if (@($Launcher).Count -eq 0) {
+        return Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
+            -Label $Label -KillGraceMs $KillGraceMs -WorkingDirectory $WorkingDirectory -Environment $Environment `
+            -Log { param($m) Write-Log $m }
     }
     # A malformed launcher/option combination is an error RESULT like a failed start, never an
     # exception: every caller's fail-open / fail-closed policy keys on the result, not on a throw.
@@ -6060,23 +6080,22 @@ function Push-DecisionMaterial {
     return @{ outcome = 'missing'; reason = $why; put = $result }
 }
 
-# The composer's uv argument string (T-composer-entrypoint-missing-drops-decision-cards D-1').
+# The composer's argv after the interpreter (T-composer-entrypoint-missing-drops-decision-cards D-1';
+# T-daemon-venv-editable-install-points-at-slot r14).
 #
-# `run --no-sync python -m spirrow_mindwire.decision_request.cli`, NOT `run mindwire-compose-decision`:
-#   * By entry-point name, uv resolved `mindwire-compose-decision` from PATH when the venv's
-#     `.venv\Scripts\mindwire-compose-decision.exe` was missing (a partial `uv sync`). In production
-#     that fell through to a global Python's stale editable install pointing at the implementer's
-#     working clone, and every material push from 2026-10-04 02:23 JST was skipped. `python -m`
-#     runs the project venv's python.exe and imports from it; there is no PATH fallback.
-#   * `--no-sync` keeps uv from syncing the venv in the middle of a tick (while the conductor runs).
-#     The venv is synced in one place only: deploy/sync-repo.ps1, with `uv sync --locked`.
-# Its own function so Test-DecisionComposerWiring.ps1 can pin the shape without spawning uv.
+# `-m spirrow_mindwire.decision_request.cli`, NOT the `mindwire-compose-decision` entry point: by
+# entry-point name, uv once resolved the exe from PATH when the venv's copy was missing, fell through
+# to a global Python's stale editable install pointing at the implementer's working clone, and every
+# material push from 2026-10-04 02:23 JST was skipped. The interpreter is the daemon's checked
+# python.exe (Start-DaemonPython), never `uv run`: uv would choose, and may sync, an environment.
+# Its own function so Test-DecisionComposerWiring.ps1 can pin the shape without spawning anything.
 function Get-ComposerCliArguments {
     param([string]$Backend, [string]$Identity, [int]$TailCount = 0)
     # S3 spec D-38: pass --tail N when the caller asks for it (currently: only the claude-code
     # backend does).
-    $tailArg = if ($TailCount -gt 0) { " --tail $TailCount" } else { '' }
-    return "run --no-sync python -m spirrow_mindwire.decision_request.cli --backend $Backend --identity `"$Identity`"$tailArg"
+    $argv = @('-m', 'spirrow_mindwire.decision_request.cli', '--backend', $Backend, '--identity', $Identity)
+    if ($TailCount -gt 0) { $argv += @('--tail', "$TailCount") }
+    return , [string[]]$argv
 }
 
 # Invoke the CLI with the input JSON on stdin, return @{ ok; envelope; error }. This is the seam
@@ -6097,79 +6116,34 @@ function Invoke-ComposerCli {
         return @{ ok = $false; envelope = $null; error = "repo root not found: $repoRoot" }
     }
 
-    # System.Diagnostics.Process for real stdio streams. `& uv run ... < $tmp` in PowerShell buffers
-    # stdout across the venv sync and prints occasional progress lines to stderr, which turn the
-    # parse below into guesswork. A raw Process gives clean separated streams and a hard kill on
-    # timeout — the composer runs unattended, so a stuck process must not hold the sweep back.
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'uv'
-    # S3 spec D-38: pass --tail N when the caller asks for it (currently: only the claude-code
-    # backend does). The stub backend explicitly leaves TailCount=0 so its existing behaviour
-    # (payload tail is what the CLI sees) is untouched. Kept as a caller-supplied parameter rather
-    # than an in-function branch on $Backend so the seam stays testable without threading the
-    # backend through Format-DecisionMessage etc.
-    $psi.Arguments = Get-ComposerCliArguments -Backend $Backend -Identity $Identity -TailCount $TailCount
-    $psi.WorkingDirectory = $repoRoot
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    # UTF-8 both ways — the input carries Japanese and the CLI output is also UTF-8.
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    # Started by Start-DaemonPython like every daemon Python (T-daemon-venv-editable-install-points-
+    # at-slot r14): the checked python.exe, both output streams read from the first moment, the
+    # input written to stdin only after that, a hard kill of the whole tree on timeout.
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $r = Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments (Get-ComposerCliArguments -Backend $Backend -Identity $Identity -TailCount $TailCount) `
+        -TimeoutSeconds $TimeoutSeconds -Label 'composer' -WorkingDirectory $repoRoot -StdinBytes $utf8.GetBytes($InputJson) `
+        -Log { param($m) Write-Log $m }
+    if ($r.timedOut) { return @{ ok = $false; envelope = $null; error = "composer CLI timed out after ${TimeoutSeconds}s" } }
+    if (-not $r.ok) { return @{ ok = $false; envelope = $null; error = "composer CLI not run: $($r.error)" } }
+    $stdout = $r.stdout
+    $stderr = $r.stderr
+    if ($r.code -ne 0) {
+        $tail = if ($stderr) { ($stderr -split "`r?`n" | Select-Object -Last 5) -join ' | ' } else { '<no stderr>' }
+        return @{ ok = $false; envelope = $null;
+            error = "composer CLI exit=$($r.code) stderr=$tail" }
+    }
 
-    $proc = $null
+    # The CLI writes exactly one JSON object on stdout on the ok path; only stdout is parsed.
+    $line = ($stdout -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+    if (-not $line) {
+        return @{ ok = $false; envelope = $null; error = "composer CLI produced no JSON on stdout" }
+    }
     try {
-        $proc = [System.Diagnostics.Process]::Start($psi)
+        $envelope = $line | ConvertFrom-Json
+        return @{ ok = $true; envelope = $envelope; error = $null }
     }
     catch {
-        return @{ ok = $false; envelope = $null; error = "cannot start uv: $($_.Exception.Message)" }
-    }
-    try {
-        # StandardInput needs an explicit UTF-8 write; the default writer would honour the console's
-        # code page, which is usually not UTF-8 on Windows.
-        $utf8 = New-Object System.Text.UTF8Encoding($false)
-        $bytes = $utf8.GetBytes($InputJson)
-        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.Close()
-
-        # Read the streams in tasks so the process cannot deadlock on a full stderr pipe.
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-        if (-not $proc.WaitForExit([int]([TimeSpan]::FromSeconds($TimeoutSeconds).TotalMilliseconds))) {
-            try { $proc.Kill() } catch { }
-            return @{ ok = $false; envelope = $null; error = "composer CLI timed out after ${TimeoutSeconds}s" }
-        }
-
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-
-        if ($proc.ExitCode -ne 0) {
-            $tail = if ($stderr) { ($stderr -split "`r?`n" | Select-Object -Last 5) -join ' | ' } else { '<no stderr>' }
-            return @{ ok = $false; envelope = $null;
-                error = "composer CLI exit=$($proc.ExitCode) stderr=$tail" }
-        }
-
-        # The CLI writes exactly one JSON object on stdout on the ok path. uv may print progress on
-        # stderr while syncing the environment — that noise stays out of the parse because we only
-        # look at stdout.
-        $line = ($stdout -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
-        if (-not $line) {
-            return @{ ok = $false; envelope = $null; error = "composer CLI produced no JSON on stdout" }
-        }
-        try {
-            $envelope = $line | ConvertFrom-Json
-            return @{ ok = $true; envelope = $envelope; error = $null }
-        }
-        catch {
-            return @{ ok = $false; envelope = $null; error = "composer CLI output not JSON: $($_.Exception.Message)" }
-        }
-    }
-    finally {
-        if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
-        if ($proc) { $proc.Dispose() }
+        return @{ ok = $false; envelope = $null; error = "composer CLI output not JSON: $($_.Exception.Message)" }
     }
 }
 
