@@ -233,7 +233,8 @@ def observation_from_row(row: Any, ledger: Ledger) -> RowVerdict:
         return RowVerdict(None, None, "report row has no executor name")
     executor = ledger.get(name)
     if executor is None or executor.transport != "remote":
-        # The name is not one the ledger holds, so it is server text and is not quoted.
+        # The name is unknown to the ledger or names a local executor, so it does not
+        # identify a remote ledger executor: it is treated as server text and not quoted.
         return RowVerdict(name, None, "report row names no remote executor of the ledger")
     observed_at = parse_reported_at(row.get("reported_at"))
     if observed_at is None:
