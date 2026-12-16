@@ -35,7 +35,8 @@ What one tick does
 A re-check that finds a non-pass class also stops the tick (msg-11654 §5). What stops a
 tick is :func:`stop_reasons`; the caller sets the latch from it.
 
-In this release the CLI never enables closing (``scheduled_cli.SCHEDULED_CLOSE_SHIPPED``).
+Closing happens only when the CLI's ``run --enable`` asks for it and the latch is clear
+(``scheduled_cli.run_once``).
 """
 
 from __future__ import annotations
@@ -254,17 +255,22 @@ async def run_scheduled_tick(
     report.preclassified = [entry_to_json(e) for e in entries]
     passed = [e.row for e in entries if e.cls is EntryClass.PASS and e.row is not None]
     report.rows = list(passed)
-    # This tick sees every ledger of every configured project, so a retry record whose
-    # ledger is no longer a pass is stale: drop it (rule 2', as run_tick's prune does).
-    keep = {(r.project, r.thread_id) for r in passed}
-    for key in [k for k in state if k[0] in inputs.projects and k not in keep]:
-        state.pop(key)
 
     bad = next((e for e in entries if e.cls is EntryClass.UNCLASSIFIABLE), None)
     if bad is not None:
         report.aborted = (bad.project, bad.thread_id, bad.reason)
         report.not_reached = [(r, NotReached.ABORTED) for r in passed]
         return report
+
+    # Every entry classified, so this tick sees every ledger of every configured project:
+    # a retry record whose ledger is no longer a pass is stale, drop it (rule 2', as
+    # run_tick's prune does). Only after the unclassifiable abort above: a ledger whose
+    # read failed is indeterminate and keeps its retry record (gate round 3 #4; pinned by
+    # tests/test_pr_review_sweep_scheduled.py
+    # ``::test_unclassifiable_ledger_keeps_its_retry_record``).
+    keep = {(r.project, r.thread_id) for r in passed}
+    for key in [k for k in state if k[0] in inputs.projects and k not in keep]:
+        state.pop(key)
 
     by_key: dict[tuple[str, str], LedgerRow] = {}
     await close_passed(
