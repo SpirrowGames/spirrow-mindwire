@@ -421,28 +421,26 @@ async def test_in_time_result_kept_when_caller_resumes_late(
     now = [deadline - 0.010]
     monkeypatch.setattr(impl, "time", SimpleNamespace(monotonic=lambda: now[0]))
 
-    async def _drain() -> str:
-        return "on-time body"
+    crossed: list[float] = []
 
     def _hold_loop_then_cross() -> None:
         now[0] = deadline + 0.040
+        crossed.append(now[0])
 
-    async def _run() -> Any:
-        task = asyncio.ensure_future(
-            impl._run_bounded(
-                lambda: _drain(),
-                deadline=deadline,
-                on_unconfirmed=_raise_unconfirmed,
-                what="SDK drain",
-            )
-        )
-        # Let the inner work finish first, then cross the deadline before the caller resumes.
-        for _ in range(3):
-            await asyncio.sleep(0)
-        _hold_loop_then_cross()
-        return await task
+    async def _drain() -> str:
+        # Scheduled before this coroutine returns, so it runs after the inner task has read the
+        # clock and completed, but before the caller (woken by that completion) resumes.
+        asyncio.get_running_loop().call_soon(_hold_loop_then_cross)
+        return "on-time body"
 
-    assert await _run() == "on-time body"
+    result = await impl._run_bounded(
+        lambda: _drain(),
+        deadline=deadline,
+        on_unconfirmed=_raise_unconfirmed,
+        what="SDK drain",
+    )
+    assert crossed == [deadline + 0.040]  # the caller resumed only after the clock crossed
+    assert result == "on-time body"
 
 
 @pytest.mark.anyio
