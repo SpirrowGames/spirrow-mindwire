@@ -404,6 +404,8 @@ def test_local_only_role_still_runs_with_remote_rows(tmp_path: Path) -> None:
         thread_id="T-x", project="p", role="proposer", body="hi"
     )
     assert decision.dispatch.executor.name == _HOST
+    # A role that can never run remotely reads no report: Magickit is not asked at all.
+    assert reports.asked == []
 
 
 def test_without_a_conductor_tag_remote_waits_disabled(tmp_path: Path) -> None:

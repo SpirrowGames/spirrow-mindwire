@@ -5,8 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from spirrow_mindwire.config import MindwireSettings, load_settings
+from spirrow_mindwire.config import (
+    ExecutorLocalConfig,
+    ExecutorPoolConfig,
+    MindwireSettings,
+    load_settings,
+)
 
 _POOL = (
     "[executor_pool]\nliveness_ttl_s = 120\noffline_park_after_s = 1800\n"
@@ -90,3 +96,28 @@ def test_executors_without_pool_numbers_is_refused(tmp_path: Path) -> None:
 def test_row_without_projects_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         _load(tmp_path, "[executors.a]\nslots = 1\n" + _POOL)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://mk:invalid", "mk:8000", "ftp://mk", "http://", "http://mk/?a=1", "http://mk/#f"],
+    ids=["bad-port", "no-scheme", "not-http", "no-host", "query", "fragment"],
+)
+def test_magickit_url_must_be_a_plain_http_root(url: str) -> None:
+    with pytest.raises(ValidationError, match=r"\[executor_pool\]\.magickit_url"):
+        ExecutorPoolConfig(magickit_url=url)
+    with pytest.raises(ValidationError, match=r"\[executor_local\]\.magickit_url"):
+        ExecutorLocalConfig(name="sg-proof-dev-01", projects={"p": "p"}, magickit_url=url)
+
+
+@pytest.mark.parametrize("url", ["http://mk:8000", "https://mk.example/base/"])
+def test_magickit_url_plain_http_roots_are_accepted(url: str) -> None:
+    assert ExecutorPoolConfig(magickit_url=url).magickit_url == url
+
+
+@pytest.mark.parametrize("name", ["a/../b", "..", ".", "a?b", "a#b", "a b", "a%2Fb", "-a"])
+def test_executor_local_name_must_fit_the_url_with_a_magickit_url(name: str) -> None:
+    with pytest.raises(ValidationError, match="cannot be sent to Magickit"):
+        ExecutorLocalConfig(name=name, projects={"p": "p"}, magickit_url="http://mk:8000")
+    # Without a URL the name never becomes a path segment: stdout reporting is unchanged (INV-0).
+    assert ExecutorLocalConfig(name=name, projects={"p": "p"}).name == name

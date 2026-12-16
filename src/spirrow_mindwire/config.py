@@ -16,6 +16,7 @@ error.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal, Self
 
@@ -794,6 +795,47 @@ EXECUTOR_CAPABILITY_WILDCARD = "*"
 """The capability only the implicit ledger may carry (ADR-2026-10-09-23 §7 (d))."""
 
 
+EXECUTOR_HTTP_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
+"""The executor names that may appear as a path segment of Magickit's report URL.
+
+A conservative hostname-style subset: it starts with a letter or digit (so ``.`` and ``..`` —
+dot segments an HTTP client would normalise away — can never match) and holds no ``/``, ``?``,
+``#``, ``%`` or space, so the name cannot change the request target. Pinned by
+``tests/test_executor_report_http.py::test_http_port_refuses_a_name_that_changes_the_url`` and
+``tests/test_executor_pool_config.py::test_executor_local_name_must_fit_the_url_with_a_magickit_url``.
+"""
+_EXECUTOR_HTTP_NAME_RE = re.compile(EXECUTOR_HTTP_NAME_PATTERN)
+
+
+def executor_name_fits_url(name: str) -> bool:
+    """True when ``name`` matches :data:`EXECUTOR_HTTP_NAME_PATTERN` in full."""
+    return _EXECUTOR_HTTP_NAME_RE.fullmatch(name) is not None
+
+
+def validate_http_root(value: str | None, *, key: str) -> str | None:
+    """``value`` when it is an absolute ``http(s)`` root without query or fragment, else raise.
+
+    Parsed with :class:`httpx.URL`, the parser the HTTP adapters use, so a value it would refuse
+    at request time (e.g. a non-numeric port) is refused at load instead. Pinned by
+    ``tests/test_executor_pool_config.py::test_magickit_url_must_be_a_plain_http_root``.
+    """
+    if value is None:
+        return None
+    import httpx  # local import: config stays importable without touching the HTTP stack
+
+    try:
+        url = httpx.URL(value)
+        port = url.port  # a malformed port raises here or in the constructor
+    except (httpx.InvalidURL, ValueError, TypeError) as exc:
+        raise ValueError(f"{key} = {value!r} is not a valid URL: {exc}") from exc
+    del port
+    if url.scheme not in {"http", "https"} or not url.host:
+        raise ValueError(f"{key} = {value!r} must be an absolute http(s) URL")
+    if url.query or url.fragment or "?" in value or "#" in value:
+        raise ValueError(f"{key} = {value!r} must not carry a query or a fragment")
+    return value
+
+
 class ExecutorConfig(_StrictModel):
     """One ``[executors.<name>]`` row — the static ledger (ADR-2026-10-09-23 D2 / §2.2).
 
@@ -805,8 +847,10 @@ class ExecutorConfig(_StrictModel):
     ``[executor_pool].magickit_url`` (the executor's dynamic report is read from there), and its
     ``projects`` must hold exactly one project — Magickit's report carries one ``free_slots`` per
     executor, so it can only describe one project's free capacity (thread T-adr23-unit4-...,
-    msg-12450 §2 / msg-12452 §2). A remote row with another number of projects is dropped from
-    the ledger with a warning (:func:`spirrow_mindwire.executor_pool.ledger.build_ledger`).
+    msg-12450 §2 / msg-12452 §2). A remote row is dropped from
+    the ledger with a warning when it names several distinct projects
+    (:func:`spirrow_mindwire.executor_pool.ledger.build_ledger`); a row with no project at all is
+    refused at load (``projects`` has ``min_length=1``).
     Selecting a remote executor creates no request in 4c-2: the local gate refuses that turn
     (:mod:`spirrow_mindwire.executor_pool.local_gate`). Pinned by
     ``tests/test_executor_pool_config.py::test_remote_row_is_read_with_a_magickit_url``.
@@ -848,6 +892,11 @@ class ExecutorPoolConfig(_StrictModel):
     executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
     unused otherwise (INV-0)."""
 
+    @field_validator("magickit_url")
+    @classmethod
+    def _magickit_url_is_http_root(cls, v: str | None) -> str | None:
+        return validate_http_root(v, key="[executor_pool].magickit_url")
+
 
 class ExecutorLocalConfig(_StrictModel):
     """``[executor_local]`` — this machine's own settings as an executor (ADR-2026-10-09-23 §2.2).
@@ -875,6 +924,21 @@ class ExecutorLocalConfig(_StrictModel):
     default) keeps the report on stdout exactly as in unit 4b (INV-0); set, the report goes to
     ``PUT /v1/executor-pool/executors/<name>/report`` and ``projects`` must then hold exactly one
     project (:class:`spirrow_mindwire.executor_pool.report_http.HttpReportPort`)."""
+
+    @field_validator("magickit_url")
+    @classmethod
+    def _magickit_url_is_http_root(cls, v: str | None) -> str | None:
+        return validate_http_root(v, key="[executor_local].magickit_url")
+
+    @model_validator(mode="after")
+    def _name_fits_the_report_url(self) -> Self:
+        if self.magickit_url is not None and not executor_name_fits_url(self.name):
+            raise ValueError(
+                f"[executor_local].name = {self.name!r} cannot be sent to Magickit: with "
+                f"magickit_url set the name must match {EXECUTOR_HTTP_NAME_PATTERN} (it is a "
+                "path segment of the report URL)"
+            )
+        return self
 
     @field_validator("projects")
     @classmethod

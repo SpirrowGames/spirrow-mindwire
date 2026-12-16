@@ -39,7 +39,15 @@ from typing import Any
 from ..config import ExecutorConfig, ExecutorPoolConfig
 from .ledger import Ledger, build_ledger
 from .report_http import observations_from_reports
-from .select import Candidate, Dispatch, Observation, Outcome, ProjectClones, select_executor
+from .select import (
+    IMPLEMENTER_ROLE,
+    Candidate,
+    Dispatch,
+    Observation,
+    Outcome,
+    ProjectClones,
+    select_executor,
+)
 from .state import ExecutorStateStore, ThreadExecState, TimerPark, advance_timers
 
 logger = logging.getLogger(__name__)
@@ -146,12 +154,13 @@ class LocalExecutorGate:
             want_version=want_version() if want_version is not None else None,
         )
 
-    def observations(self, project: str) -> dict[str, Observation]:
-        """The local observation, and — with remote rows — the remote ones from the reports."""
+    def observations(self, project: str, *, with_remote: bool = True) -> dict[str, Observation]:
+        """The local observation, and — with remote rows and ``with_remote`` — the remote ones
+        from the reports. ``with_remote=False`` reads no report (no Magickit call)."""
         local = self.ledger.local
         assert local is not None
         out = {local.name: self.local_observation(project)}
-        if self._has_remote and self._reports is not None:
+        if with_remote and self._has_remote and self._reports is not None:
             ttl = self._pool.liveness_ttl_s
             assert ttl is not None  # MindwireSettings requires it with [executors]
             remote = observations_from_reports(self._reports(ttl), self.ledger)
@@ -193,7 +202,11 @@ class LocalExecutorGate:
             stranded_on=None if entry is None else entry.stranded_on,
             last_executor=None if entry is None else entry.last_executor,
         )
-        observations = self.observations(project)
+        # A role other than implementer never runs on a remote executor (select_executor's
+        # filter 2 drops remotes before liveness is looked at), so its selection reads no report:
+        # an unreachable Magickit cannot slow local-only work. Pinned by
+        # tests/test_executor_pool_local_gate.py::test_local_only_role_still_runs_with_remote_rows.
+        observations = self.observations(project, with_remote=role == IMPLEMENTER_ROLE)
         now = self._clock()
         outcome = select_executor(
             self.ledger,

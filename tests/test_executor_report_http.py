@@ -163,6 +163,20 @@ def test_http_port_failure_raises_for_the_tick_to_alert() -> None:
         port.publish_report(_report(_project()))
 
 
+@pytest.mark.parametrize("name", ["a/../b", "..", ".", "a?b", "a#b", "a b", "a%2Fb"])
+def test_http_port_refuses_a_name_that_changes_the_url(name: str) -> None:
+    port, seen = _port(lambda r: httpx.Response(200, json={}))
+    with pytest.raises(ReportRefusedError, match="one path segment"):
+        port.publish_report(_report(_project(), name=name))
+    assert seen == []
+
+
+def test_http_port_with_an_unparsable_root_raises_not_published() -> None:
+    port = HttpReportPort("http://mk:invalid")
+    with pytest.raises(ReportNotPublishedError, match="InvalidURL"):
+        port.publish_report(_report(_project()))
+
+
 # --- Conductor side ----------------------------------------------------------------------------
 
 
@@ -221,6 +235,13 @@ def test_clones_must_be_exactly_the_ledger_project(over: dict[str, Any]) -> None
 )
 def test_unusable_rows_give_no_observation(over: dict[str, Any]) -> None:
     assert observation_from_row(_row(**over), _ledger()).observation is None
+
+
+@pytest.mark.parametrize("value", [True, False, 0, 1, ["x"], {"detail": "x"}])
+def test_unreadable_sync_failure_gives_no_observation(value: Any) -> None:
+    v = observation_from_row(_row(sync_failure=value), _ledger())
+    assert v.observation is None
+    assert v.problem is not None and "sync_failure" in v.problem
 
 
 def test_parse_reported_at_reads_only_magickit_format() -> None:
@@ -311,3 +332,7 @@ def test_reader_failure_gives_no_rows(answer: httpx.Response | None) -> None:
         "http://mk:8000", client=httpx.Client(transport=httpx.MockTransport(_h))
     )
     assert reader.list_reports(60) == []
+
+
+def test_reader_with_an_unparsable_root_gives_no_rows() -> None:
+    assert HttpReportReader("http://mk:invalid").list_reports(60) == []

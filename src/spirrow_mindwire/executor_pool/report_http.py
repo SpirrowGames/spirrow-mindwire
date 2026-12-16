@@ -53,6 +53,7 @@ from typing import Any
 
 import httpx
 
+from ..config import EXECUTOR_HTTP_NAME_PATTERN, executor_name_fits_url
 from .executor_port import TurnRequest, TurnResult
 from .executor_report import ExecutorReport
 from .ledger import Ledger
@@ -128,6 +129,18 @@ class HttpReportPort:
         self._timeout = timeout
 
     def publish_report(self, report: ExecutorReport) -> None:
+        """Send ``report``; refuse a name that is not one safe URL path segment.
+
+        The name is checked before the URL is built, so ``a/../b``, ``.``/``..`` or a name with
+        ``?``/``#`` never reaches the client (which would normalise or split it and publish under
+        another executor). Pinned by
+        ``tests/test_executor_report_http.py::test_http_port_refuses_a_name_that_changes_the_url``.
+        """
+        if not executor_name_fits_url(report.name):
+            raise ReportRefusedError(
+                f"executor {report.name!r}: not sent to Magickit, the name must match "
+                f"{EXECUTOR_HTTP_NAME_PATTERN} to be one path segment of the report URL"
+            )
         body = report_body(report)
         url = f"{self._base}/{report.name}/report"
         try:
@@ -136,7 +149,7 @@ class HttpReportPort:
             else:
                 with httpx.Client(timeout=self._timeout) as client:
                     response = client.put(url, json=body)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ReportNotPublishedError(f"PUT {url}: {type(exc).__name__}: {exc}") from exc
         if response.status_code != 200:
             raise ReportNotPublishedError(
@@ -190,7 +203,10 @@ def observation_from_row(row: Any, ledger: Ledger) -> RowVerdict:
     name; an executor that is not a remote row of the ledger; a missing or unreadable
     ``reported_at``; ``awake`` false; ``free_slots`` not a non-negative int; ``clones`` whose key
     set is not exactly the ledger's one project (mismatch, missing, several, empty), or whose
-    ``clone_dirty`` is not a bool. Pinned by ``tests/test_executor_report_http.py``.
+    ``clone_dirty`` is not a bool; ``sync_failure`` that is neither null nor a string (a failure
+    field this module cannot read is not taken as "no failure" — pinned by
+    ``tests/test_executor_report_http.py::test_unreadable_sync_failure_gives_no_observation``).
+    Pinned by ``tests/test_executor_report_http.py``.
     """
     if not isinstance(row, Mapping):
         return RowVerdict(None, None, f"report row is not an object: {row!r}")
@@ -225,11 +241,15 @@ def observation_from_row(row: Any, ledger: Ledger) -> RowVerdict:
     dirty = entry.get("clone_dirty") if isinstance(entry, Mapping) else None
     if not isinstance(dirty, bool):
         return RowVerdict(name, None, f"report from {name!r}: clone_dirty {dirty!r} not a bool")
+    sync_failure = row.get("sync_failure")
+    if sync_failure is not None and not isinstance(sync_failure, str):
+        return RowVerdict(
+            name, None, f"report from {name!r}: sync_failure {sync_failure!r} unreadable"
+        )
     if dirty:
         pc = ProjectClones(slots_total=1, leased=0, free_clean=0, free_dirty=1)
     else:
         pc = ProjectClones(slots_total=free_slots, leased=0, free_clean=free_slots, free_dirty=0)
-    sync_failure = row.get("sync_failure")
     version = row.get("version")
     return RowVerdict(
         name,
@@ -261,9 +281,12 @@ class HttpReportReader:
 
     ``max_age_seconds`` is ``liveness_ttl_s`` rounded up (Magickit requires it, ``>= 1``); the
     selector still judges each report's age itself. Unreachable Magickit, a non-200 or a body
-    that is not ``{"reports": [...]}`` returns no rows and is logged at ERROR: every remote
-    executor is then offline to the selector, and the local executor is unaffected. Pinned by
-    ``tests/test_executor_report_http.py::test_reader_failure_gives_no_rows``.
+    that is not ``{"reports": [...]}`` returns no rows and is logged at ERROR — so does a root
+    ``httpx`` cannot parse (``InvalidURL``; config load already refuses one, this is the
+    backstop). Every remote executor is then offline to the selector, and the local executor
+    is unaffected. Pinned by
+    ``tests/test_executor_report_http.py::test_reader_failure_gives_no_rows`` and
+    ``tests/test_executor_report_http.py::test_reader_with_an_unparsable_root_gives_no_rows``.
     """
 
     def __init__(
@@ -287,7 +310,7 @@ class HttpReportReader:
             else:
                 with httpx.Client(timeout=self._timeout) as client:
                     response = client.get(self._url, params=params)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             logger.error("executor reports not read: %s: %s", type(exc).__name__, exc)
             return []
         if response.status_code != 200:
