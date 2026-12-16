@@ -27,6 +27,17 @@ from .ledger import Executor, Ledger
 
 IMPLEMENTER_ROLE = "implementer"
 
+
+def role_may_run_remote(role: str) -> bool:
+    """True when a turn of ``role`` may be dispatched to a remote executor.
+
+    The one place this rule lives: :func:`select_executor` (filter 2) drops remote executors for
+    any other role, and the local gate skips reading remote reports for it. Pinned by
+    ``tests/test_executor_pool_select.py::test_role_may_run_remote_is_implementer_only``.
+    """
+    return role == IMPLEMENTER_ROLE
+
+
 WaitReason = Literal["busy", "no_version_match", "offline", "remote_disabled"]
 ParkCode = Literal["executor.no_capable", "executor.role_not_remote_capable"]
 
@@ -149,7 +160,7 @@ def select_executor(
             )
 
     capable = [e for e in pool if e.satisfies(candidate.requires) and e.serves(candidate.project)]
-    if candidate.role != IMPLEMENTER_ROLE:
+    if not role_may_run_remote(candidate.role):
         local_capable = [e for e in capable if e.transport == "local"]
         if not local_capable:
             code: ParkCode = (
