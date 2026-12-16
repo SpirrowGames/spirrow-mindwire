@@ -185,6 +185,136 @@ async def test_drain_result_and_error_pass_through(monkeypatch: pytest.MonkeyPat
         )
 
 
+@pytest.mark.anyio
+async def test_cancel_during_timeout_confirmation_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #713 Obj-2-1: a caller cancel arriving while the timeout's cancel is being confirmed
+    is re-raised as ``CancelledError`` (not swallowed into ``SdkTurnTimeoutError``)."""
+    in_cleanup = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+
+    async def _slow_cleanup(_client: Any, **_kw: Any) -> str:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            in_cleanup.set()
+            await finish_cleanup.wait()
+            raise
+        return "never"
+
+    monkeypatch.setattr(impl, "_drain_reply", _slow_cleanup)
+    outer = asyncio.ensure_future(
+        impl._drain_reply_bounded(
+            object(),  # type: ignore[arg-type]
+            turn_timeout_seconds=0.05,
+            on_init=lambda _u: None,
+            on_unconfirmed=_raise_unconfirmed,
+        )
+    )
+    await in_cleanup.wait()
+    outer.cancel()
+    await asyncio.sleep(0)
+    finish_cleanup.set()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+
+
+@pytest.mark.anyio
+async def test_cancel_during_confirmation_of_stubborn_task_still_exits_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Obj-2-1: the unconfirmed hook keeps priority over a remembered caller cancel."""
+    in_cleanup = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _stubborn(_client: Any, **_kw: Any) -> str:
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                in_cleanup.set()
+                continue
+        return "late"
+
+    monkeypatch.setattr(impl, "_drain_reply", _stubborn)
+    monkeypatch.setattr(impl, "_DRAIN_CANCEL_CONFIRM_S", 0.1)
+    outer = asyncio.ensure_future(
+        impl._drain_reply_bounded(
+            object(),  # type: ignore[arg-type]
+            turn_timeout_seconds=0.05,
+            on_init=lambda _u: None,
+            on_unconfirmed=_raise_unconfirmed,
+        )
+    )
+    await in_cleanup.wait()
+    outer.cancel()
+    with pytest.raises(_UnconfirmedError):
+        await outer
+    release.set()
+    await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("allowance", [0.0, -1.0])
+async def test_exhausted_allowance_never_starts_work(allowance: float) -> None:
+    """PR #713 Obj-2-2: with no time left the factory is never called — no SDK work starts."""
+    calls: list[str] = []
+    expired: list[bool] = []
+
+    async def _query() -> None:
+        calls.append("query")
+
+    with pytest.raises(SdkTurnTimeoutError):
+        await impl._run_bounded(
+            lambda: _query(),
+            timeout_s=allowance,
+            on_unconfirmed=_raise_unconfirmed,
+            on_expired=lambda: expired.append(True),
+            what="SDK query",
+        )
+    assert calls == []
+    assert expired == [True]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["timeout", "caller_cancel"])
+async def test_raising_on_expired_still_cancels_and_confirms(path: str) -> None:
+    """PR #713 Obj-2-3: an ``on_expired`` that raises does not keep the task from being
+    cancelled and confirmed, on both expiry paths."""
+    started = asyncio.Event()
+    inner_done: list[bool] = []
+
+    async def _work() -> str:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            inner_done.append(True)
+        return "never"
+
+    def _boom() -> None:
+        raise RuntimeError("logging handler raised")
+
+    outer = asyncio.ensure_future(
+        impl._run_bounded(
+            lambda: _work(),
+            timeout_s=0.05 if path == "timeout" else 60.0,
+            on_unconfirmed=_raise_unconfirmed,
+            on_expired=_boom,
+        )
+    )
+    if path == "timeout":
+        with pytest.raises(SdkTurnTimeoutError):
+            await outer
+    else:
+        await started.wait()
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+    assert inner_done == [True]
+
+
 _CHILD = textwrap.dedent(
     """
     import asyncio

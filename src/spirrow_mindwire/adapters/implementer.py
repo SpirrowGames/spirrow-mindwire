@@ -65,10 +65,11 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -220,48 +221,80 @@ async def _confirm_cancelled(
 
     The wait is shielded: a further cancel of the caller does not cut the confirmation short
     (Obj-1-1 of PR #713). When ``task`` has not ended inside the window, ``on_unconfirmed`` is
-    called (it does not return). Pinned by
-    tests/test_implementer_shutdown_unconfirmed.py::test_external_cancel_of_stubborn_drain_calls_unconfirmed.
+    called (it does not return) — it takes priority over a caller cancel. A caller cancel that
+    arrived during the wait is remembered and re-raised once the confirmation succeeded
+    (PR #713 Obj-2-1). Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_external_cancel_of_stubborn_drain_calls_unconfirmed
+    and ::test_cancel_during_timeout_confirmation_propagates.
     """
     task.cancel()
     waiter = asyncio.ensure_future(asyncio.wait({task}, timeout=_DRAIN_CANCEL_CONFIRM_S))
+    caller_cancelled = False
     while not waiter.done():
-        with contextlib.suppress(asyncio.CancelledError):
+        try:
             await asyncio.shield(waiter)
+        except asyncio.CancelledError:
+            caller_cancelled = True
     if not task.done():
         on_unconfirmed()
     if not task.cancelled():
         with contextlib.suppress(BaseException):
             task.exception()
+    if caller_cancelled:
+        raise asyncio.CancelledError
+
+
+def _call_expired(on_expired: Callable[[], None]) -> None:
+    """Run the cutoff callback; an ``Exception`` from it is logged, never propagated.
+
+    The callback is observation (PR #713 Obj-2-3): its failure must not keep the task from
+    being cancelled and confirmed. Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_raising_on_expired_still_cancels_and_confirms.
+    """
+    try:
+        on_expired()
+    except Exception:
+        with contextlib.suppress(Exception):
+            logger.warning("implementer.on_expired failed; cancelling anyway", exc_info=True)
 
 
 async def _run_bounded(
-    aw: Any,
+    make: Callable[[], Awaitable[Any]],
     *,
     timeout_s: float,
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
     what: str = "SDK turn",
 ) -> Any:
-    """Run ``aw`` as its own task, bounded by ``timeout_s`` (v6 §2, v12 B-1).
+    """Run ``make()`` as its own task, bounded by ``timeout_s`` (v6 §2, v12 B-1).
 
-    Returns the task's result, or re-raises what it raised. When the budget fires,
-    ``on_expired`` runs first (it freezes the stall observation at the cutoff), then the task is
-    cancelled and confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
+    Returns the task's result, or re-raises what it raised. An allowance of zero or less never
+    calls ``make``: no SDK work starts after the deadline (PR #713 Obj-2-2, pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_exhausted_allowance_never_starts_work).
+    When the budget fires, ``on_expired`` runs first (it freezes the stall observation at the
+    cutoff; its failure is isolated by :func:`_call_expired`), then the task is cancelled and
+    confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
     :class:`SdkTurnTimeoutError`. A cancel of the caller also goes through the same
     confirmation before it propagates. Pinned by tests/test_implementer_shutdown_unconfirmed.py.
     """
-    task = asyncio.ensure_future(aw)
+    if timeout_s <= 0:
+        _call_expired(on_expired)
+        raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
+    task = asyncio.ensure_future(make())
     try:
-        done, _ = await asyncio.wait({task}, timeout=max(timeout_s, 0.0))
+        done, _ = await asyncio.wait({task}, timeout=timeout_s)
     except BaseException:
-        on_expired()
-        await _confirm_cancelled(task, on_unconfirmed)
+        try:
+            _call_expired(on_expired)
+        finally:
+            await _confirm_cancelled(task, on_unconfirmed)
         raise
     if task in done:
         return task.result()
-    on_expired()
-    await _confirm_cancelled(task, on_unconfirmed)
+    try:
+        _call_expired(on_expired)
+    finally:
+        await _confirm_cancelled(task, on_unconfirmed)
     raise SdkTurnTimeoutError(f"{what} did not finish inside {timeout_s:.1f}s")
 
 
@@ -275,7 +308,7 @@ async def _drain_reply_bounded(
 ) -> str:
     """The turn drain under :func:`_run_bounded`."""
     result: str = await _run_bounded(
-        _drain_reply(client, on_init=on_init),
+        lambda: _drain_reply(client, on_init=on_init),
         timeout_s=turn_timeout_seconds,
         on_unconfirmed=on_unconfirmed,
         on_expired=on_expired,
@@ -327,38 +360,40 @@ def has_control_line(body: str) -> bool:
     return isinstance(terminal_form_roster_free(body), StopLine)
 
 
-#: The line prefixes a D4 repair answer may consist of (blank lines aside).
-_CONTROL_LINE_PREFIXES = (
-    "NEXT: ",
-    "STOP: ",
-    "CONTINUE: ",
-    "BLOCKED-ON: ",
-    "TIER-C: ",
-    "TIER-C-CHECK: ",
-    "ASK: ",
-    "HUMAN-TASK: ",
-    "SECURITY-BASIS: ",
+#: The one line a D4 repair answer may be (PR #713 Obj-2-4, fix_cut): a bare ``NEXT:`` to a
+#: participant or a PR-gate ref, or ``STOP: done``. Forms that need companion lines (``NEXT:
+#: human``, ``BLOCKED-ON:``, ``CONTINUE:``) are not accepted until companion validation exists.
+_REPAIR_LINE_RE = re.compile(
+    r"^(?:NEXT: (?:pr-review [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|[A-Za-z][A-Za-z0-9_-]*)"
+    r"|STOP: done)$"
 )
+
+#: Reserved words a lone repaired ``NEXT:`` may not name: each needs companion lines or is retired.
+_REPAIR_REFUSED_NAMES = frozenset({"human", "none", "operator"})
 
 
 def is_control_line_only(addition: str) -> bool:
-    """Is ``addition`` nothing but control lines, ending in one the conductor reads?
+    """Is ``addition`` exactly one routable control line, and nothing else?
 
-    The D4 acceptance check (PR #713 Obj-1-6): every non-blank line starts with one of
-    :data:`_CONTROL_LINE_PREFIXES`, and the whole ends in a ``NEXT:`` / ``STOP: done`` line.
+    The D4 acceptance check (PR #713 Obj-1-6, Obj-2-4): after stripping surrounding whitespace,
+    the addition is a single line matching :data:`_REPAIR_LINE_RE` — ``NEXT: <participant>``,
+    ``NEXT: pr-review <owner/repo#n>`` or ``STOP: done`` — that :func:`has_control_line` reads.
+    Pinned by tests/test_implementer_stall_observer.py::test_is_control_line_only.
     """
-    lines = [ln for ln in addition.strip().splitlines() if ln.strip()]
-    if not lines or not all(ln.startswith(_CONTROL_LINE_PREFIXES) for ln in lines):
+    text = addition.strip()
+    if "\n" in text or "\r" in text or not _REPAIR_LINE_RE.match(text):
         return False
-    return has_control_line("\n".join(lines))
+    if text.startswith("NEXT: ") and text[len("NEXT: ") :].lower() in _REPAIR_REFUSED_NAMES:
+        return False
+    return has_control_line(text)
 
 
 #: D4's dedicated prompt (v2): asks only for the missing control line, not a new reply.
 CONTROL_LINE_REPAIR_PROMPT = (
     "Your reply above did not end with a control line, so the conductor cannot route it. "
-    "Reply with ONLY the control line(s) it should have ended with (for example `NEXT: <name>`, "
-    "or `STOP: done`, with any `BLOCKED-ON:` / `CONTINUE:` line it needs directly above). "
-    "Do not repeat or change the reply, and do not run any tool."
+    "Reply with ONLY the one control line it should have ended with: `NEXT: <participant name>` "
+    "or `STOP: done`. Nothing else: no other line, no repeat or change of the reply, and do not "
+    "run any tool."
 )
 
 
@@ -1230,31 +1265,42 @@ class ImplementerSdkAdapter:
             log_prompt(event, prompt, session.telemetry)
             job_state = session.job_state
             observer = StallObserver(session=handle.session_id)
-            finalized: list[bool] = []
 
             def _finalize(completed: bool) -> None:
-                # Once only, at the cutoff or at the end of the drain — before any
-                # shutdown-unconfirmed exit can skip ``finally`` (PR #713 Obj-1-3/1-4).
-                if finalized:
+                # Once only (``observer.closed`` is the one guard, PR #713 Obj-2 advisory 6), at
+                # the cutoff or at the end of the drain — before any shutdown-unconfirmed exit
+                # can skip ``finally`` (PR #713 Obj-1-3/1-4). Observation only: a failure here
+                # is logged and swallowed, never raised into the cancel path (Obj-2-3).
+                if observer.closed:
                     return
-                finalized.append(True)
-                observer.close(completed=completed)
-                activity = job_activity_fields(getattr(job_state, "handle", None))
-                if activity is not None:
-                    # Reference only (v4 §1): never a progress signal.
-                    logger.info(
-                        "implementer.job_activity session=%s %s",
-                        handle.session_id,
-                        " ".join(f"{k}={v}" for k, v in activity.items()),
-                    )
+                try:
+                    observer.close(completed=completed)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        logger.warning("implementer.stall_watch close failed", exc_info=True)
+                try:
+                    activity = job_activity_fields(getattr(job_state, "handle", None))
+                    if activity is not None:
+                        # Reference only (v4 §1): never a progress signal.
+                        logger.info(
+                            "implementer.job_activity session=%s %s",
+                            handle.session_id,
+                            " ".join(f"{k}={v}" for k, v in activity.items()),
+                        )
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        logger.warning("implementer.job_activity failed", exc_info=True)
+
+            def _unconfirmed_query() -> NoReturn:
+                self._on_shutdown_unconfirmed("query", job_state)
 
             def _unconfirmed() -> NoReturn:
                 self._on_shutdown_unconfirmed("drain", job_state)
 
             await _run_bounded(
-                session.client.query(prompt),
+                lambda: session.client.query(prompt),
                 timeout_s=deadline_mono - time.monotonic(),
-                on_unconfirmed=_unconfirmed,
+                on_unconfirmed=_unconfirmed_query,
                 what="SDK query",
             )
             observer.start()
@@ -1329,7 +1375,7 @@ class ImplementerSdkAdapter:
         """
         try:
             await _run_bounded(
-                session.client.query(CONTROL_LINE_REPAIR_PROMPT),
+                lambda: session.client.query(CONTROL_LINE_REPAIR_PROMPT),
                 timeout_s=deadline_mono - time.monotonic(),
                 on_unconfirmed=on_unconfirmed,
                 what="control-line repair query",

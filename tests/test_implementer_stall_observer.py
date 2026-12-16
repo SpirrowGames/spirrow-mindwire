@@ -407,7 +407,16 @@ def test_job_activity_live_job_object() -> None:
 
 def test_is_control_line_only() -> None:
     assert impl.is_control_line_only("NEXT: Bohr") is True
-    assert impl.is_control_line_only("CONTINUE: x\nNEXT: Heisenberg") is True
+    assert impl.is_control_line_only("  STOP: done\n") is True
+    assert impl.is_control_line_only("NEXT: pr-review SpirrowGames/spirrow-mindwire#713") is True
+    # Obj-2-4: companions are not accepted (fix_cut), malformed directives neither.
+    assert impl.is_control_line_only("CONTINUE: x\nNEXT: Heisenberg") is False
+    assert impl.is_control_line_only("STOP: Here is my rewritten answer\nNEXT: Bohr") is False
+    assert impl.is_control_line_only("BLOCKED-ON: pr o/r#1\n\nNEXT: Bohr") is False
+    assert impl.is_control_line_only("STOP: Here is my rewritten answer") is False
+    assert impl.is_control_line_only("NEXT: human") is False
+    assert impl.is_control_line_only("NEXT: none") is False
+    assert impl.is_control_line_only("NEXT: Bohr (please review)") is False
     assert impl.is_control_line_only("I need more information") is False
     assert impl.is_control_line_only("rewritten answer\nNEXT: Bohr") is False
     assert impl.is_control_line_only("NEXT: Bohr\nmore prose") is False
