@@ -262,6 +262,12 @@ class _NotStartedBeforeDeadlineError(Exception):
     """Raised inside :func:`_run_bounded`'s task when its first run comes after the deadline."""
 
 
+class _FinishedAfterDeadline:
+    """Returned (not raised) by :func:`_run_bounded`'s task when its work returned at or after the
+    deadline. A return, so a task orphaned by an unconfirmed cancel that later finishes leaves no
+    never-retrieved exception behind."""
+
+
 async def _run_bounded(
     make: Callable[[], Awaitable[Any]],
     *,
@@ -281,6 +287,12 @@ async def _run_bounded(
     work starts after the deadline (PR #713 Obj-2-2 / Obj-3-1, pinned by
     tests/test_implementer_shutdown_unconfirmed.py::test_exhausted_allowance_never_starts_work
     and ::test_delayed_first_run_past_deadline_never_starts_work).
+    A result is accepted only if the work returned before the deadline, judged by the clock read
+    inside the task right after the work returned — not by when the caller resumes — so work that
+    held the loop past the deadline is a timeout, and an in-time result is kept even if the
+    caller resumes late (PR #713 Obj-5-1, pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_work_finishing_after_deadline_is_a_timeout
+    and ::test_in_time_result_kept_when_caller_resumes_late).
     When the budget fires, ``on_expired`` runs first (it freezes the stall observation at the
     cutoff; its failure is isolated by :func:`_call_expired`), then the task is cancelled and
     confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
@@ -298,7 +310,12 @@ async def _run_bounded(
         # test_delayed_first_run_past_deadline_never_starts_work).
         if time.monotonic() >= deadline:
             raise _NotStartedBeforeDeadlineError
-        return await make()
+        result = await make()
+        # Completion is judged here, inside the task (PR #713 Obj-5-1): work that returns
+        # without yielding can finish after the deadline before the loop services the timeout.
+        if time.monotonic() >= deadline:
+            return _FinishedAfterDeadline()
+        return result
 
     task = asyncio.ensure_future(_start_if_in_time())
     try:
@@ -310,9 +327,14 @@ async def _run_bounded(
             await _confirm_cancelled(task, on_unconfirmed)
         raise
     if task in done:
-        if not task.cancelled() and isinstance(task.exception(), _NotStartedBeforeDeadlineError):
-            _call_expired(on_expired)
-            raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
+        if not task.cancelled():
+            exc = task.exception()
+            if isinstance(exc, _NotStartedBeforeDeadlineError):
+                _call_expired(on_expired)
+                raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
+            if exc is None and isinstance(task.result(), _FinishedAfterDeadline):
+                _call_expired(on_expired)
+                raise SdkTurnTimeoutError(f"{what} finished after the turn deadline")
         return task.result()
     try:
         _call_expired(on_expired)

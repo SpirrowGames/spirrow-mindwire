@@ -377,6 +377,75 @@ async def test_repair_with_crossed_turn_deadline_never_queries(
 
 
 @pytest.mark.anyio
+async def test_work_finishing_after_deadline_is_a_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #713 Obj-5-1: work that starts before the deadline but returns after it, without
+    yielding (so the loop cannot service the timeout first), is not accepted: the expiry
+    callback runs and the caller gets a timeout. Controlled clock: the adapter module's clock
+    reads 10 ms before the deadline until the work runs, and 40 ms past it afterwards."""
+    from types import SimpleNamespace
+
+    deadline = 1000.0
+    now = [deadline - 0.010]
+    monkeypatch.setattr(impl, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    expired: list[bool] = []
+    calls: list[str] = []
+
+    async def _drain() -> str:
+        calls.append("drain")
+        now[0] = deadline + 0.040  # 50 ms of synchronous work, no yield
+        return "late body"
+
+    with pytest.raises(SdkTurnTimeoutError, match="finished after the turn deadline"):
+        await impl._run_bounded(
+            lambda: _drain(),
+            deadline=deadline,
+            on_unconfirmed=_raise_unconfirmed,
+            on_expired=lambda: expired.append(True),
+            what="SDK drain",
+        )
+    assert calls == ["drain"]
+    assert expired == [True]
+
+
+@pytest.mark.anyio
+async def test_in_time_result_kept_when_caller_resumes_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counterpart of the late-completion test: work that returned before the deadline keeps its
+    result even when the clock has crossed the deadline by the time the caller resumes."""
+    from types import SimpleNamespace
+
+    deadline = 1000.0
+    now = [deadline - 0.010]
+    monkeypatch.setattr(impl, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    async def _drain() -> str:
+        return "on-time body"
+
+    def _hold_loop_then_cross() -> None:
+        now[0] = deadline + 0.040
+
+    async def _run() -> Any:
+        task = asyncio.ensure_future(
+            impl._run_bounded(
+                lambda: _drain(),
+                deadline=deadline,
+                on_unconfirmed=_raise_unconfirmed,
+                what="SDK drain",
+            )
+        )
+        # Let the inner work finish first, then cross the deadline before the caller resumes.
+        for _ in range(3):
+            await asyncio.sleep(0)
+        _hold_loop_then_cross()
+        return await task
+
+    assert await _run() == "on-time body"
+
+
+@pytest.mark.anyio
 async def test_positive_allowance_starts_work_in_time() -> None:
     """Counterpart of the delayed-start test: an in-time task does call the factory."""
     calls: list[str] = []
