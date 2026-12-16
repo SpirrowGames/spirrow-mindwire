@@ -258,6 +258,10 @@ def _call_expired(on_expired: Callable[[], None]) -> None:
             logger.warning("implementer.on_expired failed; cancelling anyway", exc_info=True)
 
 
+class _NotStartedBeforeDeadlineError(Exception):
+    """Raised inside :func:`_run_bounded`'s task when its first run comes after the deadline."""
+
+
 async def _run_bounded(
     make: Callable[[], Awaitable[Any]],
     *,
@@ -269,8 +273,10 @@ async def _run_bounded(
     """Run ``make()`` as its own task, bounded by ``timeout_s`` (v6 §2, v12 B-1).
 
     Returns the task's result, or re-raises what it raised. An allowance of zero or less never
-    calls ``make``: no SDK work starts after the deadline (PR #713 Obj-2-2, pinned by
-    tests/test_implementer_shutdown_unconfirmed.py::test_exhausted_allowance_never_starts_work).
+    calls ``make``, and neither does a task whose first run comes after the deadline: no SDK
+    work starts after the deadline (PR #713 Obj-2-2 / Obj-3-1, pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_exhausted_allowance_never_starts_work
+    and ::test_delayed_first_run_past_deadline_never_starts_work).
     When the budget fires, ``on_expired`` runs first (it freezes the stall observation at the
     cutoff; its failure is isolated by :func:`_call_expired`), then the task is cancelled and
     confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
@@ -280,9 +286,20 @@ async def _run_bounded(
     if timeout_s <= 0:
         _call_expired(on_expired)
         raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
-    task = asyncio.ensure_future(make())
+    deadline = time.monotonic() + timeout_s
+
+    async def _start_if_in_time() -> Any:
+        # The task's first run can come after the deadline (the loop was busy with other
+        # callbacks): check the absolute deadline here, right before ``make`` (PR #713 Obj-3-1,
+        # pinned by tests/test_implementer_shutdown_unconfirmed.py::
+        # test_delayed_first_run_past_deadline_never_starts_work).
+        if time.monotonic() >= deadline:
+            raise _NotStartedBeforeDeadlineError
+        return await make()
+
+    task = asyncio.ensure_future(_start_if_in_time())
     try:
-        done, _ = await asyncio.wait({task}, timeout=timeout_s)
+        done, _ = await asyncio.wait({task}, timeout=max(deadline - time.monotonic(), 0.0))
     except BaseException:
         try:
             _call_expired(on_expired)
@@ -290,6 +307,9 @@ async def _run_bounded(
             await _confirm_cancelled(task, on_unconfirmed)
         raise
     if task in done:
+        if not task.cancelled() and isinstance(task.exception(), _NotStartedBeforeDeadlineError):
+            _call_expired(on_expired)
+            raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
         return task.result()
     try:
         _call_expired(on_expired)
@@ -1317,7 +1337,9 @@ class ImplementerSdkAdapter:
                 raise
             _finalize(True)
             if self._control_line_repair and not has_control_line(body):
-                body = await self._repair_control_line(session, body, deadline_mono, _unconfirmed)
+                body = await self._repair_control_line(
+                    session, body, deadline_mono, _unconfirmed_query, _unconfirmed
+                )
             await log_context_usage(session.client, session.telemetry)
             await session.ctx.on_reply(
                 ReplyDraft(
@@ -1359,7 +1381,8 @@ class ImplementerSdkAdapter:
         session: _Session,
         body: str,
         deadline_mono: float,
-        on_unconfirmed: Callable[[], NoReturn],
+        on_unconfirmed_query: Callable[[], NoReturn],
+        on_unconfirmed_drain: Callable[[], NoReturn],
     ) -> str:
         """D4: one short follow-up query on a live session whose reply had no control line.
 
@@ -1377,14 +1400,14 @@ class ImplementerSdkAdapter:
             await _run_bounded(
                 lambda: session.client.query(CONTROL_LINE_REPAIR_PROMPT),
                 timeout_s=deadline_mono - time.monotonic(),
-                on_unconfirmed=on_unconfirmed,
+                on_unconfirmed=on_unconfirmed_query,
                 what="control-line repair query",
             )
             addition = await _drain_reply_bounded(
                 session.client,
                 turn_timeout_seconds=deadline_mono - time.monotonic(),
                 on_init=lambda _uuid: None,
-                on_unconfirmed=on_unconfirmed,
+                on_unconfirmed=on_unconfirmed_drain,
             )
         except SdkTurnTimeoutError:
             logger.warning("implementer.control_line_repair timed out; original reply kept")

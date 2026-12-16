@@ -263,11 +263,16 @@ async def test_exhausted_allowance_never_starts_work(allowance: float) -> None:
     expired: list[bool] = []
 
     async def _query() -> None:
-        calls.append("query")
+        calls.append("query body")
+
+    def _factory() -> Any:
+        # Synchronous spy (PR #713 Obj-3-3): records the factory call itself, not the body.
+        calls.append("factory")
+        return _query()
 
     with pytest.raises(SdkTurnTimeoutError):
         await impl._run_bounded(
-            lambda: _query(),
+            _factory,
             timeout_s=allowance,
             on_unconfirmed=_raise_unconfirmed,
             on_expired=lambda: expired.append(True),
@@ -275,6 +280,57 @@ async def test_exhausted_allowance_never_starts_work(allowance: float) -> None:
         )
     assert calls == []
     assert expired == [True]
+
+
+@pytest.mark.anyio
+async def test_delayed_first_run_past_deadline_never_starts_work() -> None:
+    """PR #713 Obj-3-1: a positive allowance whose task first runs after the deadline (the loop
+    was busy with an already queued callback) never calls the factory."""
+    import time
+
+    calls: list[str] = []
+    expired: list[bool] = []
+
+    async def _query() -> None:
+        calls.append("query body")
+
+    def _factory() -> Any:
+        calls.append("factory")
+        return _query()
+
+    # Queued before _run_bounded schedules its task, so it runs first and holds the loop
+    # well past the 1 ms allowance.
+    asyncio.get_running_loop().call_soon(time.sleep, 0.05)
+    with pytest.raises(SdkTurnTimeoutError):
+        await impl._run_bounded(
+            _factory,
+            timeout_s=0.001,
+            on_unconfirmed=_raise_unconfirmed,
+            on_expired=lambda: expired.append(True),
+            what="SDK query",
+        )
+    assert calls == []
+    assert expired == [True]
+
+
+@pytest.mark.anyio
+async def test_positive_allowance_starts_work_in_time() -> None:
+    """Counterpart of the delayed-start test: an in-time task does call the factory."""
+    calls: list[str] = []
+
+    async def _query() -> str:
+        calls.append("query body")
+        return "ok"
+
+    def _factory() -> Any:
+        calls.append("factory")
+        return _query()
+
+    result = await impl._run_bounded(
+        _factory, timeout_s=5.0, on_unconfirmed=_raise_unconfirmed, what="SDK query"
+    )
+    assert result == "ok"
+    assert calls == ["factory", "query body"]
 
 
 @pytest.mark.anyio
