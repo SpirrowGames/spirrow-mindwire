@@ -17,10 +17,18 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -812,27 +820,50 @@ def executor_name_fits_url(name: str) -> bool:
     return _EXECUTOR_HTTP_NAME_RE.fullmatch(name) is not None
 
 
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s]*@")
+
+
+def redact_url_userinfo(text: str) -> str:
+    """``text`` with the userinfo of every ``scheme://user:pass@`` replaced by ``***``.
+
+    For diagnostics only (exception text, log lines): a password in a URL never reaches an alert.
+    Pinned by
+    ``tests/test_executor_report_http.py::test_http_port_failure_text_carries_no_url_credentials``.
+    """
+    return _URL_USERINFO_RE.sub(r"\1***@", text)
+
+
 def validate_http_root(value: str | None, *, key: str) -> str | None:
-    """``value`` when it is an absolute ``http(s)`` root without query or fragment, else raise.
+    """``value`` when it is an absolute ``http(s)`` root an HTTP client can reach, else raise.
 
     Parsed with :class:`httpx.URL`, the parser the HTTP adapters use, so a value it would refuse
-    at request time (e.g. a non-numeric port) is refused at load instead. Pinned by
+    at request time (e.g. a non-numeric port) is refused at load instead. On top of that parser
+    it refuses an explicit port outside ``1..65535`` (``httpx`` parses any digits), a query or a
+    fragment, and userinfo (``user:pass@``): credentials do not belong in this root, and the
+    refusal text echoes only a redacted form of the value. Pinned by
     ``tests/test_executor_pool_config.py::test_magickit_url_must_be_a_plain_http_root``.
     """
     if value is None:
         return None
     import httpx  # local import: config stays importable without touching the HTTP stack
 
+    shown = redact_url_userinfo(repr(value))
     try:
         url = httpx.URL(value)
         port = url.port  # a malformed port raises here or in the constructor
     except (httpx.InvalidURL, ValueError, TypeError) as exc:
-        raise ValueError(f"{key} = {value!r} is not a valid URL: {exc}") from exc
-    del port
+        raise ValueError(
+            f"{key} = {shown} is not a valid URL: {redact_url_userinfo(str(exc))}"
+        ) from None
     if url.scheme not in {"http", "https"} or not url.host:
-        raise ValueError(f"{key} = {value!r} must be an absolute http(s) URL")
+        raise ValueError(f"{key} = {shown} must be an absolute http(s) URL")
+    authority = value.split("://", 1)[1].split("/", 1)[0]
+    if url.userinfo or "@" in authority:
+        raise ValueError(f"{key} = {shown} must not carry userinfo (user:password@)")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{key} = {shown} has port {port}, outside 1..65535")
     if url.query or url.fragment or "?" in value or "#" in value:
-        raise ValueError(f"{key} = {value!r} must not carry a query or a fragment")
+        raise ValueError(f"{key} = {shown} must not carry a query or a fragment")
     return value
 
 
@@ -884,6 +915,11 @@ class ExecutorPoolConfig(_StrictModel):
     in code. Without ``[executors]`` they are unused (INV-0).
     """
 
+    # A refused ``magickit_url`` is not echoed back by pydantic (it could carry ``user:pass@``).
+    # Pinned by tests/test_executor_pool_config.py::
+    #   test_magickit_url_refusal_does_not_echo_credentials
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
     liveness_ttl_s: float | None = Field(default=None, gt=0)
     offline_park_after_s: float | None = Field(default=None, gt=0)
     version_match_park_after_s: float | None = Field(default=None, gt=0)
@@ -916,6 +952,10 @@ class ExecutorLocalConfig(_StrictModel):
     Absent (the default) means this host is not an executor and ``mindwire executor-tick`` does
     nothing (INV-0).
     """
+
+    # Same as ExecutorPoolConfig: a refused ``magickit_url`` is not echoed back. Pinned by
+    # tests/test_executor_pool_config.py::test_magickit_url_refusal_does_not_echo_credentials
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     name: str = Field(min_length=1)
     projects: dict[str, str] = Field(min_length=1)
@@ -1215,7 +1255,7 @@ def load_settings(config_path: Path | None = None) -> MindwireSettings:
     resolved_path = config_path if config_path is not None else _default_config_path()
 
     if not resolved_path.is_file():
-        return MindwireSettings()
+        return _settings_without_url_credentials(MindwireSettings)
 
     toml_path = resolved_path
 
@@ -1240,7 +1280,27 @@ def load_settings(config_path: Path | None = None) -> MindwireSettings:
                 file_secret_settings,
             )
 
-    return _ScopedSettings()
+    return _settings_without_url_credentials(_ScopedSettings)
+
+
+def _settings_without_url_credentials(factory: Callable[[], MindwireSettings]) -> MindwireSettings:
+    """``factory()``, but a refusal whose text holds ``scheme://user:pass@`` is redacted.
+
+    pydantic echoes a refused field's input in the error text and the sub-models' own
+    ``hide_input_in_errors`` does not reach a load through :class:`MindwireSettings`, so a
+    ``magickit_url`` carrying credentials would otherwise reach stderr. Only such an error is
+    rewritten (as a plain :class:`ValueError` with the userinfo redacted); every other error is
+    raised unchanged. Pinned by
+    ``tests/test_executor_pool_config.py::test_magickit_url_refusal_through_load_does_not_echo_credentials``.
+    """
+    try:
+        return factory()
+    except ValidationError as exc:
+        text = str(exc)
+        redacted = redact_url_userinfo(text)
+        if redacted == text:
+            raise
+        raise ValueError(redacted) from None
 
 
 __all__ = [

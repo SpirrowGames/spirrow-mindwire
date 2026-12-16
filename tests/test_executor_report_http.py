@@ -171,6 +171,37 @@ def test_http_port_refuses_a_name_that_changes_the_url(name: str) -> None:
     assert seen == []
 
 
+def test_http_port_failure_text_carries_no_url_credentials() -> None:
+    """A root built directly with userinfo (config refuses one) never puts it in the alert."""
+
+    def _down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"refused {request.url}", request=request)
+
+    answers: list[Any] = [lambda r: httpx.Response(500, text=f"echo {r.url}"), _down]
+    for handler in answers:
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        port = HttpReportPort("https://operator:secret@mk.example", client=client)
+        with pytest.raises(ReportNotPublishedError) as info:
+            port.publish_report(_report(_project()))
+        assert "secret" not in str(info.value)
+        assert "operator" not in str(info.value)
+        assert info.value.__cause__ is None
+
+
+def test_reader_failure_log_carries_no_url_credentials(caplog: pytest.LogCaptureFixture) -> None:
+    def _down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"refused {request.url}", request=request)
+
+    reader = HttpReportReader(
+        "https://operator:secret@mk.example",
+        client=httpx.Client(transport=httpx.MockTransport(_down)),
+    )
+    with caplog.at_level("ERROR"):
+        assert reader.list_reports(60) == []
+    assert "refused" in caplog.text
+    assert "secret" not in caplog.text
+
+
 def test_http_port_with_an_unparsable_root_raises_not_published() -> None:
     port = HttpReportPort("http://mk:invalid")
     with pytest.raises(ReportNotPublishedError, match="InvalidURL"):

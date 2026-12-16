@@ -100,8 +100,32 @@ def test_row_without_projects_is_refused(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "url",
-    ["http://mk:invalid", "mk:8000", "ftp://mk", "http://", "http://mk/?a=1", "http://mk/#f"],
-    ids=["bad-port", "no-scheme", "not-http", "no-host", "query", "fragment"],
+    [
+        "http://mk:invalid",
+        "mk:8000",
+        "ftp://mk",
+        "http://",
+        "http://mk/?a=1",
+        "http://mk/#f",
+        "http://mk:0",
+        "http://mk:65536",
+        "https://operator:secret@mk.example",
+        "https://operator@mk.example",
+        "http://@mk",
+    ],
+    ids=[
+        "bad-port",
+        "no-scheme",
+        "not-http",
+        "no-host",
+        "query",
+        "fragment",
+        "port-0",
+        "port-65536",
+        "userinfo-password",
+        "userinfo-user",
+        "userinfo-empty",
+    ],
 )
 def test_magickit_url_must_be_a_plain_http_root(url: str) -> None:
     with pytest.raises(ValidationError, match=r"\[executor_pool\]\.magickit_url"):
@@ -110,9 +134,36 @@ def test_magickit_url_must_be_a_plain_http_root(url: str) -> None:
         ExecutorLocalConfig(name="sg-proof-dev-01", projects={"p": "p"}, magickit_url=url)
 
 
-@pytest.mark.parametrize("url", ["http://mk:8000", "https://mk.example/base/"])
+@pytest.mark.parametrize(
+    "url", ["http://mk:8000", "https://mk.example/base/", "http://mk:1", "http://mk:65535"]
+)
 def test_magickit_url_plain_http_roots_are_accepted(url: str) -> None:
     assert ExecutorPoolConfig(magickit_url=url).magickit_url == url
+
+
+def test_magickit_url_refusal_does_not_echo_credentials() -> None:
+    for model in (
+        lambda u: ExecutorPoolConfig(magickit_url=u),
+        lambda u: ExecutorLocalConfig(name="sg-proof-dev-01", projects={"p": "p"}, magickit_url=u),
+    ):
+        for url in ("https://operator:secret@mk.example", "http://operator:secret@mk:invalid"):
+            with pytest.raises(ValidationError) as info:
+                model(url)
+            assert "secret" not in str(info.value)
+            assert info.value.__cause__ is None
+
+
+def test_magickit_url_refusal_through_load_does_not_echo_credentials(tmp_path: Path) -> None:
+    url = "https://operator:secret@mk.example"
+    for body in (
+        _POOL + f'magickit_url = "{url}"\n',
+        f'[executor_local]\nname = "sg-proof-dev-01"\nmagickit_url = "{url}"\n'
+        '[executor_local.projects]\np = "p"\n',
+    ):
+        with pytest.raises(Exception) as info:
+            _load(tmp_path, body)
+        assert "userinfo" in str(info.value)
+        assert "secret" not in str(info.value)
 
 
 @pytest.mark.parametrize("name", ["a/../b", "..", ".", "a?b", "a#b", "a b", "a%2Fb", "-a"])

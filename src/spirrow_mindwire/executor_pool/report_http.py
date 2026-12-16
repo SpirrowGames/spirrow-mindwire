@@ -53,7 +53,7 @@ from typing import Any
 
 import httpx
 
-from ..config import EXECUTOR_HTTP_NAME_PATTERN, executor_name_fits_url
+from ..config import EXECUTOR_HTTP_NAME_PATTERN, executor_name_fits_url, redact_url_userinfo
 from .executor_port import TurnRequest, TurnResult
 from .executor_report import ExecutorReport
 from .ledger import Ledger
@@ -150,10 +150,15 @@ class HttpReportPort:
                 with httpx.Client(timeout=self._timeout) as client:
                     response = client.put(url, json=body)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            raise ReportNotPublishedError(f"PUT {url}: {type(exc).__name__}: {exc}") from exc
+            # The failure text goes to alerts and stderr: userinfo is redacted from it. Pinned by
+            # tests/test_executor_report_http.py::
+            #   test_http_port_failure_text_carries_no_url_credentials
+            raise ReportNotPublishedError(
+                redact_url_userinfo(f"PUT {url}: {type(exc).__name__}: {exc}")
+            ) from None
         if response.status_code != 200:
             raise ReportNotPublishedError(
-                f"PUT {url}: {response.status_code}: {response.text[:300]}"
+                redact_url_userinfo(f"PUT {url}: {response.status_code}: {response.text[:300]}")
             )
 
     def report_switch(self, *, executor: str, from_version: str | None, to_version: str) -> None:
@@ -311,7 +316,11 @@ class HttpReportReader:
                 with httpx.Client(timeout=self._timeout) as client:
                     response = client.get(self._url, params=params)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            logger.error("executor reports not read: %s: %s", type(exc).__name__, exc)
+            logger.error(
+                "executor reports not read: %s: %s",
+                type(exc).__name__,
+                redact_url_userinfo(str(exc)),
+            )
             return []
         if response.status_code != 200:
             logger.error(

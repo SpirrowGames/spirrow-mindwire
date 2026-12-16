@@ -40,12 +40,12 @@ from ..config import ExecutorConfig, ExecutorPoolConfig
 from .ledger import Ledger, build_ledger
 from .report_http import observations_from_reports
 from .select import (
-    IMPLEMENTER_ROLE,
     Candidate,
     Dispatch,
     Observation,
     Outcome,
     ProjectClones,
+    role_may_run_remote,
     select_executor,
 )
 from .state import ExecutorStateStore, ThreadExecState, TimerPark, advance_timers
@@ -202,11 +202,11 @@ class LocalExecutorGate:
             stranded_on=None if entry is None else entry.stranded_on,
             last_executor=None if entry is None else entry.last_executor,
         )
-        # A role other than implementer never runs on a remote executor (select_executor's
-        # filter 2 drops remotes before liveness is looked at), so its selection reads no report:
-        # an unreachable Magickit cannot slow local-only work. Pinned by
+        # A role that may not run remote (role_may_run_remote, the predicate select_executor's
+        # filter 2 also uses) reads no report: an unreachable Magickit cannot slow local-only
+        # work. Pinned by
         # tests/test_executor_pool_local_gate.py::test_local_only_role_still_runs_with_remote_rows.
-        observations = self.observations(project, with_remote=role == IMPLEMENTER_ROLE)
+        observations = self.observations(project, with_remote=role_may_run_remote(role))
         now = self._clock()
         outcome = select_executor(
             self.ledger,
