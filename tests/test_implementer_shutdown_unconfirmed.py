@@ -12,6 +12,7 @@ import asyncio
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -54,7 +55,7 @@ async def test_drain_that_honours_cancel_raises_turn_timeout(
     with pytest.raises(SdkTurnTimeoutError):
         await impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=0.05,
+            deadline=time.monotonic() + 0.05,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -79,7 +80,7 @@ async def test_drain_that_ignores_cancel_calls_unconfirmed(
     with pytest.raises(_UnconfirmedError):
         await impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=0.05,
+            deadline=time.monotonic() + 0.05,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -110,7 +111,7 @@ async def test_external_cancel_of_stubborn_drain_calls_unconfirmed(
     outer = asyncio.ensure_future(
         impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=60.0,
+            deadline=time.monotonic() + 60.0,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
             on_expired=lambda: expired.append(True),
@@ -144,7 +145,7 @@ async def test_external_cancel_of_cooperative_drain_propagates_after_confirm(
     outer = asyncio.ensure_future(
         impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=60.0,
+            deadline=time.monotonic() + 60.0,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -165,7 +166,7 @@ async def test_drain_result_and_error_pass_through(monkeypatch: pytest.MonkeyPat
     assert (
         await impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=5.0,
+            deadline=time.monotonic() + 5.0,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -179,7 +180,7 @@ async def test_drain_result_and_error_pass_through(monkeypatch: pytest.MonkeyPat
     with pytest.raises(TimeoutError, match="inner sdk timeout"):
         await impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=5.0,
+            deadline=time.monotonic() + 5.0,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -207,7 +208,7 @@ async def test_cancel_during_timeout_confirmation_propagates(
     outer = asyncio.ensure_future(
         impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=0.05,
+            deadline=time.monotonic() + 0.05,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -242,7 +243,7 @@ async def test_cancel_during_confirmation_of_stubborn_task_still_exits_unconfirm
     outer = asyncio.ensure_future(
         impl._drain_reply_bounded(
             object(),  # type: ignore[arg-type]
-            turn_timeout_seconds=0.05,
+            deadline=time.monotonic() + 0.05,
             on_init=lambda _u: None,
             on_unconfirmed=_raise_unconfirmed,
         )
@@ -273,7 +274,7 @@ async def test_exhausted_allowance_never_starts_work(allowance: float) -> None:
     with pytest.raises(SdkTurnTimeoutError):
         await impl._run_bounded(
             _factory,
-            timeout_s=allowance,
+            deadline=time.monotonic() + allowance,
             on_unconfirmed=_raise_unconfirmed,
             on_expired=lambda: expired.append(True),
             what="SDK query",
@@ -286,8 +287,6 @@ async def test_exhausted_allowance_never_starts_work(allowance: float) -> None:
 async def test_delayed_first_run_past_deadline_never_starts_work() -> None:
     """PR #713 Obj-3-1: a positive allowance whose task first runs after the deadline (the loop
     was busy with an already queued callback) never calls the factory."""
-    import time
-
     calls: list[str] = []
     expired: list[bool] = []
 
@@ -304,13 +303,77 @@ async def test_delayed_first_run_past_deadline_never_starts_work() -> None:
     with pytest.raises(SdkTurnTimeoutError):
         await impl._run_bounded(
             _factory,
-            timeout_s=0.001,
+            deadline=time.monotonic() + 0.001,
             on_unconfirmed=_raise_unconfirmed,
             on_expired=lambda: expired.append(True),
             what="SDK query",
         )
     assert calls == []
     assert expired == [True]
+
+
+@pytest.mark.anyio
+async def test_clock_past_deadline_before_call_never_starts_work() -> None:
+    """PR #713 Obj-4-1: the caller's absolute deadline is used unchanged. A deadline with 1 ms
+    left when the caller read it, then crossed (the thread was held for 20 ms) before the helper
+    is called, does not become a fresh 1 ms allowance: the factory is never called."""
+    calls: list[str] = []
+
+    def _factory() -> Any:
+        calls.append("factory")
+        raise AssertionError("factory called after the deadline")
+
+    deadline = time.monotonic() + 0.001
+    time.sleep(0.02)  # the clock crosses the deadline before the helper starts
+    with pytest.raises(SdkTurnTimeoutError):
+        await impl._run_bounded(
+            _factory, deadline=deadline, on_unconfirmed=_raise_unconfirmed, what="SDK query"
+        )
+    with pytest.raises(SdkTurnTimeoutError):
+        await impl._drain_reply_bounded(
+            object(),  # type: ignore[arg-type]
+            deadline=deadline,
+            on_init=lambda _u: None,
+            on_unconfirmed=_raise_unconfirmed,
+        )
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_repair_with_crossed_turn_deadline_never_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #713 Obj-4-1 at the repair call site, with controlled clock readings: the first
+    reading leaves 1 ms, every later one is 19 ms past the turn deadline (the thread was held
+    between two reads). Rebuilding a deadline from the first reading would allow the query; the
+    absolute deadline does not, so no repair prompt is sent and the original body is kept."""
+    from types import SimpleNamespace
+
+    turn_deadline = 1000.0
+    readings = iter([turn_deadline - 0.001])
+
+    def _fake_monotonic() -> float:
+        return next(readings, turn_deadline + 0.019)
+
+    # Only the adapter module's clock is scripted; the event loop keeps the real one.
+    monkeypatch.setattr(impl, "time", SimpleNamespace(monotonic=_fake_monotonic))
+    queries: list[str] = []
+
+    class _SpyClient:
+        def query(self, prompt: str) -> Any:
+            queries.append(prompt)
+            raise AssertionError("repair query sent after the deadline")
+
+    adapter = object.__new__(impl.ImplementerSdkAdapter)
+    body = await adapter._repair_control_line(
+        SimpleNamespace(client=_SpyClient()),  # type: ignore[arg-type]
+        "work done",
+        turn_deadline,
+        _raise_unconfirmed,
+        _raise_unconfirmed,
+    )
+    assert body == "work done"
+    assert queries == []
 
 
 @pytest.mark.anyio
@@ -327,7 +390,10 @@ async def test_positive_allowance_starts_work_in_time() -> None:
         return _query()
 
     result = await impl._run_bounded(
-        _factory, timeout_s=5.0, on_unconfirmed=_raise_unconfirmed, what="SDK query"
+        _factory,
+        deadline=time.monotonic() + 5.0,
+        on_unconfirmed=_raise_unconfirmed,
+        what="SDK query",
     )
     assert result == "ok"
     assert calls == ["factory", "query body"]
@@ -355,7 +421,7 @@ async def test_raising_on_expired_still_cancels_and_confirms(path: str) -> None:
     outer = asyncio.ensure_future(
         impl._run_bounded(
             lambda: _work(),
-            timeout_s=0.05 if path == "timeout" else 60.0,
+            deadline=time.monotonic() + (0.05 if path == "timeout" else 60.0),
             on_unconfirmed=_raise_unconfirmed,
             on_expired=_boom,
         )
@@ -374,6 +440,7 @@ async def test_raising_on_expired_still_cancels_and_confirms(path: str) -> None:
 _CHILD = textwrap.dedent(
     """
     import asyncio
+    import time
     from typing import Any
 
     from spirrow_mindwire.adapters import implementer as impl
@@ -391,7 +458,7 @@ _CHILD = textwrap.dedent(
     async def main() -> None:
         await impl._drain_reply_bounded(
             object(),
-            turn_timeout_seconds=0.2,
+            deadline=time.monotonic() + 0.2,
             on_init=lambda _u: None,
             on_unconfirmed=lambda: impl._exit_shutdown_unconfirmed("drain", None),
         )

@@ -265,14 +265,18 @@ class _NotStartedBeforeDeadlineError(Exception):
 async def _run_bounded(
     make: Callable[[], Awaitable[Any]],
     *,
-    timeout_s: float,
+    deadline: float,
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
     what: str = "SDK turn",
 ) -> Any:
-    """Run ``make()`` as its own task, bounded by ``timeout_s`` (v6 §2, v12 B-1).
+    """Run ``make()`` as its own task, bounded by the absolute ``deadline`` (v6 §2, v12 B-1).
 
-    Returns the task's result, or re-raises what it raised. An allowance of zero or less never
+    ``deadline`` is a ``time.monotonic()`` value, taken unchanged from the caller (the turn's one
+    deadline): the helper never rebuilds it from a relative allowance, so a delay before the call
+    cannot extend it (PR #713 Obj-4-1, pinned by tests/test_implementer_shutdown_unconfirmed.py::
+    test_clock_past_deadline_before_call_never_starts_work).
+    Returns the task's result, or re-raises what it raised. A deadline already passed never
     calls ``make``, and neither does a task whose first run comes after the deadline: no SDK
     work starts after the deadline (PR #713 Obj-2-2 / Obj-3-1, pinned by
     tests/test_implementer_shutdown_unconfirmed.py::test_exhausted_allowance_never_starts_work
@@ -283,10 +287,9 @@ async def _run_bounded(
     :class:`SdkTurnTimeoutError`. A cancel of the caller also goes through the same
     confirmation before it propagates. Pinned by tests/test_implementer_shutdown_unconfirmed.py.
     """
-    if timeout_s <= 0:
+    if time.monotonic() >= deadline:
         _call_expired(on_expired)
         raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
-    deadline = time.monotonic() + timeout_s
 
     async def _start_if_in_time() -> Any:
         # The task's first run can come after the deadline (the loop was busy with other
@@ -315,21 +318,21 @@ async def _run_bounded(
         _call_expired(on_expired)
     finally:
         await _confirm_cancelled(task, on_unconfirmed)
-    raise SdkTurnTimeoutError(f"{what} did not finish inside {timeout_s:.1f}s")
+    raise SdkTurnTimeoutError(f"{what} did not finish before the turn deadline")
 
 
 async def _drain_reply_bounded(
     client: _SdkClient,
     *,
-    turn_timeout_seconds: float,
+    deadline: float,
     on_init: Callable[[str], None],
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
 ) -> str:
-    """The turn drain under :func:`_run_bounded`."""
+    """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``."""
     result: str = await _run_bounded(
         lambda: _drain_reply(client, on_init=on_init),
-        timeout_s=turn_timeout_seconds,
+        deadline=deadline,
         on_unconfirmed=on_unconfirmed,
         on_expired=on_expired,
     )
@@ -1319,7 +1322,7 @@ class ImplementerSdkAdapter:
 
             await _run_bounded(
                 lambda: session.client.query(prompt),
-                timeout_s=deadline_mono - time.monotonic(),
+                deadline=deadline_mono,
                 on_unconfirmed=_unconfirmed_query,
                 what="SDK query",
             )
@@ -1327,7 +1330,7 @@ class ImplementerSdkAdapter:
             try:
                 body = await _drain_reply_bounded(
                     _ObservedClient(session.client, observer),
-                    turn_timeout_seconds=deadline_mono - time.monotonic(),
+                    deadline=deadline_mono,
                     on_init=observed_uuid.append,
                     on_unconfirmed=_unconfirmed,
                     on_expired=lambda: _finalize(False),
@@ -1388,8 +1391,10 @@ class ImplementerSdkAdapter:
 
         Runs after a normal ``ResultMessage`` and before the session is halted (Einstein msg-11887:
         D4 before shutdown), inside the turn's one deadline: the query and the drain are each
-        bounded by the time left at their start (PR #713 Obj-1-2). One attempt only. The answer
-        is appended only when it is nothing but control lines (:func:`is_control_line_only`);
+        bounded by that same absolute deadline (PR #713 Obj-1-2, Obj-4-1, pinned by
+        tests/test_implementer_shutdown_unconfirmed.py::
+        test_repair_with_crossed_turn_deadline_never_queries). One attempt only. The answer is
+        appended only when it is nothing but control lines (:func:`is_control_line_only`);
         anything else, a failure, or a confirmed timeout returns the original body unchanged
         (tests/test_implementer_stall_observer.py::test_control_line_repair_rejects_prose,
         ::test_control_line_repair_timeout_keeps_original_body). An unconfirmed cancel still
@@ -1399,13 +1404,13 @@ class ImplementerSdkAdapter:
         try:
             await _run_bounded(
                 lambda: session.client.query(CONTROL_LINE_REPAIR_PROMPT),
-                timeout_s=deadline_mono - time.monotonic(),
+                deadline=deadline_mono,
                 on_unconfirmed=on_unconfirmed_query,
                 what="control-line repair query",
             )
             addition = await _drain_reply_bounded(
                 session.client,
-                turn_timeout_seconds=deadline_mono - time.monotonic(),
+                deadline=deadline_mono,
                 on_init=lambda _uuid: None,
                 on_unconfirmed=on_unconfirmed_drain,
             )
