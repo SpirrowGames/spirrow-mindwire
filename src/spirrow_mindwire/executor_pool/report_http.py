@@ -79,6 +79,20 @@ class ReportNotPublishedError(RuntimeError):
 # --- executor side -----------------------------------------------------------------------------
 
 
+DIAGNOSTIC_LIMIT = 300
+
+
+def response_diagnostic(text: str) -> str:
+    """Server-provided ``text`` fit for a log line or an alert: redacted first, then cut.
+
+    The order matters: cutting first can drop the ``@`` that ends a ``scheme://user:pass@``
+    authority and leave the password where :func:`redact_url_userinfo` no longer recognises it.
+    Pinned by
+    ``tests/test_executor_report_http.py::test_response_diagnostic_redacts_before_cutting``.
+    """
+    return redact_url_userinfo(text)[:DIAGNOSTIC_LIMIT]
+
+
 def report_body(report: ExecutorReport) -> dict[str, Any]:
     """The ``PUT .../report`` body for ``report``, or :class:`ReportRefusedError`.
 
@@ -158,7 +172,8 @@ class HttpReportPort:
             ) from None
         if response.status_code != 200:
             raise ReportNotPublishedError(
-                redact_url_userinfo(f"PUT {url}: {response.status_code}: {response.text[:300]}")
+                redact_url_userinfo(f"PUT {url}: {response.status_code}: ")
+                + response_diagnostic(response.text)
             )
 
     def report_switch(self, *, executor: str, from_version: str | None, to_version: str) -> None:
@@ -324,7 +339,9 @@ class HttpReportReader:
             return []
         if response.status_code != 200:
             logger.error(
-                "executor reports not read: %s %s", response.status_code, response.text[:300]
+                "executor reports not read: %s %s",
+                response.status_code,
+                response_diagnostic(response.text),
             )
             return []
         try:
@@ -334,7 +351,10 @@ class HttpReportReader:
             return []
         rows = data.get("reports") if isinstance(data, Mapping) else None
         if not isinstance(rows, list):
-            logger.error("executor reports not read: no 'reports' list in %r", data)
+            logger.error(
+                "executor reports not read: no 'reports' list in %s",
+                response_diagnostic(repr(data)),
+            )
             return []
         return rows
 

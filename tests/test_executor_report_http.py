@@ -31,6 +31,7 @@ from spirrow_mindwire.executor_pool.report_http import (
     observations_from_reports,
     parse_reported_at,
     report_body,
+    response_diagnostic,
 )
 
 _HOST = "sg-tomtebo-01"
@@ -199,6 +200,46 @@ def test_reader_failure_log_carries_no_url_credentials(caplog: pytest.LogCapture
     with caplog.at_level("ERROR"):
         assert reader.list_reports(60) == []
     assert "refused" in caplog.text
+    assert "secret" not in caplog.text
+
+
+# A credential URL whose terminating ``@`` falls past the 300-character diagnostic cutoff.
+_SPANNING_BODY = "x" * 282 + " https://u:secret@mk.example"
+
+
+def test_response_diagnostic_redacts_before_cutting() -> None:
+    out = response_diagnostic(_SPANNING_BODY)
+    assert "secret" not in out
+    assert len(out) <= 300
+
+
+def test_http_port_non_200_body_spanning_the_cutoff_carries_no_credentials() -> None:
+    port, _ = _port(lambda r: httpx.Response(500, text=_SPANNING_BODY))
+    with pytest.raises(ReportNotPublishedError) as info:
+        port.publish_report(_report(_project()))
+    assert "500" in str(info.value)
+    assert "secret" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(500, text=_SPANNING_BODY),
+        httpx.Response(500, text="echo https://operator:secret@mk.example"),
+        httpx.Response(200, json={"detail": "https://operator:secret@mk.example"}),
+        httpx.Response(200, json={"detail": "y" * 290 + " https://operator:secret@mk.example"}),
+    ],
+    ids=["non-200-spanning", "non-200-echo", "envelope", "envelope-spanning"],
+)
+def test_reader_response_failure_log_carries_no_credentials(
+    answer: httpx.Response, caplog: pytest.LogCaptureFixture
+) -> None:
+    reader = HttpReportReader(
+        "http://mk:8000", client=httpx.Client(transport=httpx.MockTransport(lambda r: answer))
+    )
+    with caplog.at_level("ERROR"):
+        assert reader.list_reports(60) == []
+    assert "executor reports not read" in caplog.text
     assert "secret" not in caplog.text
 
 

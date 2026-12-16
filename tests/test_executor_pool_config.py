@@ -146,7 +146,11 @@ def test_magickit_url_refusal_does_not_echo_credentials() -> None:
         lambda u: ExecutorPoolConfig(magickit_url=u),
         lambda u: ExecutorLocalConfig(name="sg-proof-dev-01", projects={"p": "p"}, magickit_url=u),
     ):
-        for url in ("https://operator:secret@mk.example", "http://operator:secret@mk:invalid"):
+        for url in (
+            "https://operator:secret@mk.example",
+            "http://operator:secret@mk:invalid",
+            "https://operator:se/cret@mk.example",
+        ):
             with pytest.raises(ValidationError) as info:
                 model(url)
             assert "secret" not in str(info.value)
@@ -164,6 +168,30 @@ def test_magickit_url_refusal_through_load_does_not_echo_credentials(tmp_path: P
             _load(tmp_path, body)
         assert "userinfo" in str(info.value)
         assert "secret" not in str(info.value)
+
+
+# Long enough that pydantic abbreviates the input and the abbreviation drops the ``@``.
+_LONG_CREDENTIAL_URL = "https://u:secret" + "x" * 100 + "@mk.example/" + "y" * 100
+
+
+@pytest.mark.parametrize("url", [_LONG_CREDENTIAL_URL, "https://u:se/cret@mk.example"])
+def test_long_credential_url_refusal_through_load_echoes_no_password(
+    tmp_path: Path, url: str
+) -> None:
+    for section, body in (
+        ("executor_pool", _POOL + f'magickit_url = "{url}"\n'),
+        (
+            "executor_local",
+            f'[executor_local]\nname = "sg-proof-dev-01"\nmagickit_url = "{url}"\n'
+            '[executor_local.projects]\np = "p"\n',
+        ),
+    ):
+        with pytest.raises(Exception) as info:
+            _load(tmp_path, body)
+        text = str(info.value)
+        assert f"[{section}].magickit_url" in text
+        assert "secret" not in text
+        assert "se/cret" not in text and "cret@" not in text
 
 
 @pytest.mark.parametrize("name", ["a/../b", "..", ".", "a?b", "a#b", "a b", "a%2Fb", "-a"])

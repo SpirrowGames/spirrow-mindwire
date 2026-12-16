@@ -839,22 +839,24 @@ def validate_http_root(value: str | None, *, key: str) -> str | None:
     Parsed with :class:`httpx.URL`, the parser the HTTP adapters use, so a value it would refuse
     at request time (e.g. a non-numeric port) is refused at load instead. On top of that parser
     it refuses an explicit port outside ``1..65535`` (``httpx`` parses any digits), a query or a
-    fragment, and userinfo (``user:pass@``): credentials do not belong in this root, and the
-    refusal text echoes only a redacted form of the value. Pinned by
+    fragment, and userinfo (``user:pass@``): credentials do not belong in this root, and a
+    refusal never echoes a value that contains ``@``. Pinned by
     ``tests/test_executor_pool_config.py::test_magickit_url_must_be_a_plain_http_root``.
     """
     if value is None:
         return None
     import httpx  # local import: config stays importable without touching the HTTP stack
 
-    shown = redact_url_userinfo(repr(value))
+    # A value with ``@`` may carry a password the redaction pattern does not recognise (one
+    # holding ``/``, say), so it is never echoed, nor is the parser's text about it.
+    carries_at = "@" in value
+    shown = "(value not shown: it contains '@')" if carries_at else repr(value)
     try:
         url = httpx.URL(value)
         port = url.port  # a malformed port raises here or in the constructor
     except (httpx.InvalidURL, ValueError, TypeError) as exc:
-        raise ValueError(
-            f"{key} = {shown} is not a valid URL: {redact_url_userinfo(str(exc))}"
-        ) from None
+        detail = "" if carries_at else f": {redact_url_userinfo(str(exc))}"
+        raise ValueError(f"{key} = {shown} is not a valid URL{detail}") from None
     if url.scheme not in {"http", "https"} or not url.host:
         raise ValueError(f"{key} = {shown} must be an absolute http(s) URL")
     authority = value.split("://", 1)[1].split("/", 1)[0]
@@ -1284,23 +1286,30 @@ def load_settings(config_path: Path | None = None) -> MindwireSettings:
 
 
 def _settings_without_url_credentials(factory: Callable[[], MindwireSettings]) -> MindwireSettings:
-    """``factory()``, but a refusal whose text holds ``scheme://user:pass@`` is redacted.
+    """``factory()``, but a refusal whose input may hold a URL credential echoes no input.
 
-    pydantic echoes a refused field's input in the error text and the sub-models' own
-    ``hide_input_in_errors`` does not reach a load through :class:`MindwireSettings`, so a
-    ``magickit_url`` carrying credentials would otherwise reach stderr. Only such an error is
-    rewritten (as a plain :class:`ValueError` with the userinfo redacted); every other error is
-    raised unchanged. Pinned by
-    ``tests/test_executor_pool_config.py::test_magickit_url_refusal_through_load_does_not_echo_credentials``.
+    pydantic echoes a refused field's input in the error text, abbreviated when it is long, and
+    the sub-models' own ``hide_input_in_errors`` does not reach a load through
+    :class:`MindwireSettings`. Redacting that text is not enough: the abbreviation can drop the
+    ``@`` that ends ``scheme://user:pass@`` and leave the password where no pattern recognises it.
+    So the decision is made on the *full* inputs (``exc.errors()`` does not abbreviate): when any
+    of them contains ``@``, the error is re-raised as a plain :class:`ValueError` listing only each
+    error's location and (redacted) message, with no input at all. Every other error is raised
+    unchanged. Pinned by ``tests/test_executor_pool_config.py::`` tests
+    ``test_magickit_url_refusal_through_load_does_not_echo_credentials`` and
+    ``test_long_credential_url_refusal_through_load_echoes_no_password``.
     """
     try:
         return factory()
     except ValidationError as exc:
-        text = str(exc)
-        redacted = redact_url_userinfo(text)
-        if redacted == text:
+        errors = exc.errors(include_url=False)
+        if not any("@" in repr(err.get("input")) for err in errors):
             raise
-        raise ValueError(redacted) from None
+        lines = [f"{len(errors)} validation error(s) for {exc.title} (input not shown)"]
+        for err in errors:
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            lines.append(f"{loc}\n  {redact_url_userinfo(str(err.get('msg', '')))}")
+        raise ValueError("\n".join(lines)) from None
 
 
 __all__ = [
