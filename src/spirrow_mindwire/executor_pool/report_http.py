@@ -79,29 +79,15 @@ class ReportNotPublishedError(RuntimeError):
 # --- executor side -----------------------------------------------------------------------------
 
 
-DIAGNOSTIC_LIMIT = 300
-
-
-#: Spellings of ``@`` a server body can carry: literal, JSON-escaped, percent-encoded.
-_AT_MARKERS = ("@", "\\u0040", "%40")
-WITHHELD_DIAGNOSTIC = "<server-provided text withheld: it may carry URL credentials>"
-
-
-def response_diagnostic(text: str) -> str:
-    """Server-provided ``text`` fit for a log line or an alert, or a fixed placeholder.
-
-    A URL password needs an ``@`` to end the userinfo, but a server can spell that URL in ways
-    :func:`redact_url_userinfo` does not recognise (JSON-escaped ``https:\\/\\/``, say). So a
-    ``text`` holding any spelling of ``@`` (literal, ``\\u0040`` in any case, ``%40``) is not
-    shown at all: :data:`WITHHELD_DIAGNOSTIC` stands in for it. Any other text is cut to
-    :data:`DIAGNOSTIC_LIMIT`. Pinned by
-    ``tests/test_executor_report_http.py::test_response_diagnostic_withholds_any_at_spelling``
-    and ``tests/test_executor_report_http.py::test_response_diagnostic_redacts_before_cutting``.
-    """
-    lowered = text.lower()
-    if any(marker in lowered for marker in _AT_MARKERS):
-        return WITHHELD_DIAGNOSTIC
-    return redact_url_userinfo(text)[:DIAGNOSTIC_LIMIT]
+#: Diagnostics on this module's failure paths (the publisher's alert text, the reader's log
+#: lines, a rejected row's warning) quote nothing from a Magickit response: no response body, no
+#: row value, no executor name the ledger does not hold. (A transport failure shows httpx's own
+#: exception text with URL userinfo redacted.) A server body can spell a URL password
+#: in more ways than a pattern can list (JSON escapes, percent or HTML character references), so
+#: none of it is shown; the HTTP status, the operation and a fixed reason are. Pinned by
+#: tests/test_executor_report_http.py::test_publisher_non_200_alert_carries_no_server_text,
+#: tests/test_executor_report_http.py::test_reader_failure_logs_carry_no_server_text and
+#: tests/test_executor_report_http.py::test_rejected_row_warning_carries_no_server_text.
 
 
 def report_body(report: ExecutorReport) -> dict[str, Any]:
@@ -182,9 +168,10 @@ class HttpReportPort:
                 redact_url_userinfo(f"PUT {url}: {type(exc).__name__}: {exc}")
             ) from None
         if response.status_code != 200:
+            # Status only: the response body is server text and is not shown (see the note above
+            # report_body).
             raise ReportNotPublishedError(
-                redact_url_userinfo(f"PUT {url}: {response.status_code}: ")
-                + response_diagnostic(response.text)
+                redact_url_userinfo(f"PUT {url}: HTTP {response.status_code}")
             )
 
     def report_switch(self, *, executor: str, from_version: str | None, to_version: str) -> None:
@@ -240,43 +227,38 @@ def observation_from_row(row: Any, ledger: Ledger) -> RowVerdict:
     Pinned by ``tests/test_executor_report_http.py``.
     """
     if not isinstance(row, Mapping):
-        return RowVerdict(None, None, f"report row is not an object: {row!r}")
+        return RowVerdict(None, None, f"report row is not an object ({type(row).__name__})")
     name = row.get("executor")
     if not isinstance(name, str) or not name:
-        return RowVerdict(None, None, f"report row has no executor name: {row!r}")
+        return RowVerdict(None, None, "report row has no executor name")
     executor = ledger.get(name)
     if executor is None or executor.transport != "remote":
-        return RowVerdict(name, None, f"report from {name!r}: not a remote executor of the ledger")
+        # The name is not one the ledger holds, so it is server text and is not quoted.
+        return RowVerdict(name, None, "report row names no remote executor of the ledger")
     observed_at = parse_reported_at(row.get("reported_at"))
     if observed_at is None:
-        return RowVerdict(
-            name, None, f"report from {name!r}: reported_at {row.get('reported_at')!r} unreadable"
-        )
+        return RowVerdict(name, None, f"report from {name!r}: reported_at unreadable")
     if row.get("awake") is not True:
         return RowVerdict(name, None, f"report from {name!r}: not awake")
     free_slots = row.get("free_slots")
     if not isinstance(free_slots, int) or isinstance(free_slots, bool) or free_slots < 0:
-        return RowVerdict(name, None, f"report from {name!r}: free_slots {free_slots!r} invalid")
+        return RowVerdict(name, None, f"report from {name!r}: free_slots invalid")
     projects = executor.projects or frozenset()
     clones = row.get("clones")
     if not isinstance(clones, Mapping) or len(projects) != 1 or set(clones) != set(projects):
-        have = sorted(clones) if isinstance(clones, Mapping) else clones
         return RowVerdict(
             name,
             None,
-            f"report from {name!r}: clones {have!r} are not exactly the ledger's project "
-            f"{sorted(projects)}",
+            f"report from {name!r}: clones are not exactly the ledger's project {sorted(projects)}",
         )
     (project,) = projects
     entry = clones[project]
     dirty = entry.get("clone_dirty") if isinstance(entry, Mapping) else None
     if not isinstance(dirty, bool):
-        return RowVerdict(name, None, f"report from {name!r}: clone_dirty {dirty!r} not a bool")
+        return RowVerdict(name, None, f"report from {name!r}: clone_dirty not a bool")
     sync_failure = row.get("sync_failure")
     if sync_failure is not None and not isinstance(sync_failure, str):
-        return RowVerdict(
-            name, None, f"report from {name!r}: sync_failure {sync_failure!r} unreadable"
-        )
+        return RowVerdict(name, None, f"report from {name!r}: sync_failure unreadable")
     if dirty:
         pc = ProjectClones(slots_total=1, leased=0, free_clean=0, free_dirty=1)
     else:
@@ -301,12 +283,10 @@ def observations_from_reports(rows: Iterable[Any], ledger: Ledger) -> dict[str, 
     for row in rows:
         verdict = observation_from_row(row, ledger)
         if verdict.observation is None:
-            # verdict.problem can quote the server's row: it goes through response_diagnostic.
-            # Pinned by tests/test_executor_report_http.py::
-            #   test_rejected_row_warning_carries_no_credentials
-            logger.warning(
-                "executor report not used: %s", response_diagnostic(verdict.problem or "")
-            )
+            # verdict.problem quotes only ledger names and fixed reasons, never the server's
+            # row. Pinned by tests/test_executor_report_http.py::
+            #   test_rejected_row_warning_carries_no_server_text
+            logger.warning("executor report not used: %s", verdict.problem)
             continue
         out[verdict.observation.name] = verdict.observation
     return out
@@ -354,11 +334,7 @@ class HttpReportReader:
             )
             return []
         if response.status_code != 200:
-            logger.error(
-                "executor reports not read: %s %s",
-                response.status_code,
-                response_diagnostic(response.text),
-            )
+            logger.error("executor reports not read: HTTP %s", response.status_code)
             return []
         try:
             data = response.json()
@@ -368,8 +344,7 @@ class HttpReportReader:
         rows = data.get("reports") if isinstance(data, Mapping) else None
         if not isinstance(rows, list):
             logger.error(
-                "executor reports not read: no 'reports' list in %s",
-                response_diagnostic(repr(data)),
+                "executor reports not read: no 'reports' list in a JSON %s", type(data).__name__
             )
             return []
         return rows

@@ -23,7 +23,6 @@ from spirrow_mindwire.executor_pool import (
 from spirrow_mindwire.executor_pool.executor_report import ExecutorReport, ProjectReport, SlotReport
 from spirrow_mindwire.executor_pool.report_http import (
     SYNC_FAILED_NO_DETAIL,
-    WITHHELD_DIAGNOSTIC,
     HttpReportPort,
     HttpReportReader,
     ReportNotPublishedError,
@@ -32,7 +31,6 @@ from spirrow_mindwire.executor_pool.report_http import (
     observations_from_reports,
     parse_reported_at,
     report_body,
-    response_diagnostic,
 )
 
 _HOST = "sg-tomtebo-01"
@@ -204,35 +202,48 @@ def test_reader_failure_log_carries_no_url_credentials(caplog: pytest.LogCapture
     assert "secret" not in caplog.text
 
 
-# A credential URL whose terminating ``@`` falls past the 300-character diagnostic cutoff.
-_SPANNING_BODY = "x" * 282 + " https://u:secret@mk.example"
+# Response bodies that carry a URL password in spellings a redaction pattern can miss. No
+# Magickit response text reaches a diagnostic, so none of them may show the password.
+_CREDENTIAL_BODIES = [
+    "x" * 282 + " https://u:secret@mk.example",
+    "echo https://operator:secret@mk.example",
+    '{"detail":"https:\\/\\/operator:secret@mk.example"}',
+    "https:\\/\\/operator:secret\\u0040mk.example",
+    "https%3A%2F%2Foperator:secret%40mk.example",
+    "<p>Upstream failed: https://operator:secret&#64;mk.example</p>",
+    "<p>Upstream failed: https://operator:secret&#x40;mk.example</p>",
+    "<p>Upstream failed: https://operator:secret&commat;mk.example</p>",
+]
+_BODY_IDS = [
+    "spanning-cutoff",
+    "literal",
+    "json-escaped-slashes",
+    "json-escaped-at",
+    "percent",
+    "html-decimal",
+    "html-hex",
+    "html-named",
+]
 
 
-def test_response_diagnostic_redacts_before_cutting() -> None:
-    out = response_diagnostic(_SPANNING_BODY)
-    assert "secret" not in out
-    assert len(out) <= 300
-
-
-def test_http_port_non_200_body_spanning_the_cutoff_carries_no_credentials() -> None:
-    port, _ = _port(lambda r: httpx.Response(500, text=_SPANNING_BODY))
+@pytest.mark.parametrize("body", _CREDENTIAL_BODIES, ids=_BODY_IDS)
+def test_publisher_non_200_alert_carries_no_server_text(body: str) -> None:
+    port, _ = _port(lambda r: httpx.Response(502, text=body))
     with pytest.raises(ReportNotPublishedError) as info:
         port.publish_report(_report(_project()))
-    assert "500" in str(info.value)
-    assert "secret" not in str(info.value)
+    text = str(info.value)
+    assert "HTTP 502" in text
+    assert "secret" not in text
+    assert "Upstream" not in text and "echo" not in text
 
 
 @pytest.mark.parametrize(
     "answer",
-    [
-        httpx.Response(500, text=_SPANNING_BODY),
-        httpx.Response(500, text="echo https://operator:secret@mk.example"),
-        httpx.Response(200, json={"detail": "https://operator:secret@mk.example"}),
-        httpx.Response(200, json={"detail": "y" * 290 + " https://operator:secret@mk.example"}),
-    ],
-    ids=["non-200-spanning", "non-200-echo", "envelope", "envelope-spanning"],
+    [httpx.Response(502, text=body) for body in _CREDENTIAL_BODIES]
+    + [httpx.Response(200, json={"detail": body}) for body in _CREDENTIAL_BODIES],
+    ids=[f"non-200-{i}" for i in _BODY_IDS] + [f"envelope-{i}" for i in _BODY_IDS],
 )
-def test_reader_response_failure_log_carries_no_credentials(
+def test_reader_failure_logs_carry_no_server_text(
     answer: httpx.Response, caplog: pytest.LogCaptureFixture
 ) -> None:
     reader = HttpReportReader(
@@ -242,71 +253,38 @@ def test_reader_response_failure_log_carries_no_credentials(
         assert reader.list_reports(60) == []
     assert "executor reports not read" in caplog.text
     assert "secret" not in caplog.text
-
-
-# A credential URL with JSON-escaped slashes, which the redaction pattern cannot recognise.
-_ESCAPED_BODY = '{"detail":"https:\\/\\/operator:secret@mk.example"}'
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        _ESCAPED_BODY,
-        "https://operator:secret@mk.example",
-        "https:\\/\\/operator:secret\\u0040mk.example",
-        "https:\\/\\/operator:secret\\U0040mk.example",
-        "https%3A%2F%2Foperator:secret%40mk.example",
-    ],
-    ids=["json-escaped-slashes", "literal", "json-escaped-at", "json-escaped-at-upper", "percent"],
-)
-def test_response_diagnostic_withholds_any_at_spelling(text: str) -> None:
-    assert response_diagnostic(text) == WITHHELD_DIAGNOSTIC
-
-
-def test_response_diagnostic_keeps_a_plain_body() -> None:
-    assert response_diagnostic("upstream unavailable") == "upstream unavailable"
-    assert response_diagnostic("z" * 400) == "z" * 300
-
-
-def test_http_port_non_200_json_escaped_url_carries_no_credentials() -> None:
-    port, _ = _port(lambda r: httpx.Response(500, text=_ESCAPED_BODY))
-    with pytest.raises(ReportNotPublishedError) as info:
-        port.publish_report(_report(_project()))
-    assert "500" in str(info.value)
-    assert "secret" not in str(info.value)
-
-
-def test_reader_non_200_json_escaped_url_log_carries_no_credentials(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    reader = HttpReportReader(
-        "http://mk:8000",
-        client=httpx.Client(
-            transport=httpx.MockTransport(lambda r: httpx.Response(500, text=_ESCAPED_BODY))
-        ),
-    )
-    with caplog.at_level("ERROR"):
-        assert reader.list_reports(60) == []
-    assert "executor reports not read" in caplog.text
-    assert "secret" not in caplog.text
+    assert "Upstream" not in caplog.text and "echo" not in caplog.text
+    if answer.status_code != 200:
+        assert "HTTP 502" in caplog.text
+    else:
+        assert "no 'reports' list in a JSON dict" in caplog.text
 
 
 @pytest.mark.parametrize(
     "row",
-    [
-        {"detail": "https://operator:secret@mk.example"},
-        {"detail": "https:\\/\\/operator:secret@mk.example"},
-        "https://operator:secret@mk.example",
+    [{"detail": body} for body in _CREDENTIAL_BODIES]
+    + list(_CREDENTIAL_BODIES)
+    + [_row(executor=body) for body in _CREDENTIAL_BODIES]
+    + [
+        _row(reported_at=_CREDENTIAL_BODIES[-1]),
+        _row(free_slots=_CREDENTIAL_BODIES[-1]),
+        _row(clones={_CREDENTIAL_BODIES[-1]: {"clone_dirty": False}}),
+        _row(clones={_PROJECT: {"clone_dirty": _CREDENTIAL_BODIES[-1]}}),
+        _row(sync_failure=[_CREDENTIAL_BODIES[-1]]),
     ],
-    ids=["row-without-name", "row-escaped", "row-not-an-object"],
+    ids=[f"row-without-name-{i}" for i in _BODY_IDS]
+    + [f"row-not-an-object-{i}" for i in _BODY_IDS]
+    + [f"unknown-name-{i}" for i in _BODY_IDS]
+    + ["reported_at", "free_slots", "clones-key", "clone_dirty", "sync_failure"],
 )
-def test_rejected_row_warning_carries_no_credentials(
+def test_rejected_row_warning_carries_no_server_text(
     row: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level("WARNING"):
         assert observations_from_reports([row], _ledger()) == {}
     assert "executor report not used" in caplog.text
     assert "secret" not in caplog.text
+    assert "Upstream" not in caplog.text and "echo" not in caplog.text
 
 
 def test_http_port_with_an_unparsable_root_raises_not_published() -> None:
