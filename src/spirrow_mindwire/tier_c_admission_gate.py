@@ -132,6 +132,12 @@ class LogKind(StrEnum):
       Its ``holds_released`` field fixes the release's position in the log for hold replay
       (T-tier-c-six-articles-security-boundary, PR #595 gate round 3). Never emitted by
       :func:`decide_admission`.
+    * ``PRECEDENT_BY_NAYSAYER`` — the naysayer's post had a line-start ``DECIDED:`` / ``DEFERRED:``
+      line citing ``PRECEDENT: <id>``. The naysayer only checks other roles' citations and never
+      applies a precedent itself (T-discretion-precedents-inject-into-role-turns rev.2 Obj-1-4,
+      Bohr msg-11553), so the line is kept as a violation row of its own kind: never a
+      ``DECIDED`` row, and never counted as a use of the precedent (source: workspace LLM via
+      conductor extraction). Never emitted by :func:`decide_admission`.
     """
 
     DECIDED = "DECIDED"
@@ -142,6 +148,7 @@ class LogKind(StrEnum):
     RETRY_ADMIT = "RETRY_ADMIT"
     ESCALATED = "ESCALATED"
     HOLD_RELEASED = "HOLD_RELEASED"
+    PRECEDENT_BY_NAYSAYER = "PRECEDENT_BY_NAYSAYER"
 
 
 class RetryAdmitReason(StrEnum):
