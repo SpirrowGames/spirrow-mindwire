@@ -80,14 +80,11 @@ def idempotency_key(request_id: str) -> str:
 
 
 def new_request_id() -> str:
-    """A fresh id minted by the Conductor (v3 §1): a random UUID4 as 32 hex characters, which fit
-    Magickit's ``[A-Za-z0-9_-]{1,64}``. The driver mints every id itself
-    (:class:`RemoteTurnDriver`'s ``new_id``); no caller supplies one."""
+    """A fresh id (v3 §1). 32 hex characters fit Magickit's ``[A-Za-z0-9_-]{1,64}``."""
     return uuid.uuid4().hex
 
 
-#: The park saved when Magickit refuses a create with ``request_id_mismatch``. Its record never
-#: acks: the row it names belongs to another request.
+#: The park of a create refused with ``request_id_mismatch``; never acked.
 REQUEST_ID_CONFLICT = "executor.request_id_conflict"
 
 
@@ -176,8 +173,7 @@ def record_problem(rec: InflightRemote) -> str | None:
         if not isinstance(out[key], types):
             return f"{rec.state} outcome field {key} has the wrong type"
     if rec.state == "parked" and out["code"] == REQUEST_ID_CONFLICT and rec.acked is not True:
-        # The conflict park's row is another request's: an ack would settle (and may drop)
-        # that request's result. Pinned by
+        # Its row is another request's. Pinned by
         # tests/test_executor_remote.py::test_malformed_terminal_record_raises_before_any_ack.
         return f"{REQUEST_ID_CONFLICT} park is not acked; its row is another request's"
     if rec.state == "posted":
@@ -422,12 +418,9 @@ class RemoteTurnDriver:
     :meth:`settle`; until then no new dispatch starts. Pinned by
     ``tests/test_executor_remote.py::test_outcome_is_redelivered_until_settled``.
 
-    Every request id is minted here by ``new_id`` (default :func:`new_request_id`, a random
-    UUID4); :meth:`start` takes none from its caller. Recovery from ``creating`` withdraws by id,
-    and a withdrawal's arguments cannot prove the row is this Conductor's request, so the id
-    space is kept to ids this driver minted fresh — another request holding the same id is a
-    UUID4 collision, outside the supported model. ``new_id`` is injectable for tests only.
-    Pinned by ``tests/test_executor_remote.py::test_start_takes_no_caller_id_and_mints_fresh_ones``.
+    Request ids are minted by ``new_id`` (tests inject it), never taken from a caller: a
+    withdrawal cannot prove ownership. Pinned by
+    ``tests/test_executor_remote.py::test_start_takes_no_caller_id_and_mints_fresh_ones``.
     """
 
     def __init__(
@@ -496,13 +489,8 @@ class RemoteTurnDriver:
                 self._store.save(None)
                 return Reselect(f"executor {executor} is reserved (D13)")
             if exc.error == "request_id_mismatch":
-                # The id names a request that is not this one — with a freshly minted UUID4 that
-                # is not expected (see the class docstring), so this is the defensive answer to
-                # an observed refusal. Leaving ``creating`` would let recovery withdraw — and
-                # follow — that other request, whose ownership the withdrawal's arguments cannot
-                # establish. The refusal is saved as a terminal park with ``acked`` set (which
-                # record_problem enforces for this code), so no later tick withdraws, polls or
-                # acks it. Pinned by
+                # The id is another request's: park, so no tick withdraws, polls or acks it.
+                # Pinned by
                 # tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws.
                 return await self._finish(
                     rec,

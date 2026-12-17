@@ -12,11 +12,9 @@ Two adapters, one per boundary of :class:`~.remote.RemoteTurnDriver`:
     409 ``{"error"}`` is a named conflict.
   * ``status`` — ``GET /turn-requests/{id}``: 200 the row; 404 ``None``.
   * ``ack`` — ``POST /turn-requests/{id}/ack``: 200 the row; 404 ``None``; 409 a named conflict.
-  * ``mark_lost`` — ``POST /turn-requests/{id}/lost``: 200 ``{"transitioned": true}`` is
-    ``True``; 409 ``{"transitioned": false}`` is ``False``. A body that contradicts its code
-    (200 with ``false``) or lacks the boolean is a :class:`TurnRequestProtocolError`: a refused
-    transition read as success would park a request whose completion won the race. Pinned by
-    ``tests/test_executor_remote_magickit.py::test_contradictory_lost_answer_is_a_protocol_error``.
+  * ``mark_lost`` — ``POST /turn-requests/{id}/lost``: 200 ``True``; 409 ``False``; a
+    ``transitioned`` that disagrees is a protocol error (pinned by
+    ``tests/test_executor_remote_magickit.py::test_contradictory_lost_answer_is_a_protocol_error``).
 
   A transport error, a timeout or a 5xx is :class:`~.remote.TurnRequestUnreachableError` (the
   driver stays where it is and retries next tick). Any other answer — a 422, an unexpected code,
@@ -35,9 +33,8 @@ was about: a row for another request is a :class:`TurnRequestProtocolError` on e
 returns one (create, withdrawal, status, ack). Pinned by
 ``tests/test_executor_remote_magickit.py::test_row_for_another_request_is_a_protocol_error``.
 ``status`` is Magickit's caller-facing name (``pending``, ``claimed``, ``completed``, ``acked``,
-``rejected``, ``withdrawn``, ``lost``), read as-is; any other string is a
-:class:`TurnRequestProtocolError`, never a wait. Pinned by
-``tests/test_executor_remote_magickit.py::test_unknown_row_status_is_a_protocol_error``.
+``rejected``, ``withdrawn``, ``lost``); any other is a protocol error (pinned by
+``tests/test_executor_remote_magickit.py::test_unknown_row_status_is_a_protocol_error``).
 """
 
 from __future__ import annotations
@@ -70,16 +67,13 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 
 _WITHDRAW_OUTCOMES: tuple[str, ...] = get_args(WithdrawOutcome)
 
-#: Magickit's caller-facing row statuses — the whole vocabulary. Any other is a contract break.
+#: Magickit's caller-facing row statuses.
 ROW_STATUSES: frozenset[str] = frozenset(
     {"pending", "claimed", "completed", "acked", "rejected", "withdrawn", "lost"}
 )
 
-#: The row statuses each withdrawal outcome may come with. ``withdrawn`` means the request will
-#: never run: its row is ``withdrawn``, or ``rejected`` (refused before any claim). ``claimed``
-#: comes with a ``claimed`` row; ``completed`` with a row past its run (``completed``, ``acked``,
-#: ``lost``). Any other pair is a contract break — above all ``withdrawn`` with a running row,
-#: on which the driver would reselect and run the turn twice. Pinned by
+#: The row statuses each withdrawal outcome may come with; any other pair is a protocol error.
+#: Pinned by
 #: ``tests/test_executor_remote_magickit.py::test_contradictory_withdrawal_is_a_protocol_error``.
 _WITHDRAW_ROW_STATUSES: dict[str, frozenset[str]] = {
     "withdrawn": frozenset({"withdrawn", "rejected"}),

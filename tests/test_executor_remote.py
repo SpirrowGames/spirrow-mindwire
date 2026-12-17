@@ -220,7 +220,7 @@ def _run(coro: Any) -> Any:
 
 
 class _Driver(RemoteTurnDriver):
-    """The driver with a scripted id source: ``_start`` sets the id the next dispatch mints."""
+    """``_start`` sets the id the next dispatch mints."""
 
     next_id = "r1"
 
@@ -242,20 +242,21 @@ def _driver(
     return d
 
 
+_START_KW: dict[str, Any] = {
+    "project": PROJECT,
+    "thread_id": THREAD,
+    "executor": EXECUTOR,
+    "tag": "executor/v1",
+    "handoff_msg_id": "msg-100",
+    "author": "implementer-1",
+    "role": "implementer",
+    "payload": {"k": "v"},
+}
+
+
 def _start(driver: _Driver, request_id: str = "r1") -> Any:
     driver.next_id = request_id
-    return _run(
-        driver.start(
-            project=PROJECT,
-            thread_id=THREAD,
-            executor=EXECUTOR,
-            tag="executor/v1",
-            handoff_msg_id="msg-100",
-            author="implementer-1",
-            role="implementer",
-            payload={"k": "v"},
-        )
-    )
+    return _run(driver.start(**_START_KW))
 
 
 def _result(body: str = BODY, **extra: Any) -> dict[str, Any]:
@@ -823,11 +824,8 @@ def test_reserved_executor_clears_and_reselects(tmp_path: Path) -> None:
 
 
 def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
-    """Gate finding 1 on PR #716: a ``request_id_mismatch`` refusal means the id names another
-    request. The driver saves a terminal park, and neither that tick nor a restart withdraws,
-    polls or acks the other request; settling clears it and a fresh id dispatches."""
+    """PR #716 finding 1: park; no withdraw, poll or ack, even after a restart."""
     req = FakeRequests()
-    # Another request already holds the id (same thread and executor, another payload).
     req.rows["r1"] = _Row(state="queued")
     original = req.create
 
@@ -839,7 +837,6 @@ def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
     out = _start(_driver(tmp_path, req, FakePoster()))
     assert isinstance(out, RemotePark) and out.code == "executor.request_id_conflict"
     assert out.body is None
-    # Restart: a new driver on the same state directory returns the same park, untouched.
     restarted = _driver(tmp_path, req, FakePoster())
     again = _run(restarted.step())
     assert again == out
@@ -855,9 +852,7 @@ def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
 
 
 def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
-    """Gate finding 1 on PR #718 (cut): no caller supplies a request id, so a lost
-    ``request_id_mismatch`` answer cannot leave a ``creating`` record whose withdrawal reaches
-    another request. Each dispatch mints a fresh UUID4 id."""
+    """PR #718 finding 1 (cut): ids are minted, never supplied."""
     assert "request_id" not in inspect.signature(RemoteTurnDriver.start).parameters
     req = FakeRequests()
     d = RemoteTurnDriver(
@@ -866,23 +861,13 @@ def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
         poster=FakePoster(),
         executor_live=lambda _name: True,
     )
-    kw: dict[str, Any] = {
-        "project": PROJECT,
-        "thread_id": THREAD,
-        "executor": EXECUTOR,
-        "tag": "executor/v1",
-        "handoff_msg_id": "msg-100",
-        "author": "implementer-1",
-        "role": "implementer",
-        "payload": {"k": "v"},
-    }
     with pytest.raises(TypeError):
-        _run(d.start(request_id="r1", **kw))  # type: ignore[call-arg]
+        _run(d.start(request_id="r1", **_START_KW))  # type: ignore[call-arg]
     assert d.inflight() is None and req.calls == []
-    assert isinstance(_run(d.start(**kw)), Pending)
+    assert isinstance(_run(d.start(**_START_KW)), Pending)
     first = d.inflight().request_id  # type: ignore[union-attr]
     InflightStore(tmp_path).save(None)
-    assert isinstance(_run(d.start(**kw)), Pending)
+    assert isinstance(_run(d.start(**_START_KW)), Pending)
     second = d.inflight().request_id  # type: ignore[union-attr]
     assert first != second
     assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in (first, second))
@@ -962,6 +947,11 @@ def test_record_keeps_no_request_payload(tmp_path: Path) -> None:
 
 # --- PR-gate round 2 ----------------------------------------------------------------------------
 
+_CONFLICT = {
+    **_REC,
+    "state": "parked",
+    "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
+}
 _POSTED_OUT = {
     "msg_id": "msg-7",
     "body": BODY,
@@ -995,26 +985,10 @@ _POSTED_OUT = {
         {**_REC, "state": "sent", "outcome": _POSTED_OUT},
         {**_REC, "state": "sent", "request_id": 7},
         {**_REC, "state": "posting", "post_options": "report"},
-        # Gate finding 4 on PR #718: a conflict park acks nothing — its row is another
-        # request's — so a stored or defaulted ``acked: false`` is refused before any call.
-        {
-            **_REC,
-            "state": "parked",
-            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
-            "acked": False,
-        },
-        {
-            **_REC,
-            "state": "parked",
-            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
-        },
-        {
-            **_REC,
-            "state": "parked",
-            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
-            "acked": False,
-            "delivered": True,
-        },
+        # PR #718 finding 4: a conflict park must be acked.
+        {**_CONFLICT, "acked": False},
+        _CONFLICT,
+        {**_CONFLICT, "acked": False, "delivered": True},
     ],
 )
 def test_malformed_terminal_record_raises_before_any_ack(
@@ -1043,12 +1017,7 @@ def test_well_formed_terminal_records_load(tmp_path: Path) -> None:
             "outcome": {"code": "c", "reason": "r", "body": "b"},
             "acked": True,
         },
-        {
-            **_REC,
-            "state": "parked",
-            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
-            "acked": True,
-        },
+        {**_CONFLICT, "acked": True},
     ):
         store.path.write_text(json.dumps({"version": 1, "inflight": inflight}), encoding="utf-8")
         rec = store.load()
