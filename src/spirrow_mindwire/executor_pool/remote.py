@@ -475,6 +475,25 @@ class RemoteTurnDriver:
                 # tests/test_executor_remote.py::test_reserved_executor_clears_and_reselects.
                 self._store.save(None)
                 return Reselect(f"executor {executor} is reserved (D13)")
+            if exc.error == "request_id_mismatch":
+                # The id names a request that is not this one. Leaving ``creating`` would let
+                # recovery withdraw — and follow — that other request, whose ownership the
+                # withdrawal's arguments cannot establish. The refusal is saved as a terminal
+                # park instead, so no later tick withdraws, polls or acks it. Pinned by
+                # tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws.
+                return await self._finish(
+                    rec,
+                    "parked",
+                    {
+                        "code": "executor.request_id_conflict",
+                        "reason": (
+                            f"request id {rec.request_id} already names a different request "
+                            "in Magickit; it was not created and is not withdrawn"
+                        ),
+                        "body": None,
+                    },
+                    acked=True,
+                )
             raise
         self._store.save(replace(rec, state="sent"))
         return Pending(f"request {rec.request_id} sent to {executor}")

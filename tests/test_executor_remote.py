@@ -812,6 +812,38 @@ def test_reserved_executor_clears_and_reselects(tmp_path: Path) -> None:
     assert list(req.rows) == ["r2"]
 
 
+def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
+    """Gate finding 1 on PR #716: a ``request_id_mismatch`` refusal means the id names another
+    request. The driver saves a terminal park, and neither that tick nor a restart withdraws,
+    polls or acks the other request; settling clears it and a fresh id dispatches."""
+    req = FakeRequests()
+    # Another request already holds the id (same thread and executor, another payload).
+    req.rows["r1"] = _Row(state="queued")
+    original = req.create
+
+    async def mismatch(**kw: Any) -> RequestRow:
+        req.calls.append("create")
+        raise TurnRequestConflictError("request_id_mismatch")
+
+    req.create = mismatch  # type: ignore[method-assign]
+    out = _start(_driver(tmp_path, req, FakePoster()))
+    assert isinstance(out, RemotePark) and out.code == "executor.request_id_conflict"
+    assert out.body is None
+    # Restart: a new driver on the same state directory returns the same park, untouched.
+    restarted = _driver(tmp_path, req, FakePoster())
+    again = _run(restarted.step())
+    assert again == out
+    assert restarted.inflight().state == "parked"  # type: ignore[union-attr]
+    assert req.calls == ["create"]
+    assert req.rows["r1"].state == "queued" and not req.rows["r1"].acked
+    restarted.settle("r1")
+    assert restarted.inflight() is None
+    assert isinstance(_run(restarted.step()), Idle)
+    req.create = original  # type: ignore[method-assign]
+    assert isinstance(_start(restarted, request_id="r2"), Pending)
+    assert "withdraw" not in req.calls and "ack" not in req.calls
+
+
 def test_other_create_conflicts_propagate_and_keep_creating(tmp_path: Path) -> None:
     req = FakeRequests()
 

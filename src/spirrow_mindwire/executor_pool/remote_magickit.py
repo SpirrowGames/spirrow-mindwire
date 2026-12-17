@@ -64,6 +64,18 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 
 _WITHDRAW_OUTCOMES: tuple[str, ...] = get_args(WithdrawOutcome)
 
+#: The row statuses each withdrawal outcome may come with. ``withdrawn`` means the request will
+#: never run: its row is ``withdrawn``, or ``rejected`` (refused before any claim). ``claimed``
+#: comes with a ``claimed`` row; ``completed`` with a row past its run (``completed``, ``acked``,
+#: ``lost``). Any other pair is a contract break — above all ``withdrawn`` with a running row,
+#: on which the driver would reselect and run the turn twice. Pinned by
+#: ``tests/test_executor_remote_magickit.py::test_contradictory_withdrawal_is_a_protocol_error``.
+_WITHDRAW_ROW_STATUSES: dict[str, frozenset[str]] = {
+    "withdrawn": frozenset({"withdrawn", "rejected"}),
+    "claimed": frozenset({"claimed"}),
+    "completed": frozenset({"completed", "acked", "lost"}),
+}
+
 #: Magickit #175's refusal of a key whose stored post was made with other arguments.
 IDEMPOTENCY_KEY_REUSED = "IdempotencyKeyReused"
 
@@ -210,7 +222,12 @@ class HttpTurnRequestClient:
         outcome = data.get("outcome") if isinstance(data, Mapping) else None
         if outcome not in _WITHDRAW_OUTCOMES:
             raise TurnRequestProtocolError(f"withdrawal answered an unknown outcome: {data!r}")
-        return cast(WithdrawOutcome, outcome), _row(data.get("turn_request"), request_id)
+        row = _row(data.get("turn_request"), request_id)
+        if row.status not in _WITHDRAW_ROW_STATUSES[outcome]:
+            raise TurnRequestProtocolError(
+                f"withdrawal answered {outcome} with a row in status {row.status}"
+            )
+        return cast(WithdrawOutcome, outcome), row
 
     async def status(self, request_id: str) -> RequestRow | None:
         response = await self._send("GET", f"/{request_id}", None)
