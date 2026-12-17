@@ -10,8 +10,10 @@ memory carries over.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,22 +219,31 @@ def _run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
+class _Driver(RemoteTurnDriver):
+    """The driver with a scripted id source: ``_start`` sets the id the next dispatch mints."""
+
+    next_id = "r1"
+
+
 def _driver(
     tmp_path: Path,
     requests: FakeRequests,
     poster: FakePoster,
     *,
     live: Callable[[str], bool] = lambda _name: True,
-) -> RemoteTurnDriver:
-    return RemoteTurnDriver(
+) -> _Driver:
+    d = _Driver(
         store=InflightStore(tmp_path),
         requests=requests,
         poster=poster,
         executor_live=live,
+        new_id=lambda: d.next_id,
     )
+    return d
 
 
-def _start(driver: RemoteTurnDriver, request_id: str = "r1") -> Any:
+def _start(driver: _Driver, request_id: str = "r1") -> Any:
+    driver.next_id = request_id
     return _run(
         driver.start(
             project=PROJECT,
@@ -243,7 +254,6 @@ def _start(driver: RemoteTurnDriver, request_id: str = "r1") -> Any:
             author="implementer-1",
             role="implementer",
             payload={"k": "v"},
-            request_id=request_id,
         )
     )
 
@@ -466,7 +476,7 @@ def test_completion_racing_mark_lost_is_posted(tmp_path: Path) -> None:
 # --- posting / posted (v5 (l)(m), v6 (j')(k')(n)) -----------------------------------------------
 
 
-def _to_posting(tmp_path: Path, req: FakeRequests, poster: FakePoster) -> RemoteTurnDriver:
+def _to_posting(tmp_path: Path, req: FakeRequests, poster: FakePoster) -> _Driver:
     d = _driver(tmp_path, req, poster)
     _start(d)
     req.claim("r1")
@@ -844,6 +854,41 @@ def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
     assert "withdraw" not in req.calls and "ack" not in req.calls
 
 
+def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
+    """Gate finding 1 on PR #718 (cut): no caller supplies a request id, so a lost
+    ``request_id_mismatch`` answer cannot leave a ``creating`` record whose withdrawal reaches
+    another request. Each dispatch mints a fresh UUID4 id."""
+    assert "request_id" not in inspect.signature(RemoteTurnDriver.start).parameters
+    req = FakeRequests()
+    d = RemoteTurnDriver(
+        store=InflightStore(tmp_path),
+        requests=req,
+        poster=FakePoster(),
+        executor_live=lambda _name: True,
+    )
+    kw: dict[str, Any] = {
+        "project": PROJECT,
+        "thread_id": THREAD,
+        "executor": EXECUTOR,
+        "tag": "executor/v1",
+        "handoff_msg_id": "msg-100",
+        "author": "implementer-1",
+        "role": "implementer",
+        "payload": {"k": "v"},
+    }
+    with pytest.raises(TypeError):
+        _run(d.start(request_id="r1", **kw))  # type: ignore[call-arg]
+    assert d.inflight() is None and req.calls == []
+    assert isinstance(_run(d.start(**kw)), Pending)
+    first = d.inflight().request_id  # type: ignore[union-attr]
+    InflightStore(tmp_path).save(None)
+    assert isinstance(_run(d.start(**kw)), Pending)
+    second = d.inflight().request_id  # type: ignore[union-attr]
+    assert first != second
+    assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in (first, second))
+    assert sorted(req.rows) == sorted([first, second])
+
+
 def test_other_create_conflicts_propagate_and_keep_creating(tmp_path: Path) -> None:
     req = FakeRequests()
 
@@ -950,6 +995,26 @@ _POSTED_OUT = {
         {**_REC, "state": "sent", "outcome": _POSTED_OUT},
         {**_REC, "state": "sent", "request_id": 7},
         {**_REC, "state": "posting", "post_options": "report"},
+        # Gate finding 4 on PR #718: a conflict park acks nothing — its row is another
+        # request's — so a stored or defaulted ``acked: false`` is refused before any call.
+        {
+            **_REC,
+            "state": "parked",
+            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
+            "acked": False,
+        },
+        {
+            **_REC,
+            "state": "parked",
+            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
+        },
+        {
+            **_REC,
+            "state": "parked",
+            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
+            "acked": False,
+            "delivered": True,
+        },
     ],
 )
 def test_malformed_terminal_record_raises_before_any_ack(
@@ -976,6 +1041,12 @@ def test_well_formed_terminal_records_load(tmp_path: Path) -> None:
             **_REC,
             "state": "parked",
             "outcome": {"code": "c", "reason": "r", "body": "b"},
+            "acked": True,
+        },
+        {
+            **_REC,
+            "state": "parked",
+            "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
             "acked": True,
         },
     ):

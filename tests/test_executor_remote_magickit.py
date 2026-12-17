@@ -199,6 +199,53 @@ def test_mark_lost_true_on_200_false_on_409() -> None:
     assert _run(_client(_answer(_Seen(), 409, {"transitioned": False})).mark_lost("r1")) is False
 
 
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        (200, {"transitioned": False}),
+        (200, {}),
+        (200, {"transitioned": "true"}),
+        (200, {"transitioned": 1}),
+        (200, ["transitioned"]),
+        (409, {"transitioned": True}),
+        (409, {"error": "not_claimed"}),
+    ],
+)
+def test_contradictory_lost_answer_is_a_protocol_error(code: int, body: Any) -> None:
+    """Gate finding 3 on PR #718: a 200 that says ``transitioned: false`` must not be read as
+    success — the driver would park ``executor.lost`` a request whose completion won the race.
+    The boolean must be present and agree with the code."""
+    with pytest.raises(TurnRequestProtocolError):
+        _run(_client(_answer(_Seen(), code, body)).mark_lost("r1"))
+
+
+@pytest.mark.parametrize("call", ["create", "withdraw", "status", "ack"])
+@pytest.mark.parametrize("status", ["queued", "done", "PENDING", ""])
+def test_unknown_row_status_is_a_protocol_error(call: str, status: str) -> None:
+    """Gate finding 2 on PR #718: a status outside the documented vocabulary is a contract
+    break on every row-returning call, never a row the driver waits on."""
+    row = {**ROW, "status": status}
+    if call == "withdraw":
+        client = _client(_answer(_Seen(), 200, {"outcome": "completed", "turn_request": row}))
+        coro: Any = client.withdraw(request_id="r1", project="p", thread_id="t", executor="e")
+    elif call == "create":
+        coro = _client(_answer(_Seen(), 201, row)).create(
+            request_id="r1", project="p", thread_id="t", executor="e", tag="g", payload={}
+        )
+    elif call == "status":
+        coro = _client(_answer(_Seen(), 200, row)).status("r1")
+    else:
+        coro = _client(_answer(_Seen(), 200, row)).ack("r1")
+    with pytest.raises(TurnRequestProtocolError):
+        _run(coro)
+
+
+def test_every_documented_row_status_is_read() -> None:
+    for status in ("pending", "claimed", "completed", "acked", "rejected", "withdrawn", "lost"):
+        row = _run(_client(_answer(_Seen(), 200, {**ROW, "status": status})).status("r1"))
+        assert row is not None and row.status == status
+
+
 def test_transport_error_and_5xx_are_unreachable() -> None:
     def boom(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused", request=request)

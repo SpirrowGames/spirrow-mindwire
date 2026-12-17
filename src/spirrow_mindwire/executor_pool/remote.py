@@ -80,8 +80,15 @@ def idempotency_key(request_id: str) -> str:
 
 
 def new_request_id() -> str:
-    """A caller-chosen id (v3 §1). 32 hex characters fit Magickit's ``[A-Za-z0-9_-]{1,64}``."""
+    """A fresh id minted by the Conductor (v3 §1): a random UUID4 as 32 hex characters, which fit
+    Magickit's ``[A-Za-z0-9_-]{1,64}``. The driver mints every id itself
+    (:class:`RemoteTurnDriver`'s ``new_id``); no caller supplies one."""
     return uuid.uuid4().hex
+
+
+#: The park saved when Magickit refuses a create with ``request_id_mismatch``. Its record never
+#: acks: the row it names belongs to another request.
+REQUEST_ID_CONFLICT = "executor.request_id_conflict"
 
 
 # --- the record --------------------------------------------------------------------------------
@@ -168,6 +175,11 @@ def record_problem(rec: InflightRemote) -> str | None:
     for key, types in form.items():
         if not isinstance(out[key], types):
             return f"{rec.state} outcome field {key} has the wrong type"
+    if rec.state == "parked" and out["code"] == REQUEST_ID_CONFLICT and rec.acked is not True:
+        # The conflict park's row is another request's: an ack would settle (and may drop)
+        # that request's result. Pinned by
+        # tests/test_executor_remote.py::test_malformed_terminal_record_raises_before_any_ack.
+        return f"{REQUEST_ID_CONFLICT} park is not acked; its row is another request's"
     if rec.state == "posted":
         # Only a successful result of the documented shape is ever posted (``_post`` routes
         # a failed or malformed one elsewhere), so a saved one that is not must not be acked.
@@ -409,6 +421,13 @@ class RemoteTurnDriver:
     is returned on every :meth:`step` until the caller, having recorded it durably, calls
     :meth:`settle`; until then no new dispatch starts. Pinned by
     ``tests/test_executor_remote.py::test_outcome_is_redelivered_until_settled``.
+
+    Every request id is minted here by ``new_id`` (default :func:`new_request_id`, a random
+    UUID4); :meth:`start` takes none from its caller. Recovery from ``creating`` withdraws by id,
+    and a withdrawal's arguments cannot prove the row is this Conductor's request, so the id
+    space is kept to ids this driver minted fresh — another request holding the same id is a
+    UUID4 collision, outside the supported model. ``new_id`` is injectable for tests only.
+    Pinned by ``tests/test_executor_remote.py::test_start_takes_no_caller_id_and_mints_fresh_ones``.
     """
 
     def __init__(
@@ -418,11 +437,13 @@ class RemoteTurnDriver:
         requests: TurnRequestClient,
         poster: RemotePoster,
         executor_live: Callable[[str], bool],
+        new_id: Callable[[], str] = new_request_id,
     ) -> None:
         self._store = store
         self._requests = requests
         self._poster = poster
         self._live = executor_live
+        self._new_id = new_id
 
     def inflight(self) -> InflightRemote | None:
         return self._store.load()
@@ -438,7 +459,6 @@ class RemoteTurnDriver:
         author: str,
         role: str,
         payload: Mapping[str, Any],
-        request_id: str | None = None,
     ) -> StepOutcome:
         """Save ``creating`` first, then create (v3 §1). A save that fails raises before any
         request exists (fail-closed). An unanswered create stays ``creating``; the next tick's
@@ -446,7 +466,7 @@ class RemoteTurnDriver:
         if self._store.load() is not None:
             raise RuntimeError("a remote turn is already in flight; step it first")
         rec = InflightRemote(
-            request_id=request_id or new_request_id(),
+            request_id=self._new_id(),
             project=project,
             thread_id=thread_id,
             executor=executor,
@@ -476,16 +496,19 @@ class RemoteTurnDriver:
                 self._store.save(None)
                 return Reselect(f"executor {executor} is reserved (D13)")
             if exc.error == "request_id_mismatch":
-                # The id names a request that is not this one. Leaving ``creating`` would let
-                # recovery withdraw — and follow — that other request, whose ownership the
-                # withdrawal's arguments cannot establish. The refusal is saved as a terminal
-                # park instead, so no later tick withdraws, polls or acks it. Pinned by
+                # The id names a request that is not this one — with a freshly minted UUID4 that
+                # is not expected (see the class docstring), so this is the defensive answer to
+                # an observed refusal. Leaving ``creating`` would let recovery withdraw — and
+                # follow — that other request, whose ownership the withdrawal's arguments cannot
+                # establish. The refusal is saved as a terminal park with ``acked`` set (which
+                # record_problem enforces for this code), so no later tick withdraws, polls or
+                # acks it. Pinned by
                 # tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws.
                 return await self._finish(
                     rec,
                     "parked",
                     {
-                        "code": "executor.request_id_conflict",
+                        "code": REQUEST_ID_CONFLICT,
                         "reason": (
                             f"request id {rec.request_id} already names a different request "
                             "in Magickit; it was not created and is not withdrawn"
@@ -839,6 +862,7 @@ __all__ = [
     "IDEMPOTENCY_PREFIX",
     "INFLIGHT_FILENAME",
     "REMOTE_STATES",
+    "REQUEST_ID_CONFLICT",
     "TERMINAL_STATES",
     "Idle",
     "InflightRemote",
