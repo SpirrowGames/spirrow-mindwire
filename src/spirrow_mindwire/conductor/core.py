@@ -2244,7 +2244,7 @@ class Conductor:
         if role is Role.NAYSAYER and any(line.precedent is not None for line in scan.lines):
             logger.warning(
                 "decision log: msg=%s naysayer %s cited a precedent on a decision line; "
-                "recorded as PRECEDENT_BY_NAYSAYER",
+                "classified as PRECEDENT_BY_NAYSAYER",
                 msg_id,
                 author,
             )
