@@ -84,7 +84,7 @@ def new_request_id() -> str:
     return uuid.uuid4().hex
 
 
-#: The park of a create refused with ``request_id_mismatch``; never acked.
+#: The park of a create refused with ``request_id_mismatch``; never sends an ack.
 REQUEST_ID_CONFLICT = "executor.request_id_conflict"
 
 
