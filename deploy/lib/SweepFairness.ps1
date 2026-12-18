@@ -40,6 +40,38 @@
 # gate-before-role invariant does not apply to it, and it never breaks the sweep. A LAUNCH
 # candidate held by a Summon (kind 'yield' / 'malformed') is not a launch: it joins block 1.
 #
+# Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick, design v4: Bohr msg-12268 §1,
+# msg-12270 §1-§2, msg-12272 §1-§2; Einstein approved it in the reply to msg-12272). decide puts a
+# `turn_class` on each verdict: `short` for a LAUNCH of a MERGE-SELF relay
+# (src/spirrow_mindwire/conductor/turn_class.py), `normal` for everything else. Inside the role
+# lane, and only there, the order alternates on one saved value, `last_served_role_class`:
+#   state `short`             -> normal (oldest first), then short (oldest first)
+#   state `normal`            -> short (oldest first), then normal (oldest first)
+#   missing / unknown / bad   -> the order as before (oldest launch_wait_since first, no class)
+# The value is rewritten when a role-lane candidate ends with rounds > 0, to that candidate's class,
+# and also when a role-lane candidate of the class that went FIRST this tick (the class the
+# tick-start value preferred) ends with rounds = 0: the preferred class then yields first place to
+# the other class on the next tick (Get-RoleClassTransition; PR #703 gate round 1 finding 1: without
+# the yield, a preferred candidate that spends the budget for zero rounds every tick would keep
+# first place forever, overriding the age-based recovery the old order had). A gate-only,
+# Summon-only, budget-cut, empty, not-launched or aborted tick keeps it, and so does a zero-round
+# run of the class that did not go first, or any zero-round run under a missing / bad value (the
+# old order's age recovery already applies there). Admission, the gate-before-role invariant, the post-run
+# break and the number of worked role turns per tick (one) are unchanged: this is an order, not a
+# lane. The saved value names the class that was last SERVED: the class of the last role run that
+# worked, or of a first-going run that yielded with zero rounds (hence `last_served_role_class`,
+# PR #703 gate round 2 finding 2). Guarantee (narrowed in PR #703 gate round 2 finding 1, fix_cut):
+# while every served tick's value is saved and read back, neither class goes first on two served
+# ticks in a row (a served tick = one whose role run worked, or whose first-going class yielded).
+# Worked ticks alternate only when, in addition, both classes keep a workable candidate AND no
+# first-going role run ends with zero rounds: a zero-round yield of one class can sit between two
+# worked ticks of the other class (short works, the oldest normal spends the budget for zero
+# rounds and yields, short works again; the next tick puts normal first again). Pinned by
+# tests/Test-SweepFairness.ps1 "yield: three candidates". A failed save loses the guarantee
+# until the next successful save (Save-RoleClassState logs
+# `sweep.role_class_state.write_failed` and the tick goes on). Pinned by tests/Test-SweepFairness.ps1
+# "role-lane alternation" (i)-(vii).
+#
 # This file is PURE: no I/O, no clock reads except Get-SweepNowUtc, no Write-Log. The wrapper calls
 # these functions from inside its dispatch loop, and tests/Test-SweepFairness.ps1 drives the same
 # functions. Keep the decisions here and keep the loop a thin skeleton around them, so the tests
@@ -189,17 +221,116 @@ function Update-LaunchWaitFromVerdicts {
     }
 }
 
+# --- role-lane alternation ---------------------------------------------------------------------------
+$script:RoleClassStateKey = 'last_served_role_class'
+
+# The verdict's turn class: 'short' only when decide said exactly `short`; anything else (missing,
+# an older decide, garbage) is 'normal', the side that keeps the old order.
+# The raw value must itself be a string: string interpolation would turn a one-element array
+# `["short"]` into "short" (PR #703 gate round 1 finding 2). Pinned by tests/Test-SweepFairness.ps1
+# "turn class: a non-string turn_class (array, number, object) is normal".
+function Get-SweepTurnClass {
+    param($Verdict)
+    if ($null -eq $Verdict) { return 'normal' }
+    $raw = $null
+    if ($Verdict -is [hashtable]) { $raw = $Verdict['turn_class'] }
+    elseif ($Verdict.PSObject.Properties.Name -contains 'turn_class') { $raw = $Verdict.turn_class }
+    if ($raw -is [string] -and $raw -ceq 'short') { return 'short' }
+    return 'normal'
+}
+
+# The saved state, read off what Get-JsonState returned: 'short', 'normal', or $null for missing /
+# unknown / malformed (Get-JsonState already reads an unreadable or non-object file as empty).
+function ConvertTo-RoleClassState {
+    param($State)
+    if ($null -eq $State) { return $null }
+    $raw = $null
+    if ($State -is [hashtable]) { $raw = $State[$script:RoleClassStateKey] }
+    elseif ($State.PSObject.Properties.Name -contains $script:RoleClassStateKey) { $raw = $State.$($script:RoleClassStateKey) }
+    if ($raw -is [string] -and ($raw -ceq 'short' -or $raw -ceq 'normal')) { return $raw }
+    return $null
+}
+
+# The state transition after one launched candidate's run, and the one place that decides it (the
+# wrapper calls this after EVERY launched run and saves only when Save is true; the test simulator
+# does the same). $TickStart is the value read at the start of the tick (it ordered this tick);
+# $Current is the value as of this run (equal to $TickStart until a save this tick succeeded).
+#   not the role lane                                  -> keep, no save
+#   role, rounds > 0                                   -> that run's class, save
+#   role, rounds = 0, $TickStart valid, and the run's
+#     class is the one that went first this tick       -> that run's class (yield), save if changed
+#   role, rounds = 0, otherwise                        -> keep, no save
+# Returns @{ Value = 'short'|'normal'|$null; Save = $true|$false }.
+function Get-RoleClassTransition {
+    param([AllowNull()][string]$Current, [AllowNull()][string]$TickStart, [string]$Lane, [int]$Rounds,
+          [string]$TurnClass)
+    $keep = if ([string]::IsNullOrEmpty($Current)) { $null } else { $Current }
+    if ($Lane -ne 'role') { return @{ Value = $keep; Save = $false } }
+    $cls = if ($TurnClass -ceq 'short') { 'short' } else { 'normal' }
+    if ($Rounds -gt 0) { return @{ Value = $cls; Save = $true } }
+    $start = if ($TickStart -ceq 'short' -or $TickStart -ceq 'normal') { $TickStart } else { $null }
+    if ($null -ne $start -and $cls -cne $start) {
+        return @{ Value = $cls; Save = ($cls -cne $keep) }
+    }
+    return @{ Value = $keep; Save = $false }
+}
+
+# short_duration_gt_600s: a role-lane short run whose own wall time is strictly over the threshold.
+# Rounds play no part (a zero-round short run counts too). Pinned by tests/Test-SweepFairness.ps1
+# "short duration: ...".
+function Test-ShortDurationOver {
+    param([string]$Lane, [string]$TurnClass, [double]$ElapsedSeconds, [double]$ThresholdSeconds = 600)
+    return ($Lane -eq 'role' -and $TurnClass -ceq 'short' -and $ElapsedSeconds -gt $ThresholdSeconds)
+}
+
+# Save the state through the caller's writer. The one I/O-shaped helper here, and it does no I/O
+# itself: $Write does it, $Log reports a failure. A failure is logged and swallowed (returns $false)
+# so the tick goes on; the next tick then orders by the value still on disk.
+function Save-RoleClassState {
+    param([string]$Value, [scriptblock]$Write, [scriptblock]$Log)
+    try {
+        & $Write @{ $script:RoleClassStateKey = $Value }
+        return $true
+    }
+    catch {
+        & $Log ("sweep.role_class_state.write_failed value=$Value error=$($_.Exception.Message) " +
+                "(alternation guarantee suspended until the next successful save)")
+        return $false
+    }
+}
+
+# Observation (design v3 §3): the oldest launch_wait_since per class among this tick's role-lane
+# candidates, as ages. @{ short = [TimeSpan] or $null; normal = ... }.
+function Get-RoleClassOldestWait {
+    param([array]$Candidates, [hashtable]$Verdicts, [hashtable]$EvaluatedState, [datetime]$Now,
+          [hashtable]$SummonByKey = @{})
+    $out = @{ short = $null; normal = $null }
+    foreach ($c in $Candidates) {
+        $v = if ($Verdicts.ContainsKey($c.key)) { $Verdicts[$c.key] } else { $null }
+        $sd = if ($SummonByKey.ContainsKey($c.key)) { $SummonByKey[$c.key] } else { $null }
+        if ((Get-SweepLane -Verdict $v -Summon $sd) -ne 'role') { continue }
+        $since = Get-LaunchWaitSince -EvaluatedState $EvaluatedState -Key $c.key
+        if ($null -eq $since) { continue }
+        $cls = Get-SweepTurnClass -Verdict $v
+        $age = $Now.ToUniversalTime() - $since
+        if ($null -eq $out[$cls] -or $age -gt $out[$cls]) { $out[$cls] = $age }
+    }
+    return $out
+}
+
 # The dispatch order for one tick. Three blocks:
 #   1. every non-launch candidate (held / quarantined / SKIP / DEFER), in sweep.json order. These
 #      are only judged, never launched, so putting them first means a break among the launches can
 #      no longer misreport them as not-reached.
 #   2. gate-lane LAUNCHes, oldest launch_wait_since first
-#   3. role-lane LAUNCHes, oldest launch_wait_since first
+#   3. role-lane LAUNCHes, oldest launch_wait_since first — or, when $LastServedRoleClass is
+#      'short' / 'normal', the other class's candidates first, then that class's, each oldest
+#      first (role-lane alternation, above)
 # Ties (and a missing wait value, read as $Now) fall back to sweep.json order. The sort is made
 # stable by sorting on (wait, index) explicitly; Sort-Object alone is not guaranteed stable.
 function Get-OrderedSweepCandidates {
     param([array]$Candidates, [hashtable]$Verdicts, [hashtable]$EvaluatedState, [datetime]$Now,
-          [hashtable]$SummonByKey = @{})
+          [hashtable]$SummonByKey = @{}, [AllowNull()][string]$LastServedRoleClass = $null)
     $others = @(); $gates = @(); $roles = @(); $summons = @()
     for ($i = 0; $i -lt $Candidates.Count; $i++) {
         $c = $Candidates[$i]
@@ -222,11 +353,17 @@ function Get-OrderedSweepCandidates {
             $wait = [datetime]::Parse($Now.ToUniversalTime().ToString('o'), [Globalization.CultureInfo]::InvariantCulture,
                 [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
         }
-        $item = [PSCustomObject]@{ Cand = $c; WaitTicks = $wait.Ticks; Index = $i }
+        # ClassRank: 0 for the class that goes first this tick. With no valid state every rank is 0,
+        # so the sort is exactly the old (wait, index) one.
+        $cls = Get-SweepTurnClass -Verdict $v
+        $rank = 0
+        if ($LastServedRoleClass -ceq 'normal' -and $cls -eq 'normal') { $rank = 1 }
+        elseif ($LastServedRoleClass -ceq 'short' -and $cls -eq 'short') { $rank = 1 }
+        $item = [PSCustomObject]@{ Cand = $c; WaitTicks = $wait.Ticks; Index = $i; ClassRank = $rank }
         if ($lane -eq 'gate') { $gates += $item } else { $roles += $item }
     }
     $gatesSorted = @($gates | Sort-Object -Property WaitTicks, Index | ForEach-Object { $_.Cand })
-    $rolesSorted = @($roles | Sort-Object -Property WaitTicks, Index | ForEach-Object { $_.Cand })
+    $rolesSorted = @($roles | Sort-Object -Property ClassRank, WaitTicks, Index | ForEach-Object { $_.Cand })
     # Ordinal thread-id comparison, as in Compare-SummonOrder (Sort-Object compares strings by culture).
     $summonList = [System.Collections.Generic.List[object]]::new()
     foreach ($x in $summons) { $summonList.Add($x) }
