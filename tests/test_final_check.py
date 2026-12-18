@@ -403,3 +403,92 @@ def test_tally_ignores_forged_markers() -> None:
     )
     t = fc.tally(sidecar=fc.parse_sidecar(b""), markers_by_pr={("o/r", 7): markers}, pr_key={})
     assert t == fc.Tally(0, 0, 0, 0)
+
+
+# --- Delta L→H (v6 §5, v5 §5) ------------------------------------------------------------------
+
+M = "c" * 40
+
+
+def _facts(**over: Any) -> fc.DeltaFacts:
+    base: dict[str, Any] = {
+        "prev_merge_base": M,
+        "now_merge_base": M,
+        "prev_is_ancestor": True,
+        "lists_complete": True,
+        "range_files": frozenset({"a.py"}),
+        "special_changes": (),
+    }
+    base.update(over)
+    return fc.DeltaFacts(**base)
+
+
+def test_delta_same_base_complete_is_judgeable() -> None:
+    assert fc.check_delta(_facts(), interdiff_text="diff", examined=frozenset({"a.py"})) is None
+
+
+@pytest.mark.parametrize(
+    ("over", "reason"),
+    [
+        ({"now_merge_base": "d" * 40}, fc.R_BASE_MOVED),
+        ({"prev_merge_base": None}, fc.R_BASE_MOVED),
+        ({"now_merge_base": None}, fc.R_BASE_MOVED),
+        ({"prev_is_ancestor": False}, fc.R_DELTA_UNREADABLE),
+        ({"prev_is_ancestor": None}, fc.R_DELTA_UNREADABLE),
+        ({"lists_complete": False}, fc.R_DELTA_UNREADABLE),
+        ({"range_files": frozenset({"a.py", "b.py"})}, fc.R_DELTA_UNREADABLE),
+        ({"special_changes": ("bin.dat",)}, fc.R_DELTA_UNREADABLE),
+        ({"range_files": frozenset()}, fc.R_DELTA_UNREADABLE),
+    ],
+)
+def test_delta_refusals(over: dict[str, Any], reason: str) -> None:
+    got = fc.check_delta(_facts(**over), interdiff_text="diff", examined=frozenset({"a.py"}))
+    assert got is not None and got[0] == reason
+
+
+def test_delta_base_moved_wins_even_when_files_examined() -> None:
+    # Einstein round 5 B3: base-derived and PR changes in the same file — a moved base never
+    # reaches the automatic judgement, however the files line up.
+    got = fc.check_delta(
+        _facts(now_merge_base="d" * 40), interdiff_text="diff", examined=frozenset({"a.py"})
+    )
+    assert got is not None and got[0] == fc.R_BASE_MOVED
+
+
+def test_delta_unbuilt_interdiff_refused() -> None:
+    got = fc.check_delta(_facts(), interdiff_text=None, examined=frozenset())
+    assert got is not None and got[0] == fc.R_DELTA_UNREADABLE
+
+
+@pytest.mark.anyio
+async def test_interdiff_same_base_keeps_in_file_changes() -> None:
+    # v6 §5: with one merge-base, the interdiff is L vs H per file — an in-file change is kept
+    # and ``examined`` is the union of both PR diffs' paths.
+    from spirrow_mindwire.naysayer.interdiff import build_interdiff
+
+    files = {
+        ("a.py", M): "x = 1\ndefault = False\n",
+        ("a.py", H1): "x = 2\ndefault = False\n",
+        ("a.py", H2): "x = 2\ndefault = True\n",
+        ("b.py", M): None,
+        ("b.py", H1): None,
+        ("b.py", H2): "new\n",
+    }
+
+    async def read_at(path: str, ref: str) -> str | None:
+        return files[(path, ref)]
+
+    got = await build_interdiff(
+        read_at,
+        prev_base=M,
+        prev_head=H1,
+        now_base=M,
+        now_head=H2,
+        prev_paths=["a.py"],
+        now_paths=["a.py", "b.py"],
+    )
+    assert got.examined == frozenset({"a.py", "b.py"})
+    assert got.text is not None
+    assert "-default = False" in got.text and "+default = True" in got.text
+    assert "-x = 1" not in got.text
+    assert "+new" in got.text

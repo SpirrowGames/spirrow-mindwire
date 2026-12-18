@@ -607,6 +607,57 @@ def _strip_fence(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
+# The delta L→H (v6 §5, v5 §5, v2 §3).
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DeltaFacts:
+    """What the driver read about L→H. ``None`` means the read failed."""
+
+    prev_merge_base: str | None  # compare(base, L).merge_base_commit
+    now_merge_base: str | None  # compare(base, H).merge_base_commit
+    prev_is_ancestor: bool | None  # L is an ancestor of H
+    lists_complete: bool  # both PR file lists and the L...H list were read whole
+    range_files: frozenset[str]  # files changed in L...H
+    special_changes: tuple[str, ...]  # :func:`.interdiff.special_changes_differ`
+
+
+def check_delta(
+    facts: DeltaFacts, *, interdiff_text: str | None, examined: frozenset[str]
+) -> tuple[str, str] | None:
+    """``None`` when the interdiff may be judged automatically, else ``(reason, detail)``.
+
+    Same merge-base first (v6 §5): with one base M, the L-side and H-side PR diffs are M→L and
+    M→H, so the interdiff compares each touched file's L and H versions directly and nothing is
+    merged away; a file neither touched is M on both sides. A different or unread merge-base is
+    ``base_moved``. Ancestry, complete lists and ``L...H ⊆ examined`` stay as belt-and-braces
+    (v5 §5). Pinned by tests/test_final_check.py::test_delta_*.
+    """
+    if facts.prev_merge_base is None or facts.now_merge_base is None:
+        return (R_BASE_MOVED, "merge-base unread")
+    if facts.prev_merge_base != facts.now_merge_base:
+        return (R_BASE_MOVED, f"{facts.prev_merge_base[:12]} != {facts.now_merge_base[:12]}")
+    if facts.prev_is_ancestor is not True:
+        return (R_DELTA_UNREADABLE, "L is not an ancestor of H")
+    if not facts.lists_complete:
+        return (R_DELTA_UNREADABLE, "file list incomplete")
+    if interdiff_text is None:
+        return (R_DELTA_UNREADABLE, "interdiff not built")
+    missing = sorted(facts.range_files - examined)
+    if missing:
+        return (R_DELTA_UNREADABLE, f"not examined: {', '.join(missing[:5])}")
+    if facts.special_changes:
+        return (
+            R_DELTA_UNREADABLE,
+            f"mode/binary/submodule: {', '.join(facts.special_changes[:5])}",
+        )
+    if not facts.range_files:
+        return (R_DELTA_UNREADABLE, "empty delta")
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
 # Tally (v8 §1, v9 §2, v10 §1).
 # ---------------------------------------------------------------------------------------------
 
