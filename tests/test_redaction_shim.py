@@ -21,13 +21,14 @@ import psutil
 import pytest
 
 from spirrow_mindwire.redaction import body, shim
-from spirrow_mindwire.redaction.shape import REPLACEMENT, same_shape
+from spirrow_mindwire.redaction.shape import REPLACEMENT, replace_string_leaves, same_shape
 
 INTERNAL = {"continue": False, "stopReason": "internal_error"}
 
 
 def _marker() -> str:
-    return "MK" + secrets.token_hex(12)
+    # A synthetic token shape the production rules redact (M-9f regression, msg-11907 §3).
+    return "ghp_" + secrets.token_hex(16)
 
 
 def _hook_input(marker: str) -> dict[str, Any]:
@@ -59,15 +60,30 @@ def _script(tmp_path: Path, name: str, src: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------- body (alpha)/(beta)
-def test_body_replaces_every_string_leaf_and_keeps_shape() -> None:
+def test_body_redacts_rule_hits_and_keeps_shape() -> None:
     m = _marker()
     data = _hook_input(m)
     out = body.decide(data)
     updated = out["hookSpecificOutput"]["updatedToolOutput"]
     assert same_shape(data["tool_response"], updated)
     assert m not in json.dumps(out)
-    assert updated["stdout"] == REPLACEMENT
+    assert updated["stdout"] == "line <REDACTED> end"
     assert updated["interrupted"] is False
+
+
+def test_measurement_body_replaces_every_string_leaf() -> None:
+    m = _marker()
+    out = body.decide(_hook_input(m), transform=replace_string_leaves)
+    assert out["hookSpecificOutput"]["updatedToolOutput"]["stdout"] == REPLACEMENT
+
+
+def test_measurement_body_argv_runs_the_measurement_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    data = _hook_input(_marker())
+    out = _call(shim.make_redaction_shim(shim.measurement_body_argv()), data)
+    assert out["hookSpecificOutput"]["updatedToolOutput"]["stdout"] == REPLACEMENT
 
 
 def test_body_shape_breaking_transform_stops_with_shape_mismatch() -> None:
