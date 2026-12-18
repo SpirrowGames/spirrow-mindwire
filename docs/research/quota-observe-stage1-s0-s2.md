@@ -150,3 +150,24 @@ S0〜S2 の「未確認」はすべてここに集めます。本文の有効化
 5. 既存の認証で外からの口の呼び出し元を主体ごとに見分けてサーバー側で認可できるか、許可しない既存
    クライアントからの呼び出しが拒否されるか（S2、Obj-5-2、PR A の子スレッド）。外からの読み書きの口を
    作る前提。
+
+## W3（PR B）で確かめたこと：`utilization` の単位（残っている確認の 2）
+
+2026-12-18、`origin/develop` f0a0028f の時点で、`claude_agent_sdk` 0.1.77 に同梱の `claude.exe` を読みました
+（実機のターンの値は見ていません）。
+
+- CLI は `utilization` を応答ヘッダー `anthropic-ratelimit-unified-<5h|7d>-utilization` の値を `Number(...)` で
+  そのまま入れている。
+- 警告のしきい値はこの値と `0.9`、`0.75`、`0.5`、`0.25` で比べている。
+- statusLine の `rate_limits.<window>.used_percentage` は `utilization*100` で作っている。
+- SDK は値をそのまま渡すだけ（`info.get("utilization")`）。
+
+**結論:** SDK 0.1.77 の同梱 CLI では、`utilization` は 0〜1 の割合です。C1 は 100 倍して `used_percent` にし、
+0〜100 に収まらない値は `schema_mismatch` にします。
+SDK のバージョンが 0.1.77 以外のときは、単位をもう一度確かめるまで `schema_mismatch` に戻します
+（`src/spirrow_mindwire/adapters/_quota_telemetry.py` の `UTILIZATION_UNIT_CONFIRMED_SDK_VERSIONS`）。
+C1 は `observed_at=null` なので、単位が確定しても正式な集計への寄与はゼロのままです。
+
+実機のターンで値が届くか（残っている確認の 3）は、配備後のテレメトリ（`quota-telemetry` の行）で確かめます。
+有効にするには、ターンを動かす機械で `MINDWIRE_QUOTA_TELEMETRY_HOST` に機械の論理名を設定します。
+設定しなければ何も動きません（INV-0）。
