@@ -21,7 +21,9 @@ Row kinds (:class:`RowKind`):
   ``post_done`` of a turn's output also carries ``attempt_no`` (counted in memory per logical
   post, whether or not the ledger write of an earlier attempt succeeded) and ``turn_epoch``.
 * ``gap`` — after one or more failed writes, the next successful write is preceded by one row
-  naming the lost seqs as inclusive ``lost_seq_ranges``. Diagnostic only: the evaluator never
+  naming the lost seqs as inclusive ``lost_seq_ranges`` (at most ``GAP_RANGES_MAX`` of them, the
+  earliest; ``omitted_ranges`` counts the rest, so the row stays bounded however the failures
+  are interleaved). Diagnostic only: the evaluator never
   uses it to decide completeness (msg-12855 §1, Obj-7-8).
 
 Writing is observation, never gating: a failed write is logged at WARNING and the caller goes on
@@ -54,6 +56,7 @@ __all__ = [
 _log = logging.getLogger(__name__)
 
 TURN_LEDGER_FILENAME = "turn_ledger.jsonl"
+GAP_RANGES_MAX = 32
 
 
 class RowKind(StrEnum):
@@ -172,10 +175,15 @@ class TurnLedger:
     def _append(self, kind: RowKind, fields: dict[str, Any]) -> int:
         with self._lock:
             if self._lost and kind is not RowKind.GAP:
-                ranges = [list(r) for r in self._lost]
+                ranges = [list(r) for r in self._lost[:GAP_RANGES_MAX]]
                 before = self._lost_count
                 self._append_locked(
-                    RowKind.GAP, {"lost_seq_ranges": ranges, "reason": "write_failed"}
+                    RowKind.GAP,
+                    {
+                        "lost_seq_ranges": ranges,
+                        "omitted_ranges": len(self._lost) - len(ranges),
+                        "reason": "write_failed",
+                    },
                 )
                 if self._lost_count == before:  # the gap row itself was written
                     self._lost = []

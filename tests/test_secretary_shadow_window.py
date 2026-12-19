@@ -421,6 +421,52 @@ def test_valid_ok_pair_still_launched_beside_orphan() -> None:
     assert r.eval().verdict is Verdict.LAUNCHED
 
 
+def test_consecutive_attempts_then_ok_is_undeterminable() -> None:
+    """Round 2 Obj-2-1: attempt, attempt, ok on one turn_id cannot tie the ok to an attempt."""
+    r = Rec()
+    r.go()
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    r.led.launch_result(
+        project=P, thread=T, turn_id="I1", role="implementer", outcome=LaunchOutcome.OK
+    )
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_ambiguous_turn_beside_valid_ok_turn_is_launched() -> None:
+    """Round 2 Obj-2-1: an independent, fully paired ok turn still establishes LAUNCHED."""
+    r = Rec()
+    r.go()
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    r.launch("I2", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.LAUNCHED
+
+
+def test_failed_pair_in_ambiguous_turn_does_not_count_as_spawn_failed() -> None:
+    """Round 2 Obj-2-1: an unresolved turn contributes nothing, failed pairs included."""
+    r = Rec()
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+
+
+def test_origin_launch_missing_role_is_undeterminable() -> None:
+    """Round 2 Obj-2-2: a malformed originating launch_attempt is no origin evidence."""
+    r = Rec()
+    r.go()
+    rows = r.rows
+    assert rows[0]["kind"] == "launch_attempt" and rows[0]["turn_id"] == "N1"
+    rows[0].pop("role")
+    v = _eval_rows(rows, r.led.snapshot())
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "turn_launch_row_missing"
+
+
 def test_repeated_attempt_same_turn_unresolved_is_undeterminable() -> None:
     """Finding 4: attempt, failed, attempt (no result) for one turn_id."""
     r = Rec()

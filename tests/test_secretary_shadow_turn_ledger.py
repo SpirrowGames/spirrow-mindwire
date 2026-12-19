@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from spirrow_mindwire.secretary_shadow.turn_ledger import (
+    GAP_RANGES_MAX,
     LaunchOutcome,
     TurnLedger,
     read_turn_ledger,
@@ -140,6 +141,28 @@ def test_consecutive_failures_stay_one_range() -> None:
     rows = w.rows()
     assert rows[0]["kind"] == "gap"
     assert rows[0]["lost_seq_ranges"] == [[0, 8]]
+    assert led.snapshot().unwritten_pending is False
+
+
+def test_gap_row_stays_bounded_under_selective_failures() -> None:
+    """Round 2 advisory: gap rows failing while ordinary rows succeed leave separated ranges;
+    the gap row names at most GAP_RANGES_MAX of them and counts the rest."""
+    w = FlakyWriter()
+    led = TurnLedger(writer=w, epoch="E")
+    n = GAP_RANGES_MAX + 10
+    w.fail_next = 1
+    led.launch_attempt(project="p", thread="t", turn_id="A", role="implementer")  # seq 0 lost
+    for i in range(n):
+        w.fail_next = 1  # the gap row fails, the ordinary row after it is written
+        led.launch_attempt(project="p", thread="t", turn_id=f"B{i}", role="implementer")
+    assert len(led._lost) > GAP_RANGES_MAX
+    total = len(led._lost)
+    led.launch_attempt(project="p", thread="t", turn_id="C", role="implementer")
+    gap = [r for r in w.rows() if r["kind"] == "gap"][-1]
+    ranges = gap["lost_seq_ranges"]
+    assert isinstance(ranges, list)
+    assert len(ranges) == GAP_RANGES_MAX
+    assert gap["omitted_ranges"] == total - GAP_RANGES_MAX
     assert led.snapshot().unwritten_pending is False
 
 

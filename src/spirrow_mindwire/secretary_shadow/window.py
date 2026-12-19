@@ -192,6 +192,7 @@ def evaluate_window(
             and same_thread(r)
             and r.get("turn_id") == turn_id
             and _seq(r) < begin_seq
+            and _row_well_formed(r)  # PR #719 round 2 Obj-2-2: malformed origin evidence is none
         ]
         if not launched_turn:
             return _undet("turn_launch_row_missing")
@@ -236,7 +237,10 @@ def evaluate_window(
     # 6. After zone (post_done, max_seq]. Per turn_id, the rows in seq order must be
     #    attempt, result, attempt, result, ... A result counts only when the attempt directly
     #    before it (for that turn_id) is also in the after zone; an orphan result, a repeated
-    #    attempt, or a trailing attempt leaves the turn unresolved.
+    #    attempt, or a trailing attempt leaves the turn unresolved. An unresolved turn supplies
+    #    no affirmative evidence at all: with no attempt id on the rows, an ``ok`` result in it
+    #    cannot be tied to one attempt (PR #719 round 2 Obj-2-1). Only another, fully paired
+    #    turn can still establish LAUNCHED.
     after = sorted((r for r in visible if _seq(r) > done_seq and is_impl_launch_row(r)), key=_seq)
     by_turn: dict[str, list[dict[str, Any]]] = {}
     for r in after:
@@ -246,22 +250,30 @@ def evaluate_window(
     failed_pairs = 0
     for turn_rows in by_turn.values():
         pending = False
+        turn_unresolved = False
+        turn_ok = False
+        turn_failed = 0
         for r in turn_rows:
             if r.get("kind") == RowKind.LAUNCH_ATTEMPT:
                 if pending:
-                    unresolved = True  # an earlier attempt of this turn never got its result
+                    turn_unresolved = True  # an earlier attempt never got its result
                 pending = True
             else:
                 if not pending:
-                    unresolved = True  # a result with no attempt before it in the after zone
+                    turn_unresolved = True  # a result with no attempt before it in the after zone
                     continue
                 pending = False
                 if r.get("outcome") == LaunchOutcome.OK:
-                    ok_pair = True
+                    turn_ok = True
                 else:
-                    failed_pairs += 1
+                    turn_failed += 1
         if pending:
+            turn_unresolved = True
+        if turn_unresolved:
             unresolved = True
+            continue
+        ok_pair = ok_pair or turn_ok
+        failed_pairs += turn_failed
     if ok_pair:
         return WindowVerdict(Verdict.LAUNCHED, "launch_ok")
     if unresolved:
