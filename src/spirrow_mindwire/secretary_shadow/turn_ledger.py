@@ -1,0 +1,267 @@
+"""R-turn — the conductor's observation ledger of launches and posts (secretary shadow, stage S).
+
+Design: Bohr msg-12851 §1 (R-turn), msg-12853 §1 (``epoch`` / ``seq`` / ``gap``), msg-12855 §1-2
+(R-stop end boundary, ``launch_attempt`` / ``launch_result``), msg-12857 §1 and msg-12859 §1-2
+(``post_begin`` / ``post_done`` / ``post_attempt_id``), msg-12861 §1 (``attempt_no`` /
+``turn_epoch``). Einstein's go: the reply to msg-12861.
+
+One append-only JSONL file, ``<data_dir>/state/turn_ledger.jsonl``. Every row carries
+
+* ``epoch`` — a fresh id per :class:`TurnLedger` (one per conductor process), and
+* ``seq`` — a number that increases by one per row inside that epoch, taken from memory
+  **before** the write, so a failed write leaves a hole an evaluator can see
+  (``tests/test_secretary_shadow_turn_ledger.py::test_failed_write_leaves_a_seq_hole``).
+
+Row kinds (:class:`RowKind`):
+
+* ``launch_attempt`` / ``launch_result`` — written before and after a turn is started; the
+  result is ``ok`` or ``failed``. Paired by ``turn_id``.
+* ``post_begin`` / ``post_done`` — written just before the conductor posts into a thread and once
+  the post exists. ``post_attempt_id`` is the ``[epoch, seq]`` of the ``post_begin`` row.
+  ``post_done`` of a turn's output also carries ``attempt_no`` (counted in memory per logical
+  post, whether or not the ledger write of an earlier attempt succeeded) and ``turn_epoch``.
+* ``gap`` — after one or more failed writes, the next successful write is preceded by one row
+  naming the lost seqs. Diagnostic only: the evaluator never uses it to decide completeness
+  (msg-12855 §1, Obj-7-8).
+
+Writing is observation, never gating: a failed write is logged at WARNING and the caller goes on
+exactly as it would without the ledger
+(``tests/test_secretary_shadow_turn_ledger.py::test_write_failure_never_raises``).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "TURN_LEDGER_FILENAME",
+    "LaunchOutcome",
+    "LedgerSnapshot",
+    "PostAttempt",
+    "RowKind",
+    "TurnLedger",
+    "read_turn_ledger",
+]
+
+_log = logging.getLogger(__name__)
+
+TURN_LEDGER_FILENAME = "turn_ledger.jsonl"
+
+
+class RowKind(StrEnum):
+    LAUNCH_ATTEMPT = "launch_attempt"
+    LAUNCH_RESULT = "launch_result"
+    POST_BEGIN = "post_begin"
+    POST_DONE = "post_done"
+    GAP = "gap"
+
+
+class LaunchOutcome(StrEnum):
+    OK = "ok"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class LedgerSnapshot:
+    """The end boundary R-stop records when a stop is observed (msg-12855 §1).
+
+    ``max_seq`` is the largest seq **assigned** so far (in memory, written or not); ``-1`` when
+    none was. ``unwritten_pending`` is true while a failed write has not yet been covered by a
+    written ``gap`` row.
+    """
+
+    epoch: str
+    max_seq: int
+    unwritten_pending: bool
+
+
+@dataclass(frozen=True)
+class PostAttempt:
+    """What :meth:`TurnLedger.post_begin` hands back so ``post_done`` can name the same attempt."""
+
+    epoch: str
+    seq: int
+    attempt_no: int
+    logical_key: str
+
+    @property
+    def post_attempt_id(self) -> list[Any]:
+        return [self.epoch, self.seq]
+
+
+Writer = Callable[[str], None]
+
+
+def _file_writer(path: Path) -> Writer:
+    def write(line: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    return write
+
+
+class TurnLedger:
+    """Appends R-turn rows for one conductor process (one ``epoch``).
+
+    ``writer`` is injectable for tests; by default rows go to ``path``.
+    """
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        writer: Writer | None = None,
+        epoch: str | None = None,
+    ) -> None:
+        if writer is None:
+            if path is None:
+                raise ValueError("TurnLedger needs a path or a writer")
+            writer = _file_writer(path)
+        self._write = writer
+        self.epoch = epoch or uuid.uuid4().hex
+        self._lock = threading.Lock()
+        self._next_seq = 0
+        self._lost: list[int] = []
+        self._attempts: dict[str, int] = {}
+
+    # -- boundary ---------------------------------------------------------------------------
+
+    def snapshot(self) -> LedgerSnapshot:
+        with self._lock:
+            return LedgerSnapshot(
+                epoch=self.epoch,
+                max_seq=self._next_seq - 1,
+                unwritten_pending=bool(self._lost),
+            )
+
+    # -- rows -------------------------------------------------------------------------------
+
+    def _append_locked(self, kind: RowKind, fields: dict[str, Any]) -> int:
+        seq = self._next_seq
+        self._next_seq += 1
+        row = {"kind": str(kind), "epoch": self.epoch, "seq": seq, **fields}
+        try:
+            self._write(json.dumps(row, ensure_ascii=False, sort_keys=True))
+        except Exception as exc:  # observation never gates: swallow and remember the hole
+            _log.warning("turn ledger: write of %s seq=%d failed: %s", kind, seq, exc)
+            self._lost.append(seq)
+        return seq
+
+    def _append(self, kind: RowKind, fields: dict[str, Any]) -> int:
+        with self._lock:
+            if self._lost and kind is not RowKind.GAP:
+                lost = list(self._lost)
+                before = len(self._lost)
+                self._append_locked(RowKind.GAP, {"lost_seqs": lost, "reason": "write_failed"})
+                if len(self._lost) == before:  # the gap row itself was written
+                    self._lost = []
+            return self._append_locked(kind, fields)
+
+    def launch_attempt(self, *, project: str, thread: str, turn_id: str, role: str) -> int:
+        return self._append(
+            RowKind.LAUNCH_ATTEMPT,
+            {"project": project, "thread": thread, "turn_id": turn_id, "role": role},
+        )
+
+    def launch_result(
+        self, *, project: str, thread: str, turn_id: str, role: str, outcome: LaunchOutcome
+    ) -> int:
+        return self._append(
+            RowKind.LAUNCH_RESULT,
+            {
+                "project": project,
+                "thread": thread,
+                "turn_id": turn_id,
+                "role": role,
+                "outcome": str(outcome),
+            },
+        )
+
+    def post_begin(
+        self,
+        *,
+        project: str,
+        thread: str,
+        post_kind: str,
+        turn_id: str | None = None,
+        relay_target: str | None = None,
+    ) -> PostAttempt:
+        """Record the start of one post attempt.
+
+        The logical post is ``turn_id`` for a turn's output and ``relay_target`` for a relay;
+        ``attempt_no`` counts attempts of that logical post in memory, so a retry is counted even
+        when the earlier attempt's row was never written (msg-12861 §1, Obj-10-1;
+        ``tests/test_secretary_shadow_turn_ledger.py::test_attempt_no_counts_unwritten_attempts``).
+        """
+        if (turn_id is None) == (relay_target is None):
+            raise ValueError("post_begin needs exactly one of turn_id / relay_target")
+        logical_key = f"turn:{turn_id}" if turn_id is not None else f"relay:{relay_target}"
+        with self._lock:
+            attempt_no = self._attempts.get(logical_key, 0) + 1
+            self._attempts[logical_key] = attempt_no
+        fields: dict[str, Any] = {"project": project, "thread": thread, "post_kind": post_kind}
+        if turn_id is not None:
+            fields["turn_id"] = turn_id
+        else:
+            fields["relay_target"] = relay_target
+        seq = self._append(RowKind.POST_BEGIN, fields)
+        return PostAttempt(
+            epoch=self.epoch, seq=seq, attempt_no=attempt_no, logical_key=logical_key
+        )
+
+    def post_done(
+        self,
+        attempt: PostAttempt,
+        *,
+        project: str,
+        thread: str,
+        msg_id: str,
+        turn_epoch: str | None = None,
+    ) -> int:
+        fields: dict[str, Any] = {
+            "project": project,
+            "thread": thread,
+            "msg_id": msg_id,
+            "post_attempt_id": attempt.post_attempt_id,
+            "attempt_no": attempt.attempt_no,
+        }
+        if turn_epoch is not None:
+            fields["turn_epoch"] = turn_epoch
+        return self._append(RowKind.POST_DONE, fields)
+
+
+def read_turn_ledger(path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Rows in file order and the count of lines that were not JSON objects with epoch/seq."""
+    rows: list[dict[str, Any]] = []
+    malformed = 0
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return rows, 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            malformed += 1
+            continue
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("epoch"), str)
+            or not isinstance(row.get("seq"), int)
+            or isinstance(row.get("seq"), bool)
+        ):
+            malformed += 1
+            continue
+        rows.append(row)
+    return rows, malformed
