@@ -21,8 +21,8 @@ Row kinds (:class:`RowKind`):
   ``post_done`` of a turn's output also carries ``attempt_no`` (counted in memory per logical
   post, whether or not the ledger write of an earlier attempt succeeded) and ``turn_epoch``.
 * ``gap`` — after one or more failed writes, the next successful write is preceded by one row
-  naming the lost seqs. Diagnostic only: the evaluator never uses it to decide completeness
-  (msg-12855 §1, Obj-7-8).
+  naming the lost seqs as inclusive ``lost_seq_ranges``. Diagnostic only: the evaluator never
+  uses it to decide completeness (msg-12855 §1, Obj-7-8).
 
 Writing is observation, never gating: a failed write is logged at WARNING and the caller goes on
 exactly as it would without the ledger
@@ -130,7 +130,8 @@ class TurnLedger:
         self.epoch = epoch or uuid.uuid4().hex
         self._lock = threading.Lock()
         self._next_seq = 0
-        self._lost: list[int] = []
+        self._lost: list[list[int]] = []
+        self._lost_count = 0
         self._attempts: dict[str, int] = {}
 
     # -- boundary ---------------------------------------------------------------------------
@@ -153,16 +154,30 @@ class TurnLedger:
             self._write(json.dumps(row, ensure_ascii=False, sort_keys=True))
         except Exception as exc:  # observation never gates: swallow and remember the hole
             _log.warning("turn ledger: write of %s seq=%d failed: %s", kind, seq, exc)
-            self._lost.append(seq)
+            self._note_lost(seq)
         return seq
+
+    def _note_lost(self, seq: int) -> None:
+        """Keep lost seqs as inclusive ``[first, last]`` ranges.
+
+        A run of consecutive failures (a disk-full spell, where every gap row fails too) stays
+        one range, so the bookkeeping does not grow per failure (PR #719 review, advisory 8).
+        """
+        self._lost_count += 1
+        if self._lost and self._lost[-1][1] == seq - 1:
+            self._lost[-1][1] = seq
+        else:
+            self._lost.append([seq, seq])
 
     def _append(self, kind: RowKind, fields: dict[str, Any]) -> int:
         with self._lock:
             if self._lost and kind is not RowKind.GAP:
-                lost = list(self._lost)
-                before = len(self._lost)
-                self._append_locked(RowKind.GAP, {"lost_seqs": lost, "reason": "write_failed"})
-                if len(self._lost) == before:  # the gap row itself was written
+                ranges = [list(r) for r in self._lost]
+                before = self._lost_count
+                self._append_locked(
+                    RowKind.GAP, {"lost_seq_ranges": ranges, "reason": "write_failed"}
+                )
+                if self._lost_count == before:  # the gap row itself was written
                     self._lost = []
             return self._append_locked(kind, fields)
 
@@ -240,19 +255,27 @@ class TurnLedger:
 
 
 def read_turn_ledger(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """Rows in file order and the count of lines that were not JSON objects with epoch/seq."""
+    """Rows in file order and the count of lines that were not JSON objects with epoch/seq.
+
+    The file is read as bytes and split on ``\\n`` only, and each physical line is decoded on its
+    own. So a raw U+2028 / U+2029 inside a JSON string stays inside its row
+    (``tests/test_secretary_shadow_turn_ledger.py::test_unicode_line_separators_round_trip``),
+    and a torn multibyte write costs only its own line
+    (``tests/test_secretary_shadow_turn_ledger.py::test_torn_utf8_line_costs_only_that_line``).
+    """
     rows: list[dict[str, Any]] = []
     malformed = 0
     try:
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
     except FileNotFoundError:
         return rows, 0
-    for line in text.splitlines():
-        if not line.strip():
+    for raw in data.split(b"\n"):
+        raw = raw.rstrip(b"\r")
+        if not raw.strip():
             continue
         try:
-            row = json.loads(line)
-        except ValueError:
+            row = json.loads(raw.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError is a ValueError
             malformed += 1
             continue
         if (

@@ -71,7 +71,7 @@ def test_gap_row_written_before_next_row_and_clears_pending() -> None:
     led.launch_attempt(project="p", thread="t", turn_id="B", role="implementer")
     rows = w.rows()
     assert [(r["seq"], r["kind"]) for r in rows] == [(1, "gap"), (2, "launch_attempt")]
-    assert rows[0]["lost_seqs"] == [0]
+    assert rows[0]["lost_seq_ranges"] == [[0, 0]]
     assert led.snapshot().unwritten_pending is False
 
 
@@ -126,3 +126,46 @@ def test_read_counts_malformed_lines(tmp_path: Path) -> None:
 
 def test_read_missing_file_is_empty(tmp_path: Path) -> None:
     assert read_turn_ledger(tmp_path / "nope.jsonl") == ([], 0)
+
+
+def test_consecutive_failures_stay_one_range() -> None:
+    """Advisory 8: a run of failures (gap rows failing too) is one range, not a growing list."""
+    w = FlakyWriter()
+    led = TurnLedger(writer=w, epoch="E")
+    w.fail_next = 9
+    for i in range(5):
+        led.launch_attempt(project="p", thread="t", turn_id=f"A{i}", role="implementer")
+    assert led._lost == [[0, 8]]
+    led.launch_attempt(project="p", thread="t", turn_id="B", role="implementer")
+    rows = w.rows()
+    assert rows[0]["kind"] == "gap"
+    assert rows[0]["lost_seq_ranges"] == [[0, 8]]
+    assert led.snapshot().unwritten_pending is False
+
+
+def test_unicode_line_separators_round_trip(tmp_path: Path) -> None:
+    """Finding 6: U+2028 / U+2029 / U+0085 inside a value stay inside one row."""
+    path = tmp_path / "l.jsonl"
+    led = TurnLedger(path, epoch="E")
+    name = "a\u2028b\u2029c\x85d\x0be"
+    led.launch_attempt(project="p", thread=name, turn_id="A", role="implementer")
+    led.launch_attempt(project="p", thread="t", turn_id="B", role="implementer")
+    rows, malformed = read_turn_ledger(path)
+    assert malformed == 0
+    assert [r["thread"] for r in rows] == [name, "t"]
+
+
+def test_torn_utf8_line_costs_only_that_line(tmp_path: Path) -> None:
+    """Finding 7: a truncated multibyte character spoils one line, not the file."""
+    path = tmp_path / "l.jsonl"
+    led = TurnLedger(path, epoch="E")
+    led.launch_attempt(project="p", thread="t", turn_id="A", role="implementer")
+    torn = json.dumps({"epoch": "E", "seq": 1, "thread": "\u3042"}, ensure_ascii=False)
+    with path.open("ab") as fh:
+        fh.write(torn.encode("utf-8")[:-4])  # cut inside the 3-byte character
+        fh.write(b"\n")
+    led2 = TurnLedger(path, epoch="E2")
+    led2.launch_attempt(project="p", thread="t", turn_id="B", role="implementer")
+    rows, malformed = read_turn_ledger(path)
+    assert malformed == 1
+    assert [r["turn_id"] for r in rows] == ["A", "B"]

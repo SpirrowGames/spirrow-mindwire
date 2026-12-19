@@ -9,9 +9,12 @@ The verdict is fail-closed. A missing record is never read as "not launched"; an
 function cannot establish from the R-turn rows and the R-stop boundary is ``undeterminable``.
 Every outcome below is pinned by a test in ``tests/test_secretary_shadow_window.py``.
 
-Only rows with ``seq <= boundary.max_seq`` in the boundary's epoch are read, so a row written
-after the stop was observed never enters the verdict
-(``tests/test_secretary_shadow_window.py::test_result_written_after_stop_is_ignored``).
+Only rows with ``seq <= boundary.max_seq`` in the boundary's epoch are read — by every lookup,
+including the retry and originating-launch checks — so a row written after the stop was observed
+never changes the verdict
+(``tests/test_secretary_shadow_window.py::test_result_written_after_stop_is_ignored``,
+``tests/test_secretary_shadow_window.py::test_post_stop_sibling_post_begin_does_not_change_verdict``,
+``tests/test_secretary_shadow_window.py::test_post_stop_origin_launch_does_not_satisfy_origin``).
 
 This covers the R-turn half of D-1/D-2 (msg-12853 §2 (a)). The thread-excerpt half (b) — no
 implementer post in the excerpt R-stop fixed — is read from R-stop and is not decided here.
@@ -61,6 +64,43 @@ def _seq(row: dict[str, Any]) -> int:
     return value
 
 
+def _is_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _row_well_formed(r: dict[str, Any]) -> bool:
+    """A row of a known kind carrying the identity fields that kind is written with."""
+    kind = r.get("kind")
+    if kind in (RowKind.LAUNCH_ATTEMPT, RowKind.LAUNCH_RESULT):
+        if not all(_is_str(r.get(k)) for k in ("project", "thread", "turn_id", "role")):
+            return False
+        if kind == RowKind.LAUNCH_RESULT:
+            return r.get("outcome") in (LaunchOutcome.OK, LaunchOutcome.FAILED)
+        return True
+    if kind == RowKind.POST_BEGIN:
+        if not all(_is_str(r.get(k)) for k in ("project", "thread", "post_kind")):
+            return False
+        return _is_str(r.get("turn_id")) != _is_str(r.get("relay_target"))
+    if kind == RowKind.POST_DONE:
+        attempt_id = r.get("post_attempt_id")
+        return (
+            all(_is_str(r.get(k)) for k in ("project", "thread", "msg_id"))
+            and isinstance(attempt_id, list)
+            and len(attempt_id) == 2
+            and _is_int(attempt_id[1])
+        )
+    if kind == RowKind.GAP:
+        ranges = r.get("lost_seq_ranges")
+        return isinstance(ranges, list) and all(
+            isinstance(x, list) and len(x) == 2 and all(_is_int(v) for v in x) for x in ranges
+        )
+    return False
+
+
 def evaluate_window(
     rows: Iterable[dict[str, Any]],
     *,
@@ -79,8 +119,15 @@ def evaluate_window(
     ``reference_only`` even when every row is in place.
     """
     epoch = boundary.epoch
-    in_epoch = [r for r in rows if r.get("epoch") == epoch and isinstance(r.get("seq"), int)]
-    visible = [r for r in in_epoch if _seq(r) <= boundary.max_seq]
+    # The one collection every lookup below reads: this epoch, at or below the stop boundary.
+    visible = [
+        r
+        for r in rows
+        if r.get("epoch") == epoch and _is_int(r.get("seq")) and _seq(r) <= boundary.max_seq
+    ]
+    seqs = [_seq(r) for r in visible]
+    if len(seqs) != len(set(seqs)):
+        return _undet("duplicate_seq")
 
     def same_thread(r: dict[str, Any]) -> bool:
         return r.get("project") == project and r.get("thread") == thread
@@ -99,11 +146,7 @@ def evaluate_window(
 
     # 2. Its post_begin, found by post_attempt_id = [epoch, seq].
     attempt_id = done.get("post_attempt_id")
-    if (
-        not isinstance(attempt_id, list)
-        or len(attempt_id) != 2
-        or not isinstance(attempt_id[1], int)
-    ):
+    if not isinstance(attempt_id, list) or len(attempt_id) != 2 or not _is_int(attempt_id[1]):
         return _undet("post_attempt_id_malformed")
     if attempt_id[0] != epoch:
         return _undet("epoch_mismatch")
@@ -123,11 +166,11 @@ def evaluate_window(
     # 3. One attempt per logical post; D-1 attempt_no / turn_epoch / launch row; D-2 path.
     if source is PostSource.TURN_OUTPUT:
         turn_id = begin.get("turn_id")
-        if not isinstance(turn_id, str) or not turn_id:
+        if not _is_str(turn_id):
             return _undet("turn_id_missing")
         siblings = [
             r
-            for r in in_epoch
+            for r in visible
             if r.get("kind") == RowKind.POST_BEGIN
             and same_thread(r)
             and r.get("turn_id") == turn_id
@@ -135,26 +178,30 @@ def evaluate_window(
         if len(siblings) > 1:
             return _undet("post_retried")
         attempt_no = done.get("attempt_no")
-        if not isinstance(attempt_no, int) or isinstance(attempt_no, bool):
+        if not _is_int(attempt_no):
             return _undet("attempt_no_missing")
         if attempt_no != 1:
             return _undet("post_retried")
         if done.get("turn_epoch") != epoch:
             return _undet("turn_epoch_mismatch")
+        # The originating turn was launched in this thread before it began to post.
         launched_turn = [
             r
-            for r in in_epoch
-            if r.get("kind") == RowKind.LAUNCH_ATTEMPT and r.get("turn_id") == turn_id
+            for r in visible
+            if r.get("kind") == RowKind.LAUNCH_ATTEMPT
+            and same_thread(r)
+            and r.get("turn_id") == turn_id
+            and _seq(r) < begin_seq
         ]
         if not launched_turn:
             return _undet("turn_launch_row_missing")
     else:
         target = begin.get("relay_target")
-        if not isinstance(target, str) or not target:
+        if not _is_str(target):
             return _undet("relay_target_missing")
         siblings = [
             r
-            for r in in_epoch
+            for r in visible
             if r.get("kind") == RowKind.POST_BEGIN
             and same_thread(r)
             and r.get("relay_target") == target
@@ -162,12 +209,18 @@ def evaluate_window(
         if len(siblings) > 1:
             return _undet("post_retried")
 
-    # 4. Completeness from post_begin to the stop boundary (msg-12855 §1).
+    # 4. Completeness from post_begin to the stop boundary (msg-12855 §1): every seq present,
+    #    each held by a row of a known kind with its identity fields. A row whose content cannot
+    #    be read cannot rule a launch out.
     if boundary.unwritten_pending:
         return _undet("unwritten_pending")
-    present = {_seq(r) for r in visible}
-    if any(s not in present for s in range(begin_seq, boundary.max_seq + 1)):
-        return _undet("seq_hole")
+    by_seq = {_seq(r): r for r in visible}
+    for s in range(begin_seq, boundary.max_seq + 1):
+        row = by_seq.get(s)
+        if row is None:
+            return _undet("seq_hole")
+        if not _row_well_formed(row):
+            return _undet("malformed_row")
 
     def is_impl_launch_row(r: dict[str, Any]) -> bool:
         return (
@@ -180,22 +233,40 @@ def evaluate_window(
     if any(is_impl_launch_row(r) and begin_seq <= _seq(r) <= done_seq for r in visible):
         return _undet("launch_in_uncertain_zone")
 
-    # 6. After zone (post_done, max_seq].
-    after = [r for r in visible if _seq(r) > done_seq and is_impl_launch_row(r)]
-    attempts = {r.get("turn_id") for r in after if r.get("kind") == RowKind.LAUNCH_ATTEMPT}
-    results: dict[Any, list[str]] = {}
+    # 6. After zone (post_done, max_seq]. Per turn_id, the rows in seq order must be
+    #    attempt, result, attempt, result, ... A result counts only when the attempt directly
+    #    before it (for that turn_id) is also in the after zone; an orphan result, a repeated
+    #    attempt, or a trailing attempt leaves the turn unresolved.
+    after = sorted((r for r in visible if _seq(r) > done_seq and is_impl_launch_row(r)), key=_seq)
+    by_turn: dict[str, list[dict[str, Any]]] = {}
     for r in after:
-        if r.get("kind") == RowKind.LAUNCH_RESULT:
-            results.setdefault(r.get("turn_id"), []).append(str(r.get("outcome")))
-    if any(LaunchOutcome.OK in outs for outs in results.values()):
+        by_turn.setdefault(str(r.get("turn_id")), []).append(r)
+    ok_pair = False
+    unresolved = False
+    failed_pairs = 0
+    for turn_rows in by_turn.values():
+        pending = False
+        for r in turn_rows:
+            if r.get("kind") == RowKind.LAUNCH_ATTEMPT:
+                if pending:
+                    unresolved = True  # an earlier attempt of this turn never got its result
+                pending = True
+            else:
+                if not pending:
+                    unresolved = True  # a result with no attempt before it in the after zone
+                    continue
+                pending = False
+                if r.get("outcome") == LaunchOutcome.OK:
+                    ok_pair = True
+                else:
+                    failed_pairs += 1
+        if pending:
+            unresolved = True
+    if ok_pair:
         return WindowVerdict(Verdict.LAUNCHED, "launch_ok")
-    if any(tid not in attempts for tid in results):
-        return _undet("result_without_attempt")
-    if any(tid not in results for tid in attempts):
-        return _undet("attempt_without_result")
-    if any(o != LaunchOutcome.FAILED for outs in results.values() for o in outs):
-        return _undet("launch_outcome_unknown")
+    if unresolved:
+        return _undet("launch_unpaired")
 
     if source is PostSource.RELAY and not relay_retry_free:
         return WindowVerdict(Verdict.REFERENCE_ONLY, "relay_path_not_shown_retry_free")
-    return WindowVerdict(Verdict.NOT_LAUNCHED, "no_launch", spawn_failed=bool(attempts))
+    return WindowVerdict(Verdict.NOT_LAUNCHED, "no_launch", spawn_failed=failed_pairs > 0)

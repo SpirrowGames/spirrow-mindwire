@@ -112,7 +112,7 @@ def test_unknown_then_failed_is_undeterminable() -> None:
     r.launch("I2", "implementer", LaunchOutcome.FAILED)
     v = r.eval()
     assert v.verdict is Verdict.UNDETERMINABLE
-    assert v.reason == "attempt_without_result"
+    assert v.reason == "launch_unpaired"
 
 
 def test_result_written_after_stop_is_ignored() -> None:
@@ -125,7 +125,7 @@ def test_result_written_after_stop_is_ignored() -> None:
     )
     v = r.eval(boundary=boundary)
     assert v.verdict is Verdict.UNDETERMINABLE
-    assert v.reason == "attempt_without_result"
+    assert v.reason == "launch_unpaired"
 
 
 def test_other_role_launch_is_not_counted() -> None:
@@ -315,3 +315,211 @@ def test_relay_launch_after_is_launched() -> None:
     _relay(r)
     r.launch("I1", "implementer", LaunchOutcome.OK)
     assert r.eval(source=PostSource.RELAY).verdict is Verdict.LAUNCHED
+
+
+# -- PR #719 review round 1 ----------------------------------------------------------------
+
+
+def _eval_rows(rows: list[dict[str, Any]], boundary: LedgerSnapshot, **kw: Any) -> Any:
+    return evaluate_window(
+        rows,
+        project=P,
+        thread=T,
+        origin_msg_id=ORIGIN,
+        source=kw.pop("source", PostSource.TURN_OUTPUT),
+        boundary=boundary,
+        **kw,
+    )
+
+
+def test_post_stop_sibling_post_begin_does_not_change_verdict() -> None:
+    """Finding 1: a post_begin written after the stop never reaches the retry check."""
+    r = Rec()
+    r.go()
+    boundary = r.led.snapshot()
+    before = r.eval(boundary=boundary)
+    r.led.post_begin(project=P, thread=T, post_kind="turn_output", turn_id="N1")
+    after = r.eval(boundary=boundary)
+    assert before.verdict is Verdict.NOT_LAUNCHED
+    assert after == before
+
+
+def test_post_stop_relay_sibling_does_not_change_verdict() -> None:
+    r = Rec()
+    _relay(r)
+    boundary = r.led.snapshot()
+    r.led.post_begin(project=P, thread=T, post_kind="relay", relay_target="Heisenberg")
+    v = r.eval(source=PostSource.RELAY, relay_retry_free=True, boundary=boundary)
+    assert v.verdict is Verdict.NOT_LAUNCHED
+
+
+def test_post_stop_origin_launch_does_not_satisfy_origin() -> None:
+    """Finding 1: the originating launch must be visible at the stop."""
+    r = Rec()
+    r.naysayer_post()
+    boundary = r.led.snapshot()
+    r.led.launch_attempt(project=P, thread=T, turn_id="N1", role="naysayer")
+    v = r.eval(boundary=boundary)
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "turn_launch_row_missing"
+
+
+def test_origin_launch_in_other_thread_does_not_count() -> None:
+    """Finding 2: the originating launch must be in this thread."""
+    r = Rec()
+    r.launch("N1", "naysayer", LaunchOutcome.OK, thread="other")
+    r.naysayer_post()
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "turn_launch_row_missing"
+
+
+def test_origin_launch_after_post_does_not_count() -> None:
+    """Finding 2: the originating launch must precede its post_begin."""
+    r = Rec()
+    r.naysayer_post()
+    r.led.launch_attempt(project=P, thread=T, turn_id="N1", role="naysayer")
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "turn_launch_row_missing"
+
+
+def test_orphan_ok_result_is_not_launched_proof() -> None:
+    """Finding 3: an ok result with no after-zone attempt is not proof of a launch."""
+    r = Rec()
+    r.go()
+    r.led.launch_result(
+        project=P, thread=T, turn_id="I1", role="implementer", outcome=LaunchOutcome.OK
+    )
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_attempt_before_post_with_ok_result_after_is_undeterminable() -> None:
+    """Finding 3: the attempt precedes post_begin, the ok result follows post_done."""
+    r = Rec()
+    r.launch("N1", "naysayer", LaunchOutcome.OK)
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    r.naysayer_post()
+    r.led.launch_result(
+        project=P, thread=T, turn_id="I1", role="implementer", outcome=LaunchOutcome.OK
+    )
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_valid_ok_pair_still_launched_beside_orphan() -> None:
+    """Finding 3: an independently valid ok pair keeps LAUNCHED."""
+    r = Rec()
+    r.go()
+    r.led.launch_result(
+        project=P, thread=T, turn_id="I0", role="implementer", outcome=LaunchOutcome.FAILED
+    )
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.LAUNCHED
+
+
+def test_repeated_attempt_same_turn_unresolved_is_undeterminable() -> None:
+    """Finding 4: attempt, failed, attempt (no result) for one turn_id."""
+    r = Rec()
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_failed_result_before_its_attempt_is_undeterminable() -> None:
+    """Finding 4: a failed result preceding its only attempt."""
+    r = Rec()
+    r.go()
+    r.led.launch_result(
+        project=P, thread=T, turn_id="I1", role="implementer", outcome=LaunchOutcome.FAILED
+    )
+    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_same_turn_failed_then_ok_pairs_is_launched() -> None:
+    r = Rec()
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.LAUNCHED
+
+
+def test_same_turn_two_failed_pairs_is_not_launched() -> None:
+    r = Rec()
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    v = r.eval()
+    assert v.verdict is Verdict.NOT_LAUNCHED
+    assert v.spawn_failed is True
+
+
+def test_content_free_row_in_window_is_undeterminable() -> None:
+    """Finding 5: an epoch/seq-only row cannot rule a launch out."""
+    r = Rec()
+    r.go()
+    rows = r.rows
+    rows.append({"epoch": "E", "seq": len(rows)})
+    boundary = LedgerSnapshot(epoch="E", max_seq=len(rows) - 1, unwritten_pending=False)
+    v = _eval_rows(rows, boundary)
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "malformed_row"
+
+
+def test_duplicate_seq_is_undeterminable() -> None:
+    """Finding 5: two rows claiming one seq."""
+    r = Rec()
+    r.go()
+    r.led.launch_attempt(project=P, thread=T, turn_id="X1", role="proposer")
+    rows = r.rows
+    dup = dict(rows[-1])
+    dup.update(kind="launch_attempt", role="implementer", turn_id="I1")
+    rows.append(dup)
+    v = _eval_rows(rows, r.led.snapshot())
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "duplicate_seq"
+
+
+def test_launch_row_missing_role_is_undeterminable() -> None:
+    """Finding 5: a launch row without its role is not silently filtered out."""
+    r = Rec()
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    rows = r.rows
+    for row in rows:
+        if row.get("turn_id") == "I1":
+            row.pop("role")
+    v = _eval_rows(rows, r.led.snapshot())
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "malformed_row"
+
+
+def test_unknown_launch_outcome_is_undeterminable() -> None:
+    r = Rec()
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    rows = r.rows
+    rows[-1]["outcome"] = "maybe"
+    v = _eval_rows(rows, r.led.snapshot())
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "malformed_row"
+
+
+def test_unknown_kind_in_window_is_undeterminable() -> None:
+    r = Rec()
+    r.go()
+    r.led.launch_attempt(project=P, thread=T, turn_id="X1", role="proposer")
+    rows = r.rows
+    rows[-1]["kind"] = "something_new"
+    v = _eval_rows(rows, r.led.snapshot())
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "malformed_row"
