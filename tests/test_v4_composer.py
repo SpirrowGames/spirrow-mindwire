@@ -158,6 +158,11 @@ class TestTierCSubstitution:
         out = _apply_tier_c_substitution(self._referred(), head)
         assert out.extras["refer_back_kind"] == "needs_supplement"
         assert out.extras["refer_back_tier_c_substituted"] == "true"
+        # PR #720 gate round 1, Obj-1-10: the diagnostic names the kind in force.
+        assert out.error == "referred back to the agents (needs_supplement)"
+        assert "means_only" not in (out.error or "")
+        assert out.extras["refer_back_goal"] == "msg-1"
+        assert out.extras["refer_back_reason"] == REFER["reason"]
 
     def test_plain_head_keeps_means_only(self) -> None:
         env = self._referred()
@@ -172,3 +177,50 @@ class TestTierCSubstitution:
         assert _apply_tier_c_substitution(env, None) == env
         ok = _envelope(HUMAN, "4")
         assert _apply_tier_c_substitution(ok, None) == ok
+
+
+def test_cli_capped_head_without_raw_body_is_treated_as_tier_c(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # PR #720 gate round 1, Obj-1-4: the fetcher returns no raw (pre-cap) head body, and
+    # the capped body has lost the trailing TIER-C marker. The head cannot be cleared, so
+    # means_only must still become needs_supplement.
+    from io import StringIO
+
+    from spirrow_mindwire.decision_request import claude_code as cc_mod
+    from spirrow_mindwire.decision_request import cli as cli_mod
+    from spirrow_mindwire.decision_request.cli import TailFetchResult, main
+
+    full_head = "Frames or wall time?\n" + "x" * 300 + "\nASK: pick\nTIER-C: cost\nNEXT: human"
+
+    async def fetch(project: str, thread_id: str, count: int, body_cap: int) -> TailFetchResult:
+        msgs = (
+            ThreadTailMessage(msg_id="msg-1", author="Bohr", body="Goal: no stutter."),
+            ThreadTailMessage(msg_id="msg-2", author="Bohr", body=full_head[:body_cap]),
+        )
+        return msgs, 2, sum(len(m.body) for m in msgs), True, None
+
+    monkeypatch.setattr(cli_mod, "DEFAULT_TAIL_FETCHER", fetch)
+    monkeypatch.setattr(cc_mod, "_default_runner", _Runner(REFER))
+    payload = {
+        "schema_version": 1,
+        "project": "p",
+        "thread_id": "T-x",
+        "last_msg_id": "msg-2",
+        "stop_reason": "human",
+        "rounds": 1,
+        "thread_title": "t",
+        "tail_requested": 0,
+        "total_messages": 0,
+        "tail": [],
+    }
+    monkeypatch.setattr("sys.stdin", StringIO(json.dumps(payload)))
+    rc = main(
+        ["--backend", "claude-code", "--prompt-version", "4", "--tail", "2", "--body-cap", "100"]
+    )
+    assert rc == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["composer_status"] == "referred"
+    assert row["extras"]["refer_back_kind"] == "needs_supplement"
+    assert row["extras"]["refer_back_tier_c_substituted"] == "true"
+    assert row["error"] == "referred back to the agents (needs_supplement)"

@@ -74,6 +74,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -96,7 +97,14 @@ from .exceptions import (
     DecisionComposerTimeoutError,
 )
 from .ports import DecisionRequestComposer
+from .recovery_contract import ComposeFailedDetail, ReferBackKind
 from .stub import DEFAULT_STUB_IDENTITY, FailingStubComposer, StubComposer
+from .v4_answer import (
+    REFER_BACK_EXTRAS_KEYS,
+    ReferBack,
+    refer_back_diagnostic,
+    substitute_for_tier_c,
+)
 from .value_objects import (
     ComposerStatus,
     DecisionRequestEnvelope,
@@ -248,19 +256,7 @@ def _extract_extras(composer: DecisionRequestComposer) -> dict[str, str]:
     return {str(k): str(v) for k, v in raw.items()}
 
 
-#: The envelope extras keys carrying a prompt-v4 refer-back (design rev.2 §1-§2,
-#: thread T-decision-composer-prompt-v4-question-etiquette). Only this module writes them.
-_REFER_BACK_KEYS: tuple[str, ...] = (
-    "composer_route",
-    "refer_back_kind",
-    "refer_back_reason",
-    "refer_back_goal",
-    "refer_back_tier_c_substituted",
-)
-
-
-def _refer_back_extras(exc: DecisionComposerReferredBackError) -> dict[str, str]:
-    rb = exc.refer_back
+def _refer_back_extras(rb: ReferBack) -> dict[str, str]:
     out = {
         "composer_route": "refer_back",
         "refer_back_kind": rb.kind.value,
@@ -278,24 +274,50 @@ def _apply_tier_c_substitution(
     """Turn a ``means_only`` refer-back into ``needs_supplement`` on a Tier-C head.
 
     Design rev.2 §2: a Tier-C question is never one the agents may settle themselves, so
-    no refer-back on a Tier-C head says "choose the means yourselves". The head is judged
-    on its full (pre-cap) body with the conductor's own reader
-    (:func:`spirrow_mindwire.conductor.handoff.declares_tier_c`). When no head was read,
-    the head cannot be cleared, so it is treated as Tier-C — the safe side. Pinned by
-    ``tests/test_v4_composer.py::TestTierCSubstitution``.
+    no refer-back on a Tier-C head says "choose the means yourselves". The rule itself is
+    :func:`.v4_answer.substitute_for_tier_c`; this applies it to the envelope and rebuilds
+    the ``error`` text from the kind in force. ``head_body`` must be the head's FULL body:
+    the head is judged with the conductor's own reader
+    (:func:`spirrow_mindwire.conductor.handoff.declares_tier_c`), and when the full body
+    is not known (``None``) the head cannot be cleared, so it is treated as Tier-C — the
+    safe side. Pinned by ``tests/test_v4_composer.py::TestTierCSubstitution``.
     """
     if envelope.composer_status is not ComposerStatus.REFERRED:
         return envelope
-    if envelope.extras.get("refer_back_kind") != "means_only":
+    if envelope.extras.get("refer_back_kind") != ReferBackKind.MEANS_ONLY.value:
         return envelope
     from spirrow_mindwire.conductor.handoff import declares_tier_c
 
     if head_body is not None and not declares_tier_c(head_body):
         return envelope
-    extras = dict(envelope.extras)
-    extras["refer_back_kind"] = "needs_supplement"
-    extras["refer_back_tier_c_substituted"] = "true"
-    return dataclasses.replace(envelope, extras=extras)
+    rb = substitute_for_tier_c(
+        ReferBack(
+            kind=ReferBackKind.MEANS_ONLY,
+            reason=envelope.extras.get("refer_back_reason", ""),
+            goal_msg_id=envelope.extras.get("refer_back_goal") or None,
+        )
+    )
+    extras = {k: v for k, v in envelope.extras.items() if k not in REFER_BACK_EXTRAS_KEYS}
+    extras.update(_refer_back_extras(rb))
+    return dataclasses.replace(envelope, extras=extras, error=refer_back_diagnostic(rb.kind))
+
+
+def _usable_deadline_seconds(seconds: float) -> bool:
+    """Finite, positive, and representable as a :class:`timedelta` (Obj-1-9)."""
+    if not math.isfinite(seconds) or seconds <= 0:
+        return False
+    try:
+        timedelta(seconds=seconds)
+    except OverflowError:
+        return False
+    return True
+
+
+def _no_referral_eligibility(envelope: DecisionRequestEnvelope) -> ComposeFailedDetail | None:
+    """The CLI has no eligibility source yet, and main() refuses ``--progress-dir`` with
+    prompt v4, so a refer-back never reaches the runner from here. Should one arrive, it
+    is refused, never recorded as ``done``."""
+    raise RuntimeError("refer-back reached the attempt runner with no eligibility verdict")
 
 
 def compose_once(
@@ -327,7 +349,7 @@ def compose_once(
     except DecisionComposerReferredBackError as exc:
         # Caught before DecisionComposerError, its base: a valid refer-back is not a failure.
         extras = _extract_extras(composer)
-        extras.update(_refer_back_extras(exc))
+        extras.update(_refer_back_extras(exc.refer_back))
         return DecisionRequestEnvelope(
             **common,  # type: ignore[arg-type]
             tail_used=0,
@@ -928,6 +950,24 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.progress_dir:
+        # PR #720 gate round 1, Obj-1-9: a deadline that is not a finite, positive,
+        # representable duration is a usage error, before any composer or progress file.
+        # Pinned by tests/test_attempt_runner.py::test_cli_rejects_invalid_deadline.
+        if not _usable_deadline_seconds(args.attempt_deadline_seconds):
+            parser.error(
+                "--attempt-deadline-seconds must be a finite positive number of seconds "
+                f"(got {args.attempt_deadline_seconds!r})"
+            )
+        # PR #720 gate round 1, Obj-1-3 (cut): a v4 refer-back may only end an attempt as
+        # ``done`` once its posting eligibility is known, and that verdict has no source
+        # until the wrapper wiring lands. Pinned by
+        # tests/test_attempt_runner.py::test_cli_refuses_v4_with_progress_dir.
+        if args.prompt_version != "3":
+            parser.error(
+                "--progress-dir cannot be combined with --prompt-version 4 yet: no "
+                "refer-back eligibility verdict is wired"
+            )
 
     if args.input == "-":
         raw = sys.stdin.read()
@@ -1001,9 +1041,10 @@ def main(argv: list[str] | None = None) -> int:
                 # the lane on the material and ``head_msg_id_read`` cannot describe two different
                 # messages. Classified on the pre-cap body: the markers sit at the end. A fetcher
                 # that returns no raw body falls back to the (possibly capped) tail body.
-                head_body_for_tier_c = (
-                    head_body_raw if head_body_raw is not None else fetched_tail[-1].body
-                )
+                # The Tier-C substitution takes the FULL body only: a capped body can hide a
+                # trailing TIER-C marker, so without the raw body the head stays unknown
+                # (None = treated as Tier-C; PR #720 gate round 1, Obj-1-4).
+                head_body_for_tier_c = head_body_raw
                 parked_extras = _parked_lane_extras(
                     head_body_raw if head_body_raw is not None else fetched_tail[-1].body
                 )
@@ -1034,6 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
             progress_dir=Path(args.progress_dir),
             run_once=compose_once,
             deadline=timedelta(seconds=args.attempt_deadline_seconds),
+            referral_eligibility=_no_referral_eligibility,
         )
     else:
         envelope = compose_once(composer, request)

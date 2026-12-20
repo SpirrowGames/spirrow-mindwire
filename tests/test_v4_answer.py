@@ -8,7 +8,11 @@ import pytest
 
 from spirrow_mindwire.decision_request.exceptions import DecisionComposerError
 from spirrow_mindwire.decision_request.recovery_contract import ReferBackKind
-from spirrow_mindwire.decision_request.v4_answer import ReferBack, validate_v4_answer
+from spirrow_mindwire.decision_request.v4_answer import (
+    ReferBack,
+    substitute_for_tier_c,
+    validate_v4_answer,
+)
 from spirrow_mindwire.decision_request.value_objects import DecisionRequestOutput
 
 TAIL = ("msg-1", "msg-2")
@@ -41,8 +45,8 @@ def _refer(**over: Any) -> dict[str, Any]:
     return base
 
 
-def _run(answer: dict[str, Any], *, tier_c: bool = False) -> DecisionRequestOutput | ReferBack:
-    return validate_v4_answer(answer, tail_msg_ids=TAIL, tail_used=2, head_is_tier_c=tier_c)
+def _run(answer: object) -> DecisionRequestOutput | ReferBack:
+    return validate_v4_answer(answer, tail_msg_ids=TAIL, tail_used=2)
 
 
 def test_human_with_recommendation_validates() -> None:
@@ -112,6 +116,11 @@ def test_blank_reason_is_refused(reason: Any) -> None:
         {"options": [{"id": "A"}]},
         {"recommendation": "A"},
         {"recommendation_reason": "r"},
+        # Empty values are still card fields (PR #720 gate round 1, Obj-1-7).
+        {"question": ""},
+        {"options": []},
+        {"recommendation": ""},
+        {"recommendation_reason": ""},
     ],
 )
 def test_refer_back_carrying_card_fields_is_refused(extra: dict[str, Any]) -> None:
@@ -119,12 +128,20 @@ def test_refer_back_carrying_card_fields_is_refused(extra: dict[str, Any]) -> No
         _run(_refer(**extra))
 
 
-def test_tier_c_means_only_becomes_needs_supplement() -> None:
-    out = _run(_refer(), tier_c=True)
-    assert isinstance(out, ReferBack)
+@pytest.mark.parametrize("answer", [[], None, "human", 3, True, [_refer()]])
+def test_non_object_answer_is_refused(answer: object) -> None:
+    # PR #720 gate round 1, Obj-1-6: valid JSON with a non-object root.
+    with pytest.raises(DecisionComposerError, match="JSON object"):
+        _run(answer)
+
+
+def test_tier_c_substitution() -> None:
+    means = _run(_refer())
+    assert isinstance(means, ReferBack)
+    out = substitute_for_tier_c(means)
     assert out.kind is ReferBackKind.NEEDS_SUPPLEMENT
     assert out.tier_c_substituted is True
-
-
-def test_tier_c_human_card_is_unchanged() -> None:
-    assert isinstance(_run(_human(), tier_c=True), DecisionRequestOutput)
+    assert (out.reason, out.goal_msg_id) == (means.reason, means.goal_msg_id)
+    supplement = _run(_refer(kind="needs_supplement", goal_msg_id=None))
+    assert isinstance(supplement, ReferBack)
+    assert substitute_for_tier_c(supplement) == supplement

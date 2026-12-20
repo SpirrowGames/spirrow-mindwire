@@ -62,7 +62,9 @@ class DecisionComposerReferredBackError(DecisionComposerError):
     """
 
     def __init__(self, refer_back: ReferBack) -> None:
-        super().__init__(f"referred back to the agents ({refer_back.kind.value})")
+        from .v4_answer import refer_back_diagnostic
+
+        super().__init__(refer_back_diagnostic(refer_back.kind))
         self.refer_back = refer_back
 
 

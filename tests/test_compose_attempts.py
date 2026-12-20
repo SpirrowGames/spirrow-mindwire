@@ -216,3 +216,12 @@ def test_deadline_from_durations() -> None:
     # 20 samples 1..20 s: nearest-rank p95 = 19th smallest = 19 s -> 38 s
     assert deadline_from_durations(range(1, 21)) == timedelta(seconds=38)
     assert deadline_from_durations([30.0]) == timedelta(seconds=60)
+
+
+def test_deadline_ignores_unusable_measurements() -> None:
+    # PR #720 gate round 1, Obj-1-8.
+    nan, inf = float("nan"), float("inf")
+    assert deadline_from_durations([0.0]) == DEFAULT_ATTEMPT_DEADLINE
+    assert deadline_from_durations([0.0, -1.0, nan, inf, -inf]) == DEFAULT_ATTEMPT_DEADLINE
+    assert deadline_from_durations([inf, 30.0, 0.0]) == timedelta(seconds=60)
+    assert deadline_from_durations([1e300]) == DEFAULT_ATTEMPT_DEADLINE

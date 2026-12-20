@@ -32,11 +32,19 @@ def test_table_covers_the_three_etiquette_rules() -> None:
     assert sorted(n.prompt_rule for n in ETIQUETTE_NORMS) == [5, 11, 12]
 
 
-def test_source_side_is_visibly_unverified() -> None:
+def test_source_side_is_explicit_about_its_evidence() -> None:
+    # A row is either visibly unverified (no section sha) or carries the sha that was
+    # checked against the document. Prompt-sha stability alone proves nothing about the
+    # document (PR #720 gate round 1, Obj-1-14), so the table must say which it is.
     for norm in ETIQUETTE_NORMS:
-        assert norm.source_section_sha256 is None
-        assert norm.source_status == SOURCE_UNVERIFIED
         assert norm.source_section_basis
+        if norm.source_status == SOURCE_UNVERIFIED:
+            assert norm.source_section_sha256 is None
+        else:
+            assert norm.source_section is not None
+            sha = norm.source_section_sha256
+            assert sha is not None and len(sha) == 64
+            assert all(c in "0123456789abcdef" for c in sha)
 
 
 def test_rule_text_is_bounded_by_the_next_rule_and_output_shape() -> None:

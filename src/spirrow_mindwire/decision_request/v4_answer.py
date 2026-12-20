@@ -31,6 +31,18 @@ from .value_objects import DecisionRequestOutput
 ROUTE_HUMAN = "human"
 ROUTE_REFER_BACK = "refer_back"
 
+REFER_BACK_EXTRAS_KEYS: tuple[str, ...] = (
+    "composer_route",
+    "refer_back_kind",
+    "refer_back_reason",
+    "refer_back_goal",
+    "refer_back_tier_c_substituted",
+)
+"""The envelope extras keys that carry a refer-back. ``composer_route`` is written by
+:class:`.claude_code.ClaudeCodeComposer`, the others by :func:`.cli.compose_once`. A
+result that is not taken drops all of them (:mod:`.attempt_runner`), so a discarded
+refer-back cannot be read as one (PR #720 gate round 1, Obj-1-5 / Obj-1-12)."""
+
 _REFER_BACK_FORBIDDEN_KEYS = ("question", "options", "recommendation", "recommendation_reason")
 
 
@@ -47,12 +59,40 @@ class ReferBack:
     settle themselves)."""
 
 
+def refer_back_diagnostic(kind: ReferBackKind) -> str:
+    """The envelope ``error`` text of a refer-back of ``kind``.
+
+    One builder for the composer's exception and the Tier-C substitution, so the text
+    always names the kind that is in force (PR #720 gate round 1, Obj-1-10). Pinned by
+    tests/test_v4_composer.py::TestTierCSubstitution::test_tier_c_head_turns_means_only_into_needs_supplement.
+    """
+    return f"referred back to the agents ({kind.value})"
+
+
+def substitute_for_tier_c(refer_back: ReferBack) -> ReferBack:
+    """The refer-back as it stands on a Tier-C head: ``means_only`` becomes
+    ``needs_supplement`` (rev.2 §2: a Tier-C question is never one the agents may settle
+    themselves); any other kind is returned unchanged.
+
+    The one place this rule lives (PR #720 gate round 1, Obj-1-11); the CLI applies it
+    where the head's full body is known. Pinned by
+    tests/test_v4_answer.py::test_tier_c_substitution.
+    """
+    if refer_back.kind is not ReferBackKind.MEANS_ONLY:
+        return refer_back
+    return ReferBack(
+        kind=ReferBackKind.NEEDS_SUPPLEMENT,
+        reason=refer_back.reason,
+        goal_msg_id=refer_back.goal_msg_id,
+        tier_c_substituted=True,
+    )
+
+
 def validate_v4_answer(
-    answer: dict[str, Any],
+    answer: object,
     *,
     tail_msg_ids: Collection[str],
     tail_used: int,
-    head_is_tier_c: bool,
 ) -> DecisionRequestOutput | ReferBack:
     """Validate one v4 answer; return the human card or the refer-back.
 
@@ -61,22 +101,25 @@ def validate_v4_answer(
 
     Rejected (``DecisionComposerError``):
 
+    - a decoded answer that is not a JSON object (an array, ``null``, a scalar);
     - ``route`` missing or not one of ``human`` / ``refer_back``;
     - human route: anything the v3 shape check rejects, fewer than 2 options, a
       missing / blank ``recommendation``, a recommendation that names no option, a
       blank ``recommendation_reason``;
     - refer_back route: an unknown ``kind``, a blank ``reason``, any of
       ``question`` / ``options`` / ``recommendation`` / ``recommendation_reason``
-      present with a non-null value, and for ``means_only`` a ``goal_msg_id`` that
-      is not one of ``tail_msg_ids``.
+      present with any non-null value (an empty string or list included), and for
+      ``means_only`` a ``goal_msg_id`` that is not one of ``tail_msg_ids``.
+
+    The Tier-C substitution is not done here: see :func:`substitute_for_tier_c`.
     """
+    if not isinstance(answer, dict):
+        raise DecisionComposerError(f"v4 answer must be a JSON object; got {type(answer).__name__}")
     route = answer.get("route")
     if route == ROUTE_HUMAN:
         return _validate_human(answer, tail_used=tail_used)
     if route == ROUTE_REFER_BACK:
-        return _validate_refer_back(
-            answer, tail_msg_ids=tail_msg_ids, head_is_tier_c=head_is_tier_c
-        )
+        return _validate_refer_back(answer, tail_msg_ids=tail_msg_ids)
     raise DecisionComposerError(f"v4 answer has no valid route: {route!r}")
 
 
@@ -99,9 +142,8 @@ def _validate_refer_back(
     answer: dict[str, Any],
     *,
     tail_msg_ids: Collection[str],
-    head_is_tier_c: bool,
 ) -> ReferBack:
-    present = [k for k in _REFER_BACK_FORBIDDEN_KEYS if answer.get(k) not in (None, "", [])]
+    present = [k for k in _REFER_BACK_FORBIDDEN_KEYS if answer.get(k) is not None]
     if present:
         raise DecisionComposerError(
             f"v4 refer_back answer must not carry {present}; it names no card"
@@ -120,14 +162,15 @@ def _validate_refer_back(
         raise DecisionComposerError(
             f"v4 means_only must cite a goal_msg_id present in the tail; got {goal_raw!r}"
         )
-    if head_is_tier_c and kind is ReferBackKind.MEANS_ONLY:
-        return ReferBack(
-            kind=ReferBackKind.NEEDS_SUPPLEMENT,
-            reason=reason.strip(),
-            goal_msg_id=goal,
-            tier_c_substituted=True,
-        )
     return ReferBack(kind=kind, reason=reason.strip(), goal_msg_id=goal)
 
 
-__all__ = ["ROUTE_HUMAN", "ROUTE_REFER_BACK", "ReferBack", "validate_v4_answer"]
+__all__ = [
+    "REFER_BACK_EXTRAS_KEYS",
+    "ROUTE_HUMAN",
+    "ROUTE_REFER_BACK",
+    "ReferBack",
+    "refer_back_diagnostic",
+    "substitute_for_tier_c",
+    "validate_v4_answer",
+]

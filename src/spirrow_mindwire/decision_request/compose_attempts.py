@@ -289,14 +289,26 @@ def deadline_from_durations(durations_seconds: Iterable[float]) -> timedelta:
     """The per-attempt deadline: ``P95_MULTIPLIER`` times the p95 of measured run times,
     or :data:`DEFAULT_ATTEMPT_DEADLINE` when there is no measurement.
 
-    p95 is nearest-rank (the ceil(0.95 * n)-th smallest). Pinned by
-    tests/test_compose_attempts.py::test_deadline_from_durations.
+    p95 is nearest-rank (the ceil(0.95 * n)-th smallest). Only finite, positive
+    measurements count (a zero from rounded telemetry, a negative, NaN or infinity is
+    dropped), and a result that is not a positive, representable timedelta falls back to
+    the default, so the value always satisfies :func:`start_attempt` (PR #720 gate
+    round 1, Obj-1-8). Pinned by tests/test_compose_attempts.py::test_deadline_from_durations
+    and tests/test_compose_attempts.py::test_deadline_ignores_unusable_measurements.
     """
-    values = sorted(float(d) for d in durations_seconds if d is not None and d >= 0)
+    values = sorted(
+        float(d)
+        for d in durations_seconds
+        if d is not None and math.isfinite(float(d)) and float(d) > 0
+    )
     if not values:
         return DEFAULT_ATTEMPT_DEADLINE
     rank = math.ceil(0.95 * len(values))
-    return timedelta(seconds=P95_MULTIPLIER * values[rank - 1])
+    try:
+        deadline = timedelta(seconds=P95_MULTIPLIER * values[rank - 1])
+    except OverflowError:
+        return DEFAULT_ATTEMPT_DEADLINE
+    return deadline if deadline > timedelta(0) else DEFAULT_ATTEMPT_DEADLINE
 
 
 __all__ = [

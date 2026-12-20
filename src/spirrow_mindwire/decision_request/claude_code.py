@@ -151,10 +151,12 @@ latency is 8-11 h (msg-1370 §1), against which even 240 s is noise.
 """
 
 PROMPT_VERSION = "4"
-"""Bumped whenever the system-prompt text below changes.
+"""The NEWEST prompt version; bumped whenever a system-prompt text below changes.
 
-Written verbatim to ``envelope.extras["prompt_version"]`` so a future
-retrospective can bind output quality to a prompt revision without
+It is not necessarily the version a composer runs: that is the composer's
+``prompt_version`` (default :data:`DEFAULT_PROMPT_VERSION`, kept at ``"3"`` until v4 is
+switched on), and THAT is what is written to ``envelope.extras["prompt_version"]`` so a
+future retrospective can bind output quality to a prompt revision without
 archaeology. Version bumps are additive edits to this string — the
 number does not need to be semver, just monotonic.
 
@@ -528,10 +530,9 @@ class ClaudeCodeComposer:
             answer,
             tail_msg_ids={m.msg_id for m in request.tail},
             tail_used=len(request.tail),
-            # The Tier-C substitution needs the head's full body, which only the CLI holds
-            # (the tail body may be capped); the CLI applies it to the envelope.
-            head_is_tier_c=False,
         )
+        # The Tier-C substitution (v4_answer.substitute_for_tier_c) needs the head's full
+        # body, which only the CLI holds (the tail body may be capped); the CLI applies it.
         if isinstance(verdict, ReferBack):
             self.last_extras["composer_route"] = "refer_back"
             raise DecisionComposerReferredBackError(verdict)
