@@ -315,6 +315,9 @@ $quarantineHistoryPath = Join-Path $dataDir "state\quarantine-history.json"
 # NOT folded into quarantine.json — see the retry-pending block below the quarantine block.
 $retryPendingStatePath = Join-Path $dataDir "state\retry-pending.json"
 $evaluatedStatePath = Join-Path $dataDir "state\evaluated.json"
+# T-role-lane-starves-under-one-launch-per-tick (design v4): `last_served_role_class`, the one value
+# the role-lane alternation keeps (deploy/lib/SweepFairness.ps1). Single writer: this sweep.
+$roleClassStatePath = Join-Path $dataDir "state\role-class.json"
 $digestStatePath = Join-Path $dataDir "state\digest.json"
 # T-D8-codex-backend-adr14-15-amendment (Bohr msg-6582 gap 1, endorsed Einstein msg-6587): per-repo
 # count of `n3-routing-unresolved` tokens seen in conductor output since the last FULL digest. The
@@ -8333,8 +8336,18 @@ try {
         }
     }
     $sweepOrderCandidates = $candidates
-    $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
+    # Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick): the saved class orders
+    # the role lane; missing / bad state keeps the old order. Read once, at the start of the tick.
+    $roleClassState = ConvertTo-RoleClassState (Get-JsonState -Path $roleClassStatePath)
+    # The value as of the current run: moves only when a save this tick succeeds.
+    $roleClassCurrent = $roleClassState
+    $roleClassOldest = Get-RoleClassOldestWait -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
         -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey
+    $shortLaunched = 0
+    $shortOver600 = 0
+    $roleClassWorked = '-'
+    $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
+        -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey -LastServedRoleClass $roleClassState
     $gateCandidateCount = @($candidates | Where-Object {
         $decideVerdicts.ContainsKey($_.key) -and
         (Get-SweepLane -Verdict $decideVerdicts[$_.key] -Summon $summonByKey[$_.key]) -eq 'gate' }).Count
@@ -8793,6 +8806,10 @@ try {
             # Past commit-launch, so this IS a launch: G counts it, and the wait clock clears.
             Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'launched'
             Clear-LaunchWait -EvaluatedState $evaluatedState -Key $cand.key
+            # Role-lane alternation: this run's class, and when it started (short_duration_gt_600s).
+            $turnClass = Get-SweepTurnClass -Verdict $v
+            $runStartedUtc = Get-SweepNowUtc
+            if ($lane -eq 'role' -and $turnClass -eq 'short') { $shortLaunched++ }
             # T42 stall watchdog: hand the conductor the same-head launch count the commit above just
             # recorded, pinned to the head it was counted on. The conductor stands down (posts STALLED,
             # `NEXT: human`, exit 0) at the threshold; the sweep only counts (it never posts).
@@ -9512,9 +9529,22 @@ try {
                 -RawFallback $rawFallback -BlockedTarget $phraseDetail
         }
 
+        if (Test-ShortDurationOver -Lane $lane -TurnClass $turnClass `
+                -ElapsedSeconds (Get-SweepElapsedSeconds -Since $runStartedUtc -Now (Get-SweepNowUtc))) { $shortOver600++ }
+        # Role-lane alternation: the lib decides the transition for every launched run (a worked role
+        # run, or a zero-round run of the class that went first this tick, which then yields).
+        $roleClassStep = Get-RoleClassTransition -Current $roleClassCurrent -TickStart $roleClassState `
+            -Lane $lane -Rounds ([int]$verdict.rounds) -TurnClass $turnClass
+        if ($roleClassStep.Save) {
+            $roleClassSaved = Save-RoleClassState -Value $roleClassStep.Value `
+                -Write { param($st) Save-JsonState -Path $roleClassStatePath -State $st } `
+                -Log { param($m) Confirm-LogWorthKeeping; Write-Log "WARN $m" }
+            if ($roleClassSaved) { $roleClassCurrent = $roleClassStep.Value }
+        }
         if ($verdict.rounds -gt 0) {
             $dispositions[$cand.key] = 'worked'
             $didWork = $true
+            if ($lane -eq 'role') { $roleClassWorked = $turnClass }
             # Gate lane: work does not end the sweep (msg-5586 §2). Role lane: it does, as before.
             if ((Get-PostRunAction -Lane $lane -Rounds $verdict.rounds) -eq 'break') {
                 Write-Log "thread did work (rounds=$($verdict.rounds), reason=$($verdict.reason)) — sweep done"
@@ -9555,6 +9585,11 @@ try {
         }
     }
 
+    # Role-lane alternation observation (design v3 §3): one line per tick. Grep-stable keys.
+    $fmtAge = { param($a) if ($null -eq $a) { '-' } else { '{0:N0}s' -f $a.TotalSeconds } }
+    Write-Log ("role-class: state={0} worked={1} short_launched={2} short_duration_gt_600s={3} oldest_wait short={4} normal={5}" -f `
+        $(if ($roleClassState) { $roleClassState } else { 'missing' }), $roleClassWorked, $shortLaunched, $shortOver600,
+        (& $fmtAge $roleClassOldest.short), (& $fmtAge $roleClassOldest.normal))
     # Tick timing (msg-5590): one line every tick, so the budgets can be tuned against measurements.
     $tickEndUtc = Get-SweepNowUtc
     $tickSeconds = Get-SweepElapsedSeconds -Since $tickStartUtc -Now $tickEndUtc
