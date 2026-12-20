@@ -76,9 +76,11 @@ import dataclasses
 import json
 import sys
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .attempt_runner import compose_attempt
 from .claude_code import (
     DEFAULT_CLAUDE_CLI,
     DEFAULT_MODEL,
@@ -86,6 +88,7 @@ from .claude_code import (
     DEFAULT_TIMEOUT_SECONDS,
     ClaudeCodeComposer,
 )
+from .compose_attempts import DEFAULT_ATTEMPT_DEADLINE
 from .exceptions import (
     DecisionComposerEmptyError,
     DecisionComposerError,
@@ -904,6 +907,26 @@ def main(argv: list[str] | None = None) -> int:
             "and the board contract are deployed. Ignored unless --backend claude-code."
         ),
     )
+    parser.add_argument(
+        "--progress-dir",
+        default=None,
+        help=(
+            "Directory of per-request compose-progress records (thread "
+            "T-decision-composer-prompt-v4-question-etiquette, rev.7 §0). When given, this call "
+            "runs at most one of the request's three composer attempts, each with its own "
+            "deadline. Not given: one plain composer call, as before."
+        ),
+    )
+    parser.add_argument(
+        "--attempt-deadline-seconds",
+        type=float,
+        default=DEFAULT_ATTEMPT_DEADLINE.total_seconds(),
+        help=(
+            "Per-attempt deadline with --progress-dir (default %(default)s s: the 15-minute "
+            "start value of rev.7 §0, used until run times are measured). The composer's "
+            "--timeout-seconds is capped at it."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.input == "-":
@@ -995,12 +1018,25 @@ def main(argv: list[str] | None = None) -> int:
         args.backend,
         args.identity,
         claude_cli=args.claude_cli,
-        timeout_seconds=args.timeout_seconds,
+        timeout_seconds=(
+            min(args.timeout_seconds, args.attempt_deadline_seconds)
+            if args.progress_dir
+            else args.timeout_seconds
+        ),
         cwd=args.cwd,
         model=(args.model if args.model != "" else None),
         prompt_version=args.prompt_version,
     )
-    envelope = compose_once(composer, request)
+    if args.progress_dir:
+        envelope = compose_attempt(
+            composer,
+            request,
+            progress_dir=Path(args.progress_dir),
+            run_once=compose_once,
+            deadline=timedelta(seconds=args.attempt_deadline_seconds),
+        )
+    else:
+        envelope = compose_once(composer, request)
     envelope = _apply_tier_c_substitution(envelope, head_body_for_tier_c)
     if fetch_extras:
         # Merge fetch telemetry into whatever the composer recorded. The
