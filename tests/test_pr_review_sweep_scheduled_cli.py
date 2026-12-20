@@ -17,6 +17,7 @@ import pytest
 from spirrow_mindwire.filesystem.atomic import atomic_write_text
 from spirrow_mindwire.pr_review_sweep import scheduled_cli as cli
 from spirrow_mindwire.pr_review_sweep.config import (
+    SweepConfig,
     SweepConfigError,
     load_sweep_config,
     parse_sweep_config,
@@ -110,19 +111,21 @@ class _Tick:
         return report
 
 
-def _run(tick: _Tick, state_dir: Path, *, enable: bool = True) -> tuple[dict[str, Any], Path]:
-    record, path = _run_maybe(tick, state_dir, enable=enable)
+def _run(
+    tick: _Tick, state_dir: Path, *, enable: bool = True, config: SweepConfig = _CONFIG
+) -> tuple[dict[str, Any], Path]:
+    record, path = _run_maybe(tick, state_dir, enable=enable, config=config)
     assert path is not None, record.get("persist_errors")
     return record, path
 
 
 def _run_maybe(
-    tick: _Tick, state_dir: Path, *, enable: bool = True
+    tick: _Tick, state_dir: Path, *, enable: bool = True, config: SweepConfig = _CONFIG
 ) -> tuple[dict[str, Any], Path | None]:
     return asyncio.run(
         cli.run_once(
             tick,
-            _CONFIG,
+            config,
             state_dir,
             requested_enable=enable,
             max_attempts=10,
@@ -840,3 +843,22 @@ def test_record_discovery_matches_glob_case_rule(tmp_path: Path) -> None:
     assert tick.seen[0][1].enabled is (not globbed)
     if globbed:
         assert second["closed"] == [] and cli.read_latch(tmp_path) is not None
+
+
+def test_run_passes_every_configured_repo_to_the_tick(tmp_path: Path) -> None:
+    # msg-12597 S-2: the tick's foreign-repo check reads the config's owner/repo pairs.
+    # Two projects, so forwarding only the first entry would fail (PR #715 gate advisory).
+    config = parse_sweep_config(
+        {
+            "schema_version": 1,
+            "projects": [
+                {"project": _P, "owner": "SpirrowGames", "repo": _P},
+                {"project": "spirrow-conclair", "owner": "OtherOrg", "repo": "Spirrow-Conclair"},
+            ],
+        }
+    )
+    tick = _Tick()
+    _run(tick, tmp_path, enable=False, config=config)
+    assert tick.seen[0][0].repos == frozenset(
+        {("spirrowgames", _P), ("otherorg", "spirrow-conclair")}
+    )
