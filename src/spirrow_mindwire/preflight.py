@@ -388,7 +388,7 @@ def _classify_exception(exc: BaseException, timeout_s: float) -> tuple[FailureKi
     return "terminal", _cap(str(exc)), "other"
 
 
-PreflightCheck = Literal["P0", "P1", "P2", "P3", "P4", "unexpected", "config"]
+PreflightCheck = Literal["P0", "P1", "P2", "P3", "P4", "unexpected", "config", "daemon_env"]
 """Which pre-spawn check refused the run (T-preflight-failure-counts-toward-stall D-1).
 
 ``"config"`` is the D-2' inventory's finding: a daemon configuration error (``load_settings``,

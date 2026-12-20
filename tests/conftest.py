@@ -65,3 +65,14 @@ def make_guard_hooks(hooks: Path) -> Path:
 def slot_hooks(tmp_path: Path) -> Path:
     """The hooks directory a borrowed slot is armed with (``SlotPrep(hooks_path=...)``)."""
     return make_guard_hooks(tmp_path / "guard-hooks")
+
+
+@pytest.fixture(autouse=True)
+def _daemon_env_check_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests run under ``uv run``, which sets VIRTUAL_ENV for its child: the conductor's
+    inherited-venv refusal (T-daemon-venv-editable-install-points-at-slot r14) would stop every
+    ``main(["--mode", "conductor"])`` test before the code under test. Off here; it is exercised in
+    tests/test_daemon_env.py, which patches it back per test."""
+    from spirrow_mindwire import loop_runner
+
+    monkeypatch.setattr(loop_runner, "inherited_venv_env_problems", lambda _env, _root: [])

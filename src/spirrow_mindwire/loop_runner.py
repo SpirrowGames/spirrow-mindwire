@@ -140,6 +140,7 @@ from .config import (
     resolve_tierc_rules_snapshot_dir,
     resolve_turn_ref_snapshot_dir,
 )
+from .daemon_env import inherited_venv_env_problems
 from .decider.annotation import ANNOTATING_TIERC_MODES
 from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
@@ -2035,6 +2036,25 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    if args.mode == "conductor":
+        # T-daemon-venv-editable-install-points-at-slot r14: the wrapper must have dropped the
+        # daemon venv's environment (Remove-DaemonVenvEnv); otherwise every agent turn would
+        # inherit a way back into the daemon venv. Refused before any role spawns (exit 13,
+        # check=daemon_env). Pinned by tests/test_daemon_env.py::
+        # test_conductor_main_refuses_an_inherited_venv_env.
+        venv_problems = inherited_venv_env_problems(os.environ, sys.prefix)
+        if venv_problems:
+            env_refused = PreflightError(
+                "inherited daemon venv environment: " + "; ".join(venv_problems),
+                check="daemon_env",
+            )
+            emit_preflight_refused_payload(env_refused)
+            logger.error(
+                "preflight refused exit=%d check=daemon_env: %s",
+                PREFLIGHT_REFUSED_EXIT_CODE,
+                env_refused.detail,
+            )
+            sys.exit(PREFLIGHT_REFUSED_EXIT_CODE)
     try:
         settings = load_settings()
     except Exception as exc:

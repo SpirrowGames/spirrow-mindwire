@@ -64,7 +64,7 @@ if (-not $env:MINDWIRE_PATHS__DATA_DIR) {
         "~/spirrow-mindwire-data/config/mindwire.toml. Set it to your data root if config lives elsewhere.")
 }
 
-# --- run from the repo root so `uv run` resolves the project venv ------------------------------
+# --- run from the repo root ---------------------------------------------------------------------
 $repoRoot = Split-Path -Parent $PSScriptRoot   # deploy/.. == repo root
 Set-Location $repoRoot
 Write-Host "[adr18] starting Stage 3 conductor daemon (project + thread from mindwire.toml [conductor])"
@@ -74,24 +74,27 @@ Write-Host "[adr18] starting Stage 3 conductor daemon (project + thread from min
 # Hard wall-clock budget (W-2, T-agmsg-transport-lessons-readiness-session-claim-board msg-5498):
 # the run is bounded by [conductor].run_hard_budget_s, enforced here, outside the process. On
 # expiry the whole process tree is killed and this script exits 6 (7 if the kill could not be
-# confirmed — the sweep then stops the rest of its tick). Output goes through files and is written
-# back here after the child ends, so the sweep's `& $inner *>&1` capture sees the same text as
+# confirmed — the sweep then stops the rest of its tick). Output is read from the child's pipes
+# from the moment it starts (Start-DaemonPython) and written back here after the child ends, so the sweep's `& $inner *>&1` capture sees the same text as
 # before. Normally the in-process soft budget ([conductor].run_budget_s) fires first and reports
 # in the thread. See deploy/lib/ConductorBudget.ps1 for the contract.
 . (Join-Path $PSScriptRoot 'lib/ConductorBudget.ps1')
 $dataDir = if ($env:MINDWIRE_PATHS__DATA_DIR) { $env:MINDWIRE_PATHS__DATA_DIR } else { Join-Path $HOME "spirrow-mindwire-data" }
 $hardBudget = Get-ConductorHardBudgetSeconds -ConfigPath (Join-Path $dataDir "config/mindwire.toml")
 #
-# Launched as `uv run --no-sync python -m spirrow_mindwire.loop_runner`, not `uv run mindwire-loop`
-# (T-composer-entrypoint-missing-drops-decision-cards D-1'):
-#   * `python -m` runs the venv's python.exe, so nothing depends on `.venv\Scripts\mindwire-loop.exe`
-#     existing, and a running conductor does not lock that exe — a deploy's
-#     `uv sync --reinstall-package spirrow-mindwire` no longer dies on `os error 32` against it.
-#   * `--no-sync` keeps `uv run` from re-syncing (and possibly rewriting uv.lock) in the middle of a
-#     tick. The venv is synced in exactly one place: deploy/sync-repo.ps1 (`uv sync --locked`).
-$run = Invoke-ConductorBounded -FilePath 'uv' `
-    -Arguments (@('run', '--no-sync', 'python', '-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor') + @($args)) `
-    -HardBudgetSeconds $hardBudget -WorkingDirectory $repoRoot `
-    -TempDirectory (Join-Path $dataDir "tmp/conductor")
+# Launched through deploy/DaemonPython.ps1 Start-DaemonPython (T-daemon-venv-editable-install-
+# points-at-slot r14): lock -> no update marker -> Test-DaemonImportReady against the deployed SHA ->
+# `.venv\Scripts\python.exe -I -X utf8 -X pycache_prefix=<sha> -m spirrow_mindwire.loop_runner`.
+# Never `uv run`: uv picks (and may sync) an environment on its own, and the daemon must import only
+# the deployed, checked commit. `python -m` (not mindwire-loop.exe) is kept from
+# T-composer-entrypoint-missing-drops-decision-cards D-1'. A refused launch exits
+# $DaemonLaunchRefusedExitCode (16) with one `conductor.launch_refused` line.
+. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
+$layout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $dataDir
+Remove-DaemonVenvEnv -VenvRoot $layout.Venv
+$loopArgs = @('-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor') + @($args)
+$run = Invoke-ConductorBounded -FilePath 'python' -HardBudgetSeconds $hardBudget -WorkingDirectory $repoRoot `
+    -TempDirectory (Join-Path $dataDir "tmp/conductor") `
+    -Launch { Start-DaemonPython -Layout $layout -Arguments $loopArgs -WorkingDirectory $repoRoot }
 foreach ($line in $run.lines) { Write-Output $line }
 exit $run.code

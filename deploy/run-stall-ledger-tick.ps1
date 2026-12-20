@@ -37,6 +37,13 @@ $Project = @($Project | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $dataDir = if ($env:MINDWIRE_PATHS__DATA_DIR) { $env:MINDWIRE_PATHS__DATA_DIR } else { Join-Path $HOME "spirrow-mindwire-data" }
+# T-daemon-venv-editable-install-points-at-slot r14: the tick is a daemon Python like the conductor.
+# Drop the venv-selecting environment first, then start it only through Start-DaemonPython (lock ->
+# no update marker -> Test-DaemonImportReady -> the checked .venv python.exe). It used to be
+# `uv run python ...`, which re-synced the daemon venv as a side effect (2026-12-14 00:42:26Z).
+. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
+$layout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $dataDir
+Remove-DaemonVenvEnv -VenvRoot $layout.Venv
 $logDir = Join-Path $dataDir "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $day = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
@@ -56,7 +63,7 @@ if ($env:MINDWIRE_STALL_LEDGER_GITHUB_TOKEN -and $env:MINDWIRE_STALL_LEDGER_GITH
     $env:MINDWIRE_GITHUB_TOKEN = $env:MINDWIRE_STALL_LEDGER_GITHUB_TOKEN
 }
 
-$tickArgs = @('run', 'python', (Join-Path $repoRoot 'scripts/stall_ledger_tick.py'), '--data-dir', $dataDir)
+$tickArgs = @((Join-Path $repoRoot 'scripts/stall_ledger_tick.py'), '--data-dir', $dataDir)
 foreach ($r in $Repo) { $tickArgs += @('--repo', $r) }
 foreach ($p in $Project) { $tickArgs += @('--project', $p) }
 $sweepJson = Join-Path $dataDir "config\sweep.json"
@@ -66,11 +73,26 @@ $tickArgs += @('--sweep-json', $sweepJson, '--conductor-log-dir', $logDir)
 $plannedStop = if ($env:MINDWIRE_PLANNED_STOP_MARKER) { $env:MINDWIRE_PLANNED_STOP_MARKER } else { Join-Path $HOME "ops\weekly-reboot\conductor-stopped.txt" }
 $tickArgs += @('--planned-stop-marker', $plannedStop)
 
-Push-Location $repoRoot
-try {
-    & uv @tickArgs 1>> $outLog 2>> $errLog
-    $code = $LASTEXITCODE
-} finally {
-    Pop-Location
+# Not started (lock busy past the wait, update marker, failed check): one line to the err log and
+# exit 16, the same code run-conductor.ps1 uses. A busy lock (a deploy in progress) costs one
+# heartbeat; the next one runs. The update marker stays until a person recovers it, and the
+# deploy-health notice (run-conductor-scheduled.ps1) is the alert for it.
+$launch = Start-DaemonPython -Layout $layout -Arguments $tickArgs -WorkingDirectory $repoRoot
+$stamp = (Get-Date).ToUniversalTime().ToString('o')
+if ($launch.Status -ne 'started') {
+    $why = if ($launch.Check -and $launch.Check.Reason) { " reason=$($launch.Check.Stage): $($launch.Check.Reason)" } elseif ($launch.Error) { " reason=$($launch.Error)" } else { '' }
+    Add-Content -LiteralPath $errLog -Value "$stamp stall_ledger.launch_refused status=$($launch.Status)$why" -Encoding utf8
+    exit 16
+}
+# The task's own limit (T_LOCK_STALE, Register-StallLedgerTask.ps1) bounds this wait.
+$launch.Process.WaitForExit()
+$code = $launch.Process.ExitCode
+# A descendant still holding the pipe must not hang the heartbeat: read what has arrived.
+foreach ($pair in @(@($launch.StdoutTask, $outLog), @($launch.StderrTask, $errLog))) {
+    if ($pair[0].Wait(15000)) {
+        $text = [string]$pair[0].Result
+        if ($text) { Add-Content -LiteralPath $pair[1] -Value $text.TrimEnd("`r", "`n") -Encoding utf8 }
+    }
+    else { Add-Content -LiteralPath $errLog -Value "$stamp stall_ledger.output_unread path=$($pair[1])" -Encoding utf8 }
 }
 exit $code

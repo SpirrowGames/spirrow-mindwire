@@ -40,6 +40,15 @@ $ConductorRunKilledEventKind = 'conductor.run_killed'
 # Mirrors src/spirrow_mindwire/config.py DEFAULT_CONDUCTOR_RUN_HARD_BUDGET_S (a pytest pins the two).
 $DefaultConductorRunHardBudgetSeconds = 4840
 $ConductorKillGraceMs = 10000
+# The daemon Python was not started: Start-DaemonPython refused (lock busy, update marker present,
+# the import check failed) or the process could not be created. Mirrored in
+# deploy/run-conductor-scheduled.ps1 ($DaemonLaunchRefusedExitCode). Nothing ran, so nothing to kill.
+$DaemonLaunchRefusedExitCode = 16
+$DaemonLaunchRefusedEventKind = 'conductor.launch_refused'
+# After the child exits, how long the pipe readers may take to finish. A grandchild that inherited a
+# pipe handle and outlives the child keeps ReadToEnd open; past this we report what we could not read
+# instead of hanging the tick.
+$ConductorPipeDrainMs = 15000
 
 # The hard budget, read the way the Python settings read it: the environment override first, then
 # [conductor].run_hard_budget_s in mindwire.toml, then the default. A value that is not a positive
@@ -222,8 +231,16 @@ function Invoke-ConductorBounded {
         # No default: the system temp dir (/tmp on Linux) is shared, and these files carry the
         # full run output. The caller names a directory under its data dir; it is made private here.
         [Parameter(Mandatory)][string]$TempDirectory,
-        [int]$KillGraceMs = $ConductorKillGraceMs
+        [int]$KillGraceMs = $ConductorKillGraceMs,
+        # T-daemon-venv-editable-install-points-at-slot r14: when set, the child is started by this
+        # block (deploy/DaemonPython.ps1 Start-DaemonPython, or a test double returning the same
+        # shape) instead of Start-Process; FilePath/Arguments/WorkingDirectory are then unused. The
+        # output comes from the launch's async pipe readers, which started before anything waited.
+        [scriptblock]$Launch = $null
     )
+    if ($null -ne $Launch) {
+        return Invoke-ConductorBoundedLaunch -Launch $Launch -HardBudgetSeconds $HardBudgetSeconds -KillGraceMs $KillGraceMs
+    }
     Initialize-ConductorPrivateDirectory -Path $TempDirectory
     $stem = Join-Path $TempDirectory ('mindwire-conductor-' + [guid]::NewGuid().ToString('N'))
     $outFile = "$stem.out"
@@ -288,4 +305,65 @@ function Invoke-ConductorBounded {
             }
         }
     }
+}
+
+# The -Launch half of Invoke-ConductorBounded. Same result shape and the same budget/kill contract;
+# a launch that did not start returns $DaemonLaunchRefusedExitCode with one `conductor.launch_refused`
+# line and runs nothing.
+function Invoke-ConductorBoundedLaunch {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Launch,
+        [Parameter(Mandatory)][double]$HardBudgetSeconds,
+        [int]$KillGraceMs = $ConductorKillGraceMs,
+        [int]$DrainMs = $ConductorPipeDrainMs
+    )
+    $result = @{ code = $null; lines = @(); killed = $false; confirmed = $true; pid = $null }
+    $started = & $Launch
+    if ($null -eq $started -or $started.Status -ne 'started' -or $null -eq $started.Process) {
+        $status = if ($null -eq $started) { 'no-result' } else { "$($started.Status)" }
+        $why = ''
+        if ($null -ne $started) {
+            if ($started.Check -and $started.Check.Reason) { $why = "$($started.Check.Stage): $($started.Check.Reason)" }
+            elseif ($started.Error) { $why = "$($started.Error)" }
+        }
+        $result.code = $DaemonLaunchRefusedExitCode
+        $result.lines = @("$DaemonLaunchRefusedEventKind status=$status" + $(if ($why) { " reason=$why" } else { '' }))
+        return $result
+    }
+    $proc = $started.Process
+    $stop = $null
+    try {
+        $result.pid = $proc.Id
+        if ($started.KilledUnconfirmedVisibility) { $result.lines += 'conductor.launch_visibility_unconfirmed (killed)' }
+        $budgetMs = [int][Math]::Min([double][int]::MaxValue, $HardBudgetSeconds * 1000)
+        if ($proc.WaitForExit($budgetMs)) {
+            $result.code = $proc.ExitCode
+        }
+        else {
+            $result.killed = $true
+            $stop = Stop-ConductorProcessTree -Process $proc -GraceMs $KillGraceMs
+            $result.confirmed = $stop.confirmed
+            $result.code = if ($stop.confirmed) { $ConductorRunKilledExitCode } else { $ConductorKillUnconfirmedExitCode }
+        }
+        $lines = @()
+        foreach ($pair in @(@('stderr', $started.StderrTask), @('stdout', $started.StdoutTask))) {
+            $task = $pair[1]
+            if ($null -eq $task) { continue }
+            if ($task.Wait($DrainMs)) {
+                $text = [string]$task.Result
+                if ($text) { $lines += @($text.TrimEnd("`r", "`n") -split "\r?\n") }
+            }
+            else { $lines += "WARNING: conductor $($pair[0]) not fully read within ${DrainMs}ms (a descendant still holds the pipe)" }
+        }
+        if ($result.killed) {
+            $lines += "$ConductorRunKilledEventKind budget_s=$HardBudgetSeconds pid=$($result.pid)"
+            if (-not $result.confirmed) {
+                $lines += ("conductor.run_kill_unconfirmed pid=$($result.pid) survivors=" +
+                           ((@($stop.survivors) -join ',')) + " listed=$($stop.listed)")
+            }
+        }
+        $result.lines = @($result.lines) + $lines
+        return $result
+    }
+    finally { $proc.Dispose() }
 }

@@ -209,10 +209,10 @@ def test_wrapper_passes_the_stall_ledger_token_as_mindwire_github_token() -> Non
     assert re.search(r"Remove-Item\s+Env:MINDWIRE_GITHUB_TOKEN", code)
     assert re.search(r"Remove-Item\s+Env:GITHUB_TOKEN", code)
     # Order by the line numbers of anchored, unique matches -- not by substring offsets,
-    # which a stray "& uv" elsewhere would silently satisfy (msg-6425 advisory, D-16d-0).
+    # which a stray launch line elsewhere would silently satisfy (msg-6425 advisory, D-16d-0).
     drop = _line_of(r"^\s*Remove-Item\s+Env:MINDWIRE_GITHUB_TOKEN\b", code)
     assign = _line_of(r"^\s*\$env:MINDWIRE_GITHUB_TOKEN\s*=", code)
-    run = _line_of(r"^\s*&\s*uv\s+@tickArgs\b", code)
+    run = _line_of(r"^\s*\$launch\s*=\s*Start-DaemonPython\b[^\n]*-Arguments\s+\$tickArgs\b", code)
     assert drop < assign < run
     # A blank value is not copied over (it would read as a token-shaped nothing).
     assert ".Trim()" in code

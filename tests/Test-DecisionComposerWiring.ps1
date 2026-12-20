@@ -1249,8 +1249,11 @@ Check 'no --tail when TailCount=0' `
 # The loop launch lives in deploy/run-conductor.ps1, which runs the daemon when executed, so its
 # argument list is pinned textually rather than by running it.
 $runConductor = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor.ps1') -Raw -Encoding utf8
-CheckTrue 'loop launch is uv run --no-sync python -m spirrow_mindwire.loop_runner' `
-    ($runConductor.Contains("@('run', '--no-sync', 'python', '-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor')"))
+# T-daemon-venv-editable-install-points-at-slot r14: still `python -m` (D-1'), now started by
+# Start-DaemonPython with the checked .venv python.exe instead of `uv run --no-sync`.
+CheckTrue 'loop launch is python -m spirrow_mindwire.loop_runner through Start-DaemonPython' `
+    ($runConductor.Contains("@('-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor')") -and
+     $runConductor.Contains('Start-DaemonPython -Layout $layout -Arguments $loopArgs'))
 CheckTrue 'loop launch no longer goes through the mindwire-loop entry point' `
     (-not ($runConductor -match "'run',\s*'mindwire-loop'"))
 

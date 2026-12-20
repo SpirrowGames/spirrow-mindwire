@@ -14,6 +14,11 @@
 #   K  — a hung child with a grandchild: exit 6, the run_killed line is appended, root AND
 #        grandchild are dead afterwards; the temp files are gone.
 #   U  — a kill that cannot be confirmed: exit 7 and the run_kill_unconfirmed line.
+#   L  — Invoke-ConductorBounded -Launch (T-daemon-venv-editable-install-points-at-slot r14): a
+#        refused launch returns 16 and one conductor.launch_refused line and runs nothing; a
+#        started one returns its output (> 64 KB, stderr then stdout) and exit code from the
+#        launch's async pipe readers; the hard budget still kills (exit 6). run-conductor.ps1
+#        starts the loop through Start-DaemonPython.
 #   W  — structure: run-conductor.ps1 no longer calls uv directly and exits with the bounded
 #        run's code; it reads the hard budget from config/mindwire.toml with a '/' path; the
 #        sweep's dispatch loop stops on exit 7 with a break; the output files go under the data
@@ -170,12 +175,55 @@ Start-Sleep -Seconds 120
     Check 'U2 run_killed line still written' $true ((@($r.lines) | Where-Object { $_ -like 'conductor.run_killed budget_s=2 *' }).Count -eq 1)
     Check 'U3 run_kill_unconfirmed line names the survivors' $true ((@($r.lines) | Where-Object { $_ -like 'conductor.run_kill_unconfirmed *survivors=424242*' }).Count -eq 1)
 
+    # ---------------------------------------------------------------- L
+    # A stand-in for Start-DaemonPython's result: same fields, same order (readers start at once).
+    function New-TestLaunch {
+        param([string[]]$ArgList)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $pwshPath
+        foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        return [pscustomobject]@{
+            Status = 'started'; Process = $proc; Check = $null; Error = $null
+            StdoutTask = $proc.StandardOutput.ReadToEndAsync(); StderrTask = $proc.StandardError.ReadToEndAsync()
+            KilledUnconfirmedVisibility = $false
+        }
+    }
+    $r = Invoke-ConductorBounded -FilePath 'unused' -HardBudgetSeconds 60 -TempDirectory $outDir -Launch {
+        [pscustomobject]@{ Status = 'update-marker-present'; Process = $null; Check = $null; Error = $null }
+    }
+    Check 'L1 a refused launch exits 16' 16 $r.code
+    Check 'L2 a refused launch says why, in one line' 'conductor.launch_refused status=update-marker-present' (@($r.lines) -join '|')
+    $r = Invoke-ConductorBounded -FilePath 'unused' -HardBudgetSeconds 60 -TempDirectory $outDir -Launch {
+        [pscustomobject]@{ Status = 'not-ready'; Process = $null; Error = $null
+            Check = [pscustomobject]@{ Stage = 'commit'; Reason = 'HEAD differs' } }
+    }
+    Check 'L3 a failed check names the stage and reason' 'conductor.launch_refused status=not-ready reason=commit: HEAD differs' (@($r.lines) -join '|')
+    $r = Invoke-ConductorBounded -FilePath 'unused' -HardBudgetSeconds 60 -TempDirectory $outDir -Launch {
+        New-TestLaunch -ArgList @('-NoProfile', '-File', $chatty, 'two words')
+    }
+    Check 'L4 exit code passes through' 3 $r.code
+    Check 'L5 every line returned (1 stderr + 2000 + 2)' 2003 @($r.lines).Count
+    Check 'L6 stderr first, stdout last' 'err-first|marker-last' ("$(@($r.lines)[0])|$(@($r.lines)[-1])")
+    $r = Invoke-ConductorBounded -FilePath 'unused' -HardBudgetSeconds 4 -TempDirectory $outDir -Launch {
+        New-TestLaunch -ArgList @('-NoProfile', '-File', $sleeper)
+    }
+    Check 'L7 the hard budget still kills a launched child (exit 6)' 6 $r.code
+    Check 'L8 run_killed line appended last' "conductor.run_killed budget_s=4 pid=$($r.pid)" @($r.lines)[-1]
+    Check 'L9 the launched child is dead' $false (Test-PidAlive -Id $r.pid)
+
     # ---------------------------------------------------------------- W
     $runner = Join-Path $repoRoot 'deploy/run-conductor.ps1'
     $rast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
     $cmds = $rast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
     Check 'W1 run-conductor.ps1 no longer runs uv directly (unbounded)' 0 @($cmds | Where-Object { $_.GetCommandName() -eq 'uv' }).Count
     Check 'W2 run-conductor.ps1 calls Invoke-ConductorBounded once' 1 @($cmds | Where-Object { $_.GetCommandName() -eq 'Invoke-ConductorBounded' }).Count
+    $launchArg = if ($bounded1 = @($cmds | Where-Object { $_.GetCommandName() -eq 'Invoke-ConductorBounded' })) { $bounded1[0].Extent.Text } else { '' }
+    Check 'W11 run-conductor.ps1 starts the loop through Start-DaemonPython (-Launch)' $true ($launchArg.Contains('-Launch') -and $launchArg.Contains('Start-DaemonPython'))
+    Check 'W12 run-conductor.ps1 clears the daemon venv environment' 1 @($cmds | Where-Object { $_.GetCommandName() -eq 'Remove-DaemonVenvEnv' }).Count
     $last = $rast.EndBlock.Statements[-1]
     Check 'W3 run-conductor.ps1 ends with exit $run.code' 'exit $run.code' $last.Extent.Text
     # The hard-budget config path must use '/' : on Linux/macOS a '\' is a filename character, so
