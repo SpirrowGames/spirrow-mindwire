@@ -178,6 +178,7 @@ from spirrow_mindwire.conductor.head_skip import (
     sanitize_release_reason,
     verdict_to_json,
 )
+from spirrow_mindwire.conductor.turn_class import classify_turn, head_is_merge_self
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 
 # Windows stdout defaults to a legacy codepage (e.g. cp932). The machine-read
@@ -306,6 +307,7 @@ def _build_commit_launch_payload(
     control_state: str,
     head_fetched: bool,
     thread_status: str = "",
+    merge_self: bool = False,
 ) -> dict[str, Any]:
     """The self-describing blob the sweep feeds back to ``commit-launch`` for one thread.
 
@@ -323,6 +325,7 @@ def _build_commit_launch_payload(
         "control_state": control_state,
         "head_fetched": bool(head_fetched),
         "thread_status": thread_status,
+        "merge_self": bool(merge_self),
     }
 
 
@@ -388,6 +391,8 @@ async def _decide_all(
             assert rec is not None
             head_body = f"NEXT: {rec.last_observed_nomination}"
             head_fetched = False
+            # The synthesised body has no MERGE-SELF line; the same head's observation does.
+            merge_self = rec.last_observed_merge_self
             actual_msg_id = head_msg_id
             thread_status = rec.last_observed_status
             posted_at = CACHED_TOKEN_POSTED_AT
@@ -399,6 +404,8 @@ async def _decide_all(
                 # still routes through the two-stage judgment on the empty token.
                 head_body = ""
                 head_fetched = False
+                # Unread head: no class evidence, so ``normal`` (turn_class module docstring).
+                merge_self = False
                 actual_msg_id = head_msg_id
                 # PR #364 gate: the body is unknown, but a status we already observed on THIS
                 # head is still evidence — without it a known-resolved thread whose re-fetch
@@ -416,6 +423,7 @@ async def _decide_all(
             else:
                 actual_msg_id, head_body, thread_status, posted_at = fetched
                 head_fetched = True
+                merge_self = head_is_merge_self(head_body)
 
         v: Verdict = decide(
             now=now,
@@ -447,6 +455,7 @@ async def _decide_all(
                 token=parse_head_token(head_body, posted_at=posted_at),
                 record=rec,
                 thread_status=thread_status,
+                merge_self=merge_self,
             )
 
         payload = verdict_to_json(v)
@@ -455,6 +464,11 @@ async def _decide_all(
         payload["head_fetched"] = head_fetched
         # Carried so the wrapper can name the status in its STALE SWEEP ENTRY line.
         payload["thread_status"] = thread_status
+        # T-role-lane-starves-under-one-launch-per-tick: the role-lane ORDER class the sweep reads
+        # (deploy/lib/SweepFairness.ps1 Get-SweepTurnClass). Order only; see turn_class.py.
+        payload["turn_class"] = classify_turn(
+            decision=v.decision, token=v.token, merge_self=merge_self
+        )
         # LAUNCH decisions carry a self-describing commit-launch payload for the sweep to
         # feed back to ``commit-launch`` if it decides to actually start this thread.
         if v.decision is Decision.LAUNCH:
@@ -465,6 +479,7 @@ async def _decide_all(
                 control_state=control_state,
                 head_fetched=head_fetched,
                 thread_status=thread_status,
+                merge_self=merge_self,
             )
         verdicts.append(payload)
 
@@ -528,6 +543,7 @@ def _apply_commit_launch(
         head_fetched=bool(payload.get("head_fetched", True)),
         prior_record=prior,
         thread_status=str(payload.get("thread_status") or ""),
+        merge_self=payload.get("merge_self") is True,
     )
     state[thread_id] = new_record
     _save_state(state_path, state)
