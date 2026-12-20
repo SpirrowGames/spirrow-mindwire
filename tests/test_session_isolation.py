@@ -61,6 +61,11 @@ _NOT_SDK_BACKED: dict[str, str] = {
         "Whether a --bg session needs the equivalent of SDK isolation is an open "
         "question raised on that thread, not something this test can decide"
     ),
+    "_job_launcher.py": (
+        "turns the opt-in job-launcher setting into a cli_path / env plan before "
+        "anything starts; constructs no ClaudeAgentOptions and spawns nothing — "
+        "isolation is applied by the adapter that uses the plan"
+    ),
     "_cli_selection.py": (
         "builds the model / cli_path kwargs for an adapter to splat; constructs "
         "no ClaudeAgentOptions and spawns nothing — isolation is applied by the "
