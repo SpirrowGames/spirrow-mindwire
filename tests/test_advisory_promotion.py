@@ -50,6 +50,7 @@ from spirrow_mindwire.conductor.gate_records import (
     render_verdict_base_marker,
     verdict_heads,
 )
+from spirrow_mindwire.conductor.human_stop import HumanStop, classify_human_stop
 from spirrow_mindwire.gate_admission import AdmissionResult, GateAdmission
 from spirrow_mindwire.github.client import CiState, ReviewEvent
 from spirrow_mindwire.naysayer.principles import objection_classes
@@ -498,3 +499,51 @@ async def test_unread_current_base_keeps_head_only_r6_but_never_reaches_merge_se
     assert render_merge_self_line(_PR, _HEAD) not in body
     assert advisory_promoted_route(body, _HEAD) == ADVISORY_PROMOTED_MERGE_WAIT
     assert outcome.stop_reason is StopReason.MERGE_WAIT
+
+
+# ---- the decision material's human stop (T-human-stop-classification-for-decision-material) -- #
+# v0.3 D2: the notes these writers post are read by ``classify_human_stop``. A promotion note and
+# a merge-wait R6 note are not a human stop; the plain R6 note to the human is.
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base", ["develop", "main"])
+async def test_the_promotion_note_written_is_no_human_stop(base: str) -> None:
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp, base=base)
+    await _run(mcp, _BaseReadingGate(mcp, base))
+    note = mcp.posts[0]
+    assert note["author"] == RELAY_AUTHOR
+    assert advisory_promoted_route(note["content"], _HEAD) is not None
+    result = classify_human_stop(note["author"], note["content"])
+    assert result.kind is None and result.pr_ref is None
+
+
+@pytest.mark.anyio
+async def test_the_merge_wait_r6_note_written_is_no_human_stop() -> None:
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp, base="main")
+    gate = _BaseReadingGate(mcp, "main")
+    await _run(mcp, gate)
+    mcp.seed(author="Heisenberg", content=f"still waiting\n\nNEXT: pr-review {_PR}")
+    await _run(mcp, gate)
+    note = mcp.posts[-1]
+    assert advisory_promoted_route(note["content"], _HEAD) is None
+    assert MERGE_WAIT_LINE in note["content"]
+    result = classify_human_stop(note["author"], note["content"])
+    assert result.kind is None and result.pr_ref is None
+
+
+@pytest.mark.anyio
+async def test_the_r6_note_to_the_human_after_a_promotion_is_already_reviewed() -> None:
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp)
+    gate = _BaseReadingGate(mcp, "develop")
+    await _run(mcp, gate)
+    mcp.seed(author="Heisenberg", content=f"merge failed?\n\nNEXT: pr-review {_PR}")
+    await _run(mcp, gate)
+    note = mcp.posts[-1]
+    assert note["content"].rstrip().endswith("NEXT: human")
+    result = classify_human_stop(note["author"], note["content"])
+    assert result.kind is HumanStop.ALREADY_REVIEWED
+    assert result.pr_ref == _PR

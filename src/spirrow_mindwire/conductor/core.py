@@ -117,7 +117,14 @@ from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..magickit.client import McpToolCaller, ThreadResolvedError
 from ..naysayer.review_rounds import render_review_round_line
-from ..precedents import PrecedentsInjector, PreparedPrecedents
+from ..precedents import (
+    PrecedentsInjector,
+    PrecedentsMarker,
+    PreparedPrecedents,
+    SnapshotLoader,
+    parse_precedents_marker,
+    read_snapshot,
+)
 from ..repo_projects import PrProject, RepoProjectMap
 from ..routing import (
     GuardIClosure,
@@ -139,11 +146,13 @@ from ..tier_c_admission_gate import (
 )
 from ..tier_c_decisions_log import (
     DECISION_LOG_AUTHOR_ROLES,
+    EXTRACTED_KEY_KINDS,
     DecisionLineScan,
     append_log_entries,
     decision_log_entries,
     logged_decision_keys,
     missing_decision_entries,
+    precedent_violation_entries,
     scan_decision_lines,
 )
 from ..tier_c_security_holds import SecurityHold, hold_release_ids, read_hold_answers
@@ -193,6 +202,7 @@ from .gate_records import (
     mergeable_unknown_since,
     normalize_sha,
     render_admission_heading,
+    render_admission_line,
     render_advisory_promoted_marker,
     render_ci_route_marker,
     render_merge_self_line,
@@ -312,6 +322,10 @@ class _R6Route(StrEnum):
 
 # Single SOT in config.py so ConductorConfig.max_rounds and this ctor default cannot drift (D-2).
 _DEFAULT_MAX_ROUNDS = DEFAULT_CONDUCTOR_MAX_ROUNDS
+
+#: ``(author, role, scan, precedents marker)``: one message's decision lines, classified and
+#: waiting to be written (T-discretion-precedents-inject-into-role-turns PR-2 added the marker).
+_ClassifiedDecisions = tuple[str, Role, DecisionLineScan, PrecedentsMarker | None]
 #: The login whose reviews count as the PR-gate's when a REQUEST_CHANGES relay is resumed
 #: (:mod:`.gate_resume`). Read off the config default so a bare Conductor and the gate driver
 #: agree; ``build_conductor`` passes ``[naysayer_gating].review_login``.
@@ -972,7 +986,7 @@ class Conductor:
         self._decision_msgs_seen: set[str] = set()
         # Classified messages whose rows are not written yet, by msg_id. Retried on the next round
         # without classifying (and so counting / warning about) them again.
-        self._decision_writes_pending: dict[str, tuple[str, Role, DecisionLineScan]] = {}
+        self._decision_writes_pending: dict[str, _ClassifiedDecisions] = {}
         # Adapter-error side channel (Bohr msg-4440 D-1''). ``None`` = nobody reads it; the
         # dispatch still re-raises unchanged, so a bare Conductor behaves exactly as before.
         self._stop_slot = stop_slot
@@ -2134,7 +2148,7 @@ class Conductor:
             return
         thread = self._thread_ref.thread_id
         try:
-            logged = logged_decision_keys(log_path, thread=thread)
+            logged = logged_decision_keys(log_path, thread=thread, kinds=EXTRACTED_KEY_KINDS)
         except Exception:
             logger.warning(
                 "decision log: reading the log failed; %d message(s) left for the next round",
@@ -2142,10 +2156,21 @@ class Conductor:
                 exc_info=True,
             )
             return
-        for msg_id, (author, role, scan) in list(self._decision_writes_pending.items()):
-            entries = decision_log_entries(
-                scan, author=author, author_role=role, now=datetime.now(UTC)
-            )
+        load_snapshot = self._snapshot_loader()
+        for msg_id, (author, role, scan, marker) in list(self._decision_writes_pending.items()):
+            if role is Role.NAYSAYER:
+                entries = precedent_violation_entries(
+                    scan, author=author, author_role=role, now=datetime.now(UTC), marker=marker
+                )
+            else:
+                entries = decision_log_entries(
+                    scan,
+                    author=author,
+                    author_role=role,
+                    now=datetime.now(UTC),
+                    marker=marker,
+                    load_snapshot=load_snapshot,
+                )
             missing = missing_decision_entries(entries, msg_id=msg_id, logged=logged)
             try:
                 append_log_entries(log_path, missing, thread=thread, msg_id=msg_id)
@@ -2168,15 +2193,41 @@ class Conductor:
                     len(missing),
                 )
 
-    def _classify_decision_message(
-        self, msg: dict[str, Any]
-    ) -> tuple[str, Role, DecisionLineScan] | None:
-        """``(author, role, scan)`` when ``msg`` has well-formed decision lines to write, else
+    def _snapshot_loader(self) -> SnapshotLoader | None:
+        """Read precedent snapshots from the injector's state dir, memoised for one round.
+
+        ``None`` without an injector: a citation then records ``no_snapshot_store`` instead of
+        resolving (T-discretion-precedents-inject-into-role-turns PR-2).
+        """
+        injector = self._precedents_injector
+        if injector is None:
+            return None
+        state_dir = injector.state_dir
+        cache: dict[str, list[dict[str, Any]]] = {}
+
+        def _load(injected_hash: str) -> list[dict[str, Any]]:
+            if injected_hash not in cache:
+                cache[injected_hash] = read_snapshot(state_dir, injected_hash)
+            return cache[injected_hash]
+
+        return _load
+
+    def _classify_decision_message(self, msg: dict[str, Any]) -> _ClassifiedDecisions | None:
+        """``(author, role, scan, marker)`` when ``msg`` has decision lines to write, else
         ``None``. Counts and warns about the lines it cannot write (see
-        :meth:`_record_decision_lines`)."""
+        :meth:`_record_decision_lines`).
+
+        ``marker`` is the post's own ``<!-- precedents: … -->`` line (``None`` when it has none).
+        A naysayer's post is classified only when one of its decision lines cites a precedent:
+        those lines become ``PRECEDENT_BY_NAYSAYER`` violation rows (rev.2 Obj-1-4); every other
+        naysayer line stays unlogged as before
+        (``tests/test_precedent_citations.py::test_naysayer_citation_is_a_violation_row_written_once``,
+        ``tests/test_precedent_citations.py::test_naysayer_quote_without_citation_still_writes_nothing``).
+        """
         msg_id = _msg_id(msg)
         author = _author(msg)
-        scan = scan_decision_lines(_content(msg))
+        content = _content(msg)
+        scan = scan_decision_lines(content)
         if scan.empty:
             return None
         role = self._roster_role(author)
@@ -2190,6 +2241,14 @@ class Conductor:
                 len(scan.lines) + len(scan.malformed),
             )
             return None
+        if role is Role.NAYSAYER and any(line.precedent is not None for line in scan.lines):
+            logger.warning(
+                "decision log: msg=%s naysayer %s cited a precedent on a decision line; "
+                "classified as PRECEDENT_BY_NAYSAYER",
+                msg_id,
+                author,
+            )
+            return author, role, scan, parse_precedents_marker(content)
         if role not in DECISION_LOG_AUTHOR_ROLES:
             logger.info(
                 "decision log: msg=%s author=%s role=%s is not a decision-log author; skipped",
@@ -2210,7 +2269,7 @@ class Conductor:
                 )
         if not scan.lines:
             return None
-        return author, role, scan
+        return author, role, scan, parse_precedents_marker(content)
 
     def _roster_entry(self, author: str) -> tuple[str, Role]:
         """``(roster identity, role)`` for a roster author, matched case-insensitively like
@@ -4339,7 +4398,7 @@ class Conductor:
         """
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired. This is a machine observation of CI, not a review.\n\n"
             f"{self._gate_tail(f'NEXT: {HUMAN_TOKEN}')}"
@@ -4532,7 +4591,7 @@ class Conductor:
         )
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired: head {head[:12]} already has a gate verdict in this "
             f"thread, and that verdict's hand-off stands. To review again, push a new commit, or "
@@ -4634,7 +4693,7 @@ class Conductor:
         )
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired again: the advisory-only APPROVE on head {head[:12]} "
             f"({relay_id}) was triaged by the implementer, who handed it back in {latest_id}. "
@@ -4681,7 +4740,7 @@ class Conductor:
             base = rollup.base_sha[:12] or "<unread>"
             body = (
                 f"{render_admission_heading(pr_ref)}\n\n"
-                f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+                f"{render_admission_line(decision.admission, decision.rule)}\n\n"
                 f"{rollup.head_sha[:12]} conflicts with its base (base {base}).\n\n"
                 f"{decision.reason}\n\n"
                 f"The gate was NOT fired — a conflicting head cannot be merged, so its CI is "
@@ -4702,7 +4761,7 @@ class Conductor:
         checks_line = ", ".join(failing) if failing else "<no named failing check>"
         body = (
             f"{render_admission_heading(pr_ref)}\n\n"
-            f"ADMISSION: {decision.admission.value} (rule={decision.rule})\n\n"
+            f"{render_admission_line(decision.admission, decision.rule)}\n\n"
             f"CI is red on {rollup.head_sha[:12]}: {checks_line}\n\n"
             f"{decision.reason}\n\n"
             f"The gate was NOT fired — there is no review verdict to act on. Fix CI and push; "

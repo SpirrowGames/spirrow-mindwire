@@ -482,15 +482,49 @@ def append_markers(
     return f"{body.rstrip()}\n\n{block}"
 
 
+#: The D17 footer's field names (ADR-2026-10-09-23 §2.1: "D17 … は、投稿本文末尾の
+#: ``<!-- source: … -->`` フッターに載せる").
+EXECUTOR_MARKER_FIELDS = ("executor", "request_id")
+
+
+def render_executor_marker(*, executor: str, request_id: str) -> str:
+    """The D17 line for a remote turn's post: which executor ran it, and for which request.
+
+    The Conductor writes it, not the executor and not the model: the values are the ledger row
+    the request was addressed to and the request id the Conductor minted. A pure function of its
+    two arguments — the remote post must render byte-identically after a Conductor restart, or
+    the idempotent re-send is refused as ``IdempotencyKeyReused``
+    (``tests/test_executor_remote.py::test_compose_is_deterministic``).
+    """
+    for name, value in (("executor", executor), ("request_id", request_id)):
+        if not value or any(ch in value for ch in "\r\n") or "-->" in value:
+            raise ValueError(f"{name} cannot go into a source marker: {value!r}")
+    fields = _FIELD_SEP.join(
+        f"{k}={v}" for k, v in zip(EXECUTOR_MARKER_FIELDS, (executor, request_id), strict=True)
+    )
+    return f"{SOURCE_MARKER_PREFIX} {fields} {SOURCE_MARKER_SUFFIX}"
+
+
+def append_executor_marker(body: str, *, executor: str, request_id: str) -> str:
+    """``body`` with the D17 line appended on its own trailing line (blank line before it)."""
+    marker = render_executor_marker(executor=executor, request_id=request_id)
+    if not body.strip():
+        return marker
+    return f"{body.rstrip()}\n\n{marker}"
+
+
 __all__ = [
     "ATTESTATION_MARKER_PREFIX",
     "ATTESTATION_MARKER_SUFFIX",
+    "EXECUTOR_MARKER_FIELDS",
     "SOURCE_MARKER_PREFIX",
     "SOURCE_MARKER_SUFFIX",
+    "append_executor_marker",
     "append_markers",
     "append_source_marker",
     "attestation_agrees",
     "parse_attestation_marker",
     "render_attestation_marker",
+    "render_executor_marker",
     "render_source_marker",
 ]

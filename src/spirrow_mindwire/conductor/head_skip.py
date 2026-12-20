@@ -984,8 +984,8 @@ def commit_terminal(
 # An operator who has removed the cause of a terminal park asks for a release by dropping a
 # request file (``scripts/head_skip_decide.py --mode request-release``); the sweep's own
 # ``decide`` applies it, so ``head_skip.json`` keeps its single writer. These two pure functions
-# are the part of that path that touches a Record. Not available in this release: while
-# ``RELEASES_SHIPPED`` in that script is False, it refuses requests and ``decide`` applies none.
+# are the part of that path that touches a Record. ``RELEASES_SHIPPED`` in that script can turn
+# the path off again: while it is False, the script refuses requests and ``decide`` applies none.
 
 #: Longest ``reason`` a release request keeps (design msg-11795 D1).
 RELEASE_REASON_MAX_CHARS = 500

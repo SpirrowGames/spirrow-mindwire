@@ -22,7 +22,7 @@ from spirrow_mindwire.github.client import (
     ReviewInfo,
 )
 from spirrow_mindwire.magickit.client import MagickitMcpError
-from spirrow_mindwire.pr_review_sweep.allowlist import EntryClass
+from spirrow_mindwire.pr_review_sweep.allowlist import EntryClass, EntryResult
 from spirrow_mindwire.pr_review_sweep.phase1 import LedgerRow, Phase1Class
 from spirrow_mindwire.pr_review_sweep.phase2 import (
     AttemptRecord,
@@ -35,7 +35,9 @@ from spirrow_mindwire.pr_review_sweep.scheduled import (
     RECEIVING_THREAD_PREFIX,
     IncompleteListingError,
     ScheduledInputs,
+    exclude_foreign,
     list_threads_strict,
+    repo_key,
     run_scheduled_tick,
     stop_reasons,
 )
@@ -46,6 +48,8 @@ _MW = "spirrow-mindwire"
 _MK = "spirrow-magickit"
 _LX = "spirrow-lexora"
 _DESIGN = "T-pr-review-threads-outlive-their-prs"
+#: The configured repositories every test runs with unless it says otherwise.
+_REPOS = frozenset(repo_key("SpirrowGames", r) for r in (_MW, _MK, _LX))
 
 
 def _head(repo: str, n: int) -> str:
@@ -198,6 +202,7 @@ def _tick(
     design: frozenset[tuple[str, str]] = frozenset(),
     state: dict[Any, AttemptRecord] | None = None,
     max_attempts: int = 10,
+    repos: frozenset[tuple[str, str]] = _REPOS,
 ) -> Any:
     settings = Phase2Settings(enabled=enabled, max_attempts=max_attempts, run_id="run-1")
     return asyncio.run(
@@ -205,7 +210,7 @@ def _tick(
             chat,
             chat if enabled else None,
             gh,
-            ScheduledInputs(projects, design),
+            ScheduledInputs(projects, design, repos=repos),
             state or {},
             _NOW,
             settings,
@@ -438,7 +443,10 @@ def test_cross_repo_ledger_is_judged_from_its_title() -> None:
     chat, gh = _Chat(), _GitHub()
     a = _pass(chat, gh, _MK, _MW, 413)  # filed in magickit, PR in mindwire
     b = _pass(chat, gh, _MK, "spirrow-conclair", 19)
-    report = _tick(chat, gh, (_MK,))
+    # conclair is a configured repo here (as in the stage 2 table); an unconfigured one is
+    # foreign-repo (::test_foreign_repo_ledger_is_never_attempted).
+    repos = _REPOS | {repo_key("SpirrowGames", "spirrow-conclair")}
+    report = _tick(chat, gh, (_MK,), repos=repos)
     assert sorted(chat.closes) == sorted([a, b])
     assert report.aborted is None
 
@@ -564,7 +572,11 @@ def test_scheduled_tick_refuses_an_only_setting() -> None:
     chat, gh = _Chat(), _GitHub()
     settings = Phase2Settings(enabled=True, only=frozenset({(_MW, "x")}))
     with pytest.raises(ValueError, match="run_only_tick"):
-        asyncio.run(run_scheduled_tick(chat, chat, gh, ScheduledInputs((_MW,)), {}, _NOW, settings))
+        asyncio.run(
+            run_scheduled_tick(
+                chat, chat, gh, ScheduledInputs((_MW,), repos=_REPOS), {}, _NOW, settings
+            )
+        )
 
 
 class _CloseThenCrash(_Chat):
@@ -583,7 +595,9 @@ def test_caller_report_keeps_the_close_made_before_a_crash() -> None:
     report = Phase2Report(settings=settings, now=_NOW, rows=[])
     with pytest.raises(RuntimeError, match="transport fell over"):
         asyncio.run(
-            run_scheduled_tick(chat, chat, gh, ScheduledInputs((_MW,)), {}, _NOW, settings, report)
+            run_scheduled_tick(
+                chat, chat, gh, ScheduledInputs((_MW,), repos=_REPOS), {}, _NOW, settings, report
+            )
         )
     assert [a.row.thread_id for a in report.closed] == [first]
     assert {e["thread_id"] for e in report.preclassified or []} >= {first}
@@ -595,7 +609,9 @@ def test_caller_report_with_other_settings_is_refused() -> None:
     other = Phase2Report(settings=Phase2Settings(enabled=False), now=_NOW, rows=[])
     with pytest.raises(ValueError, match="other settings"):
         asyncio.run(
-            run_scheduled_tick(chat, None, gh, ScheduledInputs((_MW,)), {}, _NOW, settings, other)
+            run_scheduled_tick(
+                chat, None, gh, ScheduledInputs((_MW,), repos=_REPOS), {}, _NOW, settings, other
+            )
         )
 
 
@@ -660,3 +676,132 @@ def test_strict_listing_rejects_a_repeated_thread_id() -> None:
     assert chat.closes == []
     assert report.aborted is not None and report.aborted[0] == _MK
     assert stop_reasons(report)
+
+
+def test_unclassifiable_ledger_keeps_its_retry_record() -> None:
+    """Gate round 3 #4: a refused ledger whose read now fails keeps its count and backoff."""
+    chat, gh = _with_one_pass()
+    head = gh.merged(_MW, 2)
+    chat.add(_MW, _tid(_MW, 2), _title(_MW, 2), head=head)
+    chat.read_fails.add(_tid(_MW, 2))
+    old = AttemptRecord(_NOW, 2, _NOW)
+    report = _tick(chat, gh, state={(_MW, _tid(_MW, 2)): old})
+    assert chat.closes == []
+    assert report.aborted is not None
+    assert report.state[(_MW, _tid(_MW, 2))] == old
+
+
+# --- foreign-repo (msg-12597 S-2, Obj-75-2/75-4) -----------------------------------------
+
+_PRISMIND = "spirrow-prismind"
+
+
+def test_foreign_repo_ledger_is_never_attempted() -> None:
+    # t4: prismind #44 filed in a configured project, its PR in no configured repo. It sorts
+    # before the configured pass (lexora < magickit) and the cap is 1, so if it took a slot
+    # the configured ledger would not close.
+    chat, gh = _Chat(), _GitHub()
+    foreign = _pass(chat, gh, _LX, _PRISMIND, 44)
+    mine = _pass(chat, gh, _MK, _MK, 1)
+    report = _tick(chat, gh, (_LX, _MK), max_attempts=1)
+    assert _classes(report)[foreign] == EntryClass.FOREIGN_REPO.value
+    assert chat.closes == [mine]
+    assert all(a.get("thread_id") != foreign for _, a in chat.calls if "summary_content" in a)
+    assert all(a.row.thread_id != foreign for a in report.attempts)
+    assert (_LX, foreign) not in report.state
+    assert report.aborted is None and stop_reasons(report) == []
+
+
+def test_foreign_repo_is_counted_and_neither_stops_nor_latches(tmp_path: Any) -> None:
+    # t4, through the run record: counted under foreign-repo, no stop, no latch.
+    from spirrow_mindwire.pr_review_sweep import scheduled_cli as cli
+    from spirrow_mindwire.pr_review_sweep.config import parse_sweep_config
+
+    chat, gh = _Chat(), _GitHub()
+    foreign = _pass(chat, gh, _MK, _PRISMIND, 45)
+    _pass(chat, gh, _MK, _MK, 2)
+    config = parse_sweep_config(
+        {
+            "schema_version": 1,
+            "projects": [{"project": _MK, "owner": "SpirrowGames", "repo": _MK}],
+        }
+    )
+
+    async def tick(inputs: Any, state: Any, now: Any, settings: Any, report: Any) -> Any:
+        return await run_scheduled_tick(chat, None, gh, inputs, state, now, settings, report)
+
+    record, _ = asyncio.run(
+        cli.run_once(
+            tick,
+            config,
+            tmp_path,
+            requested_enable=False,
+            max_attempts=10,
+            author="a",
+            role="implementer",
+            now=lambda: _NOW,
+        )
+    )
+    assert record["not_closed_counts"] == {"foreign-repo": 1, "pass": 1}
+    assert {e["thread_id"]: e["class"] for e in record["not_closed"]}[foreign] == "foreign-repo"
+    assert record["stopped"] is False and record["stops"] == []
+    assert cli.read_latch(tmp_path) is None
+
+
+def test_unconfigured_owner_is_still_a_stop_not_foreign_repo() -> None:
+    # t1: a configured repo name under an owner that is not configured. The existing owner
+    # rule (ALLOWED_OWNER) makes it unclassifiable before it can pass, and that is kept: it
+    # stops the run rather than being skipped as foreign-repo.
+    chat, gh = _with_one_pass()
+    head = gh.merged(_MW, 7)
+    chat.add(_MW, _tid(_MW, 7), f"PR review — SomeFork/{_MW}#7", head=head)
+    report = _tick(chat, gh)
+    assert _classes(report)[_tid(_MW, 7)] == EntryClass.UNCLASSIFIABLE.value
+    assert report.aborted is not None and chat.closes == []
+
+
+def test_membership_compares_the_owner_too() -> None:
+    # t1, the owner half of the identity: the configured entry has the repo name but another
+    # owner, so a SpirrowGames PR of that name is foreign. Case differences do not matter.
+    chat, gh = _Chat(), _GitHub()
+    tid = _pass(chat, gh, _MW, _MW, 8)
+    report = _tick(chat, gh, repos=frozenset({repo_key("OtherOrg", _MW)}))
+    assert _classes(report)[tid] == EntryClass.FOREIGN_REPO.value
+    assert chat.closes == []
+    chat, gh = _Chat(), _GitHub()
+    tid = _pass(chat, gh, _MW, _MW, 8)
+    report = _tick(chat, gh, repos=frozenset({repo_key("spirrowgames", _MW.upper())}))
+    assert _classes(report)[tid] == EntryClass.PASS.value
+    assert chat.closes == [tid]
+
+
+def test_configured_repo_filed_under_another_configured_project_still_passes() -> None:
+    # t2: a mindwire ledger filed in magickit (as mindwire #413 is).
+    chat, gh = _Chat(), _GitHub()
+    tid = _pass(chat, gh, _MK, _MW, 9)
+    report = _tick(chat, gh, (_MW, _MK))
+    assert _classes(report)[tid] == EntryClass.PASS.value
+    assert chat.closes == [tid]
+
+
+def test_ambiguous_title_with_a_foreign_reference_still_stops() -> None:
+    # t3: two PR references, one of them foreign: unclassifiable, the run stops.
+    chat, gh = _with_one_pass()
+    head = gh.merged(_MW, 10)
+    title = f"PR review — SpirrowGames/{_MW}#10 and SpirrowGames/{_PRISMIND}#44"
+    chat.add(_MW, _tid(_MW, 10), title, head=head)
+    report = _tick(chat, gh)
+    assert _classes(report)[_tid(_MW, 10)] == EntryClass.UNCLASSIFIABLE.value
+    assert report.aborted is not None and report.aborted[1] == _tid(_MW, 10)
+    assert chat.closes == []
+    assert stop_reasons(report)
+
+
+def test_exclude_foreign_leaves_every_other_class_alone() -> None:
+    for cls in EntryClass:
+        if cls is EntryClass.PASS:
+            continue
+        entry = EntryResult(_MW, "t", cls, "r", f"SpirrowGames/{_PRISMIND}#1")
+        assert exclude_foreign(entry, frozenset()) is entry
+    odd = EntryResult(_MW, "t", EntryClass.PASS, "r", None)
+    assert exclude_foreign(odd, _REPOS).cls is EntryClass.UNCLASSIFIABLE
