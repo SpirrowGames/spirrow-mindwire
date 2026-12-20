@@ -241,6 +241,30 @@ def evaluate_window(
     #    no affirmative evidence at all: with no attempt id on the rows, an ``ok`` result in it
     #    cannot be tied to one attempt (PR #719 round 2 Obj-2-1). Only another, fully paired
     #    turn can still establish LAUNCHED.
+    #    The pairing state of a turn does not start at post_done: a visible attempt of the same
+    #    turn_id before post_begin that has no result before post_begin is still outstanding, and
+    #    an after-zone result may belong to it, so that turn starts unresolved (round 3 Obj-3-1).
+    #    Pre-window launch rows of that turn_id that are malformed or carry another role make the
+    #    turn unresolved too, since they cannot be paired.
+    def pre_window_unresolved(turn_id: str) -> bool:
+        pre = sorted(
+            (
+                r
+                for r in visible
+                if r.get("kind") in (RowKind.LAUNCH_ATTEMPT, RowKind.LAUNCH_RESULT)
+                and same_thread(r)
+                and str(r.get("turn_id")) == turn_id
+                and _seq(r) < begin_seq
+            ),
+            key=_seq,
+        )
+        outstanding = False
+        for r in pre:
+            if not _row_well_formed(r) or r.get("role") != implementer_role:
+                return True
+            outstanding = r.get("kind") == RowKind.LAUNCH_ATTEMPT
+        return outstanding
+
     after = sorted((r for r in visible if _seq(r) > done_seq and is_impl_launch_row(r)), key=_seq)
     by_turn: dict[str, list[dict[str, Any]]] = {}
     for r in after:
@@ -248,9 +272,9 @@ def evaluate_window(
     ok_pair = False
     unresolved = False
     failed_pairs = 0
-    for turn_rows in by_turn.values():
+    for tid, turn_rows in by_turn.items():
         pending = False
-        turn_unresolved = False
+        turn_unresolved = pre_window_unresolved(tid)
         turn_ok = False
         turn_failed = 0
         for r in turn_rows:

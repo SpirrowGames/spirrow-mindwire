@@ -155,15 +155,19 @@ def test_gap_row_stays_bounded_under_selective_failures() -> None:
     for i in range(n):
         w.fail_next = 1  # the gap row fails, the ordinary row after it is written
         led.launch_attempt(project="p", thread="t", turn_id=f"B{i}", role="implementer")
-    assert len(led._lost) > GAP_RANGES_MAX
-    total = len(led._lost)
+    total = n  # seq 0 and the first failed gap row (seq 1) are one range; the rest separated
+    # round 3 advisory: memory keeps only the capped ranges and a count of the rest
+    assert len(led._lost) == GAP_RANGES_MAX
+    assert led._omitted_ranges == total - GAP_RANGES_MAX
     led.launch_attempt(project="p", thread="t", turn_id="C", role="implementer")
     gap = [r for r in w.rows() if r["kind"] == "gap"][-1]
     ranges = gap["lost_seq_ranges"]
     assert isinstance(ranges, list)
     assert len(ranges) == GAP_RANGES_MAX
     assert gap["omitted_ranges"] == total - GAP_RANGES_MAX
+    assert ranges[0] == [0, 1]
     assert led.snapshot().unwritten_pending is False
+    assert led._lost == [] and led._omitted_ranges == 0
 
 
 def test_unicode_line_separators_round_trip(tmp_path: Path) -> None:
@@ -192,3 +196,21 @@ def test_torn_utf8_line_costs_only_that_line(tmp_path: Path) -> None:
     rows, malformed = read_turn_ledger(path)
     assert malformed == 1
     assert [r["turn_id"] for r in rows] == ["A", "B"]
+
+
+def test_contiguous_failure_after_cap_extends_nothing_kept() -> None:
+    """Round 3 advisory: once ranges are omitted, a contiguous failure extends the omitted range
+    (counted once), never the last kept range."""
+    w = FlakyWriter()
+    led = TurnLedger(writer=w, epoch="E")
+    w.fail_next = 1
+    led.launch_attempt(project="p", thread="t", turn_id="A", role="implementer")
+    for i in range(GAP_RANGES_MAX + 1):  # [0, 1] then one separated range per iteration
+        w.fail_next = 1
+        led.launch_attempt(project="p", thread="t", turn_id=f"B{i}", role="implementer")
+    assert len(led._lost) == GAP_RANGES_MAX and led._omitted_ranges == 1
+    kept_last = list(led._lost[-1])
+    w.fail_next = 2  # the gap row (new separated range) and the ordinary row (contiguous)
+    led.launch_attempt(project="p", thread="t", turn_id="C", role="implementer")
+    assert led._omitted_ranges == 2
+    assert led._lost[-1] == kept_last

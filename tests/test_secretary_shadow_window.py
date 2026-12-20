@@ -445,13 +445,48 @@ def test_ambiguous_turn_beside_valid_ok_turn_is_launched() -> None:
     assert r.eval().verdict is Verdict.LAUNCHED
 
 
-def test_failed_pair_in_ambiguous_turn_does_not_count_as_spawn_failed() -> None:
-    """Round 2 Obj-2-1: an unresolved turn contributes nothing, failed pairs included."""
+def test_outstanding_pre_window_attempt_then_attempt_ok_is_undeterminable() -> None:
+    """Round 3 Obj-3-1: I1 attempted before the post with no result yet, then attempt + ok after
+    post_done. The ok may belong to the earlier attempt."""
     r = Rec()
+    r.launch("I1", "implementer", None)
     r.go()
-    r.launch("I1", "implementer", LaunchOutcome.FAILED)
-    r.led.launch_attempt(project=P, thread=T, turn_id="I1", role="implementer")
+    r.launch("I1", "implementer", LaunchOutcome.OK)
     v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_outstanding_pre_window_attempt_beside_valid_ok_turn_is_launched() -> None:
+    """Round 3 Obj-3-1: an independent, fully paired ok turn still establishes LAUNCHED."""
+    r = Rec()
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    r.launch("I2", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.LAUNCHED
+
+
+def test_resolved_pre_window_pair_then_after_pair_is_launched() -> None:
+    """Round 3 Obj-3-1: a pre-window attempt that already has its result is not outstanding."""
+    r = Rec()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.LAUNCHED
+
+
+def test_malformed_pre_window_row_of_after_turn_is_undeterminable() -> None:
+    """Round 3 Obj-3-1: a pre-window launch row of the same turn_id that cannot be paired
+    (missing role) leaves the after-zone turn unresolved."""
+    r = Rec()
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    rows = r.rows
+    assert rows[0]["turn_id"] == "I1" and rows[0]["kind"] == "launch_attempt"
+    rows[0].pop("role")
+    v = _eval_rows(rows, r.led.snapshot())
     assert v.verdict is Verdict.UNDETERMINABLE
 
 
@@ -468,7 +503,7 @@ def test_origin_launch_missing_role_is_undeterminable() -> None:
 
 
 def test_repeated_attempt_same_turn_unresolved_is_undeterminable() -> None:
-    """Finding 4: attempt, failed, attempt (no result) for one turn_id."""
+    """Finding 4 / round 2 Obj-2-1: attempt, failed, attempt (no result) for one turn_id."""
     r = Rec()
     r.go()
     r.launch("I1", "implementer", LaunchOutcome.FAILED)
@@ -476,6 +511,8 @@ def test_repeated_attempt_same_turn_unresolved_is_undeterminable() -> None:
     v = r.eval()
     assert v.verdict is Verdict.UNDETERMINABLE
     assert v.reason == "launch_unpaired"
+    # round 2 Obj-2-1 / round 3 advisory: the failed pair of an unresolved turn is no spawn_failed
+    assert v.spawn_failed is False
 
 
 def test_failed_result_before_its_attempt_is_undeterminable() -> None:

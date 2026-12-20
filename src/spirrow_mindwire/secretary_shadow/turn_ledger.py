@@ -133,7 +133,9 @@ class TurnLedger:
         self.epoch = epoch or uuid.uuid4().hex
         self._lock = threading.Lock()
         self._next_seq = 0
-        self._lost: list[list[int]] = []
+        self._lost: list[list[int]] = []  # at most GAP_RANGES_MAX ranges, the earliest
+        self._omitted_ranges = 0  # separated ranges beyond the cap: counted, not kept
+        self._last_lost: int | None = None
         self._lost_count = 0
         self._attempts: dict[str, int] = {}
 
@@ -165,28 +167,38 @@ class TurnLedger:
 
         A run of consecutive failures (a disk-full spell, where every gap row fails too) stays
         one range, so the bookkeeping does not grow per failure (PR #719 review, advisory 8).
+        Only the earliest ``GAP_RANGES_MAX`` ranges are kept; a later separated range only bumps
+        ``_omitted_ranges``, so memory stays bounded too (PR #719 round 3 advisory).
         """
         self._lost_count += 1
-        if self._lost and self._lost[-1][1] == seq - 1:
-            self._lost[-1][1] = seq
-        else:
+        contiguous = self._last_lost is not None and self._last_lost == seq - 1
+        self._last_lost = seq
+        if contiguous:
+            if not self._omitted_ranges:
+                self._lost[-1][1] = seq
+            return
+        if len(self._lost) < GAP_RANGES_MAX:
             self._lost.append([seq, seq])
+        else:
+            self._omitted_ranges += 1
 
     def _append(self, kind: RowKind, fields: dict[str, Any]) -> int:
         with self._lock:
             if self._lost and kind is not RowKind.GAP:
-                ranges = [list(r) for r in self._lost[:GAP_RANGES_MAX]]
+                ranges = [list(r) for r in self._lost]
                 before = self._lost_count
                 self._append_locked(
                     RowKind.GAP,
                     {
                         "lost_seq_ranges": ranges,
-                        "omitted_ranges": len(self._lost) - len(ranges),
+                        "omitted_ranges": self._omitted_ranges,
                         "reason": "write_failed",
                     },
                 )
                 if self._lost_count == before:  # the gap row itself was written
                     self._lost = []
+                    self._omitted_ranges = 0
+                    self._last_lost = None
             return self._append_locked(kind, fields)
 
     def launch_attempt(self, *, project: str, thread: str, turn_id: str, role: str) -> int:
