@@ -244,26 +244,35 @@ def evaluate_window(
     #    The pairing state of a turn does not start at post_done: a visible attempt of the same
     #    turn_id before post_begin that has no result before post_begin is still outstanding, and
     #    an after-zone result may belong to it, so that turn starts unresolved (round 3 Obj-3-1).
-    #    Pre-window launch rows of that turn_id that are malformed or carry another role make the
-    #    turn unresolved too, since they cannot be paired.
+    #    The pre-window history is held to the same strict alternation as the after zone: two
+    #    attempts without a result between them, or a result with no attempt directly before it,
+    #    leave the turn unresolved for good — one later result cannot clear more than one attempt
+    #    (round 4 Obj-4-1). Pre-window launch rows of that turn_id that are malformed or carry
+    #    another role make the turn unresolved too, since they cannot be paired.
+    #    Pre-window rows are grouped by turn_id once, not rescanned per turn (round 4 Obj-4-2).
+    pre_by_turn: dict[str, list[dict[str, Any]]] = {}
+    for r in sorted(visible, key=_seq):
+        if (
+            r.get("kind") in (RowKind.LAUNCH_ATTEMPT, RowKind.LAUNCH_RESULT)
+            and same_thread(r)
+            and _seq(r) < begin_seq
+        ):
+            pre_by_turn.setdefault(str(r.get("turn_id")), []).append(r)
+
     def pre_window_unresolved(turn_id: str) -> bool:
-        pre = sorted(
-            (
-                r
-                for r in visible
-                if r.get("kind") in (RowKind.LAUNCH_ATTEMPT, RowKind.LAUNCH_RESULT)
-                and same_thread(r)
-                and str(r.get("turn_id")) == turn_id
-                and _seq(r) < begin_seq
-            ),
-            key=_seq,
-        )
-        outstanding = False
-        for r in pre:
+        pending = False
+        for r in pre_by_turn.get(turn_id, ()):
             if not _row_well_formed(r) or r.get("role") != implementer_role:
                 return True
-            outstanding = r.get("kind") == RowKind.LAUNCH_ATTEMPT
-        return outstanding
+            if r.get("kind") == RowKind.LAUNCH_ATTEMPT:
+                if pending:
+                    return True  # two attempts, no result between: ambiguity never clears
+                pending = True
+            else:
+                if not pending:
+                    return True  # a result with no attempt directly before it
+                pending = False
+        return pending
 
     after = sorted((r for r in visible if _seq(r) > done_seq and is_impl_launch_row(r)), key=_seq)
     by_turn: dict[str, list[dict[str, Any]]] = {}

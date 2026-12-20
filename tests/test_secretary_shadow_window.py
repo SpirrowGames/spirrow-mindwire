@@ -476,6 +476,54 @@ def test_resolved_pre_window_pair_then_after_pair_is_launched() -> None:
     assert r.eval().verdict is Verdict.LAUNCHED
 
 
+def test_two_pre_window_attempts_one_result_then_ok_is_undeterminable() -> None:
+    """Round 4 Obj-4-1: attempt, attempt, failed before the post leaves one attempt outstanding;
+    a single result cannot clear both, so the after-zone ok may belong to it."""
+    r = Rec()
+    r.launch("I1", "implementer", None)
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_two_pre_window_attempts_one_result_then_failed_is_undeterminable() -> None:
+    """Round 4 Obj-4-1: the same history ending in failed is no NOT_LAUNCHED/spawn_failed."""
+    r = Rec()
+    r.launch("I1", "implementer", None)
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+    assert v.spawn_failed is False
+
+
+def test_pre_window_orphan_result_then_after_ok_is_undeterminable() -> None:
+    """Round 4 Obj-4-1: a pre-window result with no attempt directly before it is unpairable."""
+    r = Rec()
+    r.led.launch_result(
+        project=P, thread=T, turn_id="I1", role="implementer", outcome=LaunchOutcome.FAILED
+    )
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.UNDETERMINABLE
+
+
+def test_two_pre_window_attempts_one_result_beside_valid_ok_turn_is_launched() -> None:
+    """Round 4 Obj-4-1: an independent, fully paired ok turn still establishes LAUNCHED."""
+    r = Rec()
+    r.launch("I1", "implementer", None)
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    r.launch("I2", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.LAUNCHED
+
+
 def test_malformed_pre_window_row_of_after_turn_is_undeterminable() -> None:
     """Round 3 Obj-3-1: a pre-window launch row of the same turn_id that cannot be paired
     (missing role) leaves the after-zone turn unresolved."""
