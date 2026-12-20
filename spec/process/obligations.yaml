@@ -774,3 +774,17 @@ obligations:
     body_sha256: 1142d76edcb14659373fa73685f5b6f71800b1515117f2868963f141c49ecf5f
     body: |
       COMMENTS THAT CLAIM RUNTIME BEHAVIOUR NEED A PIN: when a comment or docstring you write states what code refuses, permits, never reaches, or always does, name in it the test that pins that claim (`tests/<file>::<test_name>`). It must be a test whose assertions exercise the same condition and the same quantifier the comment states; a test that merely runs through the code path does not count. If you cannot name such a test, the claim is a guess: do not write it. If a measured fact cannot be made into a test, write it as history, not as present fact — what was measured, at which commit, on which date, under which inputs, configuration and environment (`measured at <commit> on <YYYY-MM-DD> with <inputs/env>: …`). Such a record is kept as history, not revalidated, and is only as true as the measurement was.
+
+  - id: OBL-QUESTION-ETIQUETTE
+    role: [proposer, implementer, naysayer]
+    # Net-new formulation (no origin). Thread T-question-etiquette-obligations-and-jev: request
+    # Fermi msg-12789 (Takahito ruling 2026-12-18), design Bohr msg-12842 D-2 / msg-12873 D-2 /
+    # msg-12875 (A12), endorsed Einstein msg-12910. The rules are NOT copied here: the canonical
+    # text is spirrow-docs docs/platform/question-etiquette.md, read each turn and injected as the
+    # QUESTION ETIQUETTE block (src/spirrow_mindwire/question_etiquette.py), so editing the
+    # canonical text reaches the loop without re-copying (msg-12789 acceptance 3). One entry for the
+    # three roles (Einstein A1). Not delivered to the PR gate, which writes no question to a person
+    # (Bohr msg-12840 DECIDED, T-obligations-not-reaching-pr-gate).
+    body_sha256: 00effc729db10ad199b3bf7ae04e141d8184d241f61a1c14d32d88b4c53b296b
+    body: |
+      QUESTION ETIQUETTE: this applies to every reply that asks a person for a decision — a reply ending `NEXT: human` that carries a `TIER-C:` line (including `unsure:`) or an `ASK:` line, or both. Before you write such a reply, follow the QUESTION ETIQUETTE block in this prompt. That block is the canonical text (`platform:question-etiquette`, read from spirrow-docs main at each turn); this entry does not restate its rules, and where they differ the block governs. Out of scope: a request for work by hand (`HUMAN-TASK:` with `TIER-C-CHECK: none`). The handoff syntax rules still apply unchanged (for example `ASK:` directly above `TIER-C:`), and a naysayer's `dispute` still states the two positions, one line each. If the block's heading says the canonical text could not be read, say in your reply that you could not read `platform:question-etiquette`, in the form OBL-DECLARE-UNREADABLE requires, and still raise the Tier-C question to the person: never drop it or decide it yourself because the block was unavailable.
