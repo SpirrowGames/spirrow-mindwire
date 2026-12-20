@@ -654,3 +654,67 @@ def test_unknown_kind_in_window_is_undeterminable() -> None:
     v = _eval_rows(rows, r.led.snapshot())
     assert v.verdict is Verdict.UNDETERMINABLE
     assert v.reason == "malformed_row"
+
+
+# -- round 5 Obj-5-1: a lost pre-window row may hide an outstanding attempt -----------------
+
+
+def test_lost_pre_window_attempt_then_ok_is_undeterminable() -> None:
+    """Round 5 Obj-5-1 reproduction: the lost seq-0 attempt may own the after-zone ok."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)  # seq 0 lost; the next write is the gap row
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    assert r.led.snapshot().unwritten_pending is False
+    assert 0 not in {x["seq"] for x in r.rows}
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+
+
+def test_lost_pre_window_attempt_then_failed_is_undeterminable() -> None:
+    """Round 5 Obj-5-1: the same history ending in failed is no NOT_LAUNCHED/spawn_failed."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "launch_unpaired"
+    assert v.spawn_failed is False
+
+
+def test_lost_pre_window_row_leaves_every_after_turn_unresolved() -> None:
+    """Round 5 Obj-5-1: a lost row has no readable turn_id, so another turn's ok pair is no
+    affirmative evidence either."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I2", "implementer", LaunchOutcome.OK)
+    assert r.eval().verdict is Verdict.UNDETERMINABLE
+
+
+def test_unreadable_pre_window_row_then_ok_is_undeterminable() -> None:
+    """Round 5 Obj-5-1: a pre-window row whose turn_id cannot be read counts as a hole."""
+    r = Rec()
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    rows = r.rows
+    assert rows[0]["seq"] == 0 and rows[0]["turn_id"] == "I1"
+    rows[0].pop("turn_id")
+    assert _eval_rows(rows, r.led.snapshot()).verdict is Verdict.UNDETERMINABLE
+
+
+def test_lost_pre_window_row_without_after_zone_launch_is_not_launched() -> None:
+    """Round 5 Obj-5-1: with no after-zone launch rows nothing has to be paired."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)
+    r.go()
+    v = r.eval()
+    assert v.verdict is Verdict.NOT_LAUNCHED
+    assert v.spawn_failed is False

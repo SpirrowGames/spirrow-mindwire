@@ -250,6 +250,8 @@ def evaluate_window(
     #    (round 4 Obj-4-1). Pre-window launch rows of that turn_id that are malformed or carry
     #    another role make the turn unresolved too, since they cannot be paired.
     #    Pre-window rows are grouped by turn_id once, not rescanned per turn (round 4 Obj-4-2).
+    #    A seq hole or unreadable row before post_begin may hide such an attempt, so it leaves
+    #    every after-zone turn unresolved (round 5 Obj-5-1).
     pre_by_turn: dict[str, list[dict[str, Any]]] = {}
     for r in sorted(visible, key=_seq):
         if (
@@ -259,7 +261,16 @@ def evaluate_window(
         ):
             pre_by_turn.setdefault(str(r.get("turn_id")), []).append(r)
 
+    # The pre-window history is only known to be free of outstanding attempts when it is
+    # complete: seq starts at 0 in every epoch, so each seq in [0, post_begin) must be held by a
+    # well-formed row. A lost or unreadable row there may be an attempt of any turn_id, so with a
+    # hole every after-zone turn starts unresolved (PR #719 round 5 Obj-5-1). With no after-zone
+    # launch rows the hole changes nothing: nothing has to be paired.
+    pre_window_complete = all(s in by_seq and _row_well_formed(by_seq[s]) for s in range(begin_seq))
+
     def pre_window_unresolved(turn_id: str) -> bool:
+        if not pre_window_complete:
+            return True
         pending = False
         for r in pre_by_turn.get(turn_id, ()):
             if not _row_well_formed(r) or r.get("role") != implementer_role:
