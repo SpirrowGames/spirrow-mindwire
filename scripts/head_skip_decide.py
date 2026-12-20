@@ -178,6 +178,12 @@ from spirrow_mindwire.conductor.head_skip import (
     sanitize_release_reason,
     verdict_to_json,
 )
+from spirrow_mindwire.conductor.session_board import (
+    HOLDER_LOCAL_ALIVE,
+    HOLDER_LOCAL_DEAD,
+    HOLDER_UNKNOWN,
+    ClaimVerdict,
+)
 from spirrow_mindwire.conductor.turn_class import classify_turn, head_is_merge_self
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 
@@ -581,32 +587,41 @@ def _apply_revert_launch(*, state_path: Path, payload: dict[str, Any]) -> Record
     return prior
 
 
-#: A claim verdict token (``ClaimVerdict`` values) and a holder uuid as the stop line carries them.
-_CLAIM_VERDICT_RE = re.compile(r"^[a-z_]{1,32}$")
+#: The refusal verdicts of ``conductor.session_board.ClaimVerdict`` (every value but ``clear``)
+#: and a holder uuid as the stop line carries them.
+_CLAIM_REFUSAL_VERDICTS = frozenset(v.value for v in ClaimVerdict if v is not ClaimVerdict.CLEAR)
 _HOLDER_UUID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
 #: The holder classes of ``conductor.session_board``; anything else is recorded as ``unknown``.
-_HOLDER_CLASSES = frozenset({"local_alive", "local_dead", "unknown"})
+_HOLDER_CLASSES = frozenset({HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD, HOLDER_UNKNOWN})
+#: The uuid recorded for a holder whose identifier did not validate (it is kept, not dropped).
+ANONYMOUS_HOLDER = "?"
 
 
 def _claim_refusal_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     """The refusal a ``claim_refused`` run named: ``claim_verdict`` and ``claim_holders``.
 
     T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3). ``claim_holders`` is the stop
-    line's ``<uuid>:<class>,...`` token as the wrapper read it. Only closed-vocabulary values are
-    kept: a verdict that is not a lowercase token makes the whole refusal ``None``; a holder whose
-    uuid is not a uuid-like token is dropped; a class outside the three holder classes reads
-    ``unknown``. Pinned by
-    tests/test_claim_refusal_reason.py::test_commit_terminal_payload_keeps_only_closed_vocabulary.
+    line's ``<uuid>:<class>,...`` token as the wrapper read it. A verdict that is not one of the
+    ``ClaimVerdict`` refusal values makes the whole refusal ``None``. A holder is never dropped:
+    dropping one could turn a mixed list into an all-dead one (PR #722 gate round 1, objection 1),
+    so a holder whose uuid does not validate is kept as ``ANONYMOUS_HOLDER`` with its class, and a
+    class outside the three holder classes reads ``unknown``. Pinned by
+    tests/test_claim_refusal_reason.py::test_commit_terminal_payload_keeps_only_closed_vocabulary
+    and ::test_a_malformed_holder_keeps_its_uncertainty_through_the_diagnosis.
     """
     verdict = str(payload.get("claim_verdict") or "")
-    if not _CLAIM_VERDICT_RE.match(verdict):
+    if verdict not in _CLAIM_REFUSAL_VERDICTS:
         return None
     holders: list[dict[str, str]] = []
-    for part in str(payload.get("claim_holders") or "").split(","):
+    raw = str(payload.get("claim_holders") or "")
+    for part in raw.split(",") if raw.strip() else []:
         uuid, _, klass = part.strip().partition(":")
-        if not _HOLDER_UUID_RE.match(uuid):
-            continue
-        holders.append({"uuid": uuid, "class": klass if klass in _HOLDER_CLASSES else "unknown"})
+        holders.append(
+            {
+                "uuid": uuid if _HOLDER_UUID_RE.match(uuid) else ANONYMOUS_HOLDER,
+                "class": klass if klass in _HOLDER_CLASSES else HOLDER_UNKNOWN,
+            }
+        )
     return {"verdict": verdict, "holders": holders}
 
 

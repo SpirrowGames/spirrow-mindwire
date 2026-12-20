@@ -153,8 +153,20 @@ def test_commit_terminal_payload_keeps_only_closed_vocabulary(tmp_path: Path) ->
     assert parse({"claim_verdict": "stale_read"}) == {"verdict": "stale_read", "holders": []}
     assert parse({"claim_verdict": "Dup licate"}) is None
     assert parse({}) is None
-    dropped = parse({"claim_verdict": "duplicate", "claim_holders": "bad uuid:local_dead, :x"})
-    assert dropped == {"verdict": "duplicate", "holders": []}
+    # A lowercase token that is not a ClaimVerdict refusal value is not a verdict (gate obj 3).
+    assert parse({"claim_verdict": "made_up"}) is None
+    assert parse({"claim_verdict": "_"}) is None
+    assert parse({"claim_verdict": "clear"}) is None
+    # A holder whose uuid does not validate is kept anonymous, never dropped (gate obj 1).
+    kept = parse({"claim_verdict": "duplicate", "claim_holders": "bad uuid:local_dead, :x"})
+    assert kept == {
+        "verdict": "duplicate",
+        "holders": [{"uuid": "?", "class": "local_dead"}, {"uuid": "?", "class": "unknown"}],
+    }
+    assert parse({"claim_verdict": "duplicate", "claim_holders": ""}) == {
+        "verdict": "duplicate",
+        "holders": [],
+    }
     # Through the CLI's own apply path.
     state = tmp_path / "head_skip.json"
     record = cli._apply_commit_terminal(
@@ -168,6 +180,60 @@ def test_commit_terminal_payload_keeps_only_closed_vocabulary(tmp_path: Path) ->
         },
     )
     assert record.terminal_claim_refusal == _refusal("duplicate", [(A, "local_alive")])
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        # A live holder with a bad id must not vanish and leave an all-dead list.
+        (f"{A}:local_dead,bad/id:local_alive", "park_claim_dup_alive"),
+        (f"bad/id:local_alive,{A}:local_dead", "park_claim_dup_alive"),
+        # A bad id with an unknown or unreadable class keeps the list off the dead branch.
+        (f"{A}:local_dead,bad/id:weird", "park_claim_dup_unknown"),
+        (f"{A}:local_dead,bad/id", "park_claim_dup_unknown"),
+        (f"{A}:local_dead,", "park_claim_dup_unknown"),
+        # Only a list whose every holder parsed as dead reaches the recovery steps.
+        (f"{A}:local_dead,{B}:local_dead", "park_claim_dup_dead"),
+    ],
+)
+def test_a_malformed_holder_keeps_its_uncertainty_through_the_diagnosis(
+    raw: str, code: str
+) -> None:
+    refusal = _cli()._claim_refusal_from_payload(
+        {"claim_verdict": "duplicate", "claim_holders": raw}
+    )
+    assert refusal is not None
+    got = claim_refusal_finding({**refusal, "head_msg_id": "msg-7"}, {"last_msg_id": "msg-7"})
+    assert got is not None and got.code == code
+
+
+def test_a_stored_verdict_outside_the_refusal_vocabulary_is_not_shown() -> None:
+    head = {"last_msg_id": "msg-7"}
+    assert claim_refusal_finding(_refusal("made_up", []), head) is None
+    assert claim_refusal_finding(_refusal("clear", []), head) is None
+
+
+def test_holder_classes_are_the_session_board_vocabulary() -> None:
+    from spirrow_mindwire.conductor import session_board
+
+    cli = _cli()
+    expected = {
+        session_board.HOLDER_LOCAL_ALIVE,
+        session_board.HOLDER_LOCAL_DEAD,
+        session_board.HOLDER_UNKNOWN,
+    }
+    assert expected == cli._HOLDER_CLASSES
+
+
+def test_liveness_words_are_the_classification_at_refusal_time_not_a_current_check() -> None:
+    from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK
+
+    for code in ("park_claim_dup_alive", "park_claim_dup_unknown", "park_claim_dup_dead"):
+        assert "起動を拒まれた時点の分類" in PLAYBOOK[code].reason
+    for present in ("まだ動いている", "プロセスが無い:", "生きているか分からない"):
+        assert all(present not in PLAYBOOK[c].reason for c in PLAYBOOK)
+    # The unknown branch closes nothing before all three conditions (gate obj 5).
+    assert "3 条件すべて" in PLAYBOOK["park_claim_dup_unknown"].action
 
 
 # --- stop board reason -------------------------------------------------------------------------

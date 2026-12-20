@@ -33,6 +33,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from spirrow_mindwire.conductor.session_board import (
+    HOLDER_LOCAL_ALIVE,
+    HOLDER_LOCAL_DEAD,
+    HOLDER_UNKNOWN,
+    ClaimVerdict,
+)
 from spirrow_mindwire.stall_ledger.playbook import (
     PLAYBOOK,
     UNKNOWN_REASON,
@@ -225,9 +231,8 @@ def explain_thread(
     return diagnose(found, unknown_facts=facts)
 
 
-#: The holder classes of ``conductor.session_board`` (``HOLDER_LOCAL_*`` / ``HOLDER_UNKNOWN``).
-_HOLDER_ALIVE = "local_alive"
-_HOLDER_DEAD = "local_dead"
+#: The refusal verdicts of ``conductor.session_board.ClaimVerdict`` (every value but ``clear``).
+_REFUSAL_VERDICTS = frozenset(v.value for v in ClaimVerdict if v is not ClaimVerdict.CLEAR)
 
 
 def claim_refusal_finding(refusal: object, head: Mapping[str, Any] | None) -> Finding | None:
@@ -235,13 +240,15 @@ def claim_refusal_finding(refusal: object, head: Mapping[str, Any] | None) -> Fi
 
     T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957 Obj-2-5). Used
     only while the refusal was recorded on the thread's current head (Obj-1-12): no head, no
-    recorded head, or another head → ``None``. A verdict other than ``duplicate`` is
-    ``park_claim_other``. On a duplicate the holders are sorted by uuid, every one is named with
-    its class, and the code is chosen on the safe side first: any ``local_alive`` →
-    ``park_claim_dup_alive``; else any ``unknown`` class, or no holder at all →
-    ``park_claim_dup_unknown``; only when every holder is ``local_dead`` → ``park_claim_dup_dead``.
-    Pinned by tests/test_claim_refusal_reason.py::test_holder_mix_picks_the_safe_step and
-    ::test_refusal_on_another_head_is_not_used.
+    recorded head, or another head → ``None``; so is a verdict that is not a ``ClaimVerdict``
+    refusal value. Another refusal verdict is ``park_claim_other``. On a duplicate the holders
+    are sorted by uuid, every one is named with its class, and the code is chosen on the safe
+    side first: any ``local_alive`` → ``park_claim_dup_alive``; else any ``unknown`` class, or no
+    holder at all → ``park_claim_dup_unknown``; only when every holder is ``local_dead`` →
+    ``park_claim_dup_dead``.
+    Pinned by tests/test_claim_refusal_reason.py::test_holder_mix_picks_the_safe_step,
+    ::test_refusal_on_another_head_is_not_used and
+    ::test_a_stored_verdict_outside_the_refusal_vocabulary_is_not_shown.
     """
     if not isinstance(refusal, dict) or head is None:
         return None
@@ -250,21 +257,21 @@ def claim_refusal_finding(refusal: object, head: Mapping[str, Any] | None) -> Fi
     if not at or not current or at != current:
         return None
     verdict = str(refusal.get("verdict") or "")
-    if not verdict:
+    if verdict not in _REFUSAL_VERDICTS:
         return None
-    if verdict != "duplicate":
+    if verdict != ClaimVerdict.DUPLICATE.value:
         return Finding("park_claim_other", {"verdict": detail_words(verdict)})
     raw = refusal.get("holders")
     holders = [
-        (str(h.get("uuid") or "?"), str(h.get("class") or "unknown"))
+        (str(h.get("uuid") or "?"), str(h.get("class") or HOLDER_UNKNOWN))
         for h in (raw if isinstance(raw, list) else [])
         if isinstance(h, dict)
     ]
     holders.sort()
     classes = {klass for _, klass in holders}
-    if _HOLDER_ALIVE in classes:
+    if HOLDER_LOCAL_ALIVE in classes:
         code = "park_claim_dup_alive"
-    elif not holders or classes != {_HOLDER_DEAD}:
+    elif not holders or classes != {HOLDER_LOCAL_DEAD}:
         code = "park_claim_dup_unknown"
     else:
         code = "park_claim_dup_dead"
