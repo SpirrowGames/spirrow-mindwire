@@ -40,7 +40,7 @@ REFER_BACK_EXTRAS_KEYS: tuple[str, ...] = (
 )
 """The envelope extras keys that carry a refer-back. ``composer_route`` is written by
 :class:`.claude_code.ClaudeCodeComposer`, the others by :func:`.cli.compose_once`. A
-result that is not taken drops all of them (:mod:`.attempt_runner`), so a discarded
+result the attempt runner does not take (PR #720) drops all of them, so a discarded
 refer-back cannot be read as one (PR #720 gate round 1, Obj-1-5 / Obj-1-12)."""
 
 _REFER_BACK_FORBIDDEN_KEYS = ("question", "options", "recommendation", "recommendation_reason")
