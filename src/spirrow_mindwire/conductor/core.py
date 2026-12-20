@@ -5483,7 +5483,10 @@ class Conductor:
 
         The stop line names the board's verdict (``claim_verdict=``) so the sweep's notice says
         why the claim failed, and on a duplicate the first holder's uuid (``claim_holder=``), the
-        row an operator would look at. Both are closed-vocabulary tokens: an enum value and a
+        row an operator would look at. T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955
+        item 3): a duplicate also carries every holder with its class (``claim_holders=``, see
+        :func:`_claim_holders_token`), which the sweep records in ``head_skip.json`` for the stop
+        board's reason. Both are closed-vocabulary tokens: an enum value and a
         uuid4 string. The private token is never on the line (pinned by
         tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
         """
@@ -5497,6 +5500,7 @@ class Conductor:
             forced_saveable,
             claim_verdict=claim.verdict.value,
             claim_holder=holder,
+            claim_holders=_claim_holders_token(claim),
         )
 
     def _stop(
@@ -5512,8 +5516,9 @@ class Conductor:
         blocked_target: str | None = None,
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
+        claim_holders: str | None = None,
     ) -> ConductorOutcome:
-        # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
+        # ``claim_verdict=`` / ``claim_holder=`` / ``claim_holders=`` only on CLAIM_REFUSED (see
         # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
         # after ``last_msg=``: the wrapper reads each ``key=`` with its own match
@@ -5525,7 +5530,7 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
@@ -5534,6 +5539,7 @@ class Conductor:
             f" blocked_target={blocked_target}" if blocked_target else "",
             f" claim_verdict={claim_verdict}" if claim_verdict else "",
             f" claim_holder={claim_holder}" if claim_holder else "",
+            f" claim_holders={claim_holders}" if claim_holders else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",
@@ -5545,6 +5551,26 @@ class Conductor:
             forced_naysayer_turns=forced,
             forced_naysayer_turns_saveable=forced_saveable,
         )
+
+
+def _claim_holders_token(claim: SessionClaim) -> str | None:
+    """Every holder of a refused claim as ``<uuid>:<class>`` joined by ``,`` (no whitespace).
+
+    T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957 Obj-2-5): the stop
+    board names each holder with its class (``local_alive`` / ``local_dead`` / ``unknown``), and a
+    holder whose class is missing reads ``unknown``. Board order is kept here; the reader sorts.
+    ``None`` when there is no holder. A uuid and a class carry no ``:``, ``,`` or whitespace, so
+    the value reads as one token. The private token is never part of it. Pinned by
+    tests/test_claim_refusal_reason.py::test_stop_line_carries_every_holder_with_its_class.
+    """
+    if not claim.holders:
+        return None
+    classes = claim.holder_classes
+    parts = [
+        f"{uuid}:{classes[i] if i < len(classes) and classes[i] else 'unknown'}"
+        for i, uuid in enumerate(claim.holders)
+    ]
+    return ",".join(parts)
 
 
 class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an error

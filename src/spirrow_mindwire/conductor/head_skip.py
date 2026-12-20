@@ -423,6 +423,15 @@ class Record:
     # Carried by :func:`commit_observation` / :func:`commit_terminal`; dropped by
     # :func:`commit_launch`, whose caller refuses to launch while its audit file is missing.
     release_journal: dict[str, Any] | None = None
+    # T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957): why the last run
+    # on this head spawned nothing because the session board claim did not clear, or ``None``.
+    # ``{"verdict": str, "holders": [{"uuid": str, "class": str}, ...], "head_msg_id": str}`` with
+    # no token in it. Outcome family: :func:`commit_terminal` sets it on a ``claim_refused`` run
+    # that named its verdict and clears it on every other outcome; :func:`commit_launch` drops it
+    # (the new run's own outcome replaces it); an observation and an operator release carry it.
+    # The stop board reads it only while its ``head_msg_id`` is the thread's current head. Pinned
+    # by tests/test_claim_refusal_reason.py::test_refusal_is_set_and_cleared_with_the_outcome.
+    terminal_claim_refusal: dict[str, Any] | None = None
 
 
 # --- Parser --------------------------------------------------------------------------------------
@@ -907,6 +916,8 @@ def commit_observation(
         launches_same_head=record.launches_same_head,
         # Carried: an unaudited release must survive to the next decide, which completes it.
         release_journal=record.release_journal,
+        # Carried: an observation is not an outcome (the backoff DEFER after a refusal is one).
+        terminal_claim_refusal=record.terminal_claim_refusal,
     )
 
 
@@ -915,6 +926,7 @@ def commit_terminal(
     reason: str,
     head_msg_id: str,
     record: Record | None,
+    claim_refusal: dict[str, Any] | None = None,
 ) -> Record:
     """Record that a conductor run ended on ``head_msg_id`` with a terminal ``reason``.
 
@@ -934,8 +946,19 @@ def commit_terminal(
     One reason also moves the launch family: :data:`CLAIM_REFUSED_STOP_REASON` takes back the
     ``launches_same_head`` step of the launch it ends (never below 0), because a refused claim
     spawned nothing and is not evidence that this head stalls.
+
+    ``claim_refusal`` (``{"verdict", "holders"}``, see :attr:`Record.terminal_claim_refusal`) is
+    kept, with ``head_msg_id``, only on a :data:`CLAIM_REFUSED_STOP_REASON` run that named its
+    verdict; every other call clears the field, so a refusal never outlives the run it describes.
     """
     terminal = reason in TERMINAL_STOP_REASONS
+    refusal: dict[str, Any] | None = None
+    if reason == CLAIM_REFUSED_STOP_REASON and claim_refusal and claim_refusal.get("verdict"):
+        refusal = {
+            "verdict": str(claim_refusal["verdict"]),
+            "holders": [dict(h) for h in claim_refusal.get("holders") or []],
+            "head_msg_id": head_msg_id,
+        }
     base = record if record is not None else Record()
     launches_same_head = base.launches_same_head
     if reason == CLAIM_REFUSED_STOP_REASON:
@@ -960,6 +983,7 @@ def commit_terminal(
         launches_same_head=launches_same_head,
         # Carried: an unaudited release must survive to the next decide, which completes it.
         release_journal=base.release_journal,
+        terminal_claim_refusal=refusal,
     )
 
 
@@ -1032,6 +1056,8 @@ def operator_release(*, record: Record, journal: dict[str, Any]) -> Record:
         terminal_head_msg_id="",
         launches_same_head=0,
         release_journal=dict(journal),
+        # Carried: a release lifts a terminal park; it says nothing about the session board.
+        terminal_claim_refusal=record.terminal_claim_refusal,
     )
 
 
@@ -1119,6 +1145,8 @@ def record_to_json(record: Record) -> dict[str, Any]:
     # Only when set, so a record that never had a release serialises exactly as before.
     if record.release_journal is not None:
         out["release_journal"] = record.release_journal
+    if record.terminal_claim_refusal is not None:
+        out["terminal_claim_refusal"] = record.terminal_claim_refusal
     return out
 
 
@@ -1151,6 +1179,12 @@ def record_from_json(data: dict[str, Any] | None) -> Record | None:
         launches_same_head=int(data.get("launches_same_head") or 0),
         release_journal=(
             dict(data["release_journal"]) if isinstance(data.get("release_journal"), dict) else None
+        ),
+        # A record written before this field existed reads ``None``: no refusal is known.
+        terminal_claim_refusal=(
+            dict(data["terminal_claim_refusal"])
+            if isinstance(data.get("terminal_claim_refusal"), dict)
+            else None
         ),
     )
 

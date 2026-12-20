@@ -9,6 +9,7 @@ stops on CLAIM_REFUSED (NO_PROGRESS until T-session-board-recover-without-claim-
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -664,6 +665,11 @@ def test_stop_line_names_verdict_and_holder_not_token(caplog: pytest.LogCaptureF
     (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
     assert line.startswith("conductor stopped: reason=claim_refused rounds=0 ")
     assert f" last_msg=m1 claim_verdict=duplicate claim_holder={_OTHER}" in line
+    # T-stall-ledger-shows-symptoms-not-roots: every holder with its class, after claim_holder=.
+    assert re.search(
+        rf" claim_holder={_OTHER} claim_holders={_OTHER}:(local_alive|local_dead|unknown)(\s|$)",
+        line,
+    )
     # The private token goes to the board with the declare, and to nowhere else.
     (start,) = board.starts()
     token = start["mindwire_session_id"]

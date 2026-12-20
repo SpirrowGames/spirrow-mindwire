@@ -74,6 +74,10 @@ Input to ``commit-terminal`` (``--payload <json>``):
 
     {"thread_id": "T-a", "reason": "no_progress_to_human", "head_msg_id": "msg-244"}
 
+A ``claim_refused`` run also passes ``"claim_verdict"`` and, on a duplicate, ``"claim_holders"``
+(the stop line's ``<uuid>:<class>,...``); they are kept as the record's
+``terminal_claim_refusal`` (see :func:`_claim_refusal_from_payload`).
+
 **Phase 2b (``revert-launch`` mode):** undo ONE commit-launch whose session never started. The
 sweep calls it when ``mindwire-loop`` exited with the dirty-clone code (8): the pre-dispatch clone
 guard refused the clone, so no role ran and the launch must count neither in the backoff nor in
@@ -561,6 +565,35 @@ def _apply_revert_launch(*, state_path: Path, payload: dict[str, Any]) -> Record
     return prior
 
 
+#: A claim verdict token (``ClaimVerdict`` values) and a holder uuid as the stop line carries them.
+_CLAIM_VERDICT_RE = re.compile(r"^[a-z_]{1,32}$")
+_HOLDER_UUID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
+#: The holder classes of ``conductor.session_board``; anything else is recorded as ``unknown``.
+_HOLDER_CLASSES = frozenset({"local_alive", "local_dead", "unknown"})
+
+
+def _claim_refusal_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The refusal a ``claim_refused`` run named: ``claim_verdict`` and ``claim_holders``.
+
+    T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3). ``claim_holders`` is the stop
+    line's ``<uuid>:<class>,...`` token as the wrapper read it. Only closed-vocabulary values are
+    kept: a verdict that is not a lowercase token makes the whole refusal ``None``; a holder whose
+    uuid is not a uuid-like token is dropped; a class outside the three holder classes reads
+    ``unknown``. Pinned by
+    tests/test_claim_refusal_reason.py::test_commit_terminal_payload_keeps_only_closed_vocabulary.
+    """
+    verdict = str(payload.get("claim_verdict") or "")
+    if not _CLAIM_VERDICT_RE.match(verdict):
+        return None
+    holders: list[dict[str, str]] = []
+    for part in str(payload.get("claim_holders") or "").split(","):
+        uuid, _, klass = part.strip().partition(":")
+        if not _HOLDER_UUID_RE.match(uuid):
+            continue
+        holders.append({"uuid": uuid, "class": klass if klass in _HOLDER_CLASSES else "unknown"})
+    return {"verdict": verdict, "holders": holders}
+
+
 def _apply_commit_terminal(*, state_path: Path, payload: dict[str, Any]) -> Record:
     """Apply a commit-terminal payload to the state file for one thread.
 
@@ -577,6 +610,7 @@ def _apply_commit_terminal(*, state_path: Path, payload: dict[str, Any]) -> Reco
         reason=str(payload.get("reason") or ""),
         head_msg_id=str(payload.get("head_msg_id") or ""),
         record=state.get(thread_id),
+        claim_refusal=_claim_refusal_from_payload(payload),
     )
     state[thread_id] = new_record
     _save_state(state_path, state)
