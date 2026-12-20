@@ -1119,12 +1119,12 @@ $rY = Invoke-SimRoleTick -Candidates $cSt -Verdicts $vSt -State @{} -Now $t0 -Di
 Check "starvation: a failed yield save is logged and the tick goes on; the disk keeps normal" (
     @($rY.logs | Where-Object { $_ -like 'sweep.role_class_state.write_failed*' }).Count -eq 1 -and $rY.state_after -eq 'normal')
 
-# PR #703 gate round 2 finding 1 (fix_cut): the guarantee is on SERVED ticks. Three candidates: s1
+# PR #703 gate round 2 finding 1 (fix_cut; round 3 finding 1 removed the served-tick claim). Three candidates: s1
 # (short, works), n1 (normal, the oldest normal, spends 130 s of the 120 s budget for zero rounds) and
 # n2 (normal, works). From state normal: s1 works; n1 goes first and yields (n2 not reached); s1
 # works again -- two short WORKED ticks around a zero-round yield, which the narrowed guarantee allows
-# -- and on the next tick normal goes first again and n2 (now the oldest normal) works. Neither class
-# goes first on two served ticks in a row; the saved value is read back from disk every tick.
+# -- and on the next tick normal goes first again and n2 (now the oldest normal) works.
+# The saved value is read back from disk every tick.
 $cY3 = @((New-Cand 'p/T-n1'), (New-Cand 'p/T-n2'), (New-Cand 'p/T-s1'))
 $vY3 = @{ 'p/T-n1' = (New-NormalVerdict); 'p/T-n2' = (New-NormalVerdict); 'p/T-s1' = (New-ShortVerdict) }
 $diskY3 = @{ json = (@{ last_served_role_class = 'normal' } | ConvertTo-Json) }
@@ -1135,7 +1135,7 @@ for ($i = 0; $i -lt 4; $i++) {
     $detY3 += "$($rY3.state_read)>$($rY3.launched -join '+')>$(if ($rY3.worked) { $rY3.worked } else { '-' })>$($rY3.state_after)"
 }
 $wantY3 = @('normal>p/T-s1>p/T-s1>short', 'short>p/T-n1>->normal', 'normal>p/T-s1>p/T-s1>short', 'short>p/T-n2>p/T-n2>normal')
-Check "yield: three candidates -- served ticks alternate the first class; a zero-round yield may sit between two short worked ticks; n2 works next" (
+Check "yield: three candidates -- a zero-round yield may sit between two short worked ticks; n2 works next" (
     ($detY3 -join ' ') -ceq ($wantY3 -join ' ')) ($detY3 -join ' ')
 
 # (iv) a gate is attempted before a short role turn (short is a role turn: same admission, same invariant).

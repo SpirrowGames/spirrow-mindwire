@@ -60,10 +60,11 @@
 # break and the number of worked role turns per tick (one) are unchanged: this is an order, not a
 # lane. The saved value names the class that was last SERVED: the class of the last role run that
 # worked, or of a first-going run that yielded with zero rounds (hence `last_served_role_class`,
-# PR #703 gate round 2 finding 2). Guarantee (narrowed in PR #703 gate round 2 finding 1, fix_cut):
-# while every served tick's value is saved and read back, neither class goes first on two served
-# ticks in a row (a served tick = one whose role run worked, or whose first-going class yielded).
-# Worked ticks alternate only when, in addition, both classes keep a workable candidate AND no
+# PR #703 gate round 2 finding 2). No unconditional alternation is promised: the same class can
+# go first on two ticks in a row (PR #703 gate round 3 finding 1, fix_cut, ruling msg-12468; e.g.
+# tests/Test-SweepFairness.ps1 "(iii'')"). What is guaranteed is the transition rules above and:
+# worked ticks alternate only when every value is saved and read back, both classes keep a
+# workable candidate AND no
 # first-going role run ends with zero rounds: a zero-round yield of one class can sit between two
 # worked ticks of the other class (short works, the oldest normal spends the budget for zero
 # rounds and yields, short works again; the next tick puts normal first again). Pinned by

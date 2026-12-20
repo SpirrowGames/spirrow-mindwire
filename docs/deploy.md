@@ -782,11 +782,13 @@ role-lane run that did work (`rounds > 0`) rewrites it to its class. A zero-roun
 the class that went first this tick also rewrites it to its class, so that class yields first place
 on the next tick (otherwise a preferred candidate that spends the budget for zero rounds every tick
 would keep first place forever). Nothing else rewrites it. Admission, the gate-before-role rule, the
-post-run break and the one worked role turn per tick are unchanged. The guarantee is on served
-ticks (a tick whose role run worked, or whose first-going class yielded): while saves succeed,
-neither class goes first on two served ticks in a row. Worked ticks alternate only while both
-classes keep a workable candidate and no first-going run ends with zero rounds; a zero-round yield
-of one class may sit between two worked ticks of the other. A failed save is logged as
+post-run break and the one worked role turn per tick are unchanged. There is no unconditional
+alternation: the same class may go first on two ticks in a row (for example when the first-going
+class yields and a run of the other class then works in the same tick, `tests/Test-SweepFairness.ps1`
+"(iii'')"). Worked ticks alternate only while saves succeed and are read back, both classes keep a
+workable candidate and no first-going run ends with zero rounds; a zero-round yield of one class may
+sit between two worked ticks of the other, and the yield is what keeps a budget-spending zero-round
+candidate from holding first place forever (`tests/Test-SweepFairness.ps1` "starvation"). A failed save is logged as
 `sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
 alternation is not guaranteed. Every tick logs one line:
 `role-class: state=… worked=… short_launched=… short_duration_gt_600s=… oldest_wait short=… normal=…`.
