@@ -1,0 +1,164 @@
+# Regression guard for the sweep's naysayer backend hold handling (deploy/lib/NaysayerHold.ps1 and its
+# wiring in deploy/run-conductor-scheduled.ps1).
+#
+# T-transient-naysayer-502-should-not-quarantine, design v2.1 (Bohr msg-11757 v1 / msg-11759 v2 /
+# msg-11761 v2.1, go Einstein msg-11762). When mindwire-loop exits $NaysayerBackendHeldExitCode (16)
+# the wrapper must:
+#   * revert the LAUNCH, leave retry-pending alone and NOT quarantine (D-3a);
+#   * keep ONE episode per thread whose first_at / deadline / attempts survive a change of reason
+#     (Obj-1-2), and end it only on exit 0 / 2, quarantine or Clear-Quarantine (D-3b);
+#   * judge the 6 h deadline on every tick, waiting or not, and never schedule past it (Obj-1-1),
+#     and stop at 30 holds; the cap quarantines with failure_class=lexora_<reason> (D-4);
+#   * send one host-wide notice once the oldest open episode is an hour old (D-4).
+# The library is pure and dot-sourced here; the sweep's inline wiring is pinned on its AST / text.
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repoRoot "deploy/lib/NaysayerHold.ps1")
+$sweepScript = Join-Path $repoRoot "deploy/run-conductor-scheduled.ps1"
+$sweepText = Get-Content -LiteralPath $sweepScript -Raw -Encoding utf8
+
+$script:failures = 0
+function Check {
+    param([string]$Name, $Expected, $Actual)
+    if ($Expected -eq $Actual) { Write-Host ("  PASS  {0}" -f $Name) }
+    else { $script:failures++; Write-Host ("  FAIL  {0} — expected '{1}', got '{2}'" -f $Name, $Expected, $Actual) }
+}
+function Iso { param([datetime]$T) return $T.ToUniversalTime().ToString('o') }
+
+# --- constants ------------------------------------------------------------------------------------
+Check 'D-4: deadline is 6 h from the first hold' 6 $NaysayerHoldMaxWait.TotalHours
+Check 'D-4: at most 30 holds' 30 $NaysayerHoldMaxAttempts
+Check 'D-3: first wait 5 min' 5 $NaysayerHoldRetryBase.TotalMinutes
+Check 'D-3: wait capped at 15 min (D-0: a hold starts no codex process)' 15 $NaysayerHoldRetryCap.TotalMinutes
+Check 'D-4: notice after 1 h' 1 $NaysayerHoldNoticeAfter.TotalHours
+Check 'D-4: one host-wide notice key' 'naysayer-hold' $NaysayerHoldNoticeKey
+if ($sweepText -notmatch '(?m)^\$NaysayerBackendHeldExitCode\s*=\s*16\s*$') { $script:failures++; Write-Host '  FAIL  sweep: $NaysayerBackendHeldExitCode = 16' }
+else { Write-Host '  PASS  sweep: $NaysayerBackendHeldExitCode = 16' }
+
+# --- the payload row ------------------------------------------------------------------------------
+$row = @{ role = 'naysayer'; lexora_reason = 'quota_hold'; hold_until = $null; detail = 'held' } | ConvertTo-Json -Compress
+$p = Get-NaysayerHeldPayload -Output @('Traceback (most recent call last):', "MINDWIRE_NAYSAYER_HELD_PAYLOAD $row")
+Check 'payload role' 'naysayer' $p.role
+Check 'payload reason' 'quota_hold' $p.lexora_reason
+Check 'payload without hold_until' '' $p.hold_until
+Check 'unreadable payload -> unknown' 'unknown' (Get-NaysayerHeldPayload -Output @('MINDWIRE_NAYSAYER_HELD_PAYLOAD {bad')).lexora_reason
+Check 'no payload row -> unknown' 'unknown' (Get-NaysayerHeldPayload -Output @('nothing')).lexora_reason
+$bad = @{ lexora_reason = 'codex_failed' } | ConvertTo-Json -Compress
+Check 'a non-transient reason is never taken as a hold reason' 'unknown' (Get-NaysayerHeldPayload -Output @("MINDWIRE_NAYSAYER_HELD_PAYLOAD $bad")).lexora_reason
+Check 'the marker must open the line' 'unknown' (Get-NaysayerHeldPayload -Output @("echo MINDWIRE_NAYSAYER_HELD_PAYLOAD $row")).lexora_reason
+
+# --- the schedule, the reason change and the deadline ----------------------------------------------
+$t0 = [datetime]::new(2026, 12, 9, 7, 47, 0, [DateTimeKind]::Utc)
+$st = @{}
+$quota = @{ role = 'naysayer'; lexora_reason = 'quota_hold'; hold_until = '' }
+$fail = @{ role = 'naysayer'; lexora_reason = 'failure_hold'; hold_until = '' }
+$r1 = Update-NaysayerHoldEpisode -State $st -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $quota -NowUtc $t0
+Check 'first hold: attempts 1' 1 $r1.attempts
+Check 'first hold: first_at = now' (Iso $t0) $r1.first_at
+Check 'first hold: deadline = first_at + 6 h' (Iso $t0.AddHours(6)) $r1.deadline
+Check 'first hold: next attempt after 5 min' (Iso $t0.AddMinutes(5)) $r1.next_at
+Check 'wait before next_at' 'wait' (Get-NaysayerHoldDisposition -State $st -Key 'p/t' -NowUtc $t0.AddMinutes(4))
+Check 'retry at next_at' 'retry' (Get-NaysayerHoldDisposition -State $st -Key 'p/t' -NowUtc $t0.AddMinutes(5))
+Check 'no episode -> none' 'none' (Get-NaysayerHoldDisposition -State $st -Key 'p/other' -NowUtc $t0)
+$r2 = Update-NaysayerHoldEpisode -State $st -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $fail -NowUtc $t0.AddMinutes(5)
+Check 'Obj-1-2: a reason change keeps first_at' (Iso $t0) $r2.first_at
+Check 'Obj-1-2: a reason change keeps counting' 2 $r2.attempts
+Check 'Obj-1-2: a reason change keeps the deadline' (Iso $t0.AddHours(6)) $r2.deadline
+Check 'the last reason is recorded' 'failure_hold' $r2.last_reason
+Check 'second wait 10 min' (Iso $t0.AddMinutes(15)) $r2.next_at
+$r3 = Update-NaysayerHoldEpisode -State $st -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $quota -NowUtc $t0.AddMinutes(15)
+Check 'third wait capped at 15 min' (Iso $t0.AddMinutes(30)) $r3.next_at
+
+# Obj-1-1: a hold_until past the deadline never schedules past it, and the deadline is judged while
+# waiting — the next tick at/after the deadline gets 'cap' without a launch.
+$st2 = @{}
+$late = @{ role = 'naysayer'; lexora_reason = 'quota_hold'; hold_until = (Iso $t0.AddDays(1)) }
+$h = Update-NaysayerHoldEpisode -State $st2 -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $late -NowUtc $t0
+Check 'Obj-1-1: next_at = min(hold_until, deadline)' (Iso $t0.AddHours(6)) $h.next_at
+Check 'Obj-1-1: waiting just before the deadline' 'wait' (Get-NaysayerHoldDisposition -State $st2 -Key 'p/t' -NowUtc $t0.AddHours(6).AddSeconds(-1))
+Check 'Obj-1-1: cap at the deadline, while still waiting' 'cap' (Get-NaysayerHoldDisposition -State $st2 -Key 'p/t' -NowUtc $t0.AddHours(6))
+$soon = @{ role = 'naysayer'; lexora_reason = 'quota_hold'; hold_until = (Iso $t0.AddMinutes(40)) }
+$st3 = @{}
+Check 'a hold_until inside the deadline is waited for' (Iso $t0.AddMinutes(40)) (Update-NaysayerHoldEpisode -State $st3 -Key 'k' -Project 'p' -ThreadId 't' -Payload $soon -NowUtc $t0).next_at
+
+# The 30-hold cap.
+$st4 = @{}
+$now = $t0
+$rec = $null
+for ($i = 1; $i -le 30; $i++) {
+    $rec = Update-NaysayerHoldEpisode -State $st4 -Key 'k' -Project 'p' -ThreadId 't' -Payload $quota -NowUtc $now
+    if ($i -lt 30) { Check "hold $i is under the cap" $false (Test-NaysayerHoldCapReached -Record $rec -NowUtc $now) }
+    $now = $now.AddMinutes(1)
+}
+Check 'the 30th hold reaches the cap' $true (Test-NaysayerHoldCapReached -Record $rec -NowUtc $now)
+Check '30 holds -> cap on the next tick, before the deadline' 'cap' (Get-NaysayerHoldDisposition -State $st4 -Key 'k' -NowUtc $now)
+Check 'an unreadable deadline counts as passed (fail-closed)' $true (Test-NaysayerHoldCapReached -Record @{ attempts = 1; deadline = '' } -NowUtc $t0)
+
+# --- end of episode (D-3b) -----------------------------------------------------------------------------
+foreach ($c in 0, 2) { Check "exit $c ends the episode" $true (Test-NaysayerHoldEpisodeOver -ExitCode $c) }
+foreach ($c in 1, 7, 11, 13, 15, 16) { Check "exit $c keeps the episode" $false (Test-NaysayerHoldEpisodeOver -ExitCode $c) }
+$st5 = @{ 'a' = @{ first_at = (Iso $t0) }; 'b' = @{ first_at = (Iso $t0) } }
+$gone = Remove-NaysayerHoldNotCandidates -State $st5 -CandidateKeys @('a')
+Check 'a thread that left the sweep (or is quarantined) ends its episode' 'b' ($gone -join ',')
+Check 'the remaining episode stays' $true $st5.ContainsKey('a')
+
+# --- failure class and the cap message (D-4 / D-5) ----------------------------------------------------
+Check 'cap failure_class quota_hold' 'lexora_quota_hold' (Get-NaysayerHoldFailureClass -Record @{ last_reason = 'quota_hold' })
+Check 'cap failure_class failure_hold' 'lexora_failure_hold' (Get-NaysayerHoldFailureClass -Record @{ last_reason = 'failure_hold' })
+Check 'cap failure_class of an unreadable reason' 'unknown' (Get-NaysayerHoldFailureClass -Record @{ last_reason = 'unknown' })
+$msg = Get-NaysayerHoldCapMessage -Key 'p/t' -Record $rec -NowUtc $now
+Check 'cap message names the reason' $true ($msg -like '*lexora_reason=quota_hold*')
+Check 'cap message names the 30-hold cap' $true ($msg -like '*30 回の上限*')
+Check 'cap message names Clear-Quarantine' $true ($msg -like '*Clear-Quarantine.ps1*')
+
+# --- the one-hour notice ---------------------------------------------------------------------------------
+$st6 = @{}
+[void](Update-NaysayerHoldEpisode -State $st6 -Key 'p/a' -Project 'p' -ThreadId 'a' -Payload $quota -NowUtc $t0)
+[void](Update-NaysayerHoldEpisode -State $st6 -Key 'p/b' -Project 'p' -ThreadId 'b' -Payload $fail -NowUtc $t0.AddMinutes(20))
+Check 'no notice before an hour' $null (Get-NaysayerHoldNotice -State $st6 -NowUtc $t0.AddMinutes(59))
+$n1 = Get-NaysayerHoldNotice -State $st6 -NowUtc $t0.AddHours(1)
+Check 'notice at an hour' 'naysayer-hold' $n1.key
+Check 'notice signature = earliest first_at' (Iso $t0) $n1.signature
+Check 'notice lists every waiting thread' $true (($n1.message -like '*p/a*') -and ($n1.message -like '*p/b*'))
+Check 'notice names the reasons' $true (($n1.message -like '*quota_hold*') -and ($n1.message -like '*failure_hold*'))
+$n2 = Get-NaysayerHoldNotice -State $st6 -NowUtc $t0.AddHours(2)
+Check 'same episodes -> same signature (sent once)' $n1.signature $n2.signature
+Check 'no episodes -> no notice' $null (Get-NaysayerHoldNotice -State @{} -NowUtc $t0)
+
+# --- the state round-trips through the JSON file (Get-JsonState turns ISO strings into [datetime]) ------
+$json = $st6 | ConvertTo-Json -Depth 5
+$back = ConvertTo-NaysayerHoldState -State ($json | ConvertFrom-Json)
+Check 'round-trip keeps first_at' (Iso $t0) $back['p/a'].first_at
+Check 'round-trip keeps the deadline' (Iso $t0.AddHours(6)) $back['p/a'].deadline
+Check 'round-trip keeps attempts' 1 $back['p/a'].attempts
+Check 'round-trip keeps the reason' 'failure_hold' $back['p/b'].last_reason
+$noDeadline = ConvertTo-NaysayerHoldState -State @{ 'k' = @{ first_at = (Iso $t0); attempts = 2 } }
+Check 'a record without a deadline gets first_at + 6 h' (Iso $t0.AddHours(6)) $noDeadline['k'].deadline
+
+# --- the sweep wiring (text order; the inline loop cannot be dot-sourced) ---------------------------------
+function Index-Of { param([string]$Needle) return $sweepText.IndexOf($Needle) }
+$dot = Index-Of ". (Join-Path `$PSScriptRoot 'lib/NaysayerHold.ps1')"
+Check 'sweep dot-sources the library' $true ($dot -ge 0)
+$branch = Index-Of 'if ($code -eq $NaysayerBackendHeldExitCode) {'
+$generic = Index-Of "            `$dispositions[`$cand.key] = 'failed'"
+Check 'exit-16 branch exists' $true ($branch -ge 0)
+Check 'D-3a: exit-16 branch is above the generic non-zero branch' $true ($branch -ge 0 -and $generic -gt $branch)
+$branchText = $sweepText.Substring($branch, $generic - $branch)
+Check 'D-3a: the exit-16 branch reverts the LAUNCH' $true ($branchText -like '*Invoke-HeadSkipRevertLaunch*')
+Check 'D-3a: the exit-16 branch leaves retry-pending (retry not consumed)' $true ($branchText -like '*retry not consumed*')
+Check 'D-3a: the exit-16 branch records the episode' $true ($branchText -like '*Update-NaysayerHoldEpisode*')
+Check 'D-4: the exit-16 branch checks the cap' $true ($branchText -like '*Test-NaysayerHoldCapReached*')
+Check 'D-4: the cap quarantines with the lexora failure class' $true ($branchText -like '*Get-NaysayerHoldFailureClass*')
+Check 'D-3a: a failed revert falls to the generic path' $true ($branchText -like '*takes the generic exit-1 path*')
+Check 'D-3a: the exit-16 branch never registers a retry failure' $false ($branchText -like '*Register-CandidateFailure*')
+$preLaunch = Index-Of 'Get-NaysayerHoldDisposition -State $naysayerHoldState'
+$commitLaunch = Index-Of 'Invoke-HeadSkipCommitLaunch -'
+Check 'Obj-1-1: the deadline is judged before the launch on every tick' $true ($preLaunch -ge 0 -and ($commitLaunch -lt 0 -or $preLaunch -lt $sweepText.LastIndexOf('Invoke-HeadSkipCommitLaunch')))
+Check 'D-3b: exit 0 / 2 end the episode in the sweep' $true ((Index-Of 'Test-NaysayerHoldEpisodeOver -ExitCode $code') -ge 0)
+Check 'D-3b: a quarantined thread has no episode' $true ((Index-Of '-not $quarantineState.ContainsKey($_.key)') -ge 0)
+
+if ($script:failures -gt 0) { Write-Host "$($script:failures) failure(s)"; exit 1 }
+Write-Host "all passed"
+exit 0
