@@ -1023,6 +1023,46 @@ def posted_at_of(message: Mapping[str, Any]) -> datetime | None:
     return value if value.utcoffset() is not None else None
 
 
+def next_participant_of(message: Mapping[str, Any]) -> str | None:
+    """The structured ``next_participant`` envelope field on ``message``, or ``None``.
+
+    Layer 3 (Bohr msg-179 §3): ``next_participant`` is a top-level field on the message shipped
+    by ``chatroom_get_thread``. Reads that carry it are routed by the FIELD (with the body's
+    ``NEXT:`` line kept only as a lint); reads that do not fall through to body-only resolution.
+
+    An explicitly-null field is treated the same as an absent one, and a non-string or blank
+    value is dropped: the JSON contract says "string or null", and a bad downstream must never
+    crash the read -- the body's ``NEXT:`` line stays authoritative, which is what the field's
+    absence already meant.
+    """
+    value = message.get("next_participant")
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def resolve_head_handoff(latest: Mapping[str, Any], roster: Mapping[str, Role]) -> Handoff:
+    """Resolve a thread's latest message the way the conductor does, from the message itself.
+
+    One call shared by the conductor's per-round head resolution and ``mindwire turn-eligible``
+    (T-conductor-passes-thread-to-session-tools, Bohr msg-12053 Obj-3-3), so the two cannot
+    disagree on the two inputs that change the answer beyond the body: the ``next_participant``
+    envelope field (:func:`next_participant_of`) and the posting time (:func:`posted_at_of`),
+    which decides the ``NEXT: none`` / ``NEXT: operator`` cutoffs. Both are forwarded:
+    ``tests/test_turn_eligible_cli.py::test_helper_cutoff_boundary`` and
+    ``::test_helper_field_wins_over_body`` pin it.
+
+    The conductor's D2 Fermi scoping (:func:`scope_fermi_handoff`) needs the thread owner and is
+    applied by the conductor on top of this result; it is not part of this call.
+    """
+    return resolve_handoff(
+        str(latest.get("content", "")),
+        roster,
+        next_participant=next_participant_of(latest),
+        posted_at=posted_at_of(latest),
+    )
+
+
 def none_refused_after_cutoff(
     body: str,
     *,
@@ -2551,12 +2591,14 @@ __all__ = [
     "declares_tier_c",
     "human_task_refused",
     "malformed_notice",
+    "next_participant_of",
     "none_refused_after_cutoff",
     "operator_refused_after_cutoff",
     "parse_next_token",
     "posted_at_of",
     "refused_by_terminal_form",
     "resolve_handoff",
+    "resolve_head_handoff",
     "scope_fermi_handoff",
     "settles_by_terminal_form",
     "terminal_form_roster_free",
