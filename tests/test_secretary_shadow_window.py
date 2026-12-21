@@ -654,3 +654,66 @@ def test_unknown_kind_in_window_is_undeterminable() -> None:
     v = _eval_rows(rows, r.led.snapshot())
     assert v.verdict is Verdict.UNDETERMINABLE
     assert v.reason == "malformed_row"
+
+
+def test_lost_pre_window_attempt_then_after_ok_is_undeterminable() -> None:
+    """Round 5 Obj-5-1: a lost pre-window attempt may own the after-zone ok."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)  # seq 0 lost
+    r.go()  # the gap row is written first, so nothing is pending
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    assert r.led.snapshot().unwritten_pending is False
+    assert 0 not in {x["seq"] for x in r.rows}
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "pre_window_seq_hole"
+
+
+def test_lost_pre_window_attempt_then_after_failed_is_undeterminable() -> None:
+    """Round 5 Obj-5-1: the same history ending in failed is no NOT_LAUNCHED/spawn_failed."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.FAILED)
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "pre_window_seq_hole"
+    assert v.spawn_failed is False
+
+
+def test_lost_pre_window_row_beside_other_ok_turn_is_undeterminable() -> None:
+    """A lost row names no turn, so even a fully paired other turn gives no LAUNCHED."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)
+    r.go()
+    r.launch("I2", "implementer", LaunchOutcome.OK)
+    v = r.eval()
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "pre_window_seq_hole"
+
+
+def test_malformed_pre_window_row_then_after_ok_is_undeterminable() -> None:
+    """An unreadable pre-window row may hide an attempt just as a lost one does."""
+    r = Rec()
+    r.led.post_begin(project=P, thread=T, post_kind="turn_output", turn_id="X0")
+    r.go()
+    r.launch("I1", "implementer", LaunchOutcome.OK)
+    rows = r.rows
+    rows[0].pop("post_kind")
+    v = _eval_rows(rows, r.led.snapshot())
+    assert v.verdict is Verdict.UNDETERMINABLE
+    assert v.reason == "pre_window_malformed_row"
+
+
+def test_pre_window_hole_without_after_launch_rows_is_not_launched() -> None:
+    """With no after-zone launch rows the hole cannot supply a pairing, so it is not read."""
+    r = Rec()
+    r.fail_next = 1
+    r.launch("I1", "implementer", None)
+    r.go()
+    v = r.eval()
+    assert v.verdict is Verdict.NOT_LAUNCHED
+    assert v.spawn_failed is False

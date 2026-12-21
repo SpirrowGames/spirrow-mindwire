@@ -275,6 +275,22 @@ def evaluate_window(
         return pending
 
     after = sorted((r for r in visible if _seq(r) > done_seq and is_impl_launch_row(r)), key=_seq)
+    # The pairing above relies on the pre-window history being complete: a lost or unreadable
+    # row before post_begin may be an attempt of any after-zone turn_id, and its result may be
+    # the after-zone ``ok`` / ``failed``. Neither a gap row (seq ranges only) nor an unreadable
+    # row names a turn, so the hole cannot be narrowed to one turn and every after-zone turn is
+    # unresolved: with after-zone launch rows present the window is undeterminable, never
+    # LAUNCHED and never NOT_LAUNCHED/spawn_failed (PR #719 round 5 Obj-5-1, fix_cut for an
+    # unnarrowable range per msg-12937). Pinned in ``tests/test_secretary_shadow_window.py`` by
+    # ``test_lost_pre_window_attempt_then_after_ok_is_undeterminable`` and
+    # ``test_lost_pre_window_attempt_then_after_failed_is_undeterminable``.
+    if after:
+        for s in range(0, begin_seq):
+            row = by_seq.get(s)
+            if row is None:
+                return _undet("pre_window_seq_hole")
+            if not _row_well_formed(row):
+                return _undet("pre_window_malformed_row")
     by_turn: dict[str, list[dict[str, Any]]] = {}
     for r in after:
         by_turn.setdefault(str(r.get("turn_id")), []).append(r)
