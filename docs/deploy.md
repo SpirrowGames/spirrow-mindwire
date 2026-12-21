@@ -770,6 +770,29 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   the thread from the heads, so it is treated as unknown and launched. If a step returns nothing
   usable (timeout, crash), it may have posted somewhere, so the heads are read once more.
 
+#### Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick)
+
+decide puts `turn_class` on every verdict: `short` only for a LAUNCH whose head is a MERGE-SELF
+relay (the column-zero `MERGE-SELF:` line) naming a persona, `normal` for everything else
+(`src/spirrow_mindwire/conductor/turn_class.py`). On a head-cache hit the class comes from the
+head_skip record's `last_observed_merge_self` for that same head. Inside the role lane only, the
+order alternates on one saved value, `last_served_role_class` in `state\role-class.json`:
+`short` → normal first, `normal` → short first, missing or unreadable → the order as before. A
+role-lane run that did work (`rounds > 0`) rewrites it to its class. A zero-round role-lane run of
+the class that went first this tick also rewrites it to its class, so that class yields first place
+on the next tick (otherwise a preferred candidate that spends the budget for zero rounds every tick
+would keep first place forever). Nothing else rewrites it. Admission, the gate-before-role rule, the
+post-run break and the one worked role turn per tick are unchanged. There is no unconditional
+alternation: the same class may go first on two ticks in a row (for example when the first-going
+class yields and a run of the other class then works in the same tick, `tests/Test-SweepFairness.ps1`
+"(iii'')"). Worked ticks alternate only while saves succeed and are read back, both classes keep a
+workable candidate and no first-going run ends with zero rounds; a zero-round yield of one class may
+sit between two worked ticks of the other, and the yield is what keeps a budget-spending zero-round
+candidate from holding first place forever (`tests/Test-SweepFairness.ps1` "starvation"). A failed save is logged as
+`sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
+alternation is not guaranteed. Every tick logs one line:
+`role-class: state=… worked=… short_launched=… short_duration_gt_600s=… oldest_wait short=… normal=…`.
+
 ### Why the sweep is cheap enough to run on a short interval
 
 Launching the conductor is not uniformly cheap:

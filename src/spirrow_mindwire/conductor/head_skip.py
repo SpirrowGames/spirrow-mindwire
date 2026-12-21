@@ -423,6 +423,14 @@ class Record:
     # Carried by :func:`commit_observation` / :func:`commit_terminal`; dropped by
     # :func:`commit_launch`, whose caller refuses to launch while its audit file is missing.
     release_journal: dict[str, Any] | None = None
+    # T-role-lane-starves-under-one-launch-per-tick (design v4, Bohr msg-12272 / msg-12270 /
+    # msg-12268): did the head at ``last_observed_head_msg_id`` carry the column-zero
+    # ``MERGE-SELF:`` line (:func:`~.gate_records.is_merge_self_relay`)? Observation family,
+    # refreshed with ``last_observed_nomination``: a cache hit synthesises ``NEXT: <token>`` and so
+    # cannot see the mark, and this is what the cache replays instead. It feeds only the sweep's
+    # role-lane ORDER (``turn_class``); no decision of this module reads it. ``False`` = not seen,
+    # never observed, or a record written before the field existed (all read as ``normal``).
+    last_observed_merge_self: bool = False
 
 
 # --- Parser --------------------------------------------------------------------------------------
@@ -775,6 +783,7 @@ def commit_launch(
     head_fetched: bool = True,
     prior_record: Record | None = None,
     thread_status: str = "",
+    merge_self: bool = False,
 ) -> Record:
     """Build the Record to persist BEFORE actually starting the conductor session.
 
@@ -810,6 +819,7 @@ def commit_launch(
         obs_nomination = verdict.token
         obs_at: datetime | None = now
         obs_status = thread_status
+        obs_merge_self = merge_self
     else:
         # Fail-open LAUNCH on a failed fetch — the observation-side of the record must NOT move
         # (empty observation would poison the cache for HEAD_CACHE_TTL). Carry forward whatever
@@ -819,6 +829,7 @@ def commit_launch(
         obs_nomination = prior_record.last_observed_nomination if prior_record else ""
         obs_at = prior_record.head_observed_at if prior_record else None
         obs_status = prior_record.last_observed_status if prior_record else ""
+        obs_merge_self = prior_record.last_observed_merge_self if prior_record else False
     # T42: the same-head run grows only when this launch is on the head the last launch was on.
     # An empty head id (the probe could not say) never grows it — an unknown head is not evidence
     # of a stall, and a false STALLED would park a live thread.
@@ -848,6 +859,7 @@ def commit_launch(
         last_observed_nomination=obs_nomination,
         last_observed_status=obs_status,
         launches_same_head=launches_same_head,
+        last_observed_merge_self=obs_merge_self,
     )
 
 
@@ -858,6 +870,7 @@ def commit_observation(
     token: str,
     record: Record | None,
     thread_status: str = "",
+    merge_self: bool = False,
 ) -> Record:
     """Update the observation fields for a NON-LAUNCH evaluation (SKIP, DEFER, or passive re-parse).
 
@@ -886,6 +899,7 @@ def commit_observation(
             last_observed_head_msg_id=head_msg_id,
             last_observed_nomination=token,
             last_observed_status=thread_status,
+            last_observed_merge_self=merge_self,
         )
     return Record(
         last_launch_at=record.last_launch_at,
@@ -897,6 +911,7 @@ def commit_observation(
         last_observed_head_msg_id=head_msg_id,
         last_observed_nomination=token,
         last_observed_status=thread_status,
+        last_observed_merge_self=merge_self,
         # Carried, not dropped. An observation is not an outcome: the SKIP this function is most
         # often called after IS the terminal skip, so rebuilding the record without these two
         # fields would erase the terminal state on the very next tick and re-open the retry loop
@@ -952,6 +967,7 @@ def commit_terminal(
         last_observed_head_msg_id=base.last_observed_head_msg_id,
         last_observed_nomination=base.last_observed_nomination,
         last_observed_status=base.last_observed_status,
+        last_observed_merge_self=base.last_observed_merge_self,
         terminal_stop_reason=reason if terminal else "",
         terminal_head_msg_id=head_msg_id if terminal and head_msg_id else "",
         # Launch family — an outcome moves it only to take back a refused claim's launch (above).
@@ -1028,6 +1044,7 @@ def operator_release(*, record: Record, journal: dict[str, Any]) -> Record:
         last_observed_head_msg_id=record.last_observed_head_msg_id,
         last_observed_nomination=record.last_observed_nomination,
         last_observed_status=record.last_observed_status,
+        last_observed_merge_self=record.last_observed_merge_self,
         terminal_stop_reason="",
         terminal_head_msg_id="",
         launches_same_head=0,
@@ -1119,6 +1136,9 @@ def record_to_json(record: Record) -> dict[str, Any]:
     # Only when set, so a record that never had a release serialises exactly as before.
     if record.release_journal is not None:
         out["release_journal"] = record.release_journal
+    # Only when set, for the same reason: a record that never saw a MERGE-SELF head is unchanged.
+    if record.last_observed_merge_self:
+        out["last_observed_merge_self"] = True
     return out
 
 
@@ -1152,6 +1172,8 @@ def record_from_json(data: dict[str, Any] | None) -> Record | None:
         release_journal=(
             dict(data["release_journal"]) if isinstance(data.get("release_journal"), dict) else None
         ),
+        # Only a JSON ``true`` reads as seen; anything else (absent, a string) is ``False``.
+        last_observed_merge_self=data.get("last_observed_merge_self") is True,
     )
 
 
