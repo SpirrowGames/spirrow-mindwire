@@ -35,8 +35,9 @@ Run on the manual-lane operator host (ADR-2026-10-09-23), from this checkout, fo
    and the sha256 of the file the last install wrote. If `sha256sum <dest>/SKILL.md` differs from
    that hash, someone edited the installed file. Stop, and bring the edit into the repo through
    a PR first. On the first install there is no `.installed-from`. The baseline is then the hash
-   of the original installed file, recorded in the commit that imported it (see
-   `git log -- skills/`).
+   of the installed file as last recorded in a commit message under `skills/` (`git log --
+   skills/`, the newest commit that names an "installed sha256"): the import commit, or a later
+   commit that folded an installed-only edit into the repo.
 3. **Render and copy:**
 
        sed 's/{{USER_SERVICES}}/<value from the registry>/g' skills/<skill>/SKILL.md > <dest>/SKILL.md

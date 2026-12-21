@@ -16,6 +16,27 @@ description: mindwire 三者ループを operator として回す。chatroom の
 2. **rollup を取る**（報告や記憶ではなく現物）: `chatroom_list_threads(status_filter=["active"])` / `git fetch origin --prune` → `origin/develop` と `origin/main` の sha・ahead-behind / `gh pr list --state open` / checkout の作業ツリーが clean か / `bash .mindwire-gate` を実走。
 3. **active スレッドの `last_msg_id` の `NEXT:` を読む。** ただし **`NEXT:` は書かれた時点の指名**であり、gate の verdict や merge の後は stale。**「その後に起きたこと」を踏まえて routing するのが operator の仕事。**
 
+## 作業用 checkout は slot を使い回す（2026-12-14 Takahito 指示）
+
+手で作業する checkout（実装・テスト・読むだけの確認、subagent に渡すものも含む）は、**決まった slot を使い回す。PR やスレッドごとに新しい worktree を作らない。** scratchpad や `C:/workspace/sandbox/<任意の名前>` に worktree を足すのも同じく禁止。
+
+**Why:** この機械（Windows 11 build 26200）には、初めて開いたファイル 1 個ごとにカーネルのファイルオブジェクトが残るリークがある。再起動するまで戻らない。12-14 には、11:45〜11:50 に `mw-manual-*` を 6 つ（1 つ約 6,000 ファイル、`.venv` 込み）作った直後の 1 時間で `File` オブジェクトが +38 万個増え、再起動から 33 時間でプールが 8.5 GB に達した。使い回せば、新しくなるのは branch を切り替えて変わったファイルだけで済む。
+
+- **場所**: `C:/workspace/sandbox/<proj>-manual-<NN>`（`NN` = `01`〜`04`、例 `mindwire-manual-01`）。実体は、その project の共有 clone（`C:/workspace/sandbox/<proj>-impl`）の git worktree。**1 project 4 個まで。** 空きがあるうちは新しく作らない。4 個とも使用中なら、作らずに待つか、終わった slot を空ける。
+- **ロック**: slot の外に `C:/workspace/sandbox/<proj>-manual-<NN>.lock` を置く。中身は、始めた時刻・スレッド id・用途の 1 行。作業ツリーの中には置かない（置くと dirty になり、clone guard に引っかかる）。`.lock` のある slot は使わない。24 時間以上前のロックが残っていたら、持ち主のセッションが生きているかを確かめてから扱う。黙って奪わない。
+- **使い始める前の掃除（毎回必ず）**:
+  ```
+  git -C <slot> fetch origin --prune
+  git -C <slot> switch --detach <base>        # 作業 branch なら: git -C <slot> switch -C <branch> <base>
+  git -C <slot> reset --hard
+  git -C <slot> clean -fdx -e .venv
+  uv sync --frozen                             # uv.lock がある repo のみ。slot の中で実行
+  ```
+  `.venv` は消さずに残す。`uv sync` で lock との差分だけを入れ替える。`git clean -fdx` は `__pycache__`・ビルド物・前の作業の未追跡ファイルも消すので、前の状態がテストの結果に混ざらない。
+- **返すとき**: push 済みであることを確かめる → `git -C <slot> switch --detach` → `.lock` を消す。**branch を checkout したまま返さない**（同じ branch は 2 つの worktree で同時に checkout できないので、ほかの slot と共有 clone が詰まる）。push していない作業が残っているなら、返さずにロックを付けたまま報告する。
+- **subagent に渡すとき**: brief に slot のパスと「掃除済み・ロックは operator が持つ」と書く。subagent に worktree を作らせない。返す作業は operator がする。
+- 共有 clone（`<proj>-impl`）そのものを作業に使わない、という決まりは今までどおり（下の「1 周」の 1）。
+
 ## 1 周
 
 1. **次 role を subagent で起こす。** 渡すのは **chatroom の位置情報とリポジトリの外形的事実だけ**（thread id / last_msg_id / 誰の指名か / sha / open PR / gate と CI の結果）。**自分の解釈・推論・要約を渡さない。** 併せて毎回申し送る: gate は operator が撃つ／`main` への merge は Tier-C ∴ 絶対に自動化しない／3 段 checkpoint（着手前・push 直前・完了時）／push 前に changed-file 集合を測る／**proposer の裁定も一次照合する**（「一致でも不一致でも注記する。違うのは動く側だけ」）／**終了時に共有 clone（`<data>/config` の `repo_dir`、例 `C:/workspace/sandbox/voxelworld-impl`）を default branch に戻し clean にする**。
