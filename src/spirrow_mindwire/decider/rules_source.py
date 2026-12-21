@@ -49,8 +49,8 @@ from typing import Any, Literal, Protocol
 
 from spirrow_mindwire.decider.questions import TierCRules, TierCRulesError, parse_tierc_rules
 
-DEFAULT_DOCS_PATH = "spirrow-mindwire/spec/tierc_rules.toml"
-"""spirrow-docs 内の正本のパス (Bohr msg-11809 Obj-1-7)。"""
+DEFAULT_DOCS_PATH = "docs/platform/tierc_rules.toml"
+"""spirrow-docs 内の正本のパス (Bohr msg-11809 Obj-1-7、msg-12211 §2 で変更)。"""
 
 DEFAULT_CLONE_DIRNAME = "spirrow-docs-ro"
 """``<data_dir>`` 直下の既定の clone 名 (``git clone --no-checkout`` で作る、§3)。"""
@@ -65,6 +65,17 @@ _FETCH_REFSPEC = "+refs/heads/main:refs/remotes/origin/main"
 RulesVia = Literal["magickit", "clone", "clone-stale"]
 
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+class RulesSourceLike(Protocol):
+    """What the Decider needs from a source: the startup clone check, one load per judgement,
+    and why Magickit was not used on the last load. :class:`TierCRulesSource` is the live one."""
+
+    last_magickit_error: str | None
+
+    def check_clone(self) -> str: ...
+
+    def load(self) -> LoadedRules: ...
 
 
 class TierCRulesSourceError(RuntimeError):

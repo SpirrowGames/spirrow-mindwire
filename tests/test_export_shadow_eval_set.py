@@ -23,11 +23,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE
 
 from spirrow_mindwire.adapters.decider_lexora import DeciderLexoraAdapter
 from spirrow_mindwire.conductor.tierc_gate import TIERC_BOUNCE_HEADER
 from spirrow_mindwire.decider.hook import ThreadMessage, run_tierc_hook
-from spirrow_mindwire.decider.questions import load_tierc_rules, tierc_rules_template_path
+from spirrow_mindwire.decider.questions import load_tierc_rules
 from spirrow_mindwire.value_objects import Role
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -468,7 +469,7 @@ async def test_hook_log_line_exports_the_state_jev_was_sent(
 ) -> None:
     """A real hook row → exporter: the Jev-side ``state`` equals what the adapter sent, the
     row's ``logged_at`` is the hook's ``now`` and the material is keyed at the logged head."""
-    rules = load_tierc_rules(tierc_rules_template_path())
+    rules = load_tierc_rules(TIERC_RULES_FIXTURE)
     c = _Client()
     adapter = DeciderLexoraAdapter(tierc_mode="shadow", client_factory=lambda: c, rules=rules)
     roster = {"Bohr": Role.PROPOSER, "Einstein": Role.NAYSAYER}

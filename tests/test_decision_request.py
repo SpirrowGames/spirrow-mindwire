@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE
 
 from spirrow_mindwire.decision_request import (
     ComposerStatus,
@@ -72,6 +73,9 @@ def _isolate_rules_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.delenv("MINDWIRE_DECIDER__TIERC__RULES_SNAPSHOT_DIR", raising=False)
     monkeypatch.delenv("MINDWIRE_DECIDER__MODE", raising=False)
     monkeypatch.delenv("MINDWIRE_DECIDER__TIERC__MODE", raising=False)
+    # The six articles come from spirrow-docs (Magickit → clone); never reach the host's Magickit.
+    monkeypatch.delenv("MINDWIRE_MAGICKIT_MCP_URL", raising=False)
+    monkeypatch.delenv("MINDWIRE_DECIDER__TIERC__SOURCE__DOCS_CLONE", raising=False)
 
 
 def _sample_input(
@@ -1147,6 +1151,248 @@ class TestCliParkedLaneExtras:
         assert "protocol_violation" not in extras
 
 
+def _fetch_head(author: str, head_body: str) -> TailFetcher:
+    """Like :func:`_fetch_of`, with the head's author chosen (the human stop reads it)."""
+
+    async def fetch(project: str, thread_id: str, count: int, body_cap: int) -> TailFetchResult:
+        capped = head_body if len(head_body) <= body_cap else head_body[:body_cap] + "… (省略)"
+        msgs = (
+            ThreadTailMessage(msg_id="msg-1", author="Heisenberg", body="earlier"),
+            ThreadTailMessage(msg_id="msg-2", author=author, body=capped),
+        )
+        return msgs, 2, sum(len(m.body) for m in msgs), capped != head_body, head_body
+
+    return fetch
+
+
+def _recording(fetch: TailFetcher, seen: list[str]) -> TailFetcher:
+    """Wrap ``fetch`` and record the head body the CLI's tail actually received (post-cap).
+
+    PR #684 gate round 2 advisory: the over-cap tests read the truncation from the real call
+    (whatever ``body_cap`` the CLI passed), not from a hard-coded 4000.
+    """
+
+    async def wrapped(project: str, thread_id: str, count: int, body_cap: int) -> TailFetchResult:
+        result = await fetch(project, thread_id, count, body_cap)
+        seen.append(result[0][-1].body)
+        return result
+
+    return wrapped
+
+
+class TestCliHumanStopExtras:
+    """magickit "判例による一次対応" §C: ``human_stop`` / ``human_stop_pr_ref`` on the envelope."""
+
+    def _run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        fetch: TailFetcher,
+        *,
+        composer_extras: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        return TestCliParkedLaneExtras()._run(
+            monkeypatch, capsys, fetch, composer_extras=composer_extras
+        )
+
+    def _r6_body(self) -> str:
+        from spirrow_mindwire.conductor.gate_records import (
+            render_admission_heading,
+            render_admission_line,
+        )
+        from spirrow_mindwire.gate_admission import GateAdmission
+
+        return (
+            f"{render_admission_heading('acme/widgets#7')}\n\n"
+            f"{render_admission_line(GateAdmission.ALREADY_REVIEWED, 'R6')}\n\n"
+            "reason\n\nNEXT: human"
+        )
+
+    def test_r6_head_carries_kind_and_pr_ref(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(monkeypatch, capsys, _fetch_head("pr-gate-relay", self._r6_body()))
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+        assert extras["parked_lane"] == "decision"  # the lane is classified independently
+
+    def test_guard_i_head_carries_kind_only(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+
+        body = f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\nNEXT: human"
+        extras = self._run(monkeypatch, capsys, _fetch_head("conductor-relay", body))
+        assert extras["human_stop"] == "guard_i_redirect"
+        assert "human_stop_pr_ref" not in extras
+
+    def test_plain_head_carries_no_human_stop_keys(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(monkeypatch, capsys, _fetch_head("Bohr", "decide\n\nNEXT: human"))
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
+    def test_r6_text_by_another_author_carries_no_kind(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(monkeypatch, capsys, _fetch_head("Bohr", self._r6_body()))
+        assert "human_stop" not in extras
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "promotion_merge_wait",
+            "promotion_merge",
+            "merge_wait_note",
+            "markerless_merge_self",
+            "guard_i_to_author",
+            "guard_i_other_author",
+        ],
+    )
+    def test_heads_that_are_no_human_stop_carry_no_keys(
+        self, case: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # T-human-stop-classification-for-decision-material v0.3 D4: every "both keys absent" row
+        # of the acceptance table, at the envelope boundary, from real post bodies.
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+        from spirrow_mindwire.conductor.gate_records import (
+            MERGE_WAIT_LINE,
+            render_advisory_promoted_marker,
+        )
+
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        head = "0123456789abcdef0123456789abcdef01234567"
+        guard = f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\n"
+        author, body = {
+            "promotion_merge_wait": (
+                "pr-gate-relay",
+                f"{r6}{MERGE_WAIT_LINE}\nNEXT: human\n\n"
+                + render_advisory_promoted_marker(head=head, route="merge_wait"),
+            ),
+            "promotion_merge": (
+                "pr-gate-relay",
+                f"{r6}MERGE-SELF: merge it\nNEXT: Heisenberg\n\n"
+                + render_advisory_promoted_marker(head=head, route="merge"),
+            ),
+            "merge_wait_note": ("pr-gate-relay", f"{r6}{MERGE_WAIT_LINE}\nNEXT: human"),
+            "markerless_merge_self": (
+                "pr-gate-relay",
+                f"{r6}MERGE-SELF: merge it\nNEXT: Heisenberg",
+            ),
+            "guard_i_to_author": ("conductor-relay", f"{guard}NEXT: Bohr"),
+            "guard_i_other_author": ("Bohr", f"{guard}NEXT: human"),
+        }[case]
+        extras = self._run(monkeypatch, capsys, _fetch_head(author, body))
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
+    def test_composer_human_stop_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        bogus = {"human_stop": "already_reviewed", "human_stop_pr_ref": "x/y#1", "backend": "b"}
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("Bohr", "decide\n\nNEXT: human"),
+            composer_extras=bogus,
+        )
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+        assert extras["backend"] == "b"
+        extras = self._run(monkeypatch, capsys, _failing_fetch, composer_extras=bogus)
+        assert "human_stop" not in extras and "human_stop_pr_ref" not in extras
+
+    @staticmethod
+    def _no_human_stop_key(extras: dict[str, str]) -> bool:
+        return not any(k.casefold() in ("human_stop", "human_stop_pr_ref") for k in extras)
+
+    def test_mixed_case_composer_keys_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-1: the wrapper's PowerShell property lookup ignores case, so
+        # a composer ``Human_Stop`` must not survive the CLI's ownership filter either — on an
+        # unrelated head, on a failed fetch, and against a head that does carry a kind.
+        bogus = {
+            "Human_Stop": "already_reviewed",
+            "HUMAN_STOP_PR_REF": "x/y#1",
+            "backend": "b",
+        }
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("Bohr", "decide\n\nNEXT: human"),
+            composer_extras=bogus,
+        )
+        assert self._no_human_stop_key(extras)
+        assert extras["backend"] == "b"
+        extras = self._run(monkeypatch, capsys, _failing_fetch, composer_extras=bogus)
+        assert self._no_human_stop_key(extras)
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("conductor-relay", self._guard_i_body()),
+            composer_extras=bogus,
+        )
+        assert extras["human_stop"] == "guard_i_redirect"
+        assert [k for k in extras if k.casefold().startswith("human_stop")] == ["human_stop"]
+
+    def _guard_i_body(self) -> str:
+        from spirrow_mindwire.conductor.core import GUARD_I_REDIRECT_TITLE
+
+        return f"{GUARD_I_REDIRECT_TITLE} (design→implement Tier-C gate)\n\nx\n\nNEXT: human"
+
+    def test_r6_handoff_beyond_the_cap_is_still_classified(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-2: the final ``NEXT: human`` sits past the CLI's --body-cap, so
+        # only the pre-cap body carries it; classifying the capped tail body would lose the kind.
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        body = f"{r6}{'x' * 5000}\n\nNEXT: human"
+        seen: list[str] = []
+        fetch = _recording(_fetch_head("pr-gate-relay", body), seen)
+        extras = self._run(monkeypatch, capsys, fetch)
+        (capped,) = seen  # the head body the tail really got, at the CLI's own --body-cap
+        assert "NEXT: human" not in capped  # the fixture really puts the handoff past the cap
+        from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+        assert classify_human_stop("pr-gate-relay", capped).kind is None  # capped body loses it
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+
+    def test_promotion_marker_beyond_the_cap_still_excludes(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # PR #684 gate round 1 Obj-1-2: the human handoff is inside the cap but the promotion
+        # marker is past it; the pre-cap body still excludes the note.
+        from spirrow_mindwire.conductor.gate_records import render_advisory_promoted_marker
+
+        head = "0123456789abcdef0123456789abcdef01234567"
+        r6 = self._r6_body().removesuffix("NEXT: human")
+        body = f"{r6}NEXT: human\n\n{'x' * 5000}\n\n" + render_advisory_promoted_marker(
+            head=head, route="merge_wait"
+        )
+        seen: list[str] = []
+        fetch = _recording(_fetch_head("pr-gate-relay", body), seen)
+        extras = self._run(monkeypatch, capsys, fetch)
+        (capped,) = seen  # the head body the tail really got, at the CLI's own --body-cap
+        assert "NEXT: human" in capped and "advisory-promoted" not in capped
+        from spirrow_mindwire.conductor.human_stop import classify_human_stop
+
+        # The capped body alone would pass as an ordinary R6 note: the test discriminates.
+        assert classify_human_stop("pr-gate-relay", capped).kind == "already_reviewed"
+        assert self._no_human_stop_key(extras)
+
+    def test_fetch_side_kind_wins_over_composer(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        extras = self._run(
+            monkeypatch,
+            capsys,
+            _fetch_head("pr-gate-relay", self._r6_body()),
+            composer_extras={"human_stop": "guard_i_redirect", "human_stop_pr_ref": "x/y#1"},
+        )
+        assert extras["human_stop"] == "already_reviewed"
+        assert extras["human_stop_pr_ref"] == "acme/widgets#7"
+
+
 # --------------------------------------------------------------------------- #
 # T-material-put-sends-rules-hash: extras.rules_hash / rules_hash_error / rules_snapshot
 # (Bohr msg-9992 §1-§4, msg-9994 Obj-1-1..1-3; Einstein msg-9993 / approved)
@@ -1160,11 +1406,26 @@ class TestCliRulesHashExtras:
     def _data_dir(self, tmp_path: Path) -> Path:
         return tmp_path / "mindwire-data"
 
+    def _config_toml(self, tmp_path: Path) -> Path:
+        cfg = self._data_dir(tmp_path) / "config" / "mindwire.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        return cfg
+
     def _write_rules(self, tmp_path: Path, data: bytes = _RULES_TOML) -> Path:
-        path = self._data_dir(tmp_path) / "config" / "tierc_rules.toml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        return path
+        """Publish ``data`` to spirrow-docs ``main`` and make the read-only clone at
+        ``<data_dir>/spirrow-docs-ro`` (T-tierc-rules-source-in-spirrow-docs). Returns the
+        published file (same bytes) so a test can hash it."""
+        from test_tierc_rules_source import Docs
+
+        from spirrow_mindwire.decider.rules_source import DEFAULT_DOCS_PATH
+
+        docs = Docs(tmp_path / "docs-src")
+        docs.publish(data)
+        docs.clone = self._data_dir(tmp_path) / "spirrow-docs-ro"
+        docs.clone.parent.mkdir(parents=True, exist_ok=True)
+        docs.make_clone()
+        self.docs = docs
+        return docs.work / DEFAULT_DOCS_PATH
 
     def _run(
         self,
@@ -1174,6 +1435,8 @@ class TestCliRulesHashExtras:
         composer_extras: dict[str, str] | None = None,
     ) -> dict[str, str]:
         # Asserts rc == 0 and composer_status == "ok" (the envelope survives every failure).
+        # Magickit is unreachable here, so the read goes to the spirrow-docs clone.
+        monkeypatch.delenv("MINDWIRE_MAGICKIT_MCP_URL", raising=False)
         return TestCliParkedLaneExtras()._run(
             monkeypatch,
             capsys,
@@ -1204,7 +1467,7 @@ class TestCliRulesHashExtras:
         from spirrow_mindwire.config import load_settings
 
         path = self._write_rules(tmp_path)
-        (path.parent / "mindwire.toml").write_text(
+        self._config_toml(tmp_path).write_text(
             '[decider]\nmode = "off"\n\n[decider.tierc]\nmode = "off"\n', encoding="utf-8"
         )
         settings = load_settings()
@@ -1219,7 +1482,7 @@ class TestCliRulesHashExtras:
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
         assert "rules_snapshot" not in extras
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
 
     def test_malformed_rules_file_omits_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -1227,7 +1490,7 @@ class TestCliRulesHashExtras:
         self._write_rules(tmp_path, b"this is = = not toml")
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
 
     def test_settings_load_failure_omits_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -1248,8 +1511,8 @@ class TestCliRulesHashExtras:
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
         # No seam: an unknown key in the real mindwire.toml (extra="forbid") fails load_settings.
-        path = self._write_rules(tmp_path)
-        (path.parent / "mindwire.toml").write_text("no_such_key = 1\n", encoding="utf-8")
+        self._write_rules(tmp_path)
+        self._config_toml(tmp_path).write_text("no_such_key = 1\n", encoding="utf-8")
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
         assert extras["rules_hash_error"].startswith("ValidationError:")
@@ -1264,7 +1527,7 @@ class TestCliRulesHashExtras:
         def boom(_settings: object) -> Path:
             raise RuntimeError("cannot resolve")
 
-        monkeypatch.setattr(config_mod, "resolve_tierc_rules_path", boom)
+        monkeypatch.setattr(config_mod, "resolve_tierc_docs_clone", boom)
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
         assert extras["rules_hash_error"] == "RuntimeError: cannot resolve"
@@ -1272,17 +1535,17 @@ class TestCliRulesHashExtras:
     def test_rules_load_failure_omits_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
-        from spirrow_mindwire.decider import questions as questions_mod
+        from spirrow_mindwire.decider import rules_source as rules_source_mod
 
         self._write_rules(tmp_path)
 
-        def boom(_path: Path) -> Any:
-            raise questions_mod.TierCRulesError("injected")
+        def boom(_self: object) -> Any:
+            raise rules_source_mod.TierCRulesSourceError("injected")
 
-        monkeypatch.setattr(questions_mod, "load_tierc_rules", boom)
+        monkeypatch.setattr(rules_source_mod.TierCRulesSource, "load", boom)
         extras = self._run(monkeypatch, capsys)
         assert "rules_hash" not in extras
-        assert extras["rules_hash_error"] == "TierCRulesError: injected"
+        assert extras["rules_hash_error"] == "TierCRulesSourceError: injected"
 
     def test_unwritable_snapshot_dir_still_sends_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -1353,7 +1616,7 @@ class TestCliRulesHashExtras:
         )
         assert "rules_hash" not in extras
         assert "rules_snapshot" not in extras
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
 
 
 # --------------------------------------------------------------------------- #
@@ -1416,11 +1679,10 @@ class TestRulesCatalogTemplate:
         from spirrow_mindwire.decider.questions import (
             build_rules_catalog,
             load_tierc_rules,
-            tierc_rules_template_path,
             validate_rules_catalog,
         )
 
-        rules = load_tierc_rules(tierc_rules_template_path())
+        rules = load_tierc_rules(TIERC_RULES_FIXTURE)
         catalog = build_rules_catalog(rules)
         assert validate_rules_catalog(catalog) is None
         assert len(catalog) == len(rules.rules)
@@ -1472,18 +1734,18 @@ class TestCliRulesListExtras:
     def test_rules_json_is_built_from_the_same_load_as_the_hash(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
-        from spirrow_mindwire.decider import questions as questions_mod
+        from spirrow_mindwire.decider import rules_source as rules_source_mod
 
         base = self._base()
         base._write_rules(tmp_path, _CATALOG_FIXTURE.read_bytes())
-        real = questions_mod.load_tierc_rules
-        calls: list[Path] = []
+        real = rules_source_mod.TierCRulesSource.load
+        calls: list[object] = []
 
-        def counting(path: Path) -> Any:
-            calls.append(path)
-            return real(path)
+        def counting(self: Any) -> Any:
+            calls.append(self)
+            return real(self)
 
-        monkeypatch.setattr(questions_mod, "load_tierc_rules", counting)
+        monkeypatch.setattr(rules_source_mod.TierCRulesSource, "load", counting)
         extras = base._run(monkeypatch, capsys)
         assert len(calls) == 1  # the list does not re-read the file
         assert extras["rules_hash"] == _CATALOG_FIXTURE_SHA256
@@ -1544,7 +1806,7 @@ class TestCliRulesListExtras:
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         extras = self._base()._run(monkeypatch, capsys)
-        assert extras["rules_hash_error"].startswith("TierCRulesError:")
+        assert extras["rules_hash_error"].startswith("TierCRulesSourceError:")
         assert "rules_json" not in extras
         assert "rules_list_error" not in extras
 
@@ -1571,6 +1833,171 @@ class TestCliRulesListExtras:
         )
         assert "rules_json" not in extras
         assert "rules_list_error" not in extras
+
+
+class TestCliRulesOrigin:
+    """T11 (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 Obj-1-2): the PUT carries the
+    version Jev judged with (``rules_origin=judged``) even when ``main`` has moved since, reads
+    the current version only when there is no judgement (``fetched``), and never fetches."""
+
+    _V2 = _RULES_TOML + b'\n[[rule]]\nid = "rule_3"\ntext = "new article"\n'
+    _KEY = ("spirrow-voxelworld", "T-slope-extension-dead-mode", "msg-2")  # head_msg_id_read
+
+    def _base(self) -> TestCliRulesHashExtras:
+        return TestCliRulesHashExtras()
+
+    def _annotate(self, tmp_path: Path, *, commit: str | None, sha: str | None) -> None:
+        from spirrow_mindwire.decider.annotation import TierCAnnotation, append_annotation
+
+        append_annotation(
+            self._base()._data_dir(tmp_path) / "state" / "tierc_annotations.jsonl",
+            TierCAnnotation(
+                project=self._KEY[0],
+                thread_id=self._KEY[1],
+                msg_id=self._KEY[2],
+                ask_score=0.7,
+                matched_rule="rule_1",
+                questions_version="tierc-v5",
+                decision_id="d-1",
+                logged_at="2026-12-11T00:00:00+00:00",
+                rules_sha256=sha,
+                rules_commit=commit,
+                rules_via="clone",
+            ),
+        )
+
+    def _judged_setup(
+        self, tmp_path: Path, *, snapshot: bool
+    ) -> tuple[TestCliRulesHashExtras, str, str]:
+        from test_tierc_rules_source import _git
+
+        from spirrow_mindwire.decider.questions import parse_tierc_rules
+
+        base = self._base()
+        base._write_rules(tmp_path)
+        commit = _git(base.docs.clone, "rev-parse", "refs/remotes/origin/main")
+        sha = parse_tierc_rules(_RULES_TOML, source="t").sha256
+        self._annotate(tmp_path, commit=commit, sha=sha)
+        if snapshot:
+            snaps = base._data_dir(tmp_path) / "decider" / "rules"
+            snaps.mkdir(parents=True, exist_ok=True)
+            (snaps / f"{sha}.toml").write_bytes(_RULES_TOML)
+        # main moves on, and the Conductor's clone has fetched it.
+        base.docs.publish(self._V2, "v2")
+        _git(base.docs.clone, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        return base, commit, sha
+
+    def test_judged_version_is_sent_after_main_moved(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base, commit, sha = self._judged_setup(tmp_path, snapshot=True)
+        extras = base._run(monkeypatch, capsys)
+        assert (extras["rules_hash"], extras["rules_commit"], extras["rules_origin"]) == (
+            sha,
+            commit,
+            "judged",
+        )
+        assert [r["id"] for r in json.loads(extras["rules_json"])] == ["rule_1", "rule_2"]
+
+    def test_judged_without_snapshot_sends_the_version_but_no_list(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base, commit, sha = self._judged_setup(tmp_path, snapshot=False)
+        extras = base._run(monkeypatch, capsys)
+        assert (extras["rules_hash"], extras["rules_commit"]) == (sha, commit)
+        assert extras["rules_origin"] == "judged" and extras["rules_snapshot"] == "missing"
+        assert "rules_json" not in extras and "rules_list_error" in extras
+
+    def test_judged_with_a_tampered_snapshot_sends_no_list(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        base, _commit, sha = self._judged_setup(tmp_path, snapshot=True)
+        snap = base._data_dir(tmp_path) / "decider" / "rules" / f"{sha}.toml"
+        snap.write_bytes(self._V2)
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == sha and extras["rules_snapshot"] == "mismatch"
+        assert "rules_json" not in extras
+
+    def test_judgement_without_a_rules_version_withholds_current_rules(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """#694 PR-gate round 1 Obj-1: a pre-migration annotation (no ``rules_sha256`` / no
+        ``rules_commit``) is a judgement whose version is unknown — the current rules are not
+        sent in its place."""
+        base = self._base()
+        base._write_rules(tmp_path)
+        self._annotate(tmp_path, commit=None, sha=None)
+        extras = base._run(monkeypatch, capsys)
+        assert "rules_hash_error" in extras
+        for key in ("rules_hash", "rules_commit", "rules_origin", "rules_json"):
+            assert key not in extras
+
+    def test_judgement_with_hash_but_no_commit_keeps_the_judged_hash(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """#694 PR-gate round 1 Obj-1: a known judged hash is kept; no commit is invented."""
+        from test_tierc_rules_source import _git
+
+        base = self._base()
+        base._write_rules(tmp_path)
+        sha = load_tierc_rules_sha_bytes(_RULES_TOML)
+        self._annotate(tmp_path, commit=None, sha=sha)
+        snaps = base._data_dir(tmp_path) / "decider" / "rules"
+        snaps.mkdir(parents=True, exist_ok=True)
+        (snaps / f"{sha}.toml").write_bytes(_RULES_TOML)
+        base.docs.publish(self._V2, "v2")
+        _git(base.docs.clone, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        extras = base._run(monkeypatch, capsys)
+        assert (extras["rules_hash"], extras["rules_origin"]) == (sha, "judged")
+        assert "rules_commit" not in extras
+        assert [r["id"] for r in json.loads(extras["rules_json"])] == ["rule_1", "rule_2"]
+
+    def test_unreadable_annotation_store_withholds_current_rules(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """#694 PR-gate round 1 Obj-1: an annotation store that exists but cannot be read is not
+        confirmed absence."""
+        base = self._base()
+        base._write_rules(tmp_path)
+        store = base._data_dir(tmp_path) / "state" / "tierc_annotations.jsonl"
+        store.mkdir(parents=True)  # exists, but opening it raises OSError
+        extras = base._run(monkeypatch, capsys)
+        assert "annotation store unreadable" in extras["rules_hash_error"]
+        for key in ("rules_hash", "rules_commit", "rules_origin", "rules_json"):
+            assert key not in extras
+
+    def test_no_judgement_reads_the_clone_without_fetching(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        from test_tierc_rules_source import _git
+
+        base = self._base()
+        path = base._write_rules(tmp_path)
+        before = _git(base.docs.clone, "rev-parse", "refs/remotes/origin/main")
+        base.docs.publish(self._V2, "v2")  # on the remote only: the CLI must not fetch it
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_origin"] == "fetched"
+        assert extras["rules_commit"] == before
+        assert extras["rules_hash"] == load_tierc_rules_sha_bytes(_RULES_TOML)
+        assert path.read_bytes() == self._V2  # (the work tree moved on; the clone did not)
+        assert _git(base.docs.clone, "rev-parse", "refs/remotes/origin/main") == before
+
+    def test_local_rules_file_is_never_read(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """T6 (PUT side): ``<data_dir>/config/tierc_rules.toml`` is not the source."""
+        base = self._base()
+        base._write_rules(tmp_path)
+        local = base._config_toml(tmp_path).with_name("tierc_rules.toml")
+        local.write_bytes(self._V2)
+        extras = base._run(monkeypatch, capsys)
+        assert extras["rules_hash"] == load_tierc_rules_sha_bytes(_RULES_TOML)
+
+
+def load_tierc_rules_sha_bytes(data: bytes) -> str:
+    from spirrow_mindwire.decider.questions import parse_tierc_rules
+
+    return parse_tierc_rules(data, source="t").sha256
 
 
 def load_tierc_rules_sha(path: Path) -> str:
