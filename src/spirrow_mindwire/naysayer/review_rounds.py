@@ -81,8 +81,13 @@ before and after it in the same procedure. A fix that breaks something elsewhere
 blocking objection from your previous review that the change did not fix is still in scope. Do \
 not re-review the rest. If you notice a blocking defect outside the scope that round 1 could \
 have found, you may raise it marked `LATE:` in the prose and with "late": true in the objection \
-block. Do not raise advisory objections outside the scope. A LATE objection is a new objection \
-with its own hand-back allowance.
+block. Do not raise advisory objections outside the scope. On a pull request a LATE objection is \
+a new objection with its own hand-back allowance; on a design thread it shares the thread's one \
+hand-back.
+
+When the author of a design answers a blocking objection `採用=none — <reason>`, do not raise it \
+as blocking again unless the record now shows that the reason is wrong. This does not cover a \
+security risk or damage that cannot be undone.
 
 For every blocking objection give the author options, not an instruction: the smallest fix \
 (`fix_min`); a cut that removes the defect by dropping or narrowing the feature or step \
@@ -127,6 +132,18 @@ one revision rather than one at a time: \
 1-based position in that round's objections array, and as-proposed means you used the \
 naysayer's proposal unchanged. Say why you chose it."""
 
+# T-pr-review-threads-outlive-their-prs rounds 77-93 (Takahito 2026-12-22): design threads only, so
+# ``none`` is not offered on a pull request, where the gate's blocking objections must be fixed.
+AUTHOR_DESIGN_RULE = """\
+On a design thread, only blocking objections need such a line; an advisory objection is a \
+suggestion you may take or leave without answering it. You may also decline a blocking objection \
+with `採用=none — <reason>` when it does not show that the text, followed as written, misses its \
+goal, creates a security risk or does damage that cannot be undone. When a fix would add a step to \
+a procedure, take the cut by default; choose min only if you can say why the goal needs that step. \
+Cover a rare state with one line, "if it is not as expected, stop and report", not with a \
+procedure for it. Before you write a procedure, run the read-only checks that settle its open \
+questions and paste their output."""
+
 AUTHOR_OBJECTION_LINE_RULE_PR = (
     AUTHOR_OBJECTION_LINE_RULE
     + """ On a pull request these lines go under a `Gate objections round N` heading in the PR \
@@ -140,10 +157,14 @@ it settles nothing by itself."""
 )
 
 
-def render_review_round_line(round_number: int, after_msg_id: str) -> str:
-    """The D2 line for a design-thread round >= 2. Round 1 carries no line at all."""
+def render_review_round_line(round_number: int, after_msg_id: str, hand_backs: int) -> str:
+    """The D2 line for a design-thread round >= 2. Round 1 carries no line at all.
+
+    ``hand_backs`` is the naysayer's hand-backs to the proposer since its latest go to the
+    implementer: the number its one-hand-back bound is read against (``conductor.handoff``).
+    """
     scope = f"{after_msg_id} より後の全投稿（作者を問わない）"  # noqa: RUF001
-    return f"REVIEW ROUND: {round_number} / SCOPE: {scope}"
+    return f"REVIEW ROUND: {round_number} / HAND-BACKS SINCE LAST GO: {hand_backs} / SCOPE: {scope}"
 
 
 # ── Reader (D3) ───────────────────────────────────────────────────────────────────────────────
