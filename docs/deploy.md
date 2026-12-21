@@ -114,6 +114,7 @@ Set by `deploy/run-conductor.ps1`; secrets must be supplied externally.
 | `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` | **YES** | Discord webhook the sweep posts human-handoff alerts to (see *Human-handoff notifications*). Read from the **User** env scope by the wrapper, so set it with `[Environment]::SetEnvironmentVariable(...,'User')`, not a session variable. Unset = notifications silently skipped |
 | `MINDWIRE_NOTIFY_PROXY` | no | proxy used for the webhook POST (default `http://127.0.0.1:3128`) |
 | `MINDWIRE_WIP_GC` | no | WIP leftover cleanup mode: `off` / `shadow` / `on`. Unset or any other value is `shadow`. Read by `scripts/wip_gc.py` from the sweep's environment: set it with `[Environment]::SetEnvironmentVariable('MINDWIRE_WIP_GC','on','User')`; each scheduled tick is a new process and picks it up. See *WIP leftover cleanup (wip_gc)* |
+| `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK` | no | `on` makes the sweep send the decision-material PUT on an `operator_work_to_human` stop (`head_msg_id`, `parked_lane=operator_work`, the `HUMAN-TASK:` text as `operator_task`), and send `precedents_hash` on every material PUT when the head's marker carries one in magickit's `pv1:` form. Unset or any other value is off, and off sends exactly what was sent before (T-discretion-precedents-inject-into-role-turns PR-3). Turn it on only after magickit's A-6 / B-6 receiving side is deployed; check `deploy_history` first. Set it in the User scope like `MINDWIRE_WIP_GC` |
 
 ## Config
 

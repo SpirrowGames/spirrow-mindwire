@@ -492,6 +492,30 @@ def _parked_lane_extras(head_body: str) -> dict[str, str]:
     return out
 
 
+#: The envelope extras keys carrying the head's precedents marker (T-discretion-precedents-inject-
+#: into-role-turns PR-3; rev.2 D-3, msg-11553: the PUT copies the marker of the head the CLI read).
+#: Only :func:`main` writes them, like :data:`_PARKED_LANE_KEYS`: a same-named key from the composer
+#: is dropped. They are LOCAL until the wrapper's ``MINDWIRE_MATERIAL_PUT_OPERATOR_WORK`` switch is
+#: on: ``Get-PrecedentsHashField`` in ``deploy/run-conductor-scheduled.ps1`` decides what is sent.
+_PRECEDENTS_KEYS: tuple[str, ...] = (
+    "precedents_state",
+    "precedents_hash",
+    "precedents_injected_hash",
+)
+
+
+def _precedents_extras(head_body: str) -> dict[str, str]:
+    """The head's precedents marker as envelope extras (rev.2 D-3).
+
+    A head with no marker (Fermi, a person, a relay) gives no key at all, never an empty one
+    (``tests/test_operator_material.py::test_cli_precedents_extras_absent_without_marker``).
+    Hashes appear only for ``state=ok``, as on the marker (:func:`marker_fields`).
+    """
+    from spirrow_mindwire.precedents import marker_fields, parse_precedents_marker
+
+    return {k: str(v) for k, v in marker_fields(parse_precedents_marker(head_body)).items()}
+
+
 #: The envelope extras keys carrying the v2 Tier-C rule file hash (T-material-put-sends-rules-hash,
 #: Bohr msg-9992 §1-§2 / msg-9994, Einstein msg-9993 / approved). Only :func:`main` writes them:
 #: a same-named key from the composer is dropped, then the CLI's own values are put in.
@@ -745,6 +769,8 @@ def main(argv: list[str] | None = None) -> int:
     # Parked-lane keys (_PARKED_LANE_KEYS): written AFTER the composer-extras merge below so the
     # tail fetch is their only source (Bohr msg-6236 §4).
     parked_extras: dict[str, str] = {}
+    # Precedents keys (_PRECEDENTS_KEYS): same single-source rule as the parked-lane keys.
+    precedents_extras: dict[str, str] = {}
     if args.tail > 0:
         try:
             (
@@ -799,9 +825,10 @@ def main(argv: list[str] | None = None) -> int:
                 # the lane on the material and ``head_msg_id_read`` cannot describe two different
                 # messages. Classified on the pre-cap body: the markers sit at the end. A fetcher
                 # that returns no raw body falls back to the (possibly capped) tail body.
-                parked_extras = _parked_lane_extras(
-                    head_body_raw if head_body_raw is not None else fetched_tail[-1].body
-                )
+                head_body = head_body_raw if head_body_raw is not None else fetched_tail[-1].body
+                parked_extras = _parked_lane_extras(head_body)
+                # PR-3 (rev.2 D-3): the precedents marker of the same head, same branch.
+                precedents_extras = _precedents_extras(head_body)
 
     composer = _build_composer(
         args.backend,
@@ -828,6 +855,11 @@ def main(argv: list[str] | None = None) -> int:
     if parked_extras or any(k in envelope.extras for k in _PARKED_LANE_KEYS):
         merged = {k: v for k, v in envelope.extras.items() if k not in _PARKED_LANE_KEYS}
         merged.update(parked_extras)
+        envelope = dataclasses.replace(envelope, extras=merged)
+    # The precedents keys follow the parked-lane rule: the fetched head is their only source.
+    if precedents_extras or any(k in envelope.extras for k in _PRECEDENTS_KEYS):
+        merged = {k: v for k, v in envelope.extras.items() if k not in _PRECEDENTS_KEYS}
+        merged.update(precedents_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The rules-hash keys (_RULES_HASH_KEYS) are this CLI's alone, like the parked-lane keys: drop
     # any the composer returned, then put in the values computed here (Obj-1-3, msg-9994).
