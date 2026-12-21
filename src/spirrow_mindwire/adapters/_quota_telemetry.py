@@ -1,0 +1,331 @@
+"""C1: Claude subscription rate-limit observations, written to local telemetry only.
+
+T-quota-aware-backend-swap-claude-codex, stage 1, W3 (PR B). Design: Bohr msg-12345 §2,
+msg-12347 Obj-5-3 / Obj-5-4, msg-12512 §2, msg-12516 Obj-8-1 (Einstein msg-12517 / msg-12671).
+
+**What this records.** The Claude Agent SDK surfaces the CLI's ``rate_limit_event`` as a
+:class:`claude_agent_sdk.RateLimitEvent`. The adapter hands every such event to
+:meth:`QuotaTelemetry.on_rate_limit` while it drains a turn, and after the turn calls
+:meth:`QuotaTelemetry.flush_after_turn`, which writes one log line per kept event and one
+per-turn summary line. Nothing is sent to Magickit: the external write path is only built
+once check 5 of the thread's open-checks list holds (msg-12512 §2).
+
+**Reader and surface.** The reader is the operator reading the conductor's local log
+(``quota-telemetry`` lines) during the stage-1 preliminary study. This module never posts to
+a chatroom thread.
+
+**Field rules (the Tier A boundary).** A line carries numbers, UTC times, a logical host
+name and enum codes only: no exception text, no raw event, no ``raw`` dict, no session or
+account identifier. The exact key set is :data:`QUOTA_LOG_KEYS`, pinned by
+``tests/test_quota_telemetry.py::test_event_line_carries_exactly_the_pinned_keys``.
+
+- ``window``: only ``five_hour`` and ``seven_day`` are kept; ``seven_day_opus``,
+  ``seven_day_sonnet``, ``overage`` and unknown types are dropped (msg-12345 §2), counted
+  only in the summary's ``dropped`` count.
+- ``observed_at`` is always ``null``: the event carries no time of its own (msg-12347
+  Obj-5-3). The time this process received it is ``received_at``. C1 therefore adds nothing
+  to the formal stage-1 aggregation, however many events arrive.
+- ``attribution`` is always ``unconfirmed`` and there is no ``quota_target``: no role's C1
+  is bound to an account (msg-12516 Obj-8-1). ``host`` tells machines apart only.
+- ``used_percent``: see :data:`UTILIZATION_UNIT_CONFIRMED_SDK_VERSIONS`.
+- ``received_count`` / ``interval_s``: the preliminary metrics (does a value arrive, how many,
+  how far apart), per window, over this session.
+
+**INV-0.** With ``MINDWIRE_QUOTA_TELEMETRY_HOST`` unset, :func:`quota_telemetry_from_env`
+returns ``None``, the adapter passes no rate-limit callback to the drain, and nothing here
+runs — pinned by ``tests/test_quota_telemetry.py::test_inv0_unset_env_collects_and_logs_nothing``.
+
+**Never fails a turn.** :meth:`QuotaTelemetry.on_rate_limit` and
+:meth:`QuotaTelemetry.flush_after_turn` swallow every exception, and the flush returns within
+its budget (2 s by default) even when the log handler blocks — pinned by
+``tests/test_quota_telemetry.py::test_flush_returns_within_budget_when_handler_blocks`` and
+``tests/test_quota_telemetry.py::test_flush_swallows_a_raising_handler``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from importlib import metadata
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+ENV_HOST = "MINDWIRE_QUOTA_TELEMETRY_HOST"
+"""Logical name of the machine running the turn. Unset = C1 off (INV-0)."""
+
+POST_TURN_BUDGET_S = 2.0
+"""Upper bound on the post-turn write (msg-12345 §2: 待ち時間の上限は 2 秒)."""
+
+SOURCE = "sdk_event"
+
+QUOTA_WINDOWS: frozenset[str] = frozenset({"five_hour", "seven_day"})
+
+RESULT_OK = "ok"
+RESULT_NO_FIELD = "no_field"
+RESULT_SCHEMA_MISMATCH = "schema_mismatch"
+RESULT_CODES: frozenset[str] = frozenset({RESULT_OK, RESULT_NO_FIELD, RESULT_SCHEMA_MISMATCH})
+"""The reason codes C1 can emit (``schema_mismatch``: msg-12347 Obj-5-4)."""
+
+ATTRIBUTION_UNCONFIRMED = "unconfirmed"
+
+UTILIZATION_UNIT_CONFIRMED_SDK_VERSIONS: frozenset[str] = frozenset({"0.1.77"})
+"""SDK versions whose bundled CLI was read to confirm ``utilization`` is a 0-1 fraction.
+
+Read at ``origin/develop`` f0a0028f on 2026-12-18, in the ``claude.exe`` bundled with
+``claude_agent_sdk`` 0.1.77: the CLI sets ``utilization`` to
+``Number(anthropic-ratelimit-unified-<5h|7d>-utilization)``, compares it against warning
+thresholds ``0.9`` / ``0.75`` / ``0.5`` / ``0.25``, and builds the statusLine's
+``rate_limits.<window>.used_percentage`` as ``utilization*100``. The SDK passes the value
+through unchanged (``info.get("utilization")``). That reading is history, not a test.
+
+Under any other installed SDK version the unit is unconfirmed again, so ``used_percent`` is
+``null`` with ``result_code=schema_mismatch`` (msg-12347 Obj-5-4) — pinned by
+``tests/test_quota_telemetry.py::test_unconfirmed_sdk_version_is_schema_mismatch``."""
+
+QUOTA_LOG_KEYS: frozenset[str] = frozenset(
+    {
+        "source",
+        "window",
+        "used_percent",
+        "resets_at",
+        "observed_at",
+        "received_at",
+        "host",
+        "result_code",
+        "attribution",
+        "received_count",
+        "interval_s",
+    }
+)
+"""The exact key set of one event line."""
+
+_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+def _installed_sdk_version() -> str | None:
+    try:
+        return metadata.version("claude-agent-sdk")
+    except Exception:
+        return None
+
+
+def quota_telemetry_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    sdk_version: Callable[[], str | None] = _installed_sdk_version,
+) -> QuotaTelemetry | None:
+    """Build the per-session collector, or ``None`` when C1 is off.
+
+    Off when ``MINDWIRE_QUOTA_TELEMETRY_HOST`` is unset or empty (INV-0), and also when it is
+    not a logical name (lowercase letters, digits and ``-``, at most 63 characters): a value
+    that does not look like a logical name may be a hostname or an address, which must not
+    reach a log line, so it is refused with a warning that does not echo it.
+    """
+    env = os.environ if environ is None else environ
+    host = env.get(ENV_HOST, "")
+    if not host:
+        return None
+    if not _HOST_RE.match(host):
+        logger.warning(
+            "quota-telemetry disabled: %s is not a logical name (value not logged)", ENV_HOST
+        )
+        return None
+    version = sdk_version()
+    return QuotaTelemetry(
+        host=host,
+        unit_confirmed=version is not None and version in UTILIZATION_UNIT_CONFIRMED_SDK_VERSIONS,
+    )
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return None if dt is None else dt.astimezone(UTC).isoformat()
+
+
+def _is_number(v: object) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+@dataclass(frozen=True)
+class QuotaObservation:
+    """One kept event, already reduced to the allowed fields."""
+
+    window: str
+    used_percent: float | None
+    resets_at: datetime | None
+    received_at: datetime
+    result_code: str
+    received_count: int
+    interval_s: float | None
+
+    def log_fields(self, host: str) -> dict[str, Any]:
+        """Exactly :data:`QUOTA_LOG_KEYS`, built from named fields only."""
+        return {
+            "source": SOURCE,
+            "window": self.window,
+            "used_percent": self.used_percent,
+            "resets_at": _iso(self.resets_at),
+            "observed_at": None,
+            "received_at": _iso(self.received_at),
+            "host": host,
+            "result_code": self.result_code,
+            "attribution": ATTRIBUTION_UNCONFIRMED,
+            "received_count": self.received_count,
+            "interval_s": self.interval_s,
+        }
+
+
+def reduce_rate_limit_info(
+    info: Any, *, unit_confirmed: bool
+) -> tuple[str, float | None, datetime | None, str] | None:
+    """Reduce a ``RateLimitInfo`` to ``(window, used_percent, resets_at, result_code)``.
+
+    ``None`` when the window is not one C1 keeps. Reads three named attributes only;
+    ``raw`` and the overage fields are never touched.
+    """
+    window = getattr(info, "rate_limit_type", None)
+    if window not in QUOTA_WINDOWS:
+        return None
+    util = getattr(info, "utilization", None)
+    resets = getattr(info, "resets_at", None)
+    code = RESULT_OK
+    resets_at: datetime | None = None
+    if resets is None:
+        code = RESULT_NO_FIELD
+    elif _is_number(resets):
+        try:
+            resets_at = datetime.fromtimestamp(float(resets), tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            code = RESULT_SCHEMA_MISMATCH
+    else:
+        code = RESULT_SCHEMA_MISMATCH
+    used_percent: float | None = None
+    if util is None:
+        if code == RESULT_OK:
+            code = RESULT_NO_FIELD
+    elif not _is_number(util) or not unit_confirmed:
+        code = RESULT_SCHEMA_MISMATCH
+    else:
+        pct = float(util) * 100.0
+        if 0.0 <= pct <= 100.0:
+            used_percent = pct
+        else:
+            code = RESULT_SCHEMA_MISMATCH
+    if code == RESULT_SCHEMA_MISMATCH:
+        used_percent = None
+    return window, used_percent, resets_at, code
+
+
+@dataclass
+class QuotaTelemetry:
+    """Per-session C1 collector. Built by :func:`quota_telemetry_from_env` at spawn."""
+
+    host: str
+    unit_confirmed: bool
+    now: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
+    _pending: list[QuotaObservation] = field(default_factory=list)
+    _counts: dict[str, int] = field(default_factory=dict)
+    _last_received: dict[str, datetime] = field(default_factory=dict)
+    _turn_events: int = 0
+    _turn_dropped: int = 0
+
+    def on_rate_limit(self, event: Any) -> None:
+        """Record one ``RateLimitEvent`` received during the drain. Never raises."""
+        try:
+            self._turn_events += 1
+            reduced = reduce_rate_limit_info(
+                getattr(event, "rate_limit_info", None), unit_confirmed=self.unit_confirmed
+            )
+            if reduced is None:
+                self._turn_dropped += 1
+                return
+            window, used_percent, resets_at, code = reduced
+            received_at = self.now()
+            count = self._counts.get(window, 0) + 1
+            self._counts[window] = count
+            prev = self._last_received.get(window)
+            self._last_received[window] = received_at
+            self._pending.append(
+                QuotaObservation(
+                    window=window,
+                    used_percent=used_percent,
+                    resets_at=resets_at,
+                    received_at=received_at,
+                    result_code=code,
+                    received_count=count,
+                    interval_s=None
+                    if prev is None
+                    else round((received_at - prev).total_seconds(), 3),
+                )
+            )
+        except Exception:  # telemetry must never fail the turn
+            return
+
+    def _take_lines(self) -> list[str]:
+        pending, self._pending = self._pending, []
+        events, dropped = self._turn_events, self._turn_dropped
+        self._turn_events = 0
+        self._turn_dropped = 0
+        lines = [
+            "quota-telemetry event "
+            + " ".join(f"{k}={v}" for k, v in sorted(o.log_fields(self.host).items()))
+            for o in pending
+        ]
+        lines.append(
+            f"quota-telemetry turn host={self.host} source={SOURCE} rate_limit_events={events} "
+            f"kept={len(pending)} dropped={dropped}"
+        )
+        return lines
+
+    async def flush_after_turn(self, *, budget_s: float = POST_TURN_BUDGET_S) -> None:
+        """Write this turn's lines, waiting at most ``budget_s``. Never raises.
+
+        The write runs on a daemon thread so a blocked log handler can neither hold the turn
+        past the budget nor keep the process from exiting; past the budget the lines are
+        abandoned: the turn never waits on telemetry past the msg-12345 §2 ceiling.
+        """
+        try:
+            lines = self._take_lines()
+            loop = asyncio.get_running_loop()
+            done: asyncio.Future[None] = loop.create_future()
+
+            def _settle() -> None:
+                if not done.done():
+                    done.set_result(None)
+
+            def _write() -> None:
+                try:
+                    for line in lines:
+                        logger.info("%s", line)
+                except Exception:
+                    pass
+                finally:
+                    with contextlib.suppress(RuntimeError):  # loop already closed
+                        loop.call_soon_threadsafe(_settle)
+
+            threading.Thread(target=_write, name="quota-telemetry", daemon=True).start()
+            await asyncio.wait_for(asyncio.shield(done), timeout=budget_s)
+        except Exception:  # includes TimeoutError: past the budget the lines are dropped
+            return
+
+
+__all__ = [
+    "ATTRIBUTION_UNCONFIRMED",
+    "ENV_HOST",
+    "POST_TURN_BUDGET_S",
+    "QUOTA_LOG_KEYS",
+    "QUOTA_WINDOWS",
+    "RESULT_CODES",
+    "UTILIZATION_UNIT_CONFIRMED_SDK_VERSIONS",
+    "QuotaObservation",
+    "QuotaTelemetry",
+    "quota_telemetry_from_env",
+    "reduce_rate_limit_info",
+]

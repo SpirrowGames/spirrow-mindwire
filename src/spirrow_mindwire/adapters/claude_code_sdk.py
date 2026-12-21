@@ -43,6 +43,7 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     PermissionResultAllow,
     PermissionResultDeny,
+    RateLimitEvent,
     ResultMessage,
     SystemMessage,
     TextBlock,
@@ -95,6 +96,7 @@ from ._connect_budget import (
     connect_bounded,
 )
 from ._env_scrub import scrubbed_secret_env
+from ._quota_telemetry import QuotaTelemetry, quota_telemetry_from_env
 from ._sdk_result import (
     SdkIsErrorSignal,
     capture_is_error_detail,
@@ -195,6 +197,8 @@ class _Session:
     # ``ClaudeAgentOptions``.
     options: Any = None
     error: ErrorInfo | None = None
+    # C1 (T-quota-aware-backend-swap-claude-codex W3): ``None`` when C1 is off (INV-0).
+    quota: QuotaTelemetry | None = None
     # T45 (loop side): the Claude Code session UUID from the SDK's
     # ``SystemMessage(subtype="init")``. Not ``session_id`` — that name belongs to
     # mindwire's per-spawn ULID on the handle (Bohr msg-4884 §2).
@@ -254,6 +258,7 @@ async def _drain_reply(
     *,
     turn_timeout_seconds: float | None = None,
     on_init: Callable[[str], None] | None = None,
+    on_rate_limit: Callable[[Any], None] | None = None,
 ) -> str:
     """Drain one SDK response, returning the concatenated assistant text.
 
@@ -280,6 +285,10 @@ async def _drain_reply(
     It is called before the turn's outcome is known, so the UUID is recorded
     even for a turn that then fails — that is the turn someone will want to find
     the transcript of.
+
+    ``on_rate_limit`` (T-quota-aware-backend-swap-claude-codex W3) is called with every
+    ``RateLimitEvent`` in the stream. ``None`` (the default, and what the adapters pass when
+    C1 is off) leaves the drain exactly as before.
     """
     if turn_timeout_seconds is not None:
         # PR-gate #299 round 2 blocker: ``asyncio.wait_for`` cannot tell OUR
@@ -298,7 +307,12 @@ async def _drain_reply(
         timeout_ctx = asyncio.timeout(turn_timeout_seconds)
         try:
             async with timeout_ctx:
-                return await _drain_reply(client, turn_timeout_seconds=None, on_init=on_init)
+                return await _drain_reply(
+                    client,
+                    turn_timeout_seconds=None,
+                    on_init=on_init,
+                    on_rate_limit=on_rate_limit,
+                )
         except TimeoutError as exc:
             if timeout_ctx.expired():
                 raise SdkTurnTimeoutError(
@@ -315,6 +329,9 @@ async def _drain_reply(
                     chunks.append(block.text)
         elif isinstance(msg, ResultMessage):
             final = msg
+        elif isinstance(msg, RateLimitEvent):
+            if on_rate_limit is not None:
+                on_rate_limit(msg)
         elif on_init is not None and (uuid := _init_session_uuid(msg)) is not None:
             on_init(uuid)
     if final is None:
@@ -630,6 +647,7 @@ class ClaudeCodeSdkAdapter:
             # reply without asking the agent to declare it (D3 / msg-805).
             options=options,
             telemetry=telemetry,
+            quota=quota_telemetry_from_env(),
         )
         # T43: connect() has returned, so this handle is usable now.
         await _emit_observational(
@@ -712,7 +730,11 @@ class ClaudeCodeSdkAdapter:
             prompt = _build_prompt(event, session.own_role)
             log_prompt(event, prompt, session.telemetry)
             await session.client.query(prompt)
-            body = await _drain_reply(session.client, on_init=observed_uuid.append)
+            body = await _drain_reply(
+                session.client,
+                on_init=observed_uuid.append,
+                on_rate_limit=None if session.quota is None else session.quota.on_rate_limit,
+            )
             await log_context_usage(session.client, session.telemetry)
         except SdkIsErrorSignal as sig:
             session.state = SessionState.FAILED
@@ -738,6 +760,8 @@ class ClaudeCodeSdkAdapter:
             # T45: recorded on success AND failure — a failed turn is the one whose
             # transcript someone will go looking for.
             await _note_cc_session_uuid(session, handle, next(iter(observed_uuid), None))
+            if session.quota is not None:
+                await session.quota.flush_after_turn()
 
         # on_reply outside the SDK-drain try but still inside a try — the
         # pre-change comment ("on_reply is inside the try: a raising dispatcher
