@@ -20,6 +20,7 @@ latest result, or a later switch to the human (v6 §4, v7 §2).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -36,7 +37,7 @@ from .final_check import (
     parse_sidecar,
     sidecar_line,
 )
-from .review_outbox import ReviewOutbox
+from .review_outbox import ReviewOutbox, validate_lines
 
 _POLL_S = 0.5
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
@@ -117,6 +118,16 @@ class FinalCheckStore:
         async with self._outbox_lock():
             return self._read_unlocked()
 
+    async def l_recorded(self, *, pr: str, head_sha: str, review_id: str | None) -> bool:
+        """:func:`verdict_recorded` over the review outbox, validated and read under its lock."""
+        async with self._outbox_lock():
+            try:
+                data = self.outbox.path.read_bytes()
+            except FileNotFoundError:
+                return False
+            validate_lines(data)  # a corrupt outbox raises, as every other reader does
+            return verdict_recorded(data, pr=pr, head_sha=head_sha, review_id=review_id)
+
     async def append(self, record: Mapping[str, Any]) -> SidecarState:
         """Append one record and fsync it, under the outbox lock.
 
@@ -145,4 +156,31 @@ class FinalCheckStore:
             return state
 
 
-__all__ = ["FinalCheckLockedError", "FinalCheckStore", "pr_lock_name"]
+def verdict_recorded(data: bytes, *, pr: str, head_sha: str, review_id: str | None) -> bool:
+    """True when the review outbox ``data`` (already validated by the caller) holds an intent for
+    ``(pr, head_sha)`` with event APPROVE / REQUEST_CHANGES whose ``submitted`` carries
+    ``review_id`` — i.e. the last verdict L went out through the wired outbox (v5 §4). A COMMENT
+    on the same head, another review id, or no ``submitted`` is ``False``. Pinned by
+    tests/test_final_check_store.py::test_verdict_recorded_*."""
+    if review_id is None or not review_id.isdigit():
+        return False
+    want = int(review_id)
+    intents: dict[str, tuple[str, str, str]] = {}
+    for raw in data.split(b"\n"):
+        if not raw.strip():
+            continue
+        rec = json.loads(raw.decode("utf-8"))
+        kind, attempt = rec.get("kind"), rec.get("attempt_id")
+        if kind == "intent":
+            intents[attempt] = (rec.get("pr"), rec.get("head_sha"), rec.get("event"))
+        elif (
+            kind == "submitted"
+            and rec.get("review_id") == want
+            and intents.get(attempt)
+            in ((pr, head_sha, "APPROVE"), (pr, head_sha, "REQUEST_CHANGES"))
+        ):
+            return True
+    return False
+
+
+__all__ = ["FinalCheckLockedError", "FinalCheckStore", "pr_lock_name", "verdict_recorded"]

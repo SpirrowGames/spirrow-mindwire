@@ -43,6 +43,7 @@ from .final_check import (
     OUTCOME_HUMAN,
     R_BACKEND_UNVERIFIED,
     R_CI_CHANGED,
+    R_FINAL_CHECK_INTERRUPTED,
     R_HEAD_MOVED,
     R_MODEL_UNAVAILABLE,
     Action,
@@ -63,7 +64,12 @@ logger = logging.getLogger(__name__)
 
 
 class ModelUnavailableError(RuntimeError):
-    """The naysayer tier refused (Lexora 502: codex out of quota or failed). Not retried."""
+    """The naysayer tier refused (Lexora 502 or another non-2xx). Not retried (v3 §1)."""
+
+
+class ModelInterruptedError(RuntimeError):
+    """The request was sent and its outcome is unknown (timeout / transport). Not retried; the
+    final check is spent and goes to the human as ``final_check_interrupted`` (v3 §1)."""
 
 
 @dataclass(frozen=True)
@@ -235,10 +241,15 @@ async def run_final_check(
             )
         try:
             reply = await ports.call_model(material.prompt)
-        except ModelUnavailableError as exc:
-            facts = dict(material.facts, model_error=str(exc)[:200])
+        except (ModelUnavailableError, ModelInterruptedError) as exc:
+            reason = (
+                R_MODEL_UNAVAILABLE
+                if isinstance(exc, ModelUnavailableError)
+                else R_FINAL_CHECK_INTERRUPTED
+            )
+            facts = dict(material.facts, model_error=" ".join(str(exc).split())[:200])
             return await _finish_human(
-                store, ports, pr, pr_slug, claim_id, (R_MODEL_UNAVAILABLE,), facts, head_sha
+                store, ports, pr, pr_slug, claim_id, (reason,), facts, head_sha
             )
         if reply.backend != ALLOWED_BACKEND:
             facts = dict(material.facts, backend=reply.backend or "unread")
@@ -340,6 +351,7 @@ __all__ = [
     "FinalCheckPorts",
     "FinalCheckResult",
     "HeadCi",
+    "ModelInterruptedError",
     "ModelReply",
     "ModelUnavailableError",
     "Prepared",

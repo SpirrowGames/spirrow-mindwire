@@ -129,3 +129,31 @@ async def test_sidecar_waits_on_outbox_lock(tmp_path: Path) -> None:
             await store.read()
     finally:
         other.release()
+
+
+def _outbox_bytes(event: str, review_id: int, head: str = H1) -> bytes:
+    import json
+
+    lines = [
+        {"v": 1, "kind": "intent", "attempt_id": "a", "pr": PR, "head_sha": head,
+         "event": event, "at": "t"},
+        {"v": 1, "kind": "submitted", "attempt_id": "a", "review_id": review_id, "at": "t"},
+    ]  # fmt: skip
+    return b"".join(json.dumps(x).encode() + b"\n" for x in lines)
+
+
+def test_verdict_recorded_matches_pr_head_event_and_review_id() -> None:
+    from spirrow_mindwire.naysayer.final_check_store import verdict_recorded
+
+    data = _outbox_bytes("REQUEST_CHANGES", 15)
+    assert verdict_recorded(data, pr=PR, head_sha=H1, review_id="15")
+    assert not verdict_recorded(data, pr=PR, head_sha=H1, review_id="16")
+    assert not verdict_recorded(data, pr=PR, head_sha="b" * 40, review_id="15")
+    assert not verdict_recorded(data, pr=PR, head_sha=H1, review_id=None)
+
+
+def test_verdict_recorded_refuses_a_comment_on_the_same_head() -> None:
+    from spirrow_mindwire.naysayer.final_check_store import verdict_recorded
+
+    data = _outbox_bytes("COMMENT", 15)
+    assert not verdict_recorded(data, pr=PR, head_sha=H1, review_id="15")

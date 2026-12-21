@@ -698,6 +698,7 @@ def build_pr_review_driver(
         max_review_rounds=g.max_review_rounds,
         review_login=g.review_login,
         shadow=g.shadow,
+        final_check=g.final_check,
     )
     # The driver owns its default output budget; pass one only when the deployment sets it.
     if g.review_max_tokens is None:
