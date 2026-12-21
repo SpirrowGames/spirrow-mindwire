@@ -152,7 +152,9 @@ from .dispatcher.event_log import (
 )
 from .dispatcher.registry import InMemoryAdapterRegistry
 from .executor_pool import ExecutorStateStore, LedgerError
+from .executor_pool.git_version_sync import GitVersionSync
 from .executor_pool.local_gate import LocalExecutorGate
+from .executor_pool.report_http import HttpReportReader
 from .git_sync import (
     GIT_SYNC_DEFERRED_EXIT_CODE,
     GitSyncDeferredError,
@@ -921,17 +923,29 @@ def build_executor_gate(settings: MindwireSettings) -> LocalExecutorGate:
 
     No ``[executors]`` → the implicit ledger (this machine, ``*``, slots 1, local), no state file.
     An explicit ledger that must not run (:class:`~.executor_pool.LedgerError`) stops startup.
+    With remote rows (unit 4c-2) the reports are read from ``[executor_pool].magickit_url`` and
+    the wanted version is the ``executor/v*`` tag this Conductor's checkout is on; neither is
+    touched without them.
     """
+    pool = settings.executor_pool
+    reader = HttpReportReader(pool.magickit_url) if pool.magickit_url else None
     try:
         return LocalExecutorGate.from_settings(
             settings.executors,
-            settings.executor_pool,
+            pool,
             hostname=socket.gethostname(),
             sweep_projects=(settings.loop.project,),
             state_store=ExecutorStateStore(settings.paths.data_dir / "state"),
+            reports=None if reader is None else reader.list_reports,
+            want_version=_conductor_tag,
         )
     except LedgerError as exc:
         raise SystemExit(f"[executors] refused: {exc}") from exc
+
+
+def _conductor_tag() -> str | None:
+    """The ``executor/v*`` tag this Conductor's own checkout is on, or ``None`` (D11)."""
+    return GitVersionSync(Path(__file__).resolve().parents[2]).running_version()
 
 
 def _runs_in_borrowed_slot(
