@@ -418,10 +418,34 @@ def _operator_fault_notice(fault: OperatorFault) -> str:
     )
 
 
-#: Upper bound, in seconds, on the session-board end attempt of a run whose rounds raised
-#: (T-session-board-rows-leak-without-host-crash D-1). Past it the attempt is abandoned and the
-#: claims it did not reach are reported as left open.
+#: Upper bound, in seconds, on how long :meth:`Conductor.run` waits for the session-board end
+#: attempt of a run whose rounds raised (T-session-board-rows-leak-without-host-crash D-1;
+#: T-naysayer-go-to-implementer-stalls-without-stop-record msg-13034 §1-5). Past it the wait is
+#: abandoned, the claims still ``pending`` are reported as left open and the attempt is asked to
+#: cancel. It bounds the wait only, not the attempt's lifetime nor the process exit.
 BOARD_CLEANUP_TIMEOUT_S = 30.0
+
+#: Why a ``pending`` claim was reported ``cleanup_incomplete`` (msg-13038 §1): how the end
+#: attempt task ended as seen by the waiter. Written to the ``session_board.row_left_open`` log
+#: line only; the :class:`RowOpenNotice` the sweep reads is unchanged.
+CLEANUP_REASON_FAILED = "failed"
+CLEANUP_REASON_CANCELLED = "cancelled"
+CLEANUP_REASON_TIMEOUT = "timeout"
+CLEANUP_REASON_INTERRUPTED = "interrupted"
+
+
+class _CleanupClaimState(StrEnum):
+    """Where one claim stands in the end attempt of a raised run (msg-13038 §1).
+
+    ``SETTLED``: the row was ended. ``LEFT_OPEN_UNCONFIRMED``: the attempt left the row open and
+    wrote #691's own record for it (``spawn_unconfirmed`` / ``exit_unconfirmed`` /
+    ``end_unconfirmed``). ``PENDING``: neither — not reached yet, or its handling raised. Only
+    the attempt writes these; only ``PENDING`` claims get ``cleanup_incomplete``, from the waiter.
+    """
+
+    PENDING = "pending"
+    SETTLED = "settled"
+    LEFT_OPEN_UNCONFIRMED = "left_open_unconfirmed"
 
 
 class ConductorDispatcher(Protocol):
@@ -1042,6 +1066,10 @@ class Conductor:
         # Identities whose spawn was refused before start on its first attempt: no process was
         # ever started under that claim, so its row can be ended without exit evidence.
         self._board_refused: set[str] = set()
+        # End attempts of raised runs that have not finished yet: held strongly so a task whose
+        # wait was abandoned is not garbage-collected mid-flight; each is removed by
+        # :meth:`_abort_cleanup_done` (msg-13034 §1-1).
+        self._abort_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._board_dispatcher: BoardDispatcher | None = None
         if session_board is not None:
             if not isinstance(dispatcher, BoardDispatcher):
@@ -1096,15 +1124,18 @@ class Conductor:
         The rounds are :meth:`_run_rounds`. When they return an outcome (any stop reason), each
         session this run claimed on the session board is halted, and its row is ended with
         ``run_ended`` only if the adapter then reports ``exit_confirmed is True`` (design v8
-        §2-2). When the rounds raise or are cancelled, the same end is attempted under a bounded
-        timeout (:data:`BOARD_CLEANUP_TIMEOUT_S`) and the original exception is re-raised
-        unchanged; a timeout, error or second cancel inside that attempt is swallowed
-        (T-session-board-rows-leak-without-host-crash D-1, replacing design v4 Obj-10-1's "a
-        raised run ends nothing"). Either way every claimed row that was not confirmed ended is
-        reported through :meth:`SessionBoard.report_row_open` (D-2). Pinned by
+        §2-2). When the rounds raise or are cancelled, the same end is attempted in a separate
+        task that ``run`` waits for at most :data:`BOARD_CLEANUP_TIMEOUT_S`, and the original
+        exception object is re-raised (``raise orig``); a timeout, error or second cancel during
+        that wait is logged and does not replace it (T-session-board-rows-leak-without-host-crash
+        D-1; T-naysayer-go-to-implementer-stalls-without-stop-record msg-13038 §2). Either way
+        every claimed row that was not confirmed ended is reported through
+        :meth:`SessionBoard.report_row_open` (D-2). Pinned by
         tests/test_conductor_session_board_wiring.py::test_raised_run_ends_confirmed_and_reraises,
-        ::test_cancelled_run_ends_and_reraises_cancel and
-        ::test_cleanup_timeout_reports_and_reraises_original.
+        ::test_cancelled_run_ends_and_reraises_cancel,
+        ::test_cleanup_timeout_reports_and_reraises_original,
+        ::test_cleanup_swallowing_cancel_does_not_hold_run and
+        ::test_cancel_while_waiting_reraises_original_runtime_error.
 
         A turn the remaining budget cannot hold is not started (:class:`_BudgetYield`, raised from
         the one place each kind of turn is dispatched) and the run stops on
@@ -1119,9 +1150,9 @@ class Conductor:
                 outcome = self._stop(
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
-        except BaseException:
+        except BaseException as orig:
             await self._end_board_sessions_after_raise(sessions)
-            raise
+            raise orig
         try:
             await self._end_board_sessions(sessions)
         finally:
@@ -1131,22 +1162,107 @@ class Conductor:
     async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
         """The end attempt of a run whose rounds raised (D-1). Never raises.
 
-        Runs in place (no separate task, so nothing outlives the run). Whatever stops it — the
-        timeout, an exception, a second cancel — is logged by type only and swallowed so the
-        caller re-raises the run's own exception; claims it did not reach are reported as
-        ``cleanup_incomplete``.
+        The attempt runs as its own task and this coroutine only waits for it, at most
+        :data:`BOARD_CLEANUP_TIMEOUT_S` (msg-13034 §1). That bounds how long :meth:`run` waits,
+        even when the attempt swallows the cancel it is sent (pinned by
+        tests/test_conductor_session_board_wiring.py::test_cleanup_swallowing_cancel_does_not_hold_run).
+        It bounds nothing else (msg-13034 §1-5): after a timeout or an interrupt the task is
+        asked to cancel but not awaited, so it can outlive the run; and ``asyncio.run`` (the
+        daemon's entry point) cancels and waits for every task left at shutdown, so an attempt
+        that keeps swallowing cancels holds up the process exit there.
         """
+        task, claims, states = self._start_abort_cleanup(sessions)
+        await self._await_board_cleanup(task, claims, states)
+
+    def _start_abort_cleanup(
+        self, sessions: dict[str, SessionHandle]
+    ) -> tuple[asyncio.Task[None], dict[str, SessionClaim], dict[str, _CleanupClaimState]]:
+        """Start the end attempt task of a raised run; every claim starts ``PENDING``."""
+        claims = dict(self._board_claims)
+        states = dict.fromkeys(claims, _CleanupClaimState.PENDING)
+        task = asyncio.create_task(self._end_board_sessions(sessions, states=states))
+        self._abort_cleanup_tasks.add(task)
+        task.add_done_callback(self._abort_cleanup_done)
+        return task, claims, states
+
+    async def _await_board_cleanup(
+        self,
+        task: asyncio.Task[None],
+        claims: dict[str, SessionClaim],
+        states: dict[str, _CleanupClaimState],
+    ) -> None:
+        """Wait for the end attempt ``task`` and record its ``PENDING`` claims. Never raises.
+
+        The one place ``cleanup_incomplete`` is written for a raised run (msg-13036 §1): once per
+        claim still ``PENDING`` after the wait, whatever ended it, with a reason from how it
+        ended (msg-13038 §1). An interrupt of the wait itself (a second cancel, …) is logged by
+        type and not re-raised: the caller re-raises the run's own exception (msg-13038 §2).
+        Pinned by tests/test_conductor_session_board_wiring.py::
+        test_cleanup_swallowing_cancel_does_not_hold_run (``timeout``),
+        ::test_cancel_while_waiting_reraises_original_runtime_error (``interrupted``),
+        ::test_cleanup_task_raising_records_failed and
+        ::test_claim_outcomes_split_within_one_attempt (``failed``) and
+        ::test_cleanup_cancelled_before_start_records_cancelled (``cancelled``).
+        """
+        thread_id = self._thread_ref.thread_id
         try:
-            async with asyncio.timeout(BOARD_CLEANUP_TIMEOUT_S):
-                await self._end_board_sessions(sessions)
-        except BaseException as exc:
+            done, _not_done = await asyncio.wait({task}, timeout=BOARD_CLEANUP_TIMEOUT_S)
+        except BaseException as interrupt:
             logger.warning(
-                "session_board.cleanup_incomplete thread=%s (%s)",
-                self._thread_ref.thread_id,
-                type(exc).__name__,
+                "session_board.cleanup_interrupted thread=%s (%s)",
+                thread_id,
+                type(interrupt).__name__,
             )
-        finally:
-            self._report_unresolved_claims()
+            self._record_pending_claims(claims, states, CLEANUP_REASON_INTERRUPTED)
+            task.cancel()
+            return
+        if not done:
+            logger.warning(
+                "session_board.cleanup_timeout thread=%s after %ss",
+                thread_id,
+                BOARD_CLEANUP_TIMEOUT_S,
+            )
+            self._record_pending_claims(claims, states, CLEANUP_REASON_TIMEOUT)
+            task.cancel()
+            return
+        # Ended in time. Cancelled (before its first step included): ``cancelled``. Raised, or
+        # returned with a claim whose own handling raised: ``failed``.
+        reason = CLEANUP_REASON_CANCELLED if task.cancelled() else CLEANUP_REASON_FAILED
+        self._record_pending_claims(claims, states, reason)
+
+    def _record_pending_claims(
+        self,
+        claims: dict[str, SessionClaim],
+        states: dict[str, _CleanupClaimState],
+        reason: str,
+    ) -> None:
+        """Report each ``PENDING`` claim once as ``cleanup_incomplete``; drop every claim."""
+        board = self._session_board
+        self._board_claims = {}
+        self._board_refused.clear()
+        if board is None:
+            return
+        for identity, claim in claims.items():
+            if states.get(identity) is _CleanupClaimState.PENDING:
+                board.report_row_open(claim, ROW_OPEN_CLEANUP_INCOMPLETE, reason=reason)
+
+    def _abort_cleanup_done(self, task: asyncio.Task[None]) -> None:
+        """Done callback of an end attempt task: release it and collect its outcome.
+
+        A cancelled task is only logged (its ``exception()`` would raise ``CancelledError``);
+        otherwise the exception is retrieved, so asyncio does not warn that it never was. Pinned
+        by tests/test_conductor_session_board_wiring.py::test_late_cleanup_exception_is_collected.
+        """
+        self._abort_cleanup_tasks.discard(task)
+        thread_id = self._thread_ref.thread_id
+        if task.cancelled():
+            logger.info("session_board.cleanup_task_cancelled thread=%s", thread_id)
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "session_board.cleanup_task_raised thread=%s (%s)", thread_id, type(exc).__name__
+            )
 
     def _report_unresolved_claims(self) -> None:
         """Report every claim :meth:`_end_board_sessions` did not settle, and drop it."""
@@ -5029,7 +5145,12 @@ class Conductor:
                 return SpawnGaveUp(notice_msg_id=posted_id)
         raise AssertionError("unreachable: the last attempt returns or raises")
 
-    async def _end_board_sessions(self, sessions: dict[str, SessionHandle]) -> None:
+    async def _end_board_sessions(
+        self,
+        sessions: dict[str, SessionHandle],
+        *,
+        states: dict[str, _CleanupClaimState] | None = None,
+    ) -> None:
         """End each claimed row whose session is confirmed gone (design v8 §2-2).
 
         Per claim: halt the session (idempotent, so the daemon's later ``aclose`` halt is a
@@ -5041,47 +5162,83 @@ class Conductor:
         the other, so a claim this loop never reached is still there for
         :meth:`_report_unresolved_claims`. Pinned by
         tests/test_conductor_session_board_wiring.py.
+
+        ``states`` is given only for the end attempt of a raised run
+        (:meth:`_start_abort_cleanup`). Then each claim's outcome is written into it, and an
+        ``Exception`` from one claim's handling is logged by type, leaves that claim
+        ``PENDING`` and the loop goes on to the next claim (pinned by
+        tests/test_conductor_session_board_wiring.py::test_claim_outcomes_split_within_one_attempt).
+        Without ``states`` (a run that returned) such an exception propagates, as before.
         """
         board = self._session_board
         dispatcher = self._board_dispatcher
         if board is None or dispatcher is None:
             return
+        refused = set(self._board_refused)
         for identity, claim in list(self._board_claims.items()):
-            handle = sessions.get(identity)
-            confirmed: bool | None = None
-            if handle is None:
-                if identity not in self._board_refused:
-                    board.report_row_open(claim, ROW_OPEN_SPAWN_UNCONFIRMED)
-                    self._board_claims.pop(identity, None)
-                    continue
-                confirmed = True
-            else:
-                try:
-                    await dispatcher.halt(handle)
-                except Exception as exc:
-                    logger.warning(
-                        "session_board.halt_raised uuid=%s identity=%s (%s: %s) — reading "
-                        "exit evidence anyway",
-                        claim.cc_session_uuid,
-                        identity,
-                        type(exc).__name__,
-                        exc,
-                    )
-                try:
-                    confirmed = (await dispatcher.health(handle)).exit_confirmed
-                except Exception as exc:
-                    logger.warning(
-                        "session_board.health_raised uuid=%s identity=%s (%s: %s)",
-                        claim.cc_session_uuid,
-                        identity,
-                        type(exc).__name__,
-                        exc,
-                    )
-            if confirmed is not True:
-                board.report_row_open(claim, ROW_OPEN_EXIT_UNCONFIRMED, confirmed)
-            elif not await board.end(claim, END_REASON_RUN_ENDED):
-                board.report_row_open(claim, ROW_OPEN_END_UNCONFIRMED, confirmed)
+            try:
+                state = await self._end_board_session(
+                    board, dispatcher, sessions.get(identity), identity in refused, claim
+                )
+            except Exception as exc:
+                if states is None:
+                    raise
+                logger.error(
+                    "session_board.claim_cleanup_raised uuid=%s identity=%s (%s)",
+                    claim.cc_session_uuid,
+                    identity,
+                    type(exc).__name__,
+                )
+                continue
+            if states is not None:
+                states[identity] = state
             self._board_claims.pop(identity, None)
+
+    @staticmethod
+    async def _end_board_session(
+        board: SessionBoard,
+        dispatcher: BoardDispatcher,
+        handle: SessionHandle | None,
+        refused: bool,
+        claim: SessionClaim,
+    ) -> _CleanupClaimState:
+        """One claim of :meth:`_end_board_sessions`: end its row, or report it left open."""
+        identity = claim.identity
+        confirmed: bool | None = None
+        if handle is None:
+            if not refused:
+                board.report_row_open(claim, ROW_OPEN_SPAWN_UNCONFIRMED)
+                return _CleanupClaimState.LEFT_OPEN_UNCONFIRMED
+            confirmed = True
+        else:
+            try:
+                await dispatcher.halt(handle)
+            except Exception as exc:
+                logger.warning(
+                    "session_board.halt_raised uuid=%s identity=%s (%s: %s) — reading "
+                    "exit evidence anyway",
+                    claim.cc_session_uuid,
+                    identity,
+                    type(exc).__name__,
+                    exc,
+                )
+            try:
+                confirmed = (await dispatcher.health(handle)).exit_confirmed
+            except Exception as exc:
+                logger.warning(
+                    "session_board.health_raised uuid=%s identity=%s (%s: %s)",
+                    claim.cc_session_uuid,
+                    identity,
+                    type(exc).__name__,
+                    exc,
+                )
+        if confirmed is not True:
+            board.report_row_open(claim, ROW_OPEN_EXIT_UNCONFIRMED, confirmed)
+            return _CleanupClaimState.LEFT_OPEN_UNCONFIRMED
+        if not await board.end(claim, END_REASON_RUN_ENDED):
+            board.report_row_open(claim, ROW_OPEN_END_UNCONFIRMED, confirmed)
+            return _CleanupClaimState.LEFT_OPEN_UNCONFIRMED
+        return _CleanupClaimState.SETTLED
 
     async def _dispatch_recording(
         self,
