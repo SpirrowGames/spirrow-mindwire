@@ -193,6 +193,7 @@ from .preflight import (
     preflight_develop_flow,
     preflight_gate,
 )
+from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
 from .repo_projects import load_repo_project_map
 from .slot_continuation import (
     SLOT_CONTINUE_REFUSED_EXIT_CODE,
@@ -437,6 +438,8 @@ def build_proposer(
     cli_path: Path | None = None,
     readonly_mcp: McpToolCaller | None = None,
     deploy_facts: DeployFactsSources | None = None,
+    obligations: ObligationsManifest | None = None,
+    etiquette: QuestionEtiquette | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -467,6 +470,10 @@ def build_proposer(
     read-only tools go into ``allowed_tools`` and the guard's exact-name set from this one
     argument. Only the proposer gets it; the implementer and the naysayer builders take no such
     argument. ``None`` attaches nothing.
+
+    ``obligations`` / ``etiquette`` (T-question-etiquette-obligations-and-jev PR-1): the proposer's
+    loop-readable obligations and the QUESTION ETIQUETTE block provider, the same two inputs the
+    implementer and the design-time naysayer get. ``None`` leaves the prompt as it was.
     """
     mcp_tools: frozenset[str] = frozenset()
     if readonly_mcp is not None:
@@ -486,6 +493,8 @@ def build_proposer(
         can_use_tool=_PathScopeGuard(root=repo_dir, mcp_tools=mcp_tools),
         readonly_mcp=readonly_mcp,
         deploy_facts=deploy_facts,
+        obligations=obligations,
+        etiquette=etiquette,
     )
 
 
@@ -499,6 +508,7 @@ def build_implementer(
     ledger_journal_dir: Path | None = None,
     turn_launch_factory: TurnLaunchFactory | None = None,
     readonly_mcp: McpToolCaller | None = None,
+    etiquette: QuestionEtiquette | None = None,
 ) -> ImplementerSdkAdapter:
     """The implementer adapter; inference base URL from env/defaults.
 
@@ -552,13 +562,19 @@ def build_implementer(
         ledger_journal=None if ledger_journal_dir is None else LedgerJournal(ledger_journal_dir),
         turn_launch_factory=turn_launch_factory,
         readonly_mcp=readonly_mcp,
+        etiquette=etiquette,
         # T-implementer-long-job-outlives-turn-budget v6 §2: a halt whose Job exit cannot be
         # confirmed ends the run with exit 7 so slot-finish does not run over a live writer.
         exit_on_unconfirmed_job=True,
     )
 
 
-def build_naysayer(repo_dir: Path, *, obligations: ObligationsManifest) -> NaysayerSdkAdapter:
+def build_naysayer(
+    repo_dir: Path,
+    *,
+    obligations: ObligationsManifest,
+    etiquette: QuestionEtiquette | None = None,
+) -> NaysayerSdkAdapter:
     """The single registry naysayer = the design-time agent (ADR-19 D-1 / driver-化 unify).
 
     The PR-review gate is no longer a registry RoleAdapter (it is the driver built by
@@ -570,7 +586,26 @@ def build_naysayer(repo_dir: Path, *, obligations: ObligationsManifest) -> Naysa
     ``obligations`` is the loop-readable obligations manifest loaded at the
     composition root and passed in by injection.
     """
-    return NaysayerSdkAdapter(cwd=repo_dir, obligations=obligations)
+    return NaysayerSdkAdapter(cwd=repo_dir, obligations=obligations, etiquette=etiquette)
+
+
+def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
+    """The QUESTION ETIQUETTE block provider the three roles share (T-question-etiquette PR-1).
+
+    It reads ``docs/platform/question-etiquette.md`` from the same read-only spirrow-docs clone as
+    the six articles (:func:`resolve_tierc_docs_clone`, ``origin/main``) with the same fetch
+    interval. No Magickit route: Magickit serves only the six articles (``get_tierc_rules``), so
+    the clone is the one route until a Magickit tool for this document exists. A missing clone or
+    file is not a startup error: the block reads UNAVAILABLE and the obligation tells the role what
+    to do then (``OBL-QUESTION-ETIQUETTE``).
+    """
+    return QuestionEtiquette(
+        CanonicalDocSource(
+            clone=resolve_tierc_docs_clone(settings),
+            docs_path=ETIQUETTE_DOCS_PATH,
+            fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
+        )
+    )
 
 
 def _resolve_role_cli_path_or_exit(configured: Path | None) -> Path | None:
@@ -833,6 +868,7 @@ def _build_dispatcher(
         # would be exactly the "correct-but-invisible fail-open" that
         # spec/process/README.md warns against.
         obligations = _load_obligations_or_exit()
+        etiquette = build_question_etiquette(settings)
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(
@@ -843,6 +879,8 @@ def _build_dispatcher(
                 deploy_facts=DeployFactsSources(
                     logs_dir=settings.paths.logs_dir, checkout_dir=daemon_checkout_dir()
                 ),
+                obligations=obligations,
+                etiquette=etiquette,
             )
         if implementer is None:
             implementer = build_implementer(
@@ -854,12 +892,13 @@ def _build_dispatcher(
                 ledger_journal_dir=settings.paths.logs_dir / JOURNAL_DIR_NAME,
                 turn_launch_factory=resolve_implementer_turn_launch(settings, repo_dir),
                 readonly_mcp=mcp,
+                etiquette=etiquette,
             )
         if naysayer is None:
             # No model / cli_path here, by design: the naysayer's independence is
             # its Lexora tier, and a newer CLI breaks that route (422). See
             # ``adapters/_cli_selection``.
-            naysayer = build_naysayer(repo_dir, obligations=obligations)
+            naysayer = build_naysayer(repo_dir, obligations=obligations, etiquette=etiquette)
 
     registry = build_registry(proposer=proposer, implementer=implementer, naysayer=naysayer)
     gateway = MagickitChatroomGateway(mcp, roster=roster)
