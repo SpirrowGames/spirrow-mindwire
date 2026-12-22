@@ -155,27 +155,37 @@ def _line_before_footer(body: str) -> tuple[str, list[str]] | None:
 
 
 _FENCE_RE = re.compile(r"^( *)(`{3,}|~{3,})(.*)$")
+_CONTAINER_FENCE_RE = re.compile(r"^ *(?:>|[*+-] |\d{1,9}[.)] ).*(?:`{3}|~{3})")
 
 
 def _inside_fence(lines: Iterable[str]) -> bool:
-    """True when the lines leave a code fence open. A fence closes only on a line of the same
-    character, at least as long as the opener, with nothing after it but whitespace, indented
-    at most 3 columns more than the opener; a backtick opener's info string has no backtick
-    (pinned by tests/test_final_check.py::test_trusted_markers_reject_fenced_*)."""
-    open_fence: tuple[str, int] | None = None
-    for line in lines:
-        match = _FENCE_RE.match(line.expandtabs(4))
+    """True when the lines leave a code fence open, or when a fence's extent is ambiguous.
+
+    Top level only: an opener or closer is indented at most 3 columns, whatever the opener's
+    own indent; a closer uses the opener's character, is at least as long, and has nothing after
+    it but whitespace; a backtick opener's info string has no backtick. A fence run indented 4+
+    outside a fence, or a fence run inside a blockquote or list item, cannot be placed without
+    the container and counts as open (rejected, the conservative side). Pinned by
+    tests/test_final_check.py::test_trusted_markers_reject_fenced_marker."""
+    open_fence: str | None = None
+    for raw in lines:
+        line = raw.expandtabs(4)
+        if open_fence is None and _CONTAINER_FENCE_RE.match(line):
+            return True
+        match = _FENCE_RE.match(line)
         if match is None:
             continue
         indent, run, rest = len(match.group(1)), match.group(2), match.group(3)
         if open_fence is None:
+            if indent > 3:
+                return True
             if not (run[0] == "`" and "`" in rest):
-                open_fence = (run[0] * len(run), indent)
+                open_fence = run
         elif (
-            run[0] == open_fence[0][0]
-            and len(run) >= len(open_fence[0])
+            indent <= 3
+            and run[0] == open_fence[0]
+            and len(run) >= len(open_fence)
             and not rest.strip()
-            and indent <= open_fence[1] + 3
         ):
             open_fence = None
     return open_fence is not None

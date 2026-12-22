@@ -18,6 +18,7 @@ from spirrow_mindwire.naysayer.final_check_driver import (
     ModelUnavailableError,
     Prepared,
     Refused,
+    human_body,
     run_final_check,
 )
 from spirrow_mindwire.naysayer.final_check_store import FinalCheckStore
@@ -267,3 +268,11 @@ async def test_marker_only_approval_recovers_claim_then_hands_to_human(tmp_path:
     assert w.posts[-1][0] == fc.OUTCOME_HUMAN and w.model_calls == 1
     record = (await store.read()).claims[result.claim_id]
     assert record.head_sha == H and record.override_reason == fc.R_SPENT
+
+
+def test_human_body_card_cannot_fence_its_own_marker() -> None:
+    card = {"regressions": "a\n```\nb", "why": "- ~~~ c"}
+    body = human_body(pr_slug=PR, claim_id="0" * 32, reasons=("x",), card=card, head_sha=H)
+    footer = f"<!-- mindwire:verdict head_sha={H} event=COMMENT -->"
+    rev = ReviewInfo(GATE, "COMMENTED", H, None, "1", f"{body}\n\n{footer}")
+    assert len(fc.trusted_fc_markers([rev], gate_login=GATE)) == 1

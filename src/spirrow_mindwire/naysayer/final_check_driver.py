@@ -23,6 +23,7 @@ chatroom producer.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -147,7 +148,9 @@ def human_body(
         f"Reasons: {', '.join(reasons) if reasons else '-'}",
     ]
     for key in sorted(card):
-        lines.append(f"- {key}: {card[key]}")
+        # one line, no fence run: keeps the marker readable by trusted_fc_markers
+        value = re.sub(r"([`~]){3,}", r"\1\1", " ".join(str(card[key]).split()))
+        lines.append(f"- {key}: {value}")
     lines += [
         "",
         "The blocking objections and the author's fixes did not settle within the round cap, "

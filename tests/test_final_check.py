@@ -493,6 +493,10 @@ def test_state_restore_needs_claim_and_marker_head_to_agree() -> None:
         "```\n``` not a closer\n",  # text after the run does not close it
         "~~~~\n~~~\n",
         "```\n        ```\n",  # indented 4+ beyond the opener: content, not a closer
+        "   ```\n    ```\n",  # a top-level closer is indented at most 3, whatever the opener
+        "    ```\n",  # indented 4+ with no fence open: ambiguous, rejected
+        "> ```\n",  # a fence inside a blockquote: ambiguous, rejected
+        "- ```\n",  # a fence inside a list item: ambiguous, rejected
     ],
 )
 def test_trusted_markers_reject_fenced_marker(above: str) -> None:
