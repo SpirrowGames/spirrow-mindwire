@@ -155,7 +155,7 @@ def _line_before_footer(body: str) -> tuple[str, list[str]] | None:
 
 
 _FENCE_RE = re.compile(r"^( *)(`{3,}|~{3,})(.*)$")
-_CONTAINER_FENCE_RE = re.compile(r"^ *(?:>|[*+-] |\d{1,9}[.)] ).*(?:`{3}|~{3})")
+_CONTAINER_RE = re.compile(r"^ *(?:>|[*+-](?: |$)|\d{1,9}[.)](?: |$))")
 
 
 def _inside_fence(lines: Iterable[str]) -> bool:
@@ -164,17 +164,19 @@ def _inside_fence(lines: Iterable[str]) -> bool:
     Top level only: an opener or closer is indented at most 3 columns, whatever the opener's
     own indent; a closer uses the opener's character, is at least as long, and has nothing after
     it but whitespace; a backtick opener's info string has no backtick. A fence run indented 4+
-    outside a fence, or a fence run inside a blockquote or list item, cannot be placed without
-    the container and counts as open (rejected, the conservative side). Pinned by
+    outside a fence, or any fence run after a blockquote or list-item line, cannot be placed
+    without the container and counts as open (rejected, the conservative side). Pinned by
     tests/test_final_check.py::test_trusted_markers_reject_fenced_marker."""
     open_fence: str | None = None
+    container = False
     for raw in lines:
         line = raw.expandtabs(4)
-        if open_fence is None and _CONTAINER_FENCE_RE.match(line):
-            return True
-        match = _FENCE_RE.match(line)
+        container = container or (open_fence is None and bool(_CONTAINER_RE.match(line)))
+        match = _FENCE_RE.match(line) or _FENCE_RE.match(_CONTAINER_RE.sub("", line))
         if match is None:
             continue
+        if container and open_fence is None:
+            return True
         indent, run, rest = len(match.group(1)), match.group(2), match.group(3)
         if open_fence is None:
             if indent > 3:

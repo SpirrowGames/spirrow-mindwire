@@ -276,3 +276,4 @@ def test_human_body_card_cannot_fence_its_own_marker() -> None:
     footer = f"<!-- mindwire:verdict head_sha={H} event=COMMENT -->"
     rev = ReviewInfo(GATE, "COMMENTED", H, None, "1", f"{body}\n\n{footer}")
     assert len(fc.trusted_fc_markers([rev], gate_login=GATE)) == 1
+    assert "- why: - &#126;&#126;&#126; c" in body

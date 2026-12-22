@@ -23,7 +23,6 @@ chatroom producer.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -148,8 +147,9 @@ def human_body(
         f"Reasons: {', '.join(reasons) if reasons else '-'}",
     ]
     for key in sorted(card):
-        # one line, no fence run: keeps the marker readable by trusted_fc_markers
-        value = re.sub(r"([`~]){3,}", r"\1\1", " ".join(str(card[key]).split()))
+        # one line; ` and ~ as character references (same display, no fence run)
+        value = " ".join(str(card[key]).split()).replace("&", "&amp;")
+        value = value.replace("`", "&#96;").replace("~", "&#126;")
         lines.append(f"- {key}: {value}")
     lines += [
         "",
