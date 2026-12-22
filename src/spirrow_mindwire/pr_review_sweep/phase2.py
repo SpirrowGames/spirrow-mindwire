@@ -189,6 +189,8 @@ class Phase2Settings:
     role: str = DEFAULT_ROLE
     #: ``--only``: when set, only these ``(project, thread_id)`` ledgers may be attempted.
     only: frozenset[tuple[str, str]] | None = None
+    #: The scheduled tick's run id (msg-11654 §3), written into every close it sends.
+    run_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -364,15 +366,22 @@ class AttemptOutcome:
     error: str | None = None
 
 
-def close_summary(row: LedgerRow) -> str:
-    """The ``decide`` body the close writes into the ledger. Fixed text, no LLM."""
+def close_summary(row: LedgerRow, run_id: str | None = None) -> str:
+    """The ``decide`` body the close writes into the ledger. Fixed text, no LLM.
+
+    A scheduled close adds a ``run_id`` line and the merged head (msg-11654 §3), so the
+    ledger points back to the run record that closed it.
+    """
     how = "merged" if row.cls is Phase1Class.TERMINAL_MERGED else "closed without merging"
     when = row.closed_at.isoformat() if row.closed_at else "unknown time"
-    return (
+    text = (
         f"PR-review sweep (Phase 2): {row.pr or 'the PR'} was {how} at {when}. "
         "This 1:1 PR-review ledger is closed because its PR has ended "
         "(T-pr-review-threads-outlive-their-prs, rule 1a)."
     )
+    if run_id:
+        text += f"\nrun_id: {run_id}\nmerged_head: {row.head_sha}"
+    return text
 
 
 async def read_status(mcp: ToolCaller, project: str, thread_id: str) -> str | None:
@@ -397,7 +406,7 @@ async def attempt_close(
         "thread_id": row.thread_id,
         "author": settings.author,
         "role": settings.role,
-        "summary_content": close_summary(row),
+        "summary_content": close_summary(row, settings.run_id),
         "embodiment": CLOSE_EMBODIMENT,
     }
     error_type: str | None = None

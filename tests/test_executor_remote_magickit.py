@@ -116,16 +116,49 @@ def test_create_409_is_a_named_conflict(error: str) -> None:
     assert info.value.error == error
 
 
-@pytest.mark.parametrize("outcome", ["withdrawn", "claimed", "completed"])
-def test_withdrawal_is_a_put_with_the_target_and_reads_the_outcome(outcome: str) -> None:
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [
+        ("withdrawn", "withdrawn"),
+        ("withdrawn", "rejected"),
+        ("claimed", "claimed"),
+        ("completed", "completed"),
+        ("completed", "acked"),
+        ("completed", "lost"),
+    ],
+)
+def test_withdrawal_is_a_put_with_the_target_and_reads_the_outcome(
+    outcome: str, status: str
+) -> None:
     seen = _Seen()
-    client = _client(_answer(seen, 200, {"outcome": outcome, "turn_request": ROW}))
+    answer = {"outcome": outcome, "turn_request": {**ROW, "status": status}}
+    client = _client(_answer(seen, 200, answer))
     got, row = _run(client.withdraw(request_id="r1", project="p", thread_id="t", executor="e"))
     assert got == outcome
-    assert row.request_id == "r1"
+    assert (row.request_id, row.status) == ("r1", status)
     (req,) = seen.requests
     assert (req.method, req.url.path) == ("PUT", "/v1/executor-pool/turn-requests/r1/withdrawal")
     assert json.loads(req.content) == {"project": "p", "thread_id": "t", "executor": "e"}
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [
+        ("withdrawn", "claimed"),
+        ("withdrawn", "pending"),
+        ("withdrawn", "completed"),
+        ("claimed", "withdrawn"),
+        ("claimed", "completed"),
+        ("completed", "pending"),
+        ("completed", "claimed"),
+    ],
+)
+def test_contradictory_withdrawal_is_a_protocol_error(outcome: str, status: str) -> None:
+    """PR #716 finding 2."""
+    answer = {"outcome": outcome, "turn_request": {**ROW, "status": status}}
+    client = _client(_answer(_Seen(), 200, answer))
+    with pytest.raises(TurnRequestProtocolError):
+        _run(client.withdraw(request_id="r1", project="p", thread_id="t", executor="e"))
 
 
 def test_withdrawal_unknown_outcome_is_a_protocol_error() -> None:
@@ -165,6 +198,50 @@ def test_mark_lost_true_on_200_false_on_409() -> None:
     assert _run(_client(_answer(_Seen(), 409, {"transitioned": False})).mark_lost("r1")) is False
 
 
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        (200, {"transitioned": False}),
+        (200, {}),
+        (200, {"transitioned": "true"}),
+        (200, {"transitioned": 1}),
+        (200, ["transitioned"]),
+        (409, {"transitioned": True}),
+        (409, {"error": "not_claimed"}),
+    ],
+)
+def test_contradictory_lost_answer_is_a_protocol_error(code: int, body: Any) -> None:
+    """PR #718 finding 3: ``transitioned`` must be a bool agreeing with the code."""
+    with pytest.raises(TurnRequestProtocolError):
+        _run(_client(_answer(_Seen(), code, body)).mark_lost("r1"))
+
+
+def _row_call(call: str, row: dict[str, Any]) -> Any:
+    """The coroutine of one row-returning call answered with ``row``."""
+    if call == "withdraw":
+        client = _client(_answer(_Seen(), 200, {"outcome": "completed", "turn_request": row}))
+        return client.withdraw(request_id="r1", project="p", thread_id="t", executor="e")
+    if call == "create":
+        return _client(_answer(_Seen(), 201, row)).create(
+            request_id="r1", project="p", thread_id="t", executor="e", tag="g", payload={}
+        )
+    return getattr(_client(_answer(_Seen(), 200, row)), call)("r1")
+
+
+@pytest.mark.parametrize("call", ["create", "withdraw", "status", "ack"])
+@pytest.mark.parametrize("status", ["queued", "done", "PENDING", ""])
+def test_unknown_row_status_is_a_protocol_error(call: str, status: str) -> None:
+    """PR #718 finding 2."""
+    with pytest.raises(TurnRequestProtocolError):
+        _run(_row_call(call, {**ROW, "status": status}))
+
+
+def test_every_documented_row_status_is_read() -> None:
+    for status in ("pending", "claimed", "completed", "acked", "rejected", "withdrawn", "lost"):
+        row = _run(_client(_answer(_Seen(), 200, {**ROW, "status": status})).status("r1"))
+        assert row is not None and row.status == status
+
+
 def test_transport_error_and_5xx_are_unreachable() -> None:
     def boom(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused", request=request)
@@ -190,20 +267,9 @@ OTHER = {**ROW, "id": "r2"}
 @pytest.mark.parametrize("call", ["create", "withdraw", "status", "ack"])
 def test_row_for_another_request_is_a_protocol_error(call: str) -> None:
     """Einstein PR #702 finding 7: every row-returning call checks the row's id."""
-    if call == "withdraw":
-        client = _client(_answer(_Seen(), 200, {"outcome": "completed", "turn_request": OTHER}))
-        coro: Any = client.withdraw(request_id="r1", project="p", thread_id="t", executor="e")
-    elif call == "create":
-        client = _client(_answer(_Seen(), 201, OTHER))
-        coro = client.create(
-            request_id="r1", project="p", thread_id="t", executor="e", tag="g", payload={}
-        )
-    elif call == "status":
-        coro = _client(_answer(_Seen(), 200, OTHER)).status("r1")
-    else:
-        coro = _client(_answer(_Seen(), 200, OTHER)).ack("r1")
+    row = {**OTHER, "status": "completed"} if call == "withdraw" else OTHER
     with pytest.raises(TurnRequestProtocolError):
-        _run(coro)
+        _run(_row_call(call, row))
 
 
 def test_empty_base_url_is_refused() -> None:

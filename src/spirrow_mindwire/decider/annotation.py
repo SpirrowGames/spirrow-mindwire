@@ -90,6 +90,14 @@ class TierCAnnotation:
     provider: str | None = None
     """``DecisionResult.provider`` — which backend answered (2e-2b-2). ``None`` on lines written
     before the field existed; :func:`jev_material` then says ``unknown``."""
+    rules_sha256: str | None = None
+    rules_commit: str | None = None
+    rules_via: str | None = None
+    rules_fetched_at: str | None = None
+    rules_note: str | None = None
+    """The six articles' version the judgement used (T-tierc-rules-source-in-spirrow-docs, Bohr
+    msg-11809 Obj-1-2 / Obj-1-4): the material PUT reads it from here instead of fetching the
+    rules again, so the page shows the version Jev judged with. ``None`` on older lines."""
 
     def key(self) -> tuple[str, str, str]:
         return (self.project, self.thread_id, self.msg_id)
@@ -123,6 +131,11 @@ def annotation_from_result(
         decision_id=dr.decision_id,
         logged_at=now.isoformat(),
         provider=dr.provider,
+        rules_sha256=dr.rules_sha256,
+        rules_commit=dr.rules_commit,
+        rules_via=dr.rules_via,
+        rules_fetched_at=dr.rules_fetched_at,
+        rules_note=dr.rules_note,
     )
 
 
@@ -166,6 +179,9 @@ def compact_annotations(path: Path, keep_lines: int = KEEP_LINES) -> None:
         raise
 
 
+_RULES_FIELDS = ("rules_sha256", "rules_commit", "rules_via", "rules_fetched_at", "rules_note")
+
+
 def _parse(raw: Any) -> TierCAnnotation | None:
     if not isinstance(raw, Mapping):
         return None
@@ -188,6 +204,9 @@ def _parse(raw: Any) -> TierCAnnotation | None:
             return None
         if provider is not None and not isinstance(provider, str):
             return None
+        rules_fields = {k: raw.get(k) for k in _RULES_FIELDS}
+        if any(v is not None and not isinstance(v, str) for v in rules_fields.values()):
+            return None
         return TierCAnnotation(
             project=raw["project"],
             thread_id=raw["thread_id"],
@@ -198,6 +217,7 @@ def _parse(raw: Any) -> TierCAnnotation | None:
             decision_id=decision_id,
             logged_at=str(raw.get("logged_at") or ""),
             provider=provider or None,
+            **{k: v or None for k, v in rules_fields.items()},
         )
     except KeyError:
         return None

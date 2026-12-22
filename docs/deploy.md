@@ -168,6 +168,10 @@ Two things to know before setting them:
 
 ## Target-repo branch flow (V-4, 2026-08-02)
 
+> **The branch rule for every repository the loop works in is now
+> [`branch-flow.md`](branch-flow.md)** (T-enforce-develop-branch-flow-all-repos). That file is the
+> SOT; this section is kept as the history of how the voxelworld flow came about.
+
 The dogfooding target (spirrow-voxelworld, renamed from `Spirrow-VoxelWorld` on 2026-09-11) switched
 to a release-train flow with dev-speed plan
 batch 1, V-4: **feature → develop → release → main**.
@@ -196,9 +200,11 @@ batch 1, V-4: **feature → develop → release → main**.
 
 > **Where this rule has to live.** The implementer runs with `setting_sources=[]` (SDK isolation, a
 > deliberate credential-surface fix — see the adapter), so it does **not** read any `CLAUDE.md`. A
-> branch rule recorded only there binds humans and not the loop. spirrow-voxelworld currently has no
-> branch-policy document of its own, so this section is the de-facto record; the SOT belongs in the
-> target repo, and moving it there is an open follow-up.
+> branch rule recorded only there binds humans and not the loop. The mindwire-side SOT is now
+> [`branch-flow.md`](branch-flow.md), next to the code that enforces it. The follow-up is **still
+> open** for the target repositories: each one gets the rule or a pointer to `branch-flow.md` in
+> its own tree, and voxelworld's `EPHEMERAL-DEVELOP-PROCEDURE-V1` is checked against the
+> fast-path conditions in `branch-flow.md`. Both are S3 of T-enforce-develop-branch-flow-all-repos.
 
 ## Cost levers (optional, default-off)
 
@@ -432,47 +438,68 @@ Three rules are load-bearing:
 > unread announcement that `spec/process/README.md` (the fail-open-placement rule) exists to prevent. Alerts are deduped on the reason, so a
 > week spent on a feature branch costs one message, not 2016.
 
-### Tier-C rules file (six articles)
+### Tier-C rules (six articles) — read from spirrow-docs
 
-T-tier-c-six-articles-security-boundary (Bohr msg-9912 A → msg-9914 Obj-1 → msg-9916 Obj-2-1 /
-Obj-2-3, Einstein msg-9913 / 9915 / 9917). Jev judges escalations by the **runtime** rules file,
-`<data_dir>/config/tierc_rules.toml` (or `[decider.tierc].rules_path`), never by the packaged
-template `src/spirrow_mindwire/decider/tierc_rules.default.toml`. `mindwire init-config tierc-rules`
-never overwrites an existing file, so a sync that brings in the six-article template leaves the
-runtime file on the five articles of 2026-09-28. **A code deploy does not move it; this step does.**
+T-tierc-rules-source-in-spirrow-docs (Fermi msg-11806 D-1…D-6, Bohr msg-11809 rev.2, Einstein
+msg-11810). The canonical text of the six articles is `docs/platform/tierc_rules.toml` on
+spirrow-docs `main`. It changes only through a spirrow-docs PR that Takahito merges. The conductor
+no longer has a local rules file: `<data_dir>/config/tierc_rules.toml`, `[decider.tierc].rules_path`,
+the packaged template and `mindwire init-config tierc-rules` are gone.
 
-At startup the conductor compares the runtime file's rule ids, `text` and `note` with the template
-and, if they differ, logs one WARNING naming both `rules_sha256` values and the ids that are
-missing (`missing rule_6`), worded differently, or not in the template
-(`preflight.tierc_rules_drift`). It is a warning, never a refusal: the runtime file may differ on
-purpose. A missing or malformed runtime file still refuses startup exactly as before.
+How the conductor reads it, for **every** Jev judgement (no restart needed after a change):
 
-Steps (they belong to the production deploy, which needs Takahito's instruction):
+1. **Magickit** — the MCP tool `get_tierc_rules` over the existing `MINDWIRE_MAGICKIT_MCP_URL`. The
+   answer is used only when its commit is a full sha, its path matches, its sha256 matches the
+   content and the content parses.
+2. **Clone** — otherwise the read-only clone at `[decider.tierc.source].docs_clone` (default
+   `<data_dir>/spirrow-docs-ro`): `git fetch` (at most once per `fetch_min_interval_s`, default
+   300 s), then `git show <sha>:<path>` of `origin/main`. Nothing is checked out.
+3. **Clone, stale** — when the fetch fails, the last fetched `origin/main` is used and every
+   judgement records `rules_note="fetch 失敗、コミット <sha> で判定 (…)"` (`rules_via=clone-stale`).
+4. **Nothing valid** — the escalation is not judged (it reaches the human, never bounced) and the
+   log has `ERROR tierc rules unavailable: …`. There is no fallback to an earlier version.
 
-1. Diff the runtime file against the template.
-2. Carry any deliberate edits of the runtime file into the new one; with none, copy the template
-   over it. `rule_6` is wording Takahito confirmed: it takes the template's `text` and `note`
-   unchanged.
-3. Restart the conductor. Its startup log has `decider tierc-v2 rules loaded from … (rules_sha256=…)`
-   and writes the snapshot `<data_dir>/decider/rules/<sha256>.toml`.
-4. Check the startup log for the rules WARNING.
+At startup the clone must exist and resolve `origin/main` **even when Magickit answers**, and one
+valid version must load; otherwise the conductor refuses to start. A `rules_path` left in
+`mindwire.toml` also refuses startup (the settings do not load). A leftover
+`<data_dir>/config/tierc_rules.toml` is not read; the conductor says so once at startup.
 
-**The deploy is done when all four hold, recorded in the thread** — not when the warning is gone:
+Every `decider_decision` line and every Jev annotation carries `rules_commit`, `rules_sha256`,
+`rules_via` and `rules_fetched_at`. `rules_sha256` is the sha256 of the blob bytes, so the same
+commit gives the same value on every route. The decision-material PUT sends the version Jev judged
+with, taken from the annotation and the snapshot `<data_dir>/decider/rules/<sha256>.toml`. It
+re-reads (without fetching) only when there was no judgement. The `material push` log line ends
+its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
 
-1. **Content.** The runtime file has `rule_1` … `rule_6`, and `rule_6`'s `text` and `note` equal
-   the template's exactly. If `rule_6` differs, the deploy is not done.
-2. **Deliberate differences.** Every rule id that still differs from the template is listed, each
-   with one line saying why it was kept.
-3. **Hash.** The runtime file's `rules_sha256` equals the sha256 of the snapshot written at that
-   restart (`<data_dir>/decider/rules/<sha256>.toml`).
-4. **Warning.** If the WARNING is still logged, the record says why, and the ids it names are the
-   ones listed in 2.
+**Setup on each executor** (once; D-5):
 
-The record also gives the restart time, taken from that startup log line. The 14-day measurement
-window is `[restart time, restart time + 14 days)` — the restart, not the time the record is
-posted — and is run with `scripts/tierc_gate_measure.py --since <restart> --until <restart + 14d>`;
-its `security` section counts from the decisions log, its `formal_recheck` section is a rerun of
-the label gate and is not an outcome.
+1. Register a **read-only** deploy key for spirrow-docs and place its private key on the executor
+   (no write access). Point the clone's SSH at it.
+2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
+3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present. Also check
+   `[decider.tierc.source].docs_path`: if it is set to the earlier default
+   `spirrow-mindwire/spec/tierc_rules.toml`, remove it (or set it to
+   `docs/platform/tierc_rules.toml`). An override is kept across the upgrade, and the old path
+   is not where the file lives on spirrow-docs: the same outcome as step 4.
+4. Order: the spirrow-docs PR that adds `docs/platform/tierc_rules.toml` must be merged
+   **before** this code is deployed. If it is not, the clone has no file and the conductor refuses
+   to start. That is safe, but it does not run.
+5. Restart the conductor and check its startup log for
+   `decider tierc-v2 rules loaded via=<magickit|clone> rules_commit=<sha> (rules_sha256=…)`.
+   Until Magickit's `get_tierc_rules` is deployed, `via=clone` is expected, with at most one
+   `Magickit not used` WARNING per 10 minutes.
+
+**Changing an article:** open a PR on spirrow-docs and have Takahito merge it. Nothing is
+restarted. How long until Jev judges with the new text is a typical wait **while reads succeed**:
+
+- via Magickit: Magickit's own spirrow-docs sync interval, plus about one conductor tick;
+- via the clone: up to `fetch_min_interval_s` (300 s by default), plus about one conductor tick.
+
+Network and processing time (the fetch itself, Magickit's response) come on top of these figures.
+While Magickit and GitHub are unreachable there is **no** upper bound: Jev keeps judging with the
+last fetched commit and says so on every judgement (`clone-stale`) until a fetch succeeds. The
+change is visible in the log as `tierc rules changed <old commit>/<old sha> -> <new>/<new> via=…`,
+and the new text is saved as a snapshot.
 
 ### Migration boundary — lease-state substrate change (T-exclusive-resource-lease-queue PR 4)
 
@@ -743,6 +770,29 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   the thread from the heads, so it is treated as unknown and launched. If a step returns nothing
   usable (timeout, crash), it may have posted somewhere, so the heads are read once more.
 
+#### Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick)
+
+decide puts `turn_class` on every verdict: `short` only for a LAUNCH whose head is a MERGE-SELF
+relay (the column-zero `MERGE-SELF:` line) naming a persona, `normal` for everything else
+(`src/spirrow_mindwire/conductor/turn_class.py`). On a head-cache hit the class comes from the
+head_skip record's `last_observed_merge_self` for that same head. Inside the role lane only, the
+order alternates on one saved value, `last_served_role_class` in `state\role-class.json`:
+`short` → normal first, `normal` → short first, missing or unreadable → the order as before. A
+role-lane run that did work (`rounds > 0`) rewrites it to its class. A zero-round role-lane run of
+the class that went first this tick also rewrites it to its class, so that class yields first place
+on the next tick (otherwise a preferred candidate that spends the budget for zero rounds every tick
+would keep first place forever). Nothing else rewrites it. Admission, the gate-before-role rule, the
+post-run break and the one worked role turn per tick are unchanged. There is no unconditional
+alternation: the same class may go first on two ticks in a row (for example when the first-going
+class yields and a run of the other class then works in the same tick, `tests/Test-SweepFairness.ps1`
+"(iii'')"). Worked ticks alternate only while saves succeed and are read back, both classes keep a
+workable candidate and no first-going run ends with zero rounds; a zero-round yield of one class may
+sit between two worked ticks of the other, and the yield is what keeps a budget-spending zero-round
+candidate from holding first place forever (`tests/Test-SweepFairness.ps1` "starvation"). A failed save is logged as
+`sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
+alternation is not guaranteed. Every tick logs one line:
+`role-class: state=… worked=… short_launched=… short_duration_gt_600s=… oldest_wait short=… normal=…`.
+
 ### Why the sweep is cheap enough to run on a short interval
 
 Launching the conductor is not uniformly cheap:
@@ -843,6 +893,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/logs/conductor-YYYY-MM-DD.log` | sweep log. Detail is buffered and only committed when a tick actually does something — an idle tick collapses to one line, which is what keeps a minute-scale cadence readable |
 | `<data_dir>/logs/clock-YYYY-MM-DD.log` | clock-sync log |
 | `<data_dir>/state/head_skip.json` | per-thread head-skip predicate record (nomination-target, launch attempts, cached observation) — the skip decision above. Single writer: `scripts/head_skip_decide.py`; atomic replace |
+| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`, `request_sha256`) or `rejected/` (with `rejection_reason`, `request_sha256`, and `raw` when the file was not a JSON object). One outcome per id, never written over. Never delete `applied/` |
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
@@ -1424,6 +1475,7 @@ Alerts fire for every human-terminal `StopReason`, not just `human`:
 | `no_handoff_to_human` | yes — `NEXT:` unparseable, routed to the human |
 | `no_progress_to_human` | yes — the dispatched role posted nothing |
 | `self_handoff_to_human` | yes — the head hands to its own author; nobody was spawned |
+| `claim_refused` | yes, once per (claim verdict, head) — the session board claim did not clear; nobody was spawned (see below) |
 | `round_cap` | yes — runaway backstop tripped |
 | `empty_thread` | yes — almost always a typo in the priority list |
 | `none` | **no** — a settled thread is the normal end; the sweep just moves on |
@@ -1450,6 +1502,131 @@ no record on any of them).
 **A parked thread does not un-park itself.** The head has to move — a person posts, or edits the
 head's `NEXT:`. `launch_attempts` is preserved through the park, so the log still shows how long
 the spin ran before it was stopped.
+
+### A refused session board claim retries, it does not park (2026-12-09)
+
+T-session-board-recover-without-claim-store, Bohr msg-11737 D-1. When the session board claim
+does not clear — another open row holds the same thread and identity (`duplicate`), the list read
+was behind (`stale_read`), or the board failed (`undeclared` / `unreadable`) — the conductor
+spawns nothing and stops on `claim_refused`. Its stop line carries `claim_verdict=<verdict>` and,
+on a duplicate, `claim_holder=<uuid of the other row>`.
+
+- **Not terminal.** Whether the claim clears is decided by the board, not by the head, so
+  `claim_refused` is not in `TERMINAL_STOP_REASONS`. The sweep retries the same head on the
+  ordinary backoff (capped at 60 min); once the blocking row has ended, the next launch claims
+  and the thread resumes with no head move. Until 2026-12-09 this stop was
+  `no_progress_to_human`, which parked the thread behind a head move even after the row was
+  closed.
+- **Not a stall.** `commit-terminal` takes back the `launches_same_head` step of a refused
+  launch, so refusals never reach the stall watchdog's threshold. A row that never ends keeps the
+  thread retrying once per backoff step, each one an MCP claim and no inference.
+- **Notice.** The Discord line reads 「session board の claim を取得できなかったため、role は起動して
+  いません（verdict: …, holder: …）」. It is a raw ping (no decision card: nobody has to decide
+  anything). Its signature is `claim_refused:<verdict>:<last_msg>`, so it is sent once per head
+  and verdict: the same cause on the same head is not repeated, and a change of cause (a duplicate
+  that becomes a board fault) on the same head is sent again.
+
+### Releasing a park by hand (T-terminal-stop-clear-keeps-same-head-launch-count)
+
+When the cause of a park has been removed outside the thread (2026-12-09: a duplicate session
+board row), do **not** run `--mode commit-terminal` by hand and do not edit `head_skip.json`: it
+has one writer, the sweep, and a hand-run commit-terminal also kept `launches_same_head`, so the
+first real failure after the fix reached T42's STALLED (msg-11789). Queue a release instead:
+
+```
+uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_skip.json \
+  --mode request-release --payload-file release.json
+# release.json:
+# {"thread_id": "T-a", "project": "spirrow-mindwire", "expect_head_msg_id": "msg-11076",
+#  "actor": "Fermi", "reason": "session board row closed (msg-11728); duplicate cause removed"}
+```
+
+- `expect_head_msg_id` is the head the count is on (`head_msg_id_at_launch`; also the
+  `terminal_head_msg_id` when parked). A mismatch is refused at once, and judged again when the
+  sweep applies it (then the request goes to `rejected/`). `actor` and `reason` are required.
+- The next live `decide` for that project applies it, provided the thread is a candidate (not
+  held, not quarantined): `launches_same_head` → 0 and the terminal park cleared; backoff
+  (`launch_attempts`) is untouched. The count restarts — it still counts launches: two more
+  sessions run on the same head, and the third launch stands down STALLED as usual.
+- At most one request per thread per tick. A crash between the state write and the audit file
+  is completed from the record's `release_journal` on the next tick; until then decide exits 1
+  and `commit-launch` refuses the thread, so nothing launches on an unaudited release.
+- A pending file is judged by the same rule `request-release` applies (`validate_release_request`:
+  `request_id` equal to the file name, ISO `requested_at`, non-empty string `thread_id` /
+  `project` / `expect_head_msg_id` / `actor` / `reason`, `reason` already one line). One that
+  fails, or that is not a UTF-8 JSON object the decoder can read (this includes JSON past the
+  decoder's limits: very deep nesting, an integer with thousands of digits), goes to `rejected/`.
+  One that cannot be opened or read (a lock, a permission error) stays in `pending/` and is read
+  again on the next tick.
+- **While any pending file cannot be identified, no release is applied to any thread.** A file
+  that cannot be read, or whose reading or judging raised before its `thread_id` was known, could
+  be an earlier request for any thread, and applying a later one would let it jump the queue. So
+  for that tick the sweep applies no new release at all; it still completes audits from journals,
+  writes rejections and removes settled files, and prints one stderr line naming the files. The
+  cost: a file that stays unreadable blocks every release until you fix or move it. It shows in
+  `--mode list-releases` (as `unreadable`) and on stderr.
+- A bad file never stops the sweep. If reading or judging one request file raises anything else,
+  that file stays in `pending/` and one stderr line names it and the exception type. If its
+  `thread_id` is known, only that thread is not released this tick; if not, the rule above
+  applies. Every other file and thread is handled as usual.
+- A release counts as audited only when `applied/<request_id>.json` is a JSON object matching
+  the record's journal. An empty, broken or foreign file there does not count: `decide` rewrites
+  it from the journal (exit 1 if it cannot), and `commit-launch` keeps refusing until it does.
+  That rewrite is the only time an outcome file is written over.
+- Each id gets one outcome, never written over. A pending file whose id already has a file in
+  `applied/` or `rejected/` is never judged again (not rejected, not applied); the sweep only
+  tries to remove it, as below.
+- Every outcome records `request_sha256`, the hash of the pending file's bytes it was decided on.
+  A pending file is removed only when its current bytes have that hash and its one outcome is
+  complete for them. For a valid request that means the outcome repeats `request_id`,
+  `thread_id`, `project`, `actor`, `reason`, `requested_at` and `expect_head_msg_id` exactly, and,
+  under `applied/`, has ISO `applied_at` / `audit_written_at` and an object `prior_record`; under
+  `rejected/`, ISO `rejected_at` and a non-blank `rejection_reason`. For an invalid request it is a
+  rejection repeating the request's fields; for a malformed file, a rejection holding `raw`.
+  Anything less (a matching id alone, an outcome in both directories, a pending file edited after
+  its outcome was written, even by one added field) leaves the pending file where it is, with a
+  stderr line, and that thread is not released while it stays; resolve it by hand.
+- **A journal next to a rejection is not reconciled.** If a thread's `release_journal` names a
+  request id that also has a file in `rejected/` (only possible by hand: a file created or
+  restored there), the sweep writes no `applied/` file for it, keeps the journal, leaves every
+  file for that id as it is (the pending file too), applies no new release to that thread, and
+  prints `release <id>: journal and rejection both present; not reconciled` on every tick. While
+  `applied/<id>.json` is missing or incomplete `commit-launch` keeps refusing the thread; if it is
+  complete, the release was applied and audited and the thread may launch. Recover by hand:
+  remove the stray `rejected/<id>.json` (the sweep then completes the audit from the journal).
+  The sweep does not write such a rejection itself: a pending file whose id a saved journal names
+  is never judged or rejected, whatever its bytes. It is settled only once the journal's own audit
+  is complete, and only if its bytes are the ones that audit records; otherwise it stays, with a
+  stderr line. A rejection put there by hand is noticed at two points only: when decide starts
+  (step 1 writes no audit, decide exits 0, and `commit-launch` refuses while the audit is missing),
+  and when decide starts writing the audits of releases it has just applied (no audit for that
+  id, decide exits 1). A rejection created between one of those points and an audit write is not
+  noticed. **So create, copy or restore files in `applied/` or `rejected/` only while the sweep is
+  stopped.** An unreadable pending file still holds every new release (INV-R3), even when its id
+  is in such a conflict.
+- **How requests are written (INV-W).** Supported: submit with `--mode request-release`; withdraw
+  a request by deleting its `pending/<id>.json`; resubmit with `--mode request-release`, which
+  always gets a new id. `request-release` makes the id itself (`secrets.token_hex(16)`, 128 bits
+  from the OS random source) and refuses (exit 2, nothing written) a payload that carries a
+  `request_id`, or an id already present in `pending/`, `applied/` or `rejected/`. It writes the
+  whole request to `pending/.<id>.tmp`, closes it, and publishes it with `os.link` to
+  `pending/<id>.json`, which never replaces an existing file; the sweep never reads the `.tmp`
+  name. A successful link is the commit point: before it, any failure exits 2 with "request not
+  published" and nothing is queued (retrying is safe); after it, the command prints the request
+  and exits 0 even if removing the `.tmp` file then fails (one stderr warning). **Unsupported:**
+  creating, copying, restoring or editing a file in `pending/` by hand, and deleting
+  `pending/.*.tmp` files while the sweep or any `request-release` is running.
+- **Leftover `pending/.*.tmp` files** (a crash, or a failed post-link cleanup) are harmless and
+  ignored. Delete them only as offline maintenance, with the sweep and every `request-release`
+  stopped.
+- **The id is assumed never to repeat.** The existence check catches a new id equal to a name
+  still in `pending/`, `applied/` or `rejected/`; a collision with a withdrawn id is not detected.
+  At 128 random bits that risk is negligible and accepted; no record of withdrawn ids is kept.
+  Under that assumption, and with `.tmp` files cleaned only offline, no supported operation
+  republishes a settled or withdrawn name, so the bytes the sweep checked before removing a pending
+  file are the bytes it removes.
+- `--mode list-releases` prints pending / applied / rejected, read-only; an unreadable or
+  malformed file is listed as such instead of failing the command, and it always exits 0.
 
 ### Spawn-unavailable targets stop at the human (ADR-2026-09-14-21)
 

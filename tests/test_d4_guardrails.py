@@ -20,6 +20,7 @@ import logging
 from typing import Any
 
 import pytest
+from _tierc_fixture import TIERC_RULES_FIXTURE
 
 from spirrow_mindwire.adapters.decider_lexora import DeciderLexoraAdapter, decide_once
 from spirrow_mindwire.conductor.handoff import (
@@ -35,7 +36,6 @@ from spirrow_mindwire.decider.questions import (
     SHOULD_ASK_HUMAN_KEY,
     TIERC_V2_PROCEED_QUESTIONS_VERSION,
     load_tierc_rules,
-    tierc_rules_template_path,
     tierc_v2_questions,
 )
 from spirrow_mindwire.decider.result import DecisionOutcome, DecisionResult
@@ -55,7 +55,7 @@ from spirrow_mindwire.routing import (
 )
 from spirrow_mindwire.value_objects import Role
 
-RULES = load_tierc_rules(tierc_rules_template_path())
+RULES = load_tierc_rules(TIERC_RULES_FIXTURE)
 ROSTER = {"Bohr": Role.PROPOSER, "Einstein": Role.NAYSAYER, "Heisenberg": Role.IMPLEMENTER}
 
 

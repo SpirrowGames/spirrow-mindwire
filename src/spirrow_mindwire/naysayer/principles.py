@@ -180,7 +180,7 @@ _DEFAULT_PRINCIPLES_PATH = _REPO_ROOT / "spec" / "NAYSAYER_PRINCIPLES.md"
 # whose shape (``blocks:`` / ``evidence:``) exists only from v2 on. Reading a v1 document with
 # v2 code would produce an empty class map and a silently permissive derivation, which is
 # exactly the failure mode this thread exists to remove.
-EXPECTED_PRINCIPLES_VERSION = 2
+EXPECTED_PRINCIPLES_VERSION = 3
 
 # Frontmatter is delimited by a ``---`` line at the very start of the file and the next ``---``
 # line on its own. Parsed with PyYAML (already a dependency) rather than one regex per field:

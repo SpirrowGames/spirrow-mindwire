@@ -259,6 +259,9 @@ $PrecedentsHealthTimeoutSeconds = 60
 # (wip_gc.RUN_DEADLINE_S; every git / gh call is bounded by the time left); this outer bound also
 # covers the uv start-up. Once per day, post-loop.
 $WipGcTimeoutSeconds = 60
+# session-board-audit (T-session-board-rows-leak-without-host-crash D-3): one session_list read per
+# configured project, at most once an hour.
+$SessionBoardAuditTimeoutSeconds = 120
 $SlotLeaseTimeoutSeconds = 60
 
 # --- paths -------------------------------------------------------------------------------------
@@ -280,6 +283,9 @@ $headSkipStatePath = Join-Path $dataDir "state\head_skip.json"
 $dirtyClonesStatePath = Join-Path $dataDir "state\dirty-clones.json"
 # wip_gc's once-per-day gate (`last_run_at`). Single writer: Invoke-WipGcDaily (deploy/lib/WipGc.ps1).
 $wipGcStatePath = Join-Path $dataDir "state\wip-gc.json"
+# session-board-audit's once-per-hour gate (`last_run_at`). Single writer: Invoke-SessionBoardAuditHourly
+# (deploy/lib/SessionBoardAudit.ps1). The notices themselves keep no state of their own.
+$sessionBoardAuditStatePath = Join-Path $dataDir "state\session-board-audit.json"
 # Preflight-deferral episodes per GitHub repo (T-preflight-transient-gh-failure-quarantines-threads
 # design v2 D-5b): { repo_key: { first_at, last_at, count, escalated, repo_dir } }. Sweep-only writer.
 $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
@@ -309,6 +315,9 @@ $quarantineHistoryPath = Join-Path $dataDir "state\quarantine-history.json"
 # NOT folded into quarantine.json — see the retry-pending block below the quarantine block.
 $retryPendingStatePath = Join-Path $dataDir "state\retry-pending.json"
 $evaluatedStatePath = Join-Path $dataDir "state\evaluated.json"
+# T-role-lane-starves-under-one-launch-per-tick (design v4): `last_served_role_class`, the one value
+# the role-lane alternation keeps (deploy/lib/SweepFairness.ps1). Single writer: this sweep.
+$roleClassStatePath = Join-Path $dataDir "state\role-class.json"
 $digestStatePath = Join-Path $dataDir "state\digest.json"
 # T-D8-codex-backend-adr14-15-amendment (Bohr msg-6582 gap 1, endorsed Einstein msg-6587): per-repo
 # count of `n3-routing-unresolved` tokens seen in conductor output since the last FULL digest. The
@@ -391,9 +400,13 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # ledger_drift (T-ledger-writeback-on-merge-and-thread-close-on-task-done): read-only ledger drift
 # report per project. Off unless sweep.json sets ledger_drift.enabled; off, nothing is spawned.
 . (Join-Path $PSScriptRoot 'lib/LedgerDrift.ps1')
+# Scheduled PR-review sweep (T-pr-review-threads-outlive-their-prs): off unless sweep.json sets
+# pr_review_sweep_scheduled.enabled; runs once just before the digest and adds its section.
+. (Join-Path $PSScriptRoot 'lib/PrReviewSweep.ps1')
 # Session board duplicate holders (T-session-board-row-orphaned-by-host-crash-blocks-thread-forever
 # D-4): the conductor's MINDWIRE_SESSION_BOARD_HOLDER lines become one operator notice per holder.
 . (Join-Path $PSScriptRoot 'lib/SessionBoardHolder.ps1')
+. (Join-Path $PSScriptRoot 'lib/SessionBoardAudit.ps1')
 # In-flight launch ledger + the sweep's own hold acknowledgement when nothing launches (T-role-exit-
 # leaves-clone-off-default-branch PR-B, generalised by T-hold-observed-freshness-and-unlaunched-tick-
 # ack F1): Read-/Update-InflightLedger, Add-/Remove-InflightMark, Invoke-HoldAckViaPark. Calls
@@ -3307,7 +3320,8 @@ function Get-ConductorVerdict {
     param([string[]]$Output)
 
     $line = $Output | Where-Object { $_ -match 'conductor stopped:' } | Select-Object -Last 1
-    $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null }
+    $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null
+                  claim_verdict = $null; claim_holder = $null }
     if (-not $line) { return $verdict }
     if ($line -match 'reason=(\S+)') { $verdict.reason = $Matches[1] }
     if ($line -match 'error_code=(\S+)') { $verdict.error_code = $Matches[1] }
@@ -3318,7 +3332,36 @@ function Get-ConductorVerdict {
     # indistinguishable from a real head in both the state file and the log.
     if ($line -match 'last_msg=(\S+)' -and $Matches[1] -ne 'None') { $verdict.last_msg = $Matches[1] }
     if ($line -match '(^|\s)blocked_target=(\S+)') { $verdict.blocked_target = $Matches[2] }
+    if ($line -match '(^|\s)claim_verdict=(\S+)') { $verdict.claim_verdict = $Matches[2] }
+    if ($line -match '(^|\s)claim_holder=(\S+)') { $verdict.claim_holder = $Matches[2] }
     return $verdict
+}
+
+# T-session-board-recover-without-claim-store (Bohr msg-11737 D-1 / msg-11739 Obj-1-6): the claim
+# detail a `reason=claim_refused` notice shows, from the stop line's `claim_verdict=` (always on that
+# line: duplicate / stale_read / undeclared / unreadable) and `claim_holder=` (the first other open
+# row's uuid, on a duplicate). It fills the `{0}` of the 'claim_refused' phrase (deploy/lib/
+# StopReason.ps1) through the -BlockedTarget slot; an empty result reads as 不明 there. Every other
+# reason gets its own `blocked_target=` back unchanged.
+function Get-StopPhraseDetail {
+    param([hashtable]$Verdict)
+    if ("$($Verdict.reason)" -ne 'claim_refused') { return "$($Verdict.blocked_target)" }
+    if (-not $Verdict.claim_verdict) { return '' }
+    $detail = "verdict: $($Verdict.claim_verdict)"
+    if ($Verdict.claim_holder) { $detail += ", holder: $($Verdict.claim_holder)" }
+    return $detail
+}
+
+# The notification signature of one stopped run: `<reason>:<last_msg>`, so a thread that changes
+# *how* it is stuck re-alerts even when last_msg has not moved. A `claim_refused` stop also keys on
+# its claim verdict (`claim_refused:<verdict>:<last_msg>`, msg-11739 Obj-1-6): a duplicate that
+# turns into a board fault on the same head is a different cause and is heard again.
+function Get-StopNotificationSignature {
+    param([hashtable]$Verdict)
+    if ("$($Verdict.reason)" -eq 'claim_refused') {
+        return "claim_refused:$($Verdict.claim_verdict):$($Verdict.last_msg)"
+    }
+    return "$($Verdict.reason):$($Verdict.last_msg)"
 }
 
 # --- adapter-error quarantine wording (T-successful-turn-quarantined-on-sdk-lifecycle-failure) ---
@@ -5549,6 +5592,27 @@ function Get-ParkedLaneFields {
     return $out
 }
 
+# The human-stop fields of the material PUT body, read from the envelope's extras (cli.py
+# `_human_stop_extras`; magickit "判例による一次対応" §C). Returns an ordered dictionary holding only
+# the keys to send; an empty one sends none, which is how every head was sent before: magickit
+# stores NULL and drafts nothing from it.
+#
+#   human_stop — `already_reviewed` (the R6 note) or `guard_i_redirect` (the guard (i) relay).
+#   human_stop_pr_ref — the PR ref on the R6 note's heading, only with `already_reviewed`.
+#   Both are strings, sent when `-not [string]::IsNullOrEmpty` (never `if ($x)`, the "0" trap).
+#   The values are not checked here: the CLI is their only writer, and magickit validates.
+function Get-HumanStopFields {
+    param($Envelope)
+    $out = [ordered]@{}
+    $extras = Get-EnvelopeField -Object $Envelope -Name 'extras'
+    if ($null -eq $extras) { return $out }
+    $kind = Get-EnvelopeField -Object $extras -Name 'human_stop'
+    if (-not [string]::IsNullOrEmpty($kind)) { $out['human_stop'] = "$kind" }
+    $ref = Get-EnvelopeField -Object $extras -Name 'human_stop_pr_ref'
+    if (-not [string]::IsNullOrEmpty($ref)) { $out['human_stop_pr_ref'] = "$ref" }
+    return $out
+}
+
 # The v2 Tier-C rule file hash for the material PUT body, read from the envelope's extras (cli.py
 # `_rules_hash_extras`; T-material-put-sends-rules-hash, Bohr msg-9992 §3 / msg-9994). Returns
 # @{ hash; note }:
@@ -5587,6 +5651,14 @@ function Get-RulesHashField {
     }
     if (-not [string]::IsNullOrEmpty($err)) { $out.note += " (rules_hash_error: $err)" }
     if (-not [string]::IsNullOrEmpty($snap)) { $out.note += " rules_snapshot=$snap" }
+    # T-tierc-rules-source-in-spirrow-docs (Bohr msg-11809 §2 / Obj-1-2): the spirrow-docs commit
+    # of the version on the PUT, and whether it is the version Jev judged with (`judged`) or one
+    # read at PUT time because no judgement exists (`fetched`). Log line only — the PUT body is
+    # unchanged. Read by deploy_facts_server._push_fields.
+    $commit = Get-EnvelopeField -Object $extras -Name 'rules_commit'
+    $origin = Get-EnvelopeField -Object $extras -Name 'rules_origin'
+    if (-not [string]::IsNullOrEmpty($commit)) { $out.note += " rules_commit=$commit" }
+    if (-not [string]::IsNullOrEmpty($origin)) { $out.note += " rules_origin=$origin" }
 
     $listJson = Get-EnvelopeField -Object $extras -Name 'rules_json'
     $listErr = Get-EnvelopeField -Object $extras -Name 'rules_list_error'
@@ -5845,6 +5917,10 @@ function Push-DecisionMaterial {
     # extras -> body mapping lives in Get-ParkedLaneFields; read its comment before touching it.
     $parked = Get-ParkedLaneFields -Envelope $Envelope
     foreach ($k in $parked.Keys) { $body[$k] = $parked[$k] }
+    # Which conductor stop the head is (R6 note / guard (i) relay), for magickit's drafts.
+    # Get-HumanStopFields' comment says what an absent key means.
+    $humanStop = Get-HumanStopFields -Envelope $Envelope
+    foreach ($k in $humanStop.Keys) { $body[$k] = $humanStop[$k] }
     # The v2 rule file hash (T-material-put-sends-rules-hash). Get-RulesHashField's comment says
     # what an absent key means on the receiver.
     $rulesHash = Get-RulesHashField -Envelope $Envelope
@@ -6521,7 +6597,10 @@ function Send-HumanParkAlert {
     # notification is the raw ping alone — the phrase and last_msg, never the task text (the
     # author's free text stays off every machine-read surface, D2'); the task itself is on the
     # digest's operator-work lane.
-    if ($StopReason -eq 'operator_work_to_human') {
+    # T-session-board-recover-without-claim-store D-1: a refused session board claim is not a
+    # decision either. Nobody has to choose anything; the blocking row has to end, and the next
+    # backoff launch resumes on its own once it has. Same raw ping, no composer, no card.
+    if ($StopReason -in @('operator_work_to_human', 'claim_refused')) {
         Send-NotificationIfChanged -State $NotifyState -Key $Key `
             -Signature $Signature -Message $RawFallback
         return
@@ -8257,8 +8336,18 @@ try {
         }
     }
     $sweepOrderCandidates = $candidates
-    $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
+    # Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick): the saved class orders
+    # the role lane; missing / bad state keeps the old order. Read once, at the start of the tick.
+    $roleClassState = ConvertTo-RoleClassState (Get-JsonState -Path $roleClassStatePath)
+    # The value as of the current run: moves only when a save this tick succeeds.
+    $roleClassCurrent = $roleClassState
+    $roleClassOldest = Get-RoleClassOldestWait -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
         -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey
+    $shortLaunched = 0
+    $shortOver600 = 0
+    $roleClassWorked = '-'
+    $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
+        -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey -LastServedRoleClass $roleClassState
     $gateCandidateCount = @($candidates | Where-Object {
         $decideVerdicts.ContainsKey($_.key) -and
         (Get-SweepLane -Verdict $decideVerdicts[$_.key] -Summon $summonByKey[$_.key]) -eq 'gate' }).Count
@@ -8717,6 +8806,10 @@ try {
             # Past commit-launch, so this IS a launch: G counts it, and the wait clock clears.
             Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'launched'
             Clear-LaunchWait -EvaluatedState $evaluatedState -Key $cand.key
+            # Role-lane alternation: this run's class, and when it started (short_duration_gt_600s).
+            $turnClass = Get-SweepTurnClass -Verdict $v
+            $runStartedUtc = Get-SweepNowUtc
+            if ($lane -eq 'role' -and $turnClass -eq 'short') { $shortLaunched++ }
             # T42 stall watchdog: hand the conductor the same-head launch count the commit above just
             # recorded, pinned to the head it was counted on. The conductor stands down (posts STALLED,
             # `NEXT: human`, exit 0) at the threshold; the sweep only counts (it never posts).
@@ -8784,9 +8877,12 @@ try {
         $output = (& $inner @stallArgs @laneArgs @summonArgs *>&1) | ForEach-Object { "$_" }
         $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
         Remove-Item Env:MINDWIRE_SLOT_TURN_ID -ErrorAction SilentlyContinue
-        foreach ($holderNotice in @(Get-SessionBoardHolderNotices -Output $output)) {
-            Send-NotificationIfChanged -State $notifyState -Key $holderNotice.key `
-                -Signature $holderNotice.signature -Message $holderNotice.message
+        # Duplicate holders, and (D-2, T-session-board-rows-leak-without-host-crash) rows the run left
+        # open. Sent here, before anything branches on the exit code, so a raised run (exit 1) still
+        # notifies. One notice per send (deploy/lib/SessionBoardHolder.ps1 Send-SessionBoardRunNotices).
+        $null = Send-SessionBoardRunNotices -Output $output -Send {
+            param([string]$Key, [string]$Signature, [string]$Message)
+            Send-NotificationIfChanged -State $notifyState -Key $Key -Signature $Signature -Message $Message
         }
         # A3 (msg-8047 D-4, msg-9400 §1-§2, msg-9402 Obj-36-4): once the run's end is confirmed —
         # including the hard budget's confirmed kill (exit 6) — the slot is checked, recorded, and
@@ -9406,8 +9502,9 @@ try {
 
         if ($verdict.reason -and $needsHuman.ContainsKey($verdict.reason)) {
             # Signature carries the reason too, so a thread that changes *how* it is stuck re-alerts
-            # even when last_msg has not moved.
-            $sig = "$($verdict.reason):$($verdict.last_msg)"
+            # even when last_msg has not moved (and a claim_refused stop its verdict).
+            $sig = Get-StopNotificationSignature -Verdict $verdict
+            $phraseDetail = Get-StopPhraseDetail -Verdict $verdict
 
             # T-decision-request-composer S2 + T-decision-material-push (msg-1445 §W-3): the whole
             # "the loop is parked on a human decision" sequence is one call. Send-HumanParkAlert
@@ -9420,7 +9517,7 @@ try {
             # every other reason the two are the same string.
             $rawFallback = ("MindWire: **$thread** ($($cand.project)) — " +
                             (Get-StopReasonPhrase -StopReason $verdict.reason `
-                                -BlockedTarget "$($verdict.blocked_target)") +
+                                -BlockedTarget $phraseDetail) +
                             " (reason=$($verdict.reason), rounds=$($verdict.rounds), $($verdict.last_msg))。" +
                             "chatroom を確認してください。")
             Send-HumanParkAlert -PendingDecisionsState $pendingDecisionsState `
@@ -9429,12 +9526,25 @@ try {
                 -Project $cand.project -ThreadId $thread `
                 -Signature $sig -LastMsgId $verdict.last_msg `
                 -StopReason $verdict.reason -Rounds $verdict.rounds `
-                -RawFallback $rawFallback -BlockedTarget "$($verdict.blocked_target)"
+                -RawFallback $rawFallback -BlockedTarget $phraseDetail
         }
 
+        if (Test-ShortDurationOver -Lane $lane -TurnClass $turnClass `
+                -ElapsedSeconds (Get-SweepElapsedSeconds -Since $runStartedUtc -Now (Get-SweepNowUtc))) { $shortOver600++ }
+        # Role-lane alternation: the lib decides the transition for every launched run (a worked role
+        # run, or a zero-round run of the class that went first this tick, which then yields).
+        $roleClassStep = Get-RoleClassTransition -Current $roleClassCurrent -TickStart $roleClassState `
+            -Lane $lane -Rounds ([int]$verdict.rounds) -TurnClass $turnClass
+        if ($roleClassStep.Save) {
+            $roleClassSaved = Save-RoleClassState -Value $roleClassStep.Value `
+                -Write { param($st) Save-JsonState -Path $roleClassStatePath -State $st } `
+                -Log { param($m) Confirm-LogWorthKeeping; Write-Log "WARN $m" }
+            if ($roleClassSaved) { $roleClassCurrent = $roleClassStep.Value }
+        }
         if ($verdict.rounds -gt 0) {
             $dispositions[$cand.key] = 'worked'
             $didWork = $true
+            if ($lane -eq 'role') { $roleClassWorked = $turnClass }
             # Gate lane: work does not end the sweep (msg-5586 §2). Role lane: it does, as before.
             if ((Get-PostRunAction -Lane $lane -Rounds $verdict.rounds) -eq 'break') {
                 Write-Log "thread did work (rounds=$($verdict.rounds), reason=$($verdict.reason)) — sweep done"
@@ -9475,6 +9585,11 @@ try {
         }
     }
 
+    # Role-lane alternation observation (design v3 §3): one line per tick. Grep-stable keys.
+    $fmtAge = { param($a) if ($null -eq $a) { '-' } else { '{0:N0}s' -f $a.TotalSeconds } }
+    Write-Log ("role-class: state={0} worked={1} short_launched={2} short_duration_gt_600s={3} oldest_wait short={4} normal={5}" -f `
+        $(if ($roleClassState) { $roleClassState } else { 'missing' }), $roleClassWorked, $shortLaunched, $shortOver600,
+        (& $fmtAge $roleClassOldest.short), (& $fmtAge $roleClassOldest.normal))
     # Tick timing (msg-5590): one line every tick, so the budgets can be tuned against measurements.
     $tickEndUtc = Get-SweepNowUtc
     $tickSeconds = Get-SweepElapsedSeconds -Since $tickStartUtc -Now $tickEndUtc
@@ -9589,6 +9704,21 @@ try {
         -Invoke { param($t) Invoke-BoundedUvProbe -Label 'wip-gc' -TimeoutSeconds $t `
                     -Arguments @($wipGcScript, '--sweep-config', $sweepConfigPath, '--state-dir', $wipGcStateDir) } `
         -Send { param($m) Send-Notification -Message $m }
+
+    # session-board-audit (T-session-board-rows-leak-without-host-crash D-3): loop rows still open
+    # past any run's budget, at most once an hour, after the candidate loop for the same reason as
+    # wip_gc. One notice attempt per row per UTC day through Send-NotificationIfChanged. Read only,
+    # never throws; see deploy/lib/SessionBoardAudit.ps1.
+    $auditProjectArgs = @(@((Get-SweepDeclaredProjects -Path $sweepConfigPath).projects) |
+        Where-Object { $_ } | Sort-Object -Unique | ForEach-Object { '--project'; [string]$_ })
+    if ($auditProjectArgs.Count -gt 0) {
+        $null = Invoke-SessionBoardAuditHourly -StatePath $sessionBoardAuditStatePath `
+            -NowUtc ((Get-Date).ToUniversalTime()) -TimeoutSeconds $SessionBoardAuditTimeoutSeconds `
+            -Invoke { param($t) Invoke-BoundedUvProbe -Label 'session-board-audit' -TimeoutSeconds $t `
+                        -Arguments (@('-m', 'spirrow_mindwire.cli', 'session-board-audit', '--state-dir', $wipGcStateDir) + $auditProjectArgs) } `
+            -Send { param($k, $sig, $m) Send-NotificationIfChanged -State $notifyState -Key $k -Signature $sig -Message $m }
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+    }
 
     # T-decision-request-composer S4 (D-32). Poll for threads currently parked on a human
     # decision, once per distinct project, and aggregate. Same order as the sweep candidate list
@@ -9726,6 +9856,17 @@ try {
             # <= $DigestBudget chars by New-DailyDigestParts. A split that breaks its own bounds
             # throws; that is routed to the degraded fallback below as a deterministic-payload
             # failure, without a POST.
+            # Scheduled PR-review sweep: one run just before the digest (msg-11654 §4). Off by default.
+            # The settings are read once for both calls, and this run's outcome is passed to the
+            # digest lines so a run that left no record is a row of its own (msg-12171 #7 / adv. 10).
+            $prReviewSweepSettings = Get-PrReviewSweepScheduledSettings -SweepConfigPath $sweepConfigPath
+            $prReviewSweepOutcome = Invoke-PrReviewSweepScheduledRun -Settings $prReviewSweepSettings `
+                -PrReviewSweepConfigPath (Join-Path $dataDir 'config\pr_review_sweep.json') `
+                -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }
+            $prReviewSweepDigestLines = @(Get-PrReviewSweepDigestLines -Settings $prReviewSweepSettings `
+                -RunOutcome $prReviewSweepOutcome `
+                -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
+                -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l } | ForEach-Object { $_ })
             $digestArgs = @{
                 QuarantineState       = $quarantineState
                 EvaluatedState        = $evaluatedState
@@ -9742,7 +9883,7 @@ try {
                 LaunchWaitThreshold   = $LaunchWaitStarvedThreshold
                 StaleHumanThreshold   = $StaleHumanThreshold
                 ParkedCloneLines      = (Get-DirtyCloneDigestLines -Parked $dirtyClonesParked)
-                StopClassLines        = (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines +
+                StopClassLines        = (@(Get-StopClassDigestLines -ByProject $stopClassByProject -Failed $stopClassFailed | ForEach-Object { $_ }) + $autoGateDigestLines + $threadRefsDigestLines + $prReviewSweepDigestLines +
                     @(Get-PreLoopBudgetDigestLines -State $preLoopBudgetState -NowEpoch $preLoopNowEpoch))
                 N3UnresolvedLines     = (Get-N3UnresolvedDigestLines -Counts (Get-JsonState -Path $n3UnresolvedStatePath))
                 LedgerDriftLines      = (Get-LedgerDriftDigestLines -SweepConfigPath $sweepConfigPath `
