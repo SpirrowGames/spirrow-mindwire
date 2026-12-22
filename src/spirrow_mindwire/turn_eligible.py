@@ -21,6 +21,9 @@ Reasons, in the order they are checked:
   the thread (``tests/test_turn_eligible_cli.py::test_persona_guard_*``).
 * ``thread_not_found`` -- the chatroom answers ``ChatroomNotFoundError``.
 * ``thread_other_project`` -- the thread the chatroom returned names another project.
+  (An answer whose ``thread.thread_id`` is not the requested id, whose ``messages`` is not a
+  list, or whose last message is not an object with a string ``msg_id`` is a failed read --
+  exit 1, no verdict.)
 * ``thread_closed`` -- the thread's status is finished (:data:`~spirrow_mindwire.chatroom.status.
   FINISHED_STATUSES`).
 * ``thread_empty`` -- the thread has no message.
@@ -128,9 +131,24 @@ async def judge(
     if not isinstance(result, dict) or not isinstance(result.get("thread"), dict):
         raise ThreadReadError("chatroom_get_thread answered without a thread object")
     thread = result["thread"]
-    messages = [m for m in result.get("messages", []) or [] if isinstance(m, dict)]
-    last = messages[-1] if messages else None
-    last_id = str(last["msg_id"]) if last is not None and "msg_id" in last else None
+    # The verdict is bound to the thread that was asked for: an answer about another thread
+    # (or one that does not say which thread it is) is malformed, never a verdict
+    # (tests/test_turn_eligible_cli.py::test_answer_for_another_thread_is_a_failed_read).
+    if thread.get("thread_id") != thread_id:
+        raise ThreadReadError("chatroom_get_thread answered for another or an unnamed thread")
+    # The head is the collection's real last element: nothing is filtered or normalised away,
+    # so an unreadable head can never fall back to an older message
+    # (tests/test_turn_eligible_cli.py::test_malformed_messages_are_a_failed_read).
+    messages = result.get("messages")
+    if not isinstance(messages, list):
+        raise ThreadReadError("chatroom_get_thread answered without a messages list")
+    last: dict[str, Any] | None = None
+    if messages:
+        head = messages[-1]
+        if not (isinstance(head, dict) and isinstance(head.get("msg_id"), str)):
+            raise ThreadReadError("chatroom_get_thread answered with an unreadable latest message")
+        last = head
+    last_id = last["msg_id"] if last is not None else None
     if thread.get("project") != project:
         return Eligibility(False, "thread_other_project", last_id)
     if is_terminal_status(str(thread.get("status", ""))):

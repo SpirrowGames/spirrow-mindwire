@@ -5633,19 +5633,7 @@ def _content(msg: dict[str, Any]) -> str:
 
 
 def _next_participant(msg: dict[str, Any]) -> str | None:
-    """The structured ``next_participant`` envelope field on ``msg``, or ``None``.
-
-    Layer 3 (Bohr msg-179 §3): ``next_participant`` is a top-level field on the message shipped
-    by ``chatroom_get_thread`` in the second segment of the roll-out. Reads that carry it are
-    routed by the FIELD (with the body's ``NEXT:`` line kept only as a lint); reads that do not
-    fall through to body-only resolution — the pre-Layer-3 behaviour.
-
-    An explicitly-null field is treated the same as an absent one (a magickit that ships the key
-    with a null value has stated the same fact as omitting it: the sender did not name a target).
-    Non-string values are ignored defensively: the JSON contract says "string or null", but a bad
-    downstream must never crash the read — the field is dropped and the body's ``NEXT:`` line
-    stays authoritative (which is what the field's absence already meant).
-    """
+    """Forwards to :func:`~spirrow_mindwire.conductor.handoff.next_participant_of` (rules there)."""
     return next_participant_of(msg)
 
 

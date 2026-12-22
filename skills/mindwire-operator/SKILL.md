@@ -1,6 +1,6 @@
 ---
 name: mindwire-operator
-description: mindwire 三者ループを operator として回す。chatroom の NEXT: を読んで次 role を独立コンテキストで起こし、gate を撃ち、develop へ self-merge し、リリース PR を起票・追随する。役は演じない。
+description: 'mindwire 三者ループを operator として回す。chatroom の NEXT: を読んで次 role を独立コンテキストで起こし、gate を撃ち、develop へ self-merge し、リリース PR を起票・追随する。役は演じない。'
 ---
 
 # mindwire-operator
@@ -14,7 +14,17 @@ description: mindwire 三者ループを operator として回す。chatroom の
 
 1. **memory を読む** — `mindwire-manual-lane-playbook`（毎回踏む罠の累積）と、あれば `<project>-loop-resume-state`。
 2. **rollup を取る**（報告や記憶ではなく現物）: `chatroom_list_threads(status_filter=["active"])` / `git fetch origin --prune` → `origin/develop` と `origin/main` の sha・ahead-behind / `gh pr list --state open` / checkout の作業ツリーが clean か / `bash .mindwire-gate` を実走。
-3. **active スレッドの `last_msg_id` の `NEXT:` を読む。** ただし **`NEXT:` は書かれた時点の指名**であり、gate の verdict や merge の後は stale。**「その後に起きたこと」を踏まえて routing するのが operator の仕事。**
+3. **active スレッドの `last_msg_id` の `NEXT:` を読む。** ただし **`NEXT:` は書かれた時点の指名**であり、gate の verdict や merge の後は stale。**「その後に起きたこと」を踏まえて routing するのが operator の仕事。** ただし routing は自分の読みで subagent を起こすことではなく、**下の「起こす前に handoff を立てる」の手順で thread の head を新しくしてから**起こすこと。
+
+## 起こす前に handoff を立てる（すべての起動経路で共通）
+
+mindwire-turn は step 1 で `mindwire turn-eligible` を実行し、**thread の最新 msg が conductor の判定でその persona を指しているとき（`eligible == true`）だけ**動く。最新 msg が `BLOCKED-ON:` 待ち・`NEXT: none`・gate verdict や merge より前の古い指名のままなら、起こされた persona は何もせずに終わる。∴ operator が head と違う相手を起こしたいとき（stale な指名・条件が成り立ったのに wake が来ていない待ち・着手条件が満たされた `NEXT: none`・merge 後の proposer）は、**次の順でだけ起こす**:
+
+1. **handoff を post する。** その thread に、起きた外形的事実（PR 番号・head sha・merge commit・条件が成り立った根拠）と、最終行に `NEXT: <persona>` だけを書いた中継 post を operator が投稿する（例: T-conductor-passes-thread-to-session-tools msg-12437）。自分の解釈・設計判断は足さない。
+2. **operator 自身が `uv run --directory <mindwire checkout> mindwire turn-eligible --project <project> --thread <thread_id> --persona <persona>` を実行し、`eligible == true` と、`last_msg_id` が 1. の post であることを確かめる。** どちらかが違う・コマンドが失敗した・JSON が読めないなら起こさない。そのまま報告する。
+3. 確かめてから subagent を起こす。
+
+post できない・post しても `eligible == true` にならないなら、起こさずに止まって報告する。eligibility の判定を飛ばして起こす経路は無い。
 
 ## 作業用 checkout は slot を使い回す（2026-12-14 Takahito 指示）
 
@@ -44,7 +54,7 @@ description: mindwire 三者ループを operator として回す。chatroom の
 2. **implementer が push したら operator が gate を撃つ**（下記）。role には焼かせない。
 3. **`REQUEST_CHANGES` は proposer に回す**（implementer ではない）。objection の多くは条文・裁定に当たるため。**周回は何巡でも自走する** — Gemini 課金は承認を要する理由にならない。
 4. **`APPROVE` なら merge**（下記）。
-5. **merge 後は proposer のターン**（gate スレッドの carve-out filing ＋ 次の着手対象）。
+5. **merge 後は proposer のターン**（gate スレッドの carve-out filing ＋ 次の着手対象）。head が proposer を指していなければ「起こす前に handoff を立てる」で立ててから起こす。
 6. **リリース PR の起票と追随更新**は operator の担当。
 
 ## gate の撃ち方
@@ -68,9 +78,16 @@ Set-Location C:\workspace\spirrow\spirrow-mindwire
 
 ## merge の仕方（develop への self-merge のみ）
 
-1. `gh api repos/<owner>/<repo>/pulls/<n>/reviews` で **APPROVED の `commit_id` が現 head と一致すること**を確認（`reviewDecision` の集計欄では判定しない）。
-2. `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`。
-3. **毎回照合する**: 承認 head の tree = merge 後 `develop` の tree ／ 承認 head が merge commit の**第 2 親** ／ `git diff <承認head> origin/develop` が空 ／ merge 後に `bash .mindwire-gate` が exit 0。
+1. **gate 承認の検証**（下の 4 条件をすべて満たす review が在ること。`reviewDecision` の集計欄では判定しない）。`gh api repos/<owner>/<repo>/pulls/<n>/reviews` を読み、review ごとに:
+   - **identity**: `user.login` が naysayer gate の review identity（`MINDWIRE_NAYSAYER_GITHUB_TOKEN` の持ち主）であること。人の account（`takayan0908` など）の `APPROVED` は、body があってもなくても数えない（required-review を満たす機械的クリックで、gate の成果物ではない — 下の「その他の罠」）。
+   - **head**: `commit_id` が現 head と一致すること。
+   - **実効状態**: `state` が `APPROVED` で、同じ identity がそれより後にその head へ `CHANGES_REQUESTED` を出していないこと（dismiss された review は `DISMISSED` になり数えない）。
+   - **verdict**: body に `VERDICT: APPROVE` 行と `<!-- mindwire:verdict head_sha=<現 head> event=APPROVE -->` があること。
+   満たす review が無ければ merge しない。gate を撃ち直すか、そのまま報告する。**この定義を「gate 承認」と呼び、台帳を閉じる前の確認でも同じものを使う。**
+2. **merge の前に**、承認 head が `develop` の最新を含むこと（`git merge-base --is-ancestor origin/develop <承認head>` が 0）を確かめる。含まなければ merge せず、implementer に base を merge させて gate を撃ち直す（含んでいないまま merge すると、次の照合は merge 後にしか失敗しない）。
+3. **merge 直前に base を読み直す**: `gh pr view <n> --json baseRefName,headRefOid` で `baseRefName == "develop"` かつ `headRefOid` が 1. の head であることを確かめる。`main` に付け替わっている（リリースの squash merge 後に GitHub が自動で付け替える — 下の「リリース merge 後の後片付け」3）なら **merge しない。**`--match-head-commit` は head しか見ず base は見ないので、これを省くと Tier-C の `main` merge を自動で実行しうる。
+4. `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`。（`main` への merge 権を operator の credential に持たせないことは repository 側の branch protection で担保すべきもの。その設定変更は人がする — operator は変えない。）
+5. **毎回照合する**: 承認 head の tree = merge 後 `develop` の tree ／ 承認 head が merge commit の**第 2 親** ／ `git diff <承認head> origin/develop` が空 ／ merge 後に `bash .mindwire-gate` が exit 0。
 
 **`main` への merge は Tier-C 固定。絶対に自動化しない。**
 
@@ -90,7 +107,11 @@ Set-Location C:\workspace\spirrow\spirrow-mindwire
 3. **develop 宛ての open PR は GitHub が base を `main` に自動で付け替える**（protected な main に向いた PR が黙って生まれ CONFLICTING になる）
 
 ∴ operator の手順:
-- develop 再作成は **`git push origin origin/main:refs/heads/develop`**（削除→再作成より安全 — PR の自動 close も force も起きない）。ローカルは `git reset --hard origin/develop` + upstream 再設定。
+- develop 再作成は、**リリース merge の後に取り直した `main`** から行う（起動時の fetch で得た `origin/main` は、その後のリリース merge を含まない古い ref でありうる）:
+  1. `gh pr view <リリース PR> --json mergeCommit` で merge commit の sha `M` を読む。
+  2. `git fetch origin --prune` の後、`git rev-parse origin/main` が `M` と一致することを確かめる。一致しなければ再作成しない（報告して止まる）。
+  3. **`git push origin <M>:refs/heads/develop`**（`origin/main` という名前ではなく確かめた sha を push する。削除→再作成より安全 — PR の自動 close も force も起きない）。
+  4. もう一度 `git fetch origin --prune` し、`git rev-parse origin/develop` が `M` であることを確かめてから、ローカルを `git reset --hard origin/develop` + upstream 再設定。
 - open PR が在ったら **`gh api -X PATCH .../pulls/<n> -f base=develop`** で base を戻し、**`git rebase --onto origin/develop <旧 develop の sha> <branch>`** で当該 branch の commit だけ載せ替える。**素の `git rebase origin/develop` は使えない**（squash で履歴が切れ merge-base が前々回リリースまで落ちて全 commit を replay し衝突する）。tree は同一なので `--onto` なら綺麗に載る。
 
 ## 停止条件（ここでだけ止まって Takahito に渡す）
@@ -99,9 +120,9 @@ Set-Location C:\workspace\spirrow\spirrow-mindwire
 - **`STOP: done`**（その後に `NEXT:` 行が無い）— このスレッドの仕事が終わった。done として記録され、owner の close を待つ。渡す先は無い。
 - **`main` への merge。**
 
-`BLOCKED-ON: <arm> <ref>` を直上に置いた `NEXT: <wake>` は**停止条件ではない**（待ち。人に渡さない）。条件（`thread` が resolved / `pr` が merge か close / `deploy` が成功・失敗・中断 / `queue-empty`）が成り立つと sweep が `NEXT: <wake>` で終わる wake を投稿し、conductor が通常どおり route する。**条件が成り立っているのに wake が来ていないなら、operator が `<wake>` を起こしてよい**（駐機の再起動）。
+`BLOCKED-ON: <arm> <ref>` を直上に置いた `NEXT: <wake>` は**停止条件ではない**（待ち。人に渡さない）。条件（`thread` が resolved / `pr` が merge か close / `deploy` が成功・失敗・中断 / `queue-empty`）が成り立つと sweep が `NEXT: <wake>` で終わる wake を投稿し、conductor が通常どおり route する。**条件が成り立っているのに wake が来ていないなら、operator は「起こす前に handoff を立てる」の手順で `NEXT: <wake>` を post し、`eligible == true` を確かめてから `<wake>` を起こしてよい**（駐機の再起動）。`BLOCKED-ON:` が head のままでは `<wake>` も `eligible=false` になる。
 
-`NEXT: none`（上に旧 `STOP:` 行があってもなくても）は境界 5（`none_malformed_after`）まではまだ受け付けるが、**role にも operator にも新しく書かせない**（決着は `STOP: done`、待ちは `BLOCKED-ON:` + `NEXT: <wake>`、人の判断は `NEXT: human`）。既存の `NEXT: none` スレッドは従来どおり読む: 決着して渡す先が無いなら止まる。**ただしスレッド自身が書いた着手条件が満たされたなら、operator が次を起こしてよい**（`NEXT: none` は「今この瞬間に渡す先が無い」であって「人に聞け」ではない）。
+`NEXT: none`（上に旧 `STOP:` 行があってもなくても）は境界 5（`none_malformed_after`）まではまだ受け付けるが、**role にも operator にも新しく書かせない**（決着は `STOP: done`、待ちは `BLOCKED-ON:` + `NEXT: <wake>`、人の判断は `NEXT: human`）。既存の `NEXT: none` スレッドは従来どおり読む: 決着して渡す先が無いなら止まる。**ただしスレッド自身が書いた着手条件が満たされたなら、operator は「起こす前に handoff を立てる」の手順で次を起こしてよい**（`NEXT: none` は「今この瞬間に渡す先が無い」であって「人に聞け」ではない）。
 
 それ以外（gate の再発火、fix loop の周回、develop への merge、リリース PR の起票、worktree・checkpoint・PR 本文の訂正）は**確認を取らずに実行する**。報告の形は「これをやりますか?」ではなく「**これをやった / これが残っている**」。
 
@@ -126,7 +147,7 @@ spirrow-mindwire `T-thread-relations-unused-so-parallel-rule-cannot-be-checked` 
 - **`chatroom_close_thread` は `[pr-gate-ledger-close]` フッタを server が自動追記する**（手で書かない）。
 - **gate 台帳を close する前に、gate 成果物が実在するかを自分で確かめる。無ければ close せず Tier-C に挙げる。**
   **機械の carve-out 述語は「merged head に *何らかの* `APPROVED` review があるか」しか見ない**（2026-09-09 に 2 lane で実測）。`takayan0908` の `APPROVED` は全史 73 件中 72 件が **body 長 0**（required-review を満たす機械的クリックで review ではない）∴ **merge 済み PR はほぼ必ず述語を満たし、台帳はいつでも閉じられてしまう。** 実例: playproof `-59` は「機械が拒否するはず」と思って close したら通り、フッタの `approving_review_id` に **0 byte のクリック**が記録された。mindwire `-240` は本物の gate 成果物が記録されたが、同じ head に 0 byte の APPROVED も在り、選ばれなかったのは id 順の運でしかない。
-  ∴ **台帳が閉じられたことは、その PR が gate を通った証拠にならない。** 判定は per-review `commit_id` × `VERDICT:` 行 × `submitted_at < merged_at` で**自分で**行う（`reviewDecision` の roll-up も `mergeStateStatus` も使わない）。
+  ∴ **台帳が閉じられたことは、その PR が gate を通った証拠にならない。** 判定は merge の手順 1 の「gate 承認」（identity × `commit_id` × 実効状態 × verdict）に `submitted_at < merged_at` を足したもので**自分で**行う（`reviewDecision` の roll-up も `mergeStateStatus` も使わない）。
   **Takahito が強制 merge した PR は、この形で gate 成果物を持たないまま台帳だけ閉じられる。** その場合は**閉じずに Tier-C に挙げる** — 「gate を通っていない変更が main に在る」ことを台帳が残しておく方が、静かに閉じるより安全。挙げるときは PR 番号・merged head・その head に在る review の一覧（author / state / body 長 / `VERDICT:` 行の有無）を添える。
 - **fine-grained PAT の穴**: `Checks` は存在しない（CI 結論は `actions/runs?head_sha=` で読む）／issue の comment・編集・close には `Issues: write` が要る。
 - **書き込み API で権限 probe をしない**（`-i` を付けても POST は実行される。実際に不要なコメントを 1 件作った）。

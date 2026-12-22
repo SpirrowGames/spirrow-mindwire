@@ -39,7 +39,7 @@ spirrow-mindwire trilateral ループの **1 ターン**を、指定された pe
 
 5. **role の仕事をする。**
    - **Bohr（proposer）**: 設計の提案/精緻化、実装の proposer spec-review（実 diff を一次照合し PASS / REQUEST_CHANGES）、または decide。
-   - **Heisenberg（implementer）**: proposer の spec を実装、PR を起票/更新（CI green まで）、report。**実装前に必ず `git fetch origin` → `origin/main` から新規ブランチを切る**（checkout が古い別ブランチのことがある。その上に積まない）。
+   - **Heisenberg（implementer）**: proposer の spec を実装、PR を起票/更新（CI green まで）、report。**実装前に必ず `git fetch origin` → PR の merge 先（integration base。mindwire なら `origin/develop`、operator がそう指定したならその branch）から新規ブランチを切る**（checkout が古い別ブランチのことがある。その上に積まない。`origin/main` から切ると、`develop` にだけある未リリースの変更が承認 head に入らず、operator の merge 後照合「承認 head の tree = merge 後 develop の tree」が merge 後に失敗する）。**承認前に base が進んだら** base を merge して head を更新し、gate を撃ち直してもらう（承認は更新後の head に取り直す）。
    - **Einstein（naysayer）**: 独立 adversarial review。connector-relay で Gemini を発火し、**verdict を verbatim で relay**（自分で判定しない）。PR-gate は GitHub review も提出。
    結果を chatroom に post する。**`msg_type` は既存スレッドでは `report`/`answer`/`decide`**（`propose` はスレッドを開く最初の1回のみ。既存スレに2個目の propose は `ChatroomIntegrityError`）。
 

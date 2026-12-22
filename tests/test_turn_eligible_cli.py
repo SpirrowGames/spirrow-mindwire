@@ -310,6 +310,52 @@ def test_cli_failed_read_exits_one_without_verdict(
     assert captured.err.startswith("turn-eligible: cannot judge:")
 
 
+def _answer(thread_id: Any = THREAD, **overrides: Any) -> dict[str, Any]:
+    answer = _thread(_msg("x\nNEXT: Heisenberg"))
+    if thread_id is None:
+        del answer["thread"]["thread_id"]
+    else:
+        answer["thread"]["thread_id"] = thread_id
+    answer.update(overrides)
+    return answer
+
+
+@pytest.mark.parametrize("thread_id", ["T-other", None, ""])
+def test_answer_for_another_thread_is_a_failed_read(
+    thread_id: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An eligible head on T-b never authorises a request for T-a (PR #728 gate obj 3)."""
+    assert te.run(_args(), mcp=_Mcp(_answer(thread_id))) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("turn-eligible: cannot judge:")
+
+
+_ELIGIBLE = _msg("x\nNEXT: Heisenberg", msg_id="msg-1")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"thread": {"project": PROJECT, "thread_id": THREAD, "status": "active"}},
+        _answer(messages=None),
+        _answer(messages={"0": _ELIGIBLE}),
+        _answer(messages=[_ELIGIBLE, None]),
+        _answer(messages=[_ELIGIBLE, "msg-2"]),
+        _answer(messages=[_ELIGIBLE, {"content": "x\nNEXT: Bohr"}]),
+        _answer(messages=[_ELIGIBLE, {"msg_id": 2, "content": "x"}]),
+    ],
+)
+def test_malformed_messages_are_a_failed_read(
+    answer: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A malformed collection or head is exit 1 -- never ``thread_empty``, never an older head."""
+    assert te.run(_args(), mcp=_Mcp(answer)) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("turn-eligible: cannot judge:")
+
+
 def test_cli_subcommand_is_registered() -> None:
     args = _args()
     assert (args.command, args.project, args.thread, args.persona) == (

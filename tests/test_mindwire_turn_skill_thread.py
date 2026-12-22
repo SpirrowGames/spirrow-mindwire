@@ -14,27 +14,96 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 TURN = (ROOT / "skills" / "mindwire-turn" / "SKILL.md").read_text(encoding="utf-8")
 OPERATOR = (ROOT / "skills" / "mindwire-operator" / "SKILL.md").read_text(encoding="utf-8")
 
 
-def _steps() -> dict[int, str]:
-    """The numbered steps of the ``## 手順`` section, keyed by number."""
+def _step_parts() -> list[tuple[int, str]]:
+    """The numbered steps of the ``## 手順`` section, in document order, duplicates kept."""
     section = TURN.split("## 手順", 1)[1].split("\n## ", 1)[0]
     parts = re.split(r"(?m)^(\d+)\. ", section)
-    steps: dict[int, str] = {}
-    for number, text in zip(parts[1::2], parts[2::2], strict=True):
-        steps[int(number)] = text
-    return steps
+    return [(int(n), text) for n, text in zip(parts[1::2], parts[2::2], strict=True)]
 
 
-STEPS = _steps()
+STEP_PARTS = _step_parts()
+STEPS = dict(STEP_PARTS)
 
 
 def test_steps_are_one_sequence_one_to_seven() -> None:
-    assert sorted(STEPS) == [1, 2, 3, 4, 5, 6, 7]
+    """The raw sequence, before any dict: a duplicate or a reordered step fails here."""
+    assert [n for n, _ in STEP_PARTS] == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_completion_checkpoint_follows_the_work_and_the_handoff() -> None:
+    work = TURN.index("5. **role の仕事をする。**")
+    handoff = TURN.index("6. **次の対応者を指名する。**")
+    done = TURN.index("7. **完了 checkpoint を打つ。**")
+    assert work < handoff < done
+
+
+@pytest.mark.parametrize("text", [TURN, OPERATOR], ids=["turn", "operator"])
+def test_frontmatter_parses_as_yaml(text: str) -> None:
+    """A YAML-based skill loader must be able to register both skills (PR #728 gate obj 1)."""
+    assert text.startswith("---\n")
+    front = text.split("---\n", 2)[1]
+    meta = yaml.safe_load(front)
+    assert isinstance(meta, dict)
+    assert isinstance(meta["name"], str) and isinstance(meta["description"], str)
+    assert meta["description"].strip()
+
+
+def test_operator_establishes_a_handoff_before_launching() -> None:
+    """Every recovery launch goes through a posted handoff and ``eligible == true``."""
+    section = OPERATOR.split("## 起こす前に handoff を立てる", 1)[1].split("\n## ", 1)[0]
+    assert "最終行に `NEXT: <persona>`" in section
+    assert "mindwire turn-eligible" in section and "`eligible == true`" in section
+    assert "`last_msg_id` が 1. の post" in section
+    assert "eligibility の判定を飛ばして起こす経路は無い" in section
+    for anchor in ("駐機の再起動", "着手条件が満たされたなら", "merge 後は proposer のターン"):
+        line = next(ln for ln in OPERATOR.splitlines() if anchor in ln)
+        assert "起こす前に handoff を立てる" in line, anchor
+    assert "operator が `<wake>` を起こしてよい" not in OPERATOR
+
+
+def test_operator_merge_checks_gate_approval_base_and_ancestry() -> None:
+    merge = OPERATOR.split("## merge の仕方", 1)[1].split("\n## ", 1)[0]
+    steps = re.findall(r"(?m)^(\d+)\. ", merge)
+    assert steps == ["1", "2", "3", "4", "5"]
+    gate, ancestry, base, command = (
+        merge.index("1. **gate 承認の検証**"),
+        merge.index("2. **merge の前に**"),
+        merge.index("3. **merge 直前に base を読み直す**"),
+        merge.index("4. `gh pr merge"),
+    )
+    assert gate < ancestry < base < command
+    for needle in (
+        "`user.login` が naysayer gate の review identity",
+        "`commit_id` が現 head と一致",
+        "`CHANGES_REQUESTED`",
+        "`VERDICT: APPROVE`",
+        "mindwire:verdict head_sha=<現 head> event=APPROVE",
+        '`baseRefName == "develop"`',
+        "git merge-base --is-ancestor origin/develop <承認head>",
+    ):
+        assert needle in merge, needle
+    # the ledger check reuses the same definition
+    assert "merge の手順 1 の「gate 承認」" in OPERATOR
+
+
+def test_operator_recreates_develop_from_the_verified_release_merge() -> None:
+    assert "git push origin origin/main:refs/heads/develop" not in OPERATOR
+    assert "`git push origin <M>:refs/heads/develop`" in OPERATOR
+    assert "`git rev-parse origin/main` が `M` と一致" in OPERATOR
+    assert "`git rev-parse origin/develop` が `M`" in OPERATOR
+
+
+def test_implementer_branches_from_the_integration_base() -> None:
+    assert "`origin/main` から新規ブランチを切る" not in TURN
+    assert "PR の merge 先（integration base" in STEPS[5]
+    assert "gate を撃ち直してもらう" in STEPS[5]
 
 
 def test_call_form_takes_persona_and_optional_thread() -> None:
