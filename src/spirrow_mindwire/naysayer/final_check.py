@@ -142,7 +142,7 @@ def _line_before_footer(body: str) -> tuple[str, list[str]] | None:
     """The last non-blank line above the single verdict-footer line, and the lines above it.
 
     ``None`` when the body has no footer line or more than one."""
-    lines = body.splitlines()
+    lines = re.split(r"\r\n?|\n", body)  # CR/LF only (not U+2028)
     footer_at = [i for i, line in enumerate(lines) if _FOOTER_LINE_RE.match(line.strip())]
     if len(footer_at) != 1:
         return None

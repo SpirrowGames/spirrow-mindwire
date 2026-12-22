@@ -502,6 +502,7 @@ def test_state_restore_needs_claim_and_marker_head_to_agree() -> None:
         "```\n- ```\n",
         "```\n1. ```\n",
         "```\n```\u00a0\n",  # only spaces/tabs may follow a closer
+        "```\n```\u2028\n",  # U+2028 is not a Markdown line ending
     ],
 )
 def test_trusted_markers_reject_fenced_marker(above: str) -> None:
