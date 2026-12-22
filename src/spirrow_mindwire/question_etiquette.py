@@ -6,28 +6,37 @@ copy of it (Fermi msg-12789 request 3). The read path inherits the git mechanics
 :class:`~spirrow_mindwire.decider.rules_source.TierCRulesSource` unchanged (``origin/main`` only,
 fetch at most every ``fetch_min_interval_s``, a failed fetch reads the fetched version as
 ``clone-stale``), so the six-articles read path itself is not modified (Bohr msg-12842 D-1). The
-only differences: the body is returned as text rather than parsed as TOML, and a failure is a
-:class:`DocUnavailable` value rather than an exception.
+only differences: the body is returned as text rather than parsed as TOML, a failure is a
+:class:`DocUnavailable` value rather than an exception, and there is no Magickit route (no
+Magickit tool serves this document; the clone is the only route, PR #723 round 1 advisory 5).
 
 The whole file is read; no section is extracted. Over ``MAX_CHARS`` (12,000) it is
 :class:`DocUnavailable`, never truncated (msg-12842 D-1). pin:
-``tests/test_question_etiquette.py::test_over_limit_is_unavailable_not_truncated``.
+``tests/test_question_etiquette.py::test_over_limit_is_unavailable_not_truncated``. An empty or
+whitespace-only file is :class:`DocUnavailable` too, so a blanked canonical text reads as
+UNAVAILABLE rather than as a loaded block with no rules. pin:
+``tests/test_question_etiquette.py::test_blank_document_is_unavailable``.
 
-The block is read again at every role spawn / delivered turn, so a revised canonical text reaches
-the next turn with no re-copy and no restart (msg-12789 acceptance 3). pin:
+Freshness: the block is read again at every role spawn / delivered turn, from the latest revision
+of ``origin/main`` the clone has fetched, and the clone fetches at most once per
+``fetch_min_interval_s``. So a revised canonical text reaches the loop with no re-copy and no
+restart (msg-12789 acceptance 3), at the first turn after the clone's next fetch, not necessarily
+the very next turn. pins:
+``tests/test_question_etiquette.py::test_revision_waits_for_the_fetch_interval`` and
 ``tests/test_question_etiquette.py::test_implementer_prompt_carries_obligation_and_revised_block``
-(and its proposer / naysayer counterparts).
+(and its proposer / naysayer counterparts, run with ``fetch_min_interval_s=0``).
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
 
 from spirrow_mindwire.decider.rules_source import (
-    _FULL_SHA_RE,
+    DEFAULT_FETCH_MIN_INTERVAL_S,
     GitError,
     RulesVia,
     TierCRulesSource,
@@ -62,14 +71,30 @@ class DocUnavailable:
 
 
 class CanonicalDocSource(TierCRulesSource):
-    """spirrow-docs の 1 つの文書を本文のまま読む (Magickit → clone → clone-stale)。
+    """spirrow-docs の 1 つの文書を本文のまま読む (clone → clone-stale)。
 
     The git operations are the parent's, unchanged. ``load`` (the six-articles TOML parse) is
-    not used on this class.
+    not used on this class, and neither is the parent's Magickit route: the constructor takes no
+    ``magickit`` argument.
     """
 
-    def __init__(self, *, max_chars: int = MAX_CHARS, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        *,
+        clone: Path,
+        docs_path: str = ETIQUETTE_DOCS_PATH,
+        fetch_min_interval_s: float = DEFAULT_FETCH_MIN_INTERVAL_S,
+        allow_fetch: bool = True,
+        monotonic: Callable[[], float] = time.monotonic,
+        max_chars: int = MAX_CHARS,
+    ) -> None:
+        super().__init__(
+            clone=clone,
+            docs_path=docs_path,
+            fetch_min_interval_s=fetch_min_interval_s,
+            allow_fetch=allow_fetch,
+            monotonic=monotonic,
+        )
         self.max_chars = max_chars
 
     def _accept(self, data: bytes) -> str | DocUnavailable:
@@ -77,56 +102,19 @@ class CanonicalDocSource(TierCRulesSource):
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             return DocUnavailable(f"{self.docs_path} is not UTF-8: {exc}")
+        if not text.strip():
+            return DocUnavailable(f"{self.docs_path} is empty")
         if len(text) > self.max_chars:
             return DocUnavailable(
                 f"{self.docs_path} is {len(text)} chars, over the {self.max_chars}-char limit"
             )
         return text
 
-    def _from_magickit(self, payload: Any) -> LoadedDoc | str:
-        if not isinstance(payload, Mapping):
-            return f"response is not an object ({type(payload).__name__})"
-        commit, sha, path, content = (
-            payload.get("commit_sha"),
-            payload.get("sha256"),
-            payload.get("path"),
-            payload.get("content"),
-        )
-        if not isinstance(commit, str) or not _FULL_SHA_RE.fullmatch(commit):
-            return f"commit_sha {commit!r} is not a 40-hex sha"
-        if path != self.docs_path:
-            return f"path {path!r} != {self.docs_path!r}"
-        if not isinstance(content, str):
-            return "content is not a string"
-        try:
-            data = content.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            return f"content is not encodable as UTF-8: {exc}"
-        actual = hashlib.sha256(data).hexdigest()
-        if sha != actual:
-            return f"sha256 {sha!r} does not match content ({actual})"
-        accepted = self._accept(data)
-        if isinstance(accepted, DocUnavailable):
-            return accepted.reason
-        return LoadedDoc(commit=commit, sha256=actual, via="magickit", text=accepted)
-
     def load_text(self) -> LoadedDoc | DocUnavailable:
-        """有効な版を 1 つ返す。どの経路でも得られなければ :class:`DocUnavailable`。
+        """有効な版を 1 つ返す。clone から得られなければ :class:`DocUnavailable`。
 
         例外は投げない: 読めないことはブロックの UNAVAILABLE 行として役に伝える (msg-12842 D-2)。
         """
-        self.last_magickit_error = None
-        if self.magickit is not None:
-            try:
-                payload: Any = self.magickit()
-            except Exception as exc:  # どんな失敗も「届かなかった」として clone へ
-                self.last_magickit_error = f"{type(exc).__name__}: {exc}"
-            else:
-                checked = self._from_magickit(payload)
-                if isinstance(checked, str):
-                    self.last_magickit_error = checked
-                else:
-                    return checked
         try:
             self.check_clone()
             self._maybe_fetch()

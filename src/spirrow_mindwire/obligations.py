@@ -97,7 +97,9 @@ class Obligation:
     ``role`` is the first (for a ``role: <name>`` entry, the only) role; ``roles`` is every role
     the entry is filed under. A ``role: [a, b]`` entry is one obligation delivered to several
     roles (T-question-etiquette-obligations-and-jev, Einstein A1 / A6). ``roles`` left empty
-    means ``(role,)``.
+    means ``(role,)``; a non-empty ``roles`` whose first item is not ``role`` is refused with
+    :class:`ValueError`. pin:
+    ``tests/test_question_etiquette.py::test_obligation_role_must_lead_roles``.
     """
 
     id: str
@@ -110,6 +112,11 @@ class Obligation:
     def __post_init__(self) -> None:
         if not self.roles:
             object.__setattr__(self, "roles", (self.role,))
+        elif self.roles[0] is not self.role:
+            raise ValueError(
+                f"obligation {self.id!r}: role {self.role.value!r} is not the first of roles "
+                f"{[r.value for r in self.roles]!r}"
+            )
 
 
 @dataclass(frozen=True)

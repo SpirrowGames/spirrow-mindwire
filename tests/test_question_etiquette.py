@@ -9,8 +9,9 @@ the source's own ``git fetch`` (``fetch_min_interval_s=0``).
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +31,15 @@ from test_naysayer_sdk_adapter import _ctx as _naysayer_ctx
 
 from spirrow_mindwire.adapters import claude_code_sdk as proposer_module
 from spirrow_mindwire.adapters import implementer as implementer_module
+from spirrow_mindwire.adapters import naysayer_sdk as naysayer_module
 from spirrow_mindwire.adapters.claude_code_sdk import ClaudeCodeSdkAdapter
 from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
 from spirrow_mindwire.adapters.naysayer_sdk import NaysayerSdkAdapter
 from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.decider.rules_source import DEFAULT_DOCS_PATH
 from spirrow_mindwire.loop_runner import build_question_etiquette
-from spirrow_mindwire.obligations import ObligationsError, load_manifest
+from spirrow_mindwire.naysayer.n3_routing import route_tier
+from spirrow_mindwire.obligations import Obligation, ObligationsError, load_manifest
 from spirrow_mindwire.ports import SpawnContext
 from spirrow_mindwire.question_etiquette import (
     ETIQUETTE_DOCS_PATH,
@@ -157,49 +160,40 @@ def test_missing_clone_is_unavailable(tmp_path: Path) -> None:
     assert "does not exist" in got.reason
 
 
+@pytest.mark.parametrize("blank", ["", "   \n\t\n"], ids=["empty", "whitespace"])
+def test_blank_document_is_unavailable(docs: Docs, blank: str) -> None:
+    """PR #723 round 1 Obj 2: a blanked canonical text is UNAVAILABLE, not a rule-less block."""
+    docs.publish(blank)
+    got = _source(docs).load_text()
+    assert isinstance(got, DocUnavailable)
+    assert "is empty" in got.reason
+    assert render_etiquette_block(got).startswith("QUESTION ETIQUETTE — UNAVAILABLE (")
+
+
+def test_revision_waits_for_the_fetch_interval(docs: Docs) -> None:
+    """PR #723 round 1 Obj 3: with a positive interval a revision published right after a fetch
+    is not read until the interval has passed; then it is read with no restart."""
+    clock = [1000.0]
+    source = _source(docs, fetch_min_interval_s=60.0, monotonic=lambda: clock[0])
+    first = source.load_text()
+    commit_b = docs.publish(DOC_B)
+    clock[0] += 59.0
+    within = source.load_text()
+    clock[0] += 2.0
+    after = source.load_text()
+    assert isinstance(first, LoadedDoc) and isinstance(within, LoadedDoc)
+    assert isinstance(after, LoadedDoc)
+    assert first.text == within.text == DOC_A
+    assert within.commit == first.commit
+    assert (after.commit, after.text) == (commit_b, DOC_B)
+
+
 def test_fetch_failure_reads_stale_with_note(docs: Docs) -> None:
     _git(docs.clone, "remote", "set-url", "origin", str(docs.clone.parent / "gone.git"))
     got = _source(docs).load_text()
     assert isinstance(got, LoadedDoc)
     assert got.via == "clone-stale" and got.text == DOC_A
     assert got.note is not None and "fetch failed" in got.note
-
-
-def _payload(text: str, commit: str, **over: Any) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "commit_sha": commit,
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "path": ETIQUETTE_DOCS_PATH,
-        "content": text,
-    }
-    out.update(over)
-    return out
-
-
-def test_magickit_payload_is_used_when_valid(docs: Docs) -> None:
-    commit = "a" * 40
-    got = _source(docs, magickit=lambda: _payload(DOC_B, commit)).load_text()
-    assert isinstance(got, LoadedDoc)
-    assert (got.via, got.commit, got.text) == ("magickit", commit, DOC_B)
-
-
-@pytest.mark.parametrize(
-    "fetcher",
-    [
-        pytest.param(lambda: (_ for _ in ()).throw(ConnectionError("down")), id="raises"),
-        pytest.param(lambda: _payload(DOC_B, "a" * 40, sha256="0" * 64), id="sha-mismatch"),
-        pytest.param(lambda: _payload(DOC_B, "a" * 40, path="docs/other.md"), id="wrong-path"),
-        pytest.param(lambda: _payload(DOC_B, "short"), id="bad-commit"),
-    ],
-)
-def test_magickit_failure_falls_back_to_clone(
-    docs: Docs, fetcher: Callable[[], Mapping[str, Any]]
-) -> None:
-    source = _source(docs, magickit=fetcher)
-    got = source.load_text()
-    assert isinstance(got, LoadedDoc)
-    assert (got.via, got.text) == ("clone", DOC_A)
-    assert source.last_magickit_error
 
 
 # --------------------------------------------------------------------------- block
@@ -237,6 +231,9 @@ def test_composition_root_reads_from_the_six_articles_clone(tmp_path: Path) -> N
     assert provider.source.clone == tmp_path / "spirrow-docs-ro"
     assert provider.source.docs_path == ETIQUETTE_DOCS_PATH
     assert provider.source.magickit is None
+    assert (
+        provider.source.fetch_min_interval_s == settings.decider.tierc.source.fetch_min_interval_s
+    )
     assert provider.render().startswith("QUESTION ETIQUETTE — UNAVAILABLE (")
 
 
@@ -302,7 +299,25 @@ def test_question_etiquette_obligation_filed_under_three_roles() -> None:
     assert entry.origin is None and entry.body_sha256 is not None
     # The rules are not copied into mindwire: the body points at the injected block.
     assert "QUESTION ETIQUETTE block" in entry.body
-    assert "HUMAN-TASK:" in entry.body and "OBL-DECLARE-UNREADABLE" in entry.body
+    assert "HUMAN-TASK:" in entry.body
+
+
+@pytest.mark.parametrize("role", [Role.PROPOSER, Role.IMPLEMENTER, Role.NAYSAYER])
+def test_question_etiquette_obligation_names_only_obligations_its_role_receives(role: Role) -> None:
+    """PR #723 round 1 Obj 1: the unavailable fallback must not point at an obligation the
+    role's prompt does not carry (OBL-DECLARE-UNREADABLE reaches the implementer only)."""
+    (entry,) = [o for o in _OBLIGATIONS.obligations if o.id == "OBL-QUESTION-ETIQUETTE"]
+    named = set(re.findall(r"\bOBL-[A-Z0-9-]+", entry.body)) - {entry.id}
+    delivered = {o.id for o in _OBLIGATIONS.for_role(role)}
+    assert named <= delivered, sorted(named - delivered)
+    assert "could not read `platform:question-etiquette`" in entry.body
+
+
+def test_obligation_role_must_lead_roles() -> None:
+    with pytest.raises(ValueError, match="not the first of roles"):
+        Obligation(id="OBL-X", role=Role.PROPOSER, body="b", origin=None, roles=(Role.NAYSAYER,))
+    ok = Obligation(id="OBL-X", role=Role.NAYSAYER, body="b", origin=None)
+    assert ok.roles == (Role.NAYSAYER,)
 
 
 # --------------------------------------------------------------------------- three roles
@@ -344,6 +359,15 @@ def _spawn_ctx(role: Role) -> SpawnContext:
 _REF = ThreadRef(project_id="p", thread_id="T", chatroom_uri="mc://t/1")
 
 
+async def _spawn_until_captured(adapter: Any, role: Role) -> None:
+    """Spawn, and require that it stopped at the capture point: the adapter wraps the sentinel
+    in its own spawn error, so the sentinel must be the raised error or its direct cause."""
+    with pytest.raises(Exception) as info:
+        await adapter.spawn(_REF, role, _spawn_ctx(role))
+    stopped = info.value if isinstance(info.value, _CapturedError) else info.value.__cause__
+    assert isinstance(stopped, _CapturedError), repr(info.value)
+
+
 def _obligation_region(prompt: str, role: Role) -> str:
     region = _OBLIGATIONS.render_role_obligations(role)
     assert region and region in prompt
@@ -359,11 +383,9 @@ async def test_proposer_prompt_carries_obligation_and_revised_block(
     adapter = ClaudeCodeSdkAdapter(
         cwd=tmp_path, obligations=_OBLIGATIONS, etiquette=QuestionEtiquette(_source(docs))
     )
-    with pytest.raises(Exception):  # noqa: B017 — the spawn is stopped on purpose
-        await adapter.spawn(_REF, Role.PROPOSER, _spawn_ctx(Role.PROPOSER))
+    await _spawn_until_captured(adapter, Role.PROPOSER)
     docs.publish(DOC_B)
-    with pytest.raises(Exception):  # noqa: B017
-        await adapter.spawn(_REF, Role.PROPOSER, _spawn_ctx(Role.PROPOSER))
+    await _spawn_until_captured(adapter, Role.PROPOSER)
     first, second = seen
     _obligation_region(first, Role.PROPOSER)
     assert "QUESTION ETIQUETTE (canonical: platform:question-etiquette @" in first
@@ -388,11 +410,9 @@ async def test_implementer_prompt_carries_obligation_and_revised_block(
         inference_base_url="http://lx",
         etiquette=QuestionEtiquette(_source(docs)),
     )
-    with pytest.raises(Exception):  # noqa: B017
-        await adapter.spawn(_REF, Role.IMPLEMENTER, _spawn_ctx(Role.IMPLEMENTER))
+    await _spawn_until_captured(adapter, Role.IMPLEMENTER)
     docs.publish(DOC_B)
-    with pytest.raises(Exception):  # noqa: B017
-        await adapter.spawn(_REF, Role.IMPLEMENTER, _spawn_ctx(Role.IMPLEMENTER))
+    await _spawn_until_captured(adapter, Role.IMPLEMENTER)
     first, second = seen
     _obligation_region(first, Role.IMPLEMENTER)
     assert first == join_prompt(adapter._system_prompt, first[len(adapter._system_prompt) + 2 :])
@@ -411,8 +431,7 @@ async def test_unavailable_block_is_one_line_in_the_prompt(
         inference_base_url="http://lx",
         etiquette=QuestionEtiquette(source),
     )
-    with pytest.raises(Exception):  # noqa: B017
-        await adapter.spawn(_REF, Role.IMPLEMENTER, _spawn_ctx(Role.IMPLEMENTER))
+    await _spawn_until_captured(adapter, Role.IMPLEMENTER)
     (prompt,) = seen
     tail = prompt[len(adapter._system_prompt) :]
     assert tail.startswith("\n\nQUESTION ETIQUETTE — UNAVAILABLE (")
@@ -471,3 +490,59 @@ async def test_naysayer_without_etiquette_is_unchanged(tmp_path: Path) -> None:
     await adapter.deliver_event(handle, _event())
     body = Path(options[-1].system_prompt["path"]).read_text(encoding="utf-8")
     assert body == adapter._system_prompt
+
+
+@pytest.mark.anyio
+async def test_naysayer_routes_on_the_complete_turn_prompt(
+    docs: Docs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #723 round 1 Obj 4: the routing size is the system prompt the turn is actually sent
+    with (adapter prompt + block) plus the event prompt, not the adapter prompt alone."""
+    requests: list[Any] = []
+    real_route = route_tier
+
+    def capture(request: Any) -> Any:
+        requests.append(request)
+        return real_route(request)
+
+    monkeypatch.setattr(naysayer_module, "route_tier", capture)
+    options: list[Any] = []
+    adapter = NaysayerSdkAdapter(
+        cwd=tmp_path,
+        obligations=_OBLIGATIONS,
+        inference_base_url=_BASE_URL,
+        client_factory=_fresh_clients(options),
+        preflight=_preflight_ok(),
+        turn_rows=_turn_rows_ok(),
+        etiquette=QuestionEtiquette(_source(docs)),
+    )
+    assert adapter._routed
+    handle = await adapter.spawn(_thread_ref(), Role.NAYSAYER, _naysayer_ctx([]))
+    event = _event(msg_id="m1")
+    await adapter.deliver_event(handle, event)
+    sent = Path(options[-1].system_prompt["path"]).read_text(encoding="utf-8")
+    request = requests[-1]  # the delivered turn's decision (spawn may route once too)
+    turn_prompt = naysayer_module._build_prompt(event, Role.NAYSAYER)
+    assert "本文 A。" in sent
+    assert request.prompt_chars == len(sent) + len(turn_prompt)
+    assert request.prompt_chars > len(adapter._system_prompt) + len(turn_prompt)
+
+
+@pytest.mark.anyio
+async def test_proposer_unavailable_prompt_is_self_contained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #723 round 1 Obj 1: with the clone missing, the proposer's prompt carries the
+    UNAVAILABLE line and an obligation whose fallback it can follow from its own prompt."""
+    seen = _capturing(monkeypatch, proposer_module)
+    source = CanonicalDocSource(clone=tmp_path / "absent", docs_path=ETIQUETTE_DOCS_PATH)
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path, obligations=_OBLIGATIONS, etiquette=QuestionEtiquette(source)
+    )
+    await _spawn_until_captured(adapter, Role.PROPOSER)
+    (prompt,) = seen
+    region = _obligation_region(prompt, Role.PROPOSER)
+    assert "\n\nQUESTION ETIQUETTE — UNAVAILABLE (" in prompt
+    assert "could not read `platform:question-etiquette`" in region
+    for named in set(re.findall(r"\bOBL-[A-Z0-9-]+", region)):
+        assert f"[{named}]" in prompt, named

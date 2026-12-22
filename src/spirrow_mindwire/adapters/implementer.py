@@ -895,8 +895,10 @@ class ImplementerSdkAdapter:
             f"{_adr_index_block()}"
         )
         # T-question-etiquette-obligations-and-jev PR-1: the QUESTION ETIQUETTE block is read at
-        # every spawn (= every turn) and appended to ``_system_prompt`` for that session only, so a
-        # revised canonical text reaches the next turn without a restart. ``None`` appends nothing.
+        # every spawn (= every turn), from the latest revision the docs clone has fetched, and
+        # appended to ``_system_prompt`` for that session only, so a revised canonical text
+        # reaches the loop without a restart once the clone has fetched it. ``None`` appends
+        # nothing.
         self._etiquette = etiquette
         self._extra_env = dict(extra_env or {})
         self._client_factory = client_factory or _default_client_factory

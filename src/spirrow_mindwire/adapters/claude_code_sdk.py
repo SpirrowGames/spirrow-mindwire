@@ -526,8 +526,9 @@ class ClaudeCodeSdkAdapter:
         self._system_prompt = (
             f"{system_prompt}\n\n{proposer_obligations}" if proposer_obligations else system_prompt
         )
-        # The QUESTION ETIQUETTE block, read at every spawn (= every turn) and appended to that
-        # session's prompt only. ``None`` appends nothing.
+        # The QUESTION ETIQUETTE block, read at every spawn (= every turn) from the latest revision
+        # the docs clone has fetched, and appended to that session's prompt only. ``None``
+        # appends nothing.
         self._etiquette = etiquette
         self._builtin_tools = list(builtin_tools)
         # The budget for ``connect()`` in ``spawn``. The implementer's number, and a constructor
