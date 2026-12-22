@@ -175,6 +175,16 @@ def test_needs_supplement_with_a_bad_goal_is_refused(goal: Any) -> None:
         _run(_refer(kind="needs_supplement", goal_msg_id=goal))
 
 
+@pytest.mark.parametrize("kind", ["means_only", "needs_supplement"])
+@pytest.mark.parametrize("goal", ["", "   "])
+def test_blank_goal_is_refused_even_if_the_tail_holds_a_blank_id(kind: str, goal: str) -> None:
+    # PR #721 gate round 2, Obj-2-2: membership alone let a stripped "" through.
+    with pytest.raises(DecisionComposerError, match="goal_msg_id"):
+        validate_v4_answer(
+            _refer(kind=kind, goal_msg_id=goal), tail_msg_ids={"", "msg-1"}, tail_used=2
+        )
+
+
 def test_needs_supplement_with_a_tail_goal_validates() -> None:
     out = _run(_refer(kind="needs_supplement", goal_msg_id="msg-2"))
     assert isinstance(out, ReferBack)

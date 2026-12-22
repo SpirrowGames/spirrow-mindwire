@@ -70,13 +70,17 @@ def refer_back_diagnostic(kind: ReferBackKind) -> str:
 
 
 TIER_C_SUBSTITUTED_REASON = (
-    "This question is Tier-C: only a human may decide it, so the agents must not settle "
-    "it themselves. Add the information a human needs to decide it, then ask again."
+    "This question must be treated as Tier-C, because it needs a human's authority or "
+    "that cannot be ruled out: the agents must not settle it themselves. Add the "
+    "information a human needs to decide it, then ask again."
 )
 """The reason a Tier-C substitution carries in place of the model's own. The model's
 ``means_only`` reason tells the agents to choose the means themselves, which is exactly
 what a Tier-C question forbids, so it is not carried over (PR #721 gate round 1, Obj-1-1).
-Pinned by tests/test_v4_answer.py::test_tier_c_substitution_drops_a_delegating_reason."""
+The wording covers both a confirmed Tier-C head and an unread head that cannot be cleared
+(PR #721 gate round 2, Obj-2-1). Pinned by
+tests/test_v4_answer.py::test_tier_c_substitution_drops_a_delegating_reason and
+tests/test_v4_composer.py::TestTierCSubstitution::test_unread_head_is_treated_as_tier_c."""
 
 
 def substitute_for_tier_c(refer_back: ReferBack) -> ReferBack:
@@ -181,7 +185,12 @@ def _validate_refer_back(
     if goal_raw is not None:
         # Every supplied goal, whatever the kind, must be a message of the tail
         # (PR #721 gate round 1, Obj-1-4).
-        if not isinstance(goal_raw, str) or goal_raw.strip() not in tail_msg_ids:
+        # A blank goal is refused on its own, whatever the tail holds (round 2, Obj-2-2).
+        if (
+            not isinstance(goal_raw, str)
+            or not goal_raw.strip()
+            or goal_raw.strip() not in tail_msg_ids
+        ):
             raise DecisionComposerError(
                 f"v4 refer_back goal_msg_id must be null or a msg-id in the tail; got {goal_raw!r}"
             )
