@@ -249,13 +249,33 @@ def test_cli_prompt_version_choices_follow_the_registry(
     with pytest.raises(SystemExit) as exc:
         main(["--prompt-version", "99"])
     assert exc.value.code == 2
-    # PR #721 gate round 2, Obj-2-3: no parsing of argparse's (English) wording. The
-    # CLI holds the registry object itself, and every registry version shows in the
-    # rejection output.
-    from spirrow_mindwire.decision_request import cli as cli_mod
+    capsys.readouterr()
 
-    # getattr: cli re-uses the name without re-exporting it.
-    assert getattr(cli_mod, "RUNNABLE_PROMPT_VERSIONS") is RUNNABLE_PROMPT_VERSIONS  # noqa: B009
-    err = capsys.readouterr().err
-    for v in RUNNABLE_PROMPT_VERSIONS:
-        assert v in err
+
+def test_cli_prompt_version_parser_choices_equal_the_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PR #721 gate round 3 advisory: compare the parser's configured choices to the
+    # registry exactly (an extra unsupported choice must fail), without reading
+    # argparse's localised diagnostic text.
+    import argparse
+
+    from spirrow_mindwire.decision_request.claude_code import RUNNABLE_PROMPT_VERSIONS
+    from spirrow_mindwire.decision_request.cli import main
+
+    seen: list[object] = []
+    real_add_argument = argparse.ArgumentParser.add_argument
+
+    def spy(self: argparse.ArgumentParser, *args: Any, **kwargs: Any) -> argparse.Action:
+        action = real_add_argument(self, *args, **kwargs)
+        if "--prompt-version" in args:
+            seen.append(action.choices)
+        return action
+
+    monkeypatch.setattr(argparse.ArgumentParser, "add_argument", spy)
+    with pytest.raises(SystemExit):
+        main(["--prompt-version", "99"])
+    assert len(seen) == 1
+    choices = seen[0]
+    assert choices is not None
+    assert list(choices) == list(RUNNABLE_PROMPT_VERSIONS)  # type: ignore[call-overload]
