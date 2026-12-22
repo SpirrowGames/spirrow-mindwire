@@ -67,3 +67,10 @@ def test_go_gate_is_terminal_and_claim_refused_is_not() -> None:
     assert StopReason.GO_GATE.value == "go_gate_to_human"
     assert StopReason.GO_GATE.value in TERMINAL_STOP_REASONS
     assert StopReason.CLAIM_REFUSED.value not in TERMINAL_STOP_REASONS
+
+
+def test_go_gate_detail_and_policy() -> None:
+    # The approval notice is the reason PERSON_TERMINAL_STOP_REASONS exists (PR #735 gate round 1).
+    assert default_detail(StopReason.GO_GATE) is StopDetail.GO_GATE_TO_HUMAN
+    assert DETAILS_BY_REASON[StopReason.GO_GATE] == {StopDetail.GO_GATE_TO_HUMAN}
+    assert NOTICE_POLICY[StopDetail.GO_GATE_TO_HUMAN] is NoticePolicy.EXISTING_POST

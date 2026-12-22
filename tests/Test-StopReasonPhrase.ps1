@@ -109,7 +109,7 @@ $expectedKeys = @('human', 'no_handoff_to_human', 'no_progress_to_human', 'self_
 foreach ($k in $expectedKeys) {
     CheckTrue "map has key '$k'" ($map.ContainsKey($k))
 }
-Check 'map has exactly 13 keys (narrowing = notification loss, §4 §W-4)' 13 $map.Count
+Check "map has exactly $($expectedKeys.Count) keys (narrowing = notification loss, §4 §W-4)" $expectedKeys.Count $map.Count
 
 Write-Host 'Get-StopReasonPhraseMap — returns a fresh hashtable each call (no shared state)'
 $m1 = Get-StopReasonPhraseMap

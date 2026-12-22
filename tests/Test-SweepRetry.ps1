@@ -124,9 +124,19 @@ Check "claim_refused: no retry-recovered event" $eventsBefore @($state.events).C
 Check "normal exit 0 after it: recovery reported" $true (Register-CandidateSuccess -RetryState $state -Key $key -Now $t1 -StopReason 'none')
 Check "normal exit 0 after it: pending cleared" $false $state.pending.ContainsKey($key)
 Check "normal exit 0 after it: event retry-recovered" 'retry-recovered' $state.events[-1].kind
-$sweepSrc = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/run-conductor-scheduled.ps1'))
-Check "the sweep passes the stop reason to Register-CandidateSuccess" $true `
-    ($sweepSrc.Contains('Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc -StopReason $verdict.reason'))
+# AST, not a source substring: comments do not count and argument order / wrapping do not matter.
+$sweepAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/run-conductor-scheduled.ps1'), [ref]$null, [ref]$null)
+$successCalls = @($sweepAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Register-CandidateSuccess' }, $true))
+$callsWithReason = @($successCalls | Where-Object {
+        $els = $_.CommandElements
+        $hit = $false
+        for ($i = 1; $i -lt $els.Count - 1; $i++) {
+            if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq 'StopReason' -and $els[$i + 1].Extent.Text -eq '$verdict.reason') { $hit = $true }
+        }
+        $hit
+    })
+Check "the sweep calls Register-CandidateSuccess" $true ($successCalls.Count -ge 1)
+Check "every sweep call passes -StopReason `$verdict.reason" $successCalls.Count $callsWithReason.Count
 
 Write-Host "State file round-trip — records read back as PSCustomObject still drive the transitions"
 # Fresh temp fixture (never this checkout's own state dir), same convention as Test-Lease.
