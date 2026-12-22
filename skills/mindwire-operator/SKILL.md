@@ -20,11 +20,13 @@ description: 'mindwire 三者ループを operator として回す。chatroom �
 
 mindwire-turn は step 1 で `mindwire turn-eligible` を実行し、**thread の最新 msg が conductor の判定でその persona を指しているとき（`eligible == true`）だけ**動く。最新 msg が `BLOCKED-ON:` 待ち・`NEXT: none`・gate verdict や merge より前の古い指名のままなら、起こされた persona は何もせずに終わる。∴ operator が head と違う相手を起こしたいとき（stale な指名・条件が成り立ったのに wake が来ていない待ち・着手条件が満たされた `NEXT: none`・merge 後の proposer）は、**次の順でだけ起こす**:
 
+0. **判断の元にした head を `P` として控える。** 起こすと決めた根拠になった最新 msg（`chatroom_get_thread` で読んだ最後の msg）の `msg_id` を `P` とする。post の直前にもう一度 thread を読み、最後の msg が `P` のままであることを確かめる。違っていたら post しない — 新しい msg（`NEXT: human` かもしれない）を読み直して判断し直す。
 1. **handoff を post する。** その thread に、起きた外形的事実（PR 番号・head sha・merge commit・条件が成り立った根拠）と、最終行に `NEXT: <persona>` だけを書いた中継 post を operator が投稿する（例: T-conductor-passes-thread-to-session-tools msg-12437）。自分の解釈・設計判断は足さない。
-2. **operator 自身が `uv run --directory <mindwire checkout> mindwire turn-eligible --project <project> --thread <thread_id> --persona <persona>` を実行し、`eligible == true` と、`last_msg_id` が 1. の post であることを確かめる。** どちらかが違う・コマンドが失敗した・JSON が読めないなら起こさない。そのまま報告する。
-3. 確かめてから subagent を起こす。
+2. **直前の msg が `P` であることを確かめる。** post の後に thread を読み直し、自分の post の**すぐ前**の msg の `msg_id` が `P` であることを確かめる。違う（0. と 1. の間に誰かが post した）なら、自分の post はその msg を上書きしている — その msg が `NEXT: human` なら Tier-C の停止を潰したことになる。**起こさずに止まり、間に入った msg の id と自分の post の id を並べて Takahito に報告する**（下の「停止条件」）。chatroom に条件付き追記（期待する直前 msg を指定する post）が在るならそれを使ってよいが、使っても 2. の確認は省かない。
+3. **operator 自身が `uv run --directory <mindwire checkout> mindwire turn-eligible --project <project> --thread <thread_id> --persona <persona>` を実行し、`eligible == true` と、`last_msg_id` が 1. の post であることを確かめる。** どちらかが違う・コマンドが失敗した・JSON が読めないなら起こさない。そのまま報告する。
+4. 確かめてから subagent を起こす。
 
-post できない・post しても `eligible == true` にならないなら、起こさずに止まって報告する。eligibility の判定を飛ばして起こす経路は無い。
+post できない・2. の直前 msg が `P` でない・post しても `eligible == true` にならないなら、起こさずに止まって報告する。eligibility の判定を飛ばして起こす経路は無い。
 
 ## 作業用 checkout は slot を使い回す（2026-12-14 Takahito 指示）
 
@@ -78,16 +80,17 @@ Set-Location C:\workspace\spirrow\spirrow-mindwire
 
 ## merge の仕方（develop への self-merge のみ）
 
-1. **gate 承認の検証**（下の 4 条件をすべて満たす review が在ること。`reviewDecision` の集計欄では判定しない）。`gh api repos/<owner>/<repo>/pulls/<n>/reviews` を読み、review ごとに:
+0. **前提: operator の credential が `main` に merge できないことを、この run で確かめる。** repository 側の設定（branch protection の `restrictions`、または ruleset の対象と bypass list）を読み、operator の identity が `main` へ merge・push できないことが**読んだ内容から言える**ときだけ、以下の自動 merge に進む。読めない（403 など）・該当する rule が無い・bypass に operator が入っている・判断がつかないなら、**自動 merge をしない**: PR を merge 可能な状態として「これが残っている」と報告して止まる。設定を変えるのは人で、operator は変えない。（`main` への merge は Tier-C。下の 3. は base 名を見るが、3. と 4. の間の付け替えは防げないので、最後の砦は repository 側の拒否であり、それが確かめられないなら自動化しない。）
+1. **gate 承認の検証**（下の 4 条件をすべて満たす review が在ること。`reviewDecision` の集計欄では判定しない）。**review 一覧は全ページを読む**: `gh api --paginate --slurp repos/<owner>/<repo>/pulls/<n>/reviews`（既定では 1 ページ目＝30 件しか返らず、後のページの `CHANGES_REQUESTED` が見えない）。取得が失敗した・途中で止まった・`--paginate` が使えないなら、承認は**無い**ものとして扱う。全ページを時系列の 1 列として、review ごとに:
    - **identity**: `user.login` が naysayer gate の review identity（`MINDWIRE_NAYSAYER_GITHUB_TOKEN` の持ち主）であること。人の account（`takayan0908` など）の `APPROVED` は、body があってもなくても数えない（required-review を満たす機械的クリックで、gate の成果物ではない — 下の「その他の罠」）。
    - **head**: `commit_id` が現 head と一致すること。
-   - **実効状態**: `state` が `APPROVED` で、同じ identity がそれより後にその head へ `CHANGES_REQUESTED` を出していないこと（dismiss された review は `DISMISSED` になり数えない）。
+   - **実効状態**: `state` が `APPROVED` で、同じ identity がそれより後にその head へ `CHANGES_REQUESTED` を出していないこと（全ページを見て判定する。dismiss された review は `DISMISSED` になり数えない）。
    - **verdict**: body に `VERDICT: APPROVE` 行と `<!-- mindwire:verdict head_sha=<現 head> event=APPROVE -->` があること。
-   満たす review が無ければ merge しない。gate を撃ち直すか、そのまま報告する。**この定義を「gate 承認」と呼び、台帳を閉じる前の確認でも同じものを使う。**
-2. **merge の前に**、承認 head が `develop` の最新を含むこと（`git merge-base --is-ancestor origin/develop <承認head>` が 0）を確かめる。含まなければ merge せず、implementer に base を merge させて gate を撃ち直す（含んでいないまま merge すると、次の照合は merge 後にしか失敗しない）。
-3. **merge 直前に base を読み直す**: `gh pr view <n> --json baseRefName,headRefOid` で `baseRefName == "develop"` かつ `headRefOid` が 1. の head であることを確かめる。`main` に付け替わっている（リリースの squash merge 後に GitHub が自動で付け替える — 下の「リリース merge 後の後片付け」3）なら **merge しない。**`--match-head-commit` は head しか見ず base は見ないので、これを省くと Tier-C の `main` merge を自動で実行しうる。
-4. `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`。（`main` への merge 権を operator の credential に持たせないことは repository 側の branch protection で担保すべきもの。その設定変更は人がする — operator は変えない。）
-5. **毎回照合する**: 承認 head の tree = merge 後 `develop` の tree ／ 承認 head が merge commit の**第 2 親** ／ `git diff <承認head> origin/develop` が空 ／ merge 後に `bash .mindwire-gate` が exit 0。
+   満たす review が無ければ merge しない。gate を撃ち直すか、そのまま報告する。**この定義を「gate 承認」と呼び、台帳を閉じる前の確認でも同じものを使う**（全ページ取得の条件も含む。取れなければ台帳も閉じない）。
+2. **merge の前に、生きている base に対して ancestry を確かめる**: `git fetch origin develop` で tracking ref を取り直し、`B = git rev-parse origin/develop` とする。`gh pr view <n> --json baseRefName,baseRefOid,headRefOid` を読み、`baseRefOid == B` であることを確かめる（違えば fetch からやり直す）。そのうえで承認 head が `B` を含むこと（`git merge-base --is-ancestor <B> <承認head>` が 0）を確かめる。含まなければ merge せず、implementer に base を merge させて gate を撃ち直す（含んでいないまま merge すると、次の照合は merge 後にしか失敗しない）。
+3. **merge 直前に base を読み直す**: `gh pr view <n> --json baseRefName,baseRefOid,headRefOid` で `baseRefName == "develop"`、`baseRefOid == B`（2. で確かめた sha）、`headRefOid` が 1. の head であることを確かめる。`baseRefOid` が動いていたら 2. からやり直す。`main` に付け替わっている（リリースの squash merge 後に GitHub が自動で付け替える — 下の「リリース merge 後の後片付け」3）なら **merge しない。**`--match-head-commit` は head しか見ず base は見ないので、これを省くと Tier-C の `main` merge を自動で実行しうる。
+4. `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`。0. が確かめられていないときは実行しない。
+5. **毎回照合する**（照合の前に `git fetch origin --prune` で `origin/develop` を取り直す）: 承認 head の tree = merge 後 `develop` の tree ／ 承認 head が merge commit の**第 2 親** ／ merge commit の第 1 親が 2. の `B` ／ `git diff <承認head> origin/develop` が空 ／ merge 後に `bash .mindwire-gate` が exit 0。
 
 **`main` への merge は Tier-C 固定。絶対に自動化しない。**
 
@@ -119,6 +122,7 @@ Set-Location C:\workspace\spirrow\spirrow-mindwire
 - **`NEXT: human`** — Tier-C 判断。**何を判断してほしいかを 1 段落で明示させ、そのまま渡す。**
 - **`STOP: done`**（その後に `NEXT:` 行が無い）— このスレッドの仕事が終わった。done として記録され、owner の close を待つ。渡す先は無い。
 - **`main` への merge。**
+- **中継 post が誰かの msg を上書きした**（「起こす前に handoff を立てる」の 2. で直前 msg が `P` でなかった）。間に入った msg の id と自分の post の id を並べて渡す。起こさない。
 
 `BLOCKED-ON: <arm> <ref>` を直上に置いた `NEXT: <wake>` は**停止条件ではない**（待ち。人に渡さない）。条件（`thread` が resolved / `pr` が merge か close / `deploy` が成功・失敗・中断 / `queue-empty`）が成り立つと sweep が `NEXT: <wake>` で終わる wake を投稿し、conductor が通常どおり route する。**条件が成り立っているのに wake が来ていないなら、operator は「起こす前に handoff を立てる」の手順で `NEXT: <wake>` を post し、`eligible == true` を確かめてから `<wake>` を起こしてよい**（駐機の再起動）。`BLOCKED-ON:` が head のままでは `<wake>` も `eligible=false` になる。
 

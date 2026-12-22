@@ -62,6 +62,21 @@ def test_operator_establishes_a_handoff_before_launching() -> None:
     assert "mindwire turn-eligible" in section and "`eligible == true`" in section
     assert "`last_msg_id` が 1. の post" in section
     assert "eligibility の判定を飛ばして起こす経路は無い" in section
+    # gate round 2 #1: the recovery post is bound to the head it was decided on
+    steps = re.findall(r"(?m)^(\d+)\. ", section)
+    assert steps == ["0", "1", "2", "3", "4"]
+    order = [
+        section.index("を `P` として控える"),
+        section.index("1. **handoff を post する。**"),
+        section.index("2. **直前の msg が `P`"),
+        section.index("4. 確かめてから subagent を起こす"),
+    ]
+    assert order == sorted(order)
+    assert "最後の msg が `P` のままであることを確かめる。違っていたら post しない" in section
+    assert "**すぐ前**の msg の `msg_id` が `P`" in section
+    assert "起こさずに止まり" in section
+    stops = OPERATOR.split("## 停止条件", 1)[1].split("\n## ", 1)[0]
+    assert "中継 post が誰かの msg を上書きした" in stops
     for anchor in ("駐機の再起動", "着手条件が満たされたなら", "merge 後は proposer のターン"):
         line = next(ln for ln in OPERATOR.splitlines() if anchor in ln)
         assert "起こす前に handoff を立てる" in line, anchor
@@ -71,14 +86,15 @@ def test_operator_establishes_a_handoff_before_launching() -> None:
 def test_operator_merge_checks_gate_approval_base_and_ancestry() -> None:
     merge = OPERATOR.split("## merge の仕方", 1)[1].split("\n## ", 1)[0]
     steps = re.findall(r"(?m)^(\d+)\. ", merge)
-    assert steps == ["1", "2", "3", "4", "5"]
-    gate, ancestry, base, command = (
+    assert steps == ["0", "1", "2", "3", "4", "5"]
+    guard, gate, ancestry, base, command = (
+        merge.index("0. **前提: operator の credential が `main` に merge できない"),
         merge.index("1. **gate 承認の検証**"),
-        merge.index("2. **merge の前に**"),
+        merge.index("2. **merge の前に"),
         merge.index("3. **merge 直前に base を読み直す**"),
         merge.index("4. `gh pr merge"),
     )
-    assert gate < ancestry < base < command
+    assert guard < gate < ancestry < base < command
     for needle in (
         "`user.login` が naysayer gate の review identity",
         "`commit_id` が現 head と一致",
@@ -86,9 +102,24 @@ def test_operator_merge_checks_gate_approval_base_and_ancestry() -> None:
         "`VERDICT: APPROVE`",
         "mindwire:verdict head_sha=<現 head> event=APPROVE",
         '`baseRefName == "develop"`',
-        "git merge-base --is-ancestor origin/develop <承認head>",
+        # gate round 2 #2: ancestry is checked against the live base sha, not a stale ref
+        "`git fetch origin develop`",
+        "`baseRefOid == B`",
+        "`git merge-base --is-ancestor <B> <承認head>`",
+        "`baseRefOid` が動いていたら 2. からやり直す",
+        "照合の前に `git fetch origin --prune`",
+        # gate round 2 #3: every review page is read; an incomplete read is no approval
+        "`gh api --paginate --slurp repos/<owner>/<repo>/pulls/<n>/reviews`",
+        "承認は**無い**ものとして扱う",
+        "取れなければ台帳も閉じない",
+        # gate round 2 #4: verified repository-side denial is a prerequisite, fail-closed
+        "**自動 merge をしない**",
+        "0. が確かめられていないときは実行しない",
     ):
         assert needle in merge, needle
+    assert "git merge-base --is-ancestor origin/develop" not in OPERATOR
+    assert re.search(r"(?m)^`?gh api repos/<owner>/<repo>/pulls/<n>/reviews", merge) is None
+    assert "`gh api repos/<owner>/<repo>/pulls/<n>/reviews`" not in OPERATOR
     # the ledger check reuses the same definition
     assert "merge の手順 1 の「gate 承認」" in OPERATOR
 
