@@ -337,3 +337,147 @@ def test_tld_snapshot_is_bundled_and_complete_enough() -> None:
 
     assert {"com", "app", "dev", "py", "md", "zip", "jp", "invalid", "internal"} <= TLDS
     assert len(TLDS) > 1000
+
+
+# --- carried back from spirrow-magickit#201 (magickit gate msg-3093 Obj-1-7..9) ----------------
+# Thread T-readonly-redact-carry-back-magickit-fixes. Test names match #201; the bodies are written
+# here from the thread's spec (msg-13094 / msg-13096), not copied from #201.
+
+
+@pytest.mark.parametrize(
+    "raw, hidden",
+    [
+        ("接続先は192.0.2.10です", "192.0.2.10"),
+        ("v6は2001:db8::1です", "2001:db8::1"),
+        ("ホストはsvc.example.invalidです", "svc.example.invalid"),
+        ("URLはhttps://svc.example.invalid/xを見る", "svc.example.invalid"),
+        ("接続はlocalhost:8080です", "localhost"),
+        ("場所はC:\\Users\\someone\\repoです", "someone"),
+        ("共有は\\\\share\\dir\\fです", "share"),
+        ("パスは/home/someone/xです", "someone"),
+    ],
+)
+def test_japanese_adjacent_values_are_redacted(raw: str, hidden: str) -> None:
+    """Obj-1-7: Japanese written right against a value no longer counts as a word boundary."""
+    out = _text(raw)
+    assert hidden not in out
+    assert "<" in out
+
+
+@pytest.mark.parametrize(
+    "raw, secret",
+    [
+        ("設定はpassword=hunter2hunter2です", "hunter2hunter2"),
+        ("環境変数MINDWIRE_X_TOKEN=abcd1234efghを使う", "abcd1234efgh"),
+        ("ヘッダはBearer " + "d" * 20 + "です", "d" * 20),
+    ],
+)
+def test_japanese_adjacent_secret_assignment_is_redacted(raw: str, secret: str) -> None:
+    out = _text(raw)
+    assert secret not in out
+    assert REDACTED in out
+
+
+@pytest.mark.parametrize("raw", ["service.zip:8443", "service.py:8443", "notes.md:443"])
+def test_filename_exemption_refused_with_port(raw: str) -> None:
+    """Obj-1-8: a lone ``name.ext:NNN`` is a host and a port, not a file name."""
+    assert _text(f"on {raw} now") == "on <HOST_1> now"
+
+
+@pytest.mark.parametrize(
+    "raw", ["edit src/x.py:12 now", "edit src\\x.py:12 now", "edit x.py:3 now", "see a/b.md:120"]
+)
+def test_line_reference_in_a_path_is_kept(raw: str) -> None:
+    assert _text(raw) == raw
+
+
+def test_bare_filename_line_reference_is_hidden() -> None:
+    """Accepted cost (msg-13056 DECIDED): with no directory in front, a line reference is hidden."""
+    assert _text("see server.py:232 now") == "see <HOST_1> now"
+
+
+def test_filename_with_port_at_string_start_is_not_after_a_separator() -> None:
+    """Obj-1-2: at index 0, ``string[-1]`` is the END of the string, here a ``/``."""
+    assert _text("service.zip:8443/") == "<HOST_1>/"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("/internal.example.com:8443", "/<HOST_1>"),
+        ("/box.example.zip:8443", "/<HOST_1>"),
+    ],
+)
+def test_dotted_host_with_port_after_a_slash_is_hidden(raw: str, expected: str) -> None:
+    """Obj-1-3: after a separator only a one-dot ``name.ext`` is kept; a host is still a host."""
+    assert _text(raw) == expected
+
+
+def test_embedded_json_in_dict_key_is_walked() -> None:
+    """Obj-1-9: a key holding JSON gets the same structural walk as a value."""
+    key = json.dumps({"host": "plainbox"})
+    out = redact_result({key: 1})
+    assert len(out) == 1
+    (new_key,) = out
+    assert "plainbox" not in new_key
+    assert json.loads(new_key) == {"host": "<HOST_1>"}
+    assert out[new_key] == 1
+
+
+def test_embedded_json_keys_that_collapse_still_fail_closed() -> None:
+    keys = [json.dumps({"api_token": "abcd1111"}), json.dumps({"api_token": "abcd2222"})]
+    with pytest.raises(RedactionError) as info:
+        redact_result({keys[0]: 1, keys[1]: 2})
+    assert "abcd1111" not in str(info.value) and "abcd2222" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "raw, hidden",
+    [
+        ("利用者@example.com", "利用者"),
+        ("山田user@example.com です", "山田"),
+        ("山田user@example.com です", "user"),
+    ],
+)
+def test_unicode_local_part_email_is_redacted(raw: str, hidden: str) -> None:
+    """Obj-1-1 (thread round 1): only the boundaries are ASCII; a non-ASCII local part is hidden."""
+    out = _text(raw)
+    assert hidden not in out
+    assert "<EMAIL_1>" in out
+
+
+def test_japanese_adjacent_email_is_redacted() -> None:
+    out = _text("連絡はuser@example.comまで")
+    assert "user" not in out and "example.com" not in out
+    assert out.endswith("<EMAIL_1>まで")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "ip \uff11\uff19\uff12.\uff10.\uff12.\uff11\uff10 here",
+        "接続先は\uff11\uff19\uff12.\uff10.\uff12.\uff11\uff10です",
+    ],
+)
+def test_fullwidth_digit_ipv4_behaviour_is_unchanged(raw: str) -> None:
+    """Pins the pre-change behaviour (measured on develop d3db581f, 2026-12-22): ``\\d`` stays
+    Unicode so full-width digits are still candidates, and :mod:`ipaddress` refuses them, so the
+    text is returned as it was. This change neither widens nor narrows that."""
+    assert _text(raw) == raw
+
+
+@pytest.mark.parametrize(
+    "raw, hidden",
+    [
+        ("\u212ahttps://example.com/private", "private"),
+        ("\u017f192.0.2.10", "192.0.2.10"),
+        ("\u0131api_key=abcd1234", "abcd1234"),
+        ("\u017fC:\\Users\\someone\\x", "someone"),
+        ("\u212aC:\\Users\\someone\\x", "someone"),
+    ],
+)
+def test_ignorecase_extra_letters_do_not_block_boundary(raw: str, hidden: str) -> None:
+    """Obj-2-1: under ``(?i)`` a hand-written ``[A-Za-z]`` also matches U+212A KELVIN SIGN,
+    U+017F, U+0131 and U+0130; the boundaries use scoped ``(?a:...)`` so these letters are not
+    word characters there. The inputs are escapes so the Kelvin sign cannot be mistaken for K."""
+    assert hidden not in _text(raw)
