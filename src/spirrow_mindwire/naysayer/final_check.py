@@ -172,7 +172,9 @@ def _inside_fence(lines: Iterable[str]) -> bool:
     for raw in lines:
         line = raw.expandtabs(4)
         container = container or (open_fence is None and bool(_CONTAINER_RE.match(line)))
-        match = _FENCE_RE.match(line) or _FENCE_RE.match(_CONTAINER_RE.sub("", line))
+        match = _FENCE_RE.match(line)
+        if open_fence is None:  # inside a fence a container prefix is literal content
+            match = match or _FENCE_RE.match(_CONTAINER_RE.sub("", line))
         if match is None:
             continue
         if container and open_fence is None:

@@ -498,6 +498,9 @@ def test_state_restore_needs_claim_and_marker_head_to_agree() -> None:
         "> ```\n",  # a fence inside a blockquote: ambiguous, rejected
         "- ```\n",  # a fence inside a list item: ambiguous, rejected
         "- item\n  ```\n```\n",  # a fence after a list item: ambiguous, rejected
+        "```\n> ```\n",  # inside a fence, a prefixed run is content, not a closer
+        "```\n- ```\n",
+        "```\n1. ```\n",
     ],
 )
 def test_trusted_markers_reject_fenced_marker(above: str) -> None:
