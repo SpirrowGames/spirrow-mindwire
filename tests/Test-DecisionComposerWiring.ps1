@@ -91,6 +91,7 @@ $needed = @(
     'Test-MaterialPutOperatorWork',
     'Get-PrecedentsHashField',
     'ConvertFrom-OperatorMaterialJson',
+    'ConvertTo-SingleLogLine',
     'Get-OperatorWorkMaterial',
     'Push-OperatorWorkMaterial',
     'Test-NotificationSuppressed',
@@ -1968,6 +1969,13 @@ $script:logLines.Clear()
 $r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
 $script:materialThrow = $null
 Check 'throwing PUT seam: outcome put_error' 'put_error' $r.outcome
+# PR #730 gate round 2, Obj-2-1: every outcome stays ONE physical line, whatever the diagnostics carry.
+$script:materialReturn = @{ ok = $false; status = $null; body = $null; elapsed_ms = 10; error = "HttpRequestException: first`r`nInner: second`nthird" }
+$script:logLines.Clear()
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
+Check 'one line: multi-line transport error -> one Write-Log call' 1 $script:logLines.Count
+CheckTrue 'one line: multi-line transport error -> no line break in the message' (-not ("$($script:logLines[0])" -match "[`r`n]")) "$($script:logLines[0])"
+CheckTrue 'one line: multi-line transport error -> text kept' ("$($script:logLines[0])" -match '— HttpRequestException: first Inner: second third — ') "$($script:logLines[0])"
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
 
 # Local stops: no PUT, the line says local.
@@ -2000,6 +2008,12 @@ Invoke-OpAlert
 Check 'throwing lookup: no PUT' 0 $script:materialCallCount
 Check 'throwing lookup: the ping still fires' 1 $script:notificationCallCount
 CheckTrue 'throwing lookup: logged as local' ((Get-Logged) -match '^operator material push skipped \(local\): p/T-op — head unreadable: unhandled from Get-OperatorWorkMaterial: boom') (Get-Logged)
+function Get-OperatorWorkMaterial { param([string]$Project, [string]$ThreadId) throw "boom`r`n   at line 2`nline 3" }
+$script:logLines.Clear()
+$null = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
+Check 'one line: multi-line lookup exception -> one Write-Log call' 1 $script:logLines.Count
+CheckTrue 'one line: multi-line lookup exception -> no line break in the message' (-not ("$($script:logLines[0])" -match "[`r`n]")) "$($script:logLines[0])"
+CheckTrue 'one line: multi-line lookup exception -> logged as local' ("$($script:logLines[0])" -match '^operator material push skipped \(local\): p/T-op — head unreadable: unhandled from Get-OperatorWorkMaterial: boom +at line 2 line 3$') "$($script:logLines[0])"
 function Get-OperatorWorkMaterial {
     param([string]$Project, [string]$ThreadId)
     $script:opLookupCalls++
@@ -2091,6 +2105,29 @@ Check 'real op: unparseable -> error' 'output unparseable' $g.error
 $script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"other": 1}'; stderr = ''; error = $null }
 $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
 Check 'real op: neither key -> error' 'output has neither fields nor skip' $g.error
+# PR #730 gate round 2, Obj-2-3: only the narrow protocol is accepted (string-or-null fields, a string skip).
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": {"head_msg_id": "msg-9", "operator_task": 5}}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: non-string field -> error' 'fields.operator_task is not a string' $g.error
+CheckTrue 'real op: non-string field -> no fields' ($null -eq $g.fields)
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": {"head_msg_id": "msg-9", "precedents_hash": null}}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+CheckTrue 'real op: null field accepted as $null' (($null -eq $g.error) -and ($null -eq $g.fields.precedents_hash) -and ($g.fields.head_msg_id -eq 'msg-9'))
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": [1]}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: fields not an object -> error' 'fields is not a JSON object' $g.error
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"skip": 3}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: skip not a string -> error' 'skip is not a string' $g.error
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": null, "skip": "s"}'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: null fields falls through to skip' 's' $g.skip
+# PR #730 gate round 2, Obj-2-1: a multi-line stderr (a traceback) becomes one line in the error.
+$script:probeReturn = @{ ok = $false; timedOut = $false; code = 1; stdout = ''; stderr = "Traceback (most recent call last):`r`n  File `"x.py`", line 1`n`u{2028}ValueError: boom`n"; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+CheckTrue 'one line: multi-line stderr -> error has no line break' (-not ("$($g.error)" -match "[`r`n`u{0085}`u{2028}`u{2029}]")) "$($g.error)"
+CheckTrue 'one line: multi-line stderr -> text kept' ("$($g.error)" -match '^exit 1 — Traceback \(most recent call last\): +File "x\.py", line 1 ValueError: boom$') "$($g.error)"
+Check 'one line: ConvertTo-SingleLogLine' 'a b c d e' (ConvertTo-SingleLogLine "a`r`nb`nc`u{0085}d`u{2028}`u{2029}e")
 function Write-Log { param([string]$Message) }
 
 Write-Host ''

@@ -5513,7 +5513,7 @@ function Get-JevMaterial {
     catch { return @{ jev = $null; error = "invocation failed: $($_.Exception.Message)" } }
     if (-not $r.ok) {
         $why = if ($r.timedOut) { 'timed out' } elseif ($r.error) { "$($r.error)" } else { "exit $($r.code)" }
-        $tail = "$($r.stderr)".Trim()
+        $tail = (ConvertTo-SingleLogLine "$($r.stderr)").Trim()
         if ($tail.Length -gt 120) { $tail = $tail.Substring(0, 120) + '…' }
         if ($tail) { $why = "$why — $tail" }
         return @{ jev = $null; error = $why }
@@ -5845,43 +5845,54 @@ function Get-PrecedentsHashField {
     return @{ hash = $null; note = 'precedents_hash=withheld (local: not the pv1 form magickit B-6 accepts)' }
 }
 
-# ConvertFrom-Json for the operator-material lookup, with every string kept exactly as written
-# (PR #730 gate round 1, Obj-1-2). pwsh's ConvertFrom-Json turns an ISO-8601-looking string into a
-# [datetime], so a task such as `2026-12-22T09:00:00Z` would reach the PUT reformatted in the
-# host's culture; -DateKind String would stop that but exists only from pwsh 7.5. This reads with
-# System.Text.Json instead, which never converts a string, on every pwsh 7. Objects come back as
-# PSCustomObject, arrays as object[], numbers as [long] or [double]. Empty text gives $null;
-# unparseable text throws. Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: ISO
-# timestamp task kept verbatim') and
+# The operator-material lookup's stdout, read as the narrow protocol operator_material.py emits
+# (PR #730 gate round 1 Obj-1-2, round 2 Obj-2-3): one JSON object carrying either `fields` (an
+# object whose values are strings or null) or `skip` (a string). Nothing else is accepted, so the
+# wrapper maintains no general deserializer. System.Text.Json is used because pwsh's
+# ConvertFrom-Json turns an ISO-8601-looking string into a [datetime] (-DateKind String exists only
+# from pwsh 7.5); GetString() returns every value exactly as written. Returns
+# @{ fields = <PSCustomObject>|$null; skip = $string|$null; error = $string|$null }. Never throws.
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: ...', incl. 'ISO timestamp task kept
+# verbatim' and 'non-string field -> error') and
 # tests/test_operator_material.py::test_iso_timestamp_task_reaches_the_wrapper_verbatim.
 function ConvertFrom-OperatorMaterialJson {
     param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @{ fields = $null; skip = $null; error = 'output empty' } }
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($Text) }
+    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
     try {
-        $conv = {
-            param($el)
-            switch ($el.ValueKind) {
-                'Object' {
-                    $o = [ordered]@{}
-                    foreach ($p in $el.EnumerateObject()) { $o[$p.Name] = & $conv $p.Value }
-                    return [PSCustomObject]$o
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne 'Object') { return @{ fields = $null; skip = $null; error = 'output is not a JSON object' } }
+        $f = [System.Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('fields', [ref]$f) -and $f.ValueKind -ne 'Null') {
+            if ($f.ValueKind -ne 'Object') { return @{ fields = $null; skip = $null; error = 'fields is not a JSON object' } }
+            $o = [ordered]@{}
+            foreach ($p in $f.EnumerateObject()) {
+                switch ($p.Value.ValueKind) {
+                    'String' { $o[$p.Name] = $p.Value.GetString() }
+                    'Null' { $o[$p.Name] = $null }
+                    default { return @{ fields = $null; skip = $null; error = "fields.$($p.Name) is not a string" } }
                 }
-                'Array' { return , @(foreach ($e in $el.EnumerateArray()) { & $conv $e }) }
-                'String' { return $el.GetString() }
-                'Number' {
-                    [long]$n = 0
-                    if ($el.TryGetInt64([ref]$n)) { return $n }
-                    return $el.GetDouble()
-                }
-                'True' { return $true }
-                'False' { return $false }
-                default { return $null }
             }
+            return @{ fields = [PSCustomObject]$o; skip = $null; error = $null }
         }
-        return & $conv $doc.RootElement
+        $k = [System.Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('skip', [ref]$k)) {
+            if ($k.ValueKind -ne 'String') { return @{ fields = $null; skip = $null; error = 'skip is not a string' } }
+            return @{ fields = $null; skip = $k.GetString(); error = $null }
+        }
+        return @{ fields = $null; skip = $null; error = 'output has neither fields nor skip' }
     }
     finally { $doc.Dispose() }
+}
+
+# One physical log line from text that may carry line breaks (a probe's stderr traceback, an
+# exception message, a transport error): CR, LF, NEL, LS and PS runs become one space, so each
+# outcome of Push-OperatorWorkMaterial stays ONE line (PR #730 gate round 2, Obj-2-1). Pinned in
+# tests/Test-DecisionComposerWiring.ps1 ('one line: ...').
+function ConvertTo-SingleLogLine {
+    param([string]$Text)
+    return ($Text -replace "[\r\n\u0085\u2028\u2029]+", ' ')
 }
 
 # The fields of an operator-work material PUT for the thread's current head. A SEAM, like
@@ -5898,19 +5909,12 @@ function Get-OperatorWorkMaterial {
     catch { return @{ fields = $null; skip = $null; error = "invocation failed: $($_.Exception.Message)" } }
     if (-not $r.ok) {
         $why = if ($r.timedOut) { 'timed out' } elseif ($r.error) { "$($r.error)" } else { "exit $($r.code)" }
-        $tail = "$($r.stderr)".Trim()
+        $tail = (ConvertTo-SingleLogLine "$($r.stderr)").Trim()
         if ($tail.Length -gt 120) { $tail = $tail.Substring(0, 120) + '…' }
         if ($tail) { $why = "$why — $tail" }
         return @{ fields = $null; skip = $null; error = $why }
     }
-    try { $obj = ConvertFrom-OperatorMaterialJson -Text "$($r.stdout)" }
-    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
-    if ($null -eq $obj) { return @{ fields = $null; skip = $null; error = 'output empty' } }
-    if ($obj -isnot [System.Management.Automation.PSCustomObject]) { return @{ fields = $null; skip = $null; error = 'output is not a JSON object' } }
-    $names = $obj.PSObject.Properties.Name
-    if ($names -contains 'fields' -and $null -ne $obj.fields) { return @{ fields = $obj.fields; skip = $null; error = $null } }
-    if ($names -contains 'skip') { return @{ fields = $null; skip = "$($obj.skip)"; error = $null } }
-    return @{ fields = $null; skip = $null; error = 'output has neither fields nor skip' }
+    return ConvertFrom-OperatorMaterialJson -Text "$($r.stdout)"
 }
 
 # The decision-material PUT of an `operator_work_to_human` stop (PR-3, design rev.1 D-6 / rev.3
@@ -5971,7 +5975,7 @@ function Push-OperatorWorkMaterial {
     elseif ([string]::IsNullOrEmpty($task)) { $why = 'fields carry no operator_task' }
     if ($null -ne $why) {
         Confirm-LogWorthKeeping
-        Write-Log "operator material push skipped (local): $Key — $why"
+        Write-Log (ConvertTo-SingleLogLine "operator material push skipped (local): $Key — $why")
         return @{ outcome = 'skipped'; reason = "local: $why"; put = $null }
     }
 
@@ -5994,7 +5998,7 @@ function Push-OperatorWorkMaterial {
     $taskNote = "operator_task_chars=$(@("$task".EnumerateRunes()).Count)"
     Confirm-LogWorthKeeping
     if ($result.ok) {
-        Write-Log "operator material push: $Key head=$head $taskNote $($prec.note) ($($result.elapsed_ms) ms) url=$url"
+        Write-Log (ConvertTo-SingleLogLine "operator material push: $Key head=$head $taskNote $($prec.note) ($($result.elapsed_ms) ms) url=$url")
         return @{ outcome = 'pushed'; reason = $null; put = $result }
     }
     if ($result.status) {
@@ -6004,13 +6008,13 @@ function Push-OperatorWorkMaterial {
         } else { '<no body>' }
         $code = [int]$result.status
         if ($code -ge 400 -and $code -lt 500) {
-            Write-Log "operator material push REJECTED by magickit (HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続"
+            Write-Log (ConvertTo-SingleLogLine "operator material push REJECTED by magickit (HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続")
             return @{ outcome = 'rejected'; reason = "magickit_http_$code"; put = $result }
         }
-        Write-Log "operator material push FAILED (magickit answered HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続"
+        Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (magickit answered HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続")
         return @{ outcome = 'server_error'; reason = "magickit_http_$code"; put = $result }
     }
-    Write-Log "operator material push FAILED (transport, no magickit response): $Key head=$head $taskNote $($prec.note) — $($result.error) — 通知は継続"
+    Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (transport, no magickit response): $Key head=$head $taskNote $($prec.note) — $($result.error) — 通知は継続")
     return @{ outcome = 'put_error'; reason = 'transport'; put = $result }
 }
 
