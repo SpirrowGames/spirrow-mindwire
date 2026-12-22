@@ -55,10 +55,13 @@ from .value_objects import Role
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_MANIFEST_REL = Path("spec") / "process" / "obligations.yaml"
 
-# Recognized role names inside the manifest — restricted to the two roles whose
-# system prompts the manifest actually feeds today. Extend deliberately (a typo
+# Recognized role names inside the manifest — restricted to the roles whose
+# system prompts the manifest actually feeds. Extend deliberately (a typo
 # in role: line would otherwise silently drop an obligation from every prompt).
+# ``proposer`` was added by T-question-etiquette-obligations-and-jev PR-1 (Bohr msg-12840 D-2):
+# the proposer adapter now renders its obligations (``build_proposer``).
 _MANIFEST_ROLES: dict[str, Role] = {
+    Role.PROPOSER.value: Role.PROPOSER,
     Role.IMPLEMENTER.value: Role.IMPLEMENTER,
     Role.NAYSAYER.value: Role.NAYSAYER,
 }
@@ -89,13 +92,31 @@ class ObligationOrigin:
 
 @dataclass(frozen=True)
 class Obligation:
-    """A single loop-readable obligation, rendered into one role's system prompt."""
+    """A single loop-readable obligation, rendered into the system prompt of each of its roles.
+
+    ``role`` is the first (for a ``role: <name>`` entry, the only) role; ``roles`` is every role
+    the entry is filed under. A ``role: [a, b]`` entry is one obligation delivered to several
+    roles (T-question-etiquette-obligations-and-jev, Einstein A1 / A6). ``roles`` left empty
+    means ``(role,)``; a non-empty ``roles`` whose first item is not ``role`` is refused with
+    :class:`ValueError`. pin:
+    ``tests/test_question_etiquette.py::test_obligation_role_must_lead_roles``.
+    """
 
     id: str
     role: Role
     body: str
     origin: ObligationOrigin | None
     body_sha256: str | None = None
+    roles: tuple[Role, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.roles:
+            object.__setattr__(self, "roles", (self.role,))
+        elif self.roles[0] is not self.role:
+            raise ValueError(
+                f"obligation {self.id!r}: role {self.role.value!r} is not the first of roles "
+                f"{[r.value for r in self.roles]!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -107,7 +128,7 @@ class ObligationsManifest:
 
     def for_role(self, role: Role) -> tuple[Obligation, ...]:
         """Return the obligations attached to ``role``, in manifest order."""
-        return tuple(o for o in self.obligations if o.role is role)
+        return tuple(o for o in self.obligations if role in o.roles)
 
     def render_role_obligations(self, role: Role) -> str:
         """Render the obligations for ``role`` as a single injectable text block.
@@ -204,13 +225,7 @@ def _parse_entry(entry: Any, *, index: int, source: Path) -> Obligation:
             f"obligations manifest at {source}: entry #{index} 'id' must be a string "
             "starting with 'OBL-'"
         )
-    role_name = entry.get("role")
-    role_value = _MANIFEST_ROLES.get(role_name) if isinstance(role_name, str) else None
-    if role_value is None:
-        raise ObligationsError(
-            f"obligations manifest at {source}: obligation {obligation_id!r} 'role' "
-            f"must be one of {sorted(_MANIFEST_ROLES)} (got {role_name!r})"
-        )
+    roles = _parse_roles(entry.get("role"), obligation_id=obligation_id, source=source)
     body = entry.get("body")
     if not isinstance(body, str) or not body.strip():
         raise ObligationsError(
@@ -236,11 +251,41 @@ def _parse_entry(entry: Any, *, index: int, source: Path) -> Obligation:
     )
     return Obligation(
         id=obligation_id,
-        role=role_value,
+        role=roles[0],
         body=normalized_body,
         origin=origin,
         body_sha256=body_sha256,
+        roles=roles,
     )
+
+
+def _parse_roles(raw: Any, *, obligation_id: str, source: Path) -> tuple[Role, ...]:
+    """``role`` is one role name, or a non-empty list of distinct role names.
+
+    The string form is parsed exactly as before. In the list form an unknown name, a non-string
+    item, an empty list, or a repeated name is refused at load time.
+    pin: ``tests/test_question_etiquette.py::TestManifestRoleList``.
+    """
+    names: list[Any] = raw if isinstance(raw, list) else [raw]
+    if not names:
+        raise ObligationsError(
+            f"obligations manifest at {source}: obligation {obligation_id!r} 'role' list is empty"
+        )
+    roles: list[Role] = []
+    for name in names:
+        role_value = _MANIFEST_ROLES.get(name) if isinstance(name, str) else None
+        if role_value is None:
+            raise ObligationsError(
+                f"obligations manifest at {source}: obligation {obligation_id!r} 'role' "
+                f"must be one of {sorted(_MANIFEST_ROLES)} (got {name!r})"
+            )
+        if role_value in roles:
+            raise ObligationsError(
+                f"obligations manifest at {source}: obligation {obligation_id!r} 'role' "
+                f"lists {name!r} more than once"
+            )
+        roles.append(role_value)
+    return tuple(roles)
 
 
 def _parse_body_sha256(
