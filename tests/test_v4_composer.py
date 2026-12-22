@@ -7,6 +7,7 @@ rev.5 §2 msg-12869 for the flag).
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -243,4 +244,10 @@ def test_cli_prompt_version_choices_follow_the_registry(
         main(["--prompt-version", "99"])
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert f"choose from {', '.join(RUNNABLE_PROMPT_VERSIONS)}" in err
+    # argparse's wording differs by Python version: 3.12 prints
+    # ``choose from 3, 4``, newer releases quote each choice (``'3', '4'``).
+    # Compare the listed choices, not the formatting.
+    m = re.search(r"choose from ([^)]*)\)", err)
+    assert m is not None, err
+    listed = [c.strip().strip("'") for c in m.group(1).split(",")]
+    assert listed == list(RUNNABLE_PROMPT_VERSIONS)
