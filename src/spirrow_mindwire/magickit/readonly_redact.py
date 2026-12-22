@@ -189,9 +189,13 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 )  # fmt: skip
 
 _DOTTED_NAME = re.compile(
-    r"(?i)(?<!(?a:[\w.@-]))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62})"
-    r"(?::\d{2,5})?(?!(?a:[\w-]))(?!\.(?a:\w))"
+    # The label classes are ASCII-scoped too: under a Unicode ``(?i)`` ``[a-z]`` would also take
+    # U+0130 / U+0131 / U+017F / U+212A, and ``invalid\u212a`` would miss the TLD set and stay raw
+    # (``tests/test_readonly_redact.py::test_ignorecase_extra_letters_after_tld_do_not_block``).
+    r"(?i)(?<!(?a:[\w.@-]))(?a:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62}))"
+    r"(?::\d{1,5})?(?!(?a:[\w-]))(?!\.(?a:\w))"
 )
+_PORT_AFTER = re.compile(r":\d")
 _LOCALHOST = re.compile(r"(?i)(?<!(?a:[\w.-]))localhost(?::\d{2,5})?(?!(?a:\w))")
 
 # Bounds on JSON found inside strings (an MCP text envelope, a message body holding a config).
@@ -300,10 +304,18 @@ class Redactor:
             return raw  # ``conductor.handoff``, ``settings.local.json``: not a TLD at the end
         name = raw.split(":", 1)[0]
         is_filename = last in FILE_EXTENSIONS and name.count(".") == 1
-        has_port = ":" in raw
+        # A port is any ``:`` + digit right after the name, also one the match did not take
+        # (``x.zip:123456``):
+        # ``tests/test_readonly_redact.py::test_overlong_port_refuses_the_exemption``.
+        has_port = ":" in raw or _PORT_AFTER.match(match.string, match.end()) is not None
         # ``match.start() > 0`` first: at index 0, ``[-1]`` would read the END of the string.
+        # ``//name.ext:NN`` is a protocol-relative authority, not a path element
+        # (``tests/test_readonly_redact.py::test_protocol_relative_authority_is_hidden``).
         start = match.start()
-        after_sep = start > 0 and match.string[start - 1] in "/\\"
+        text = match.string
+        after_sep = (
+            start > 0 and text[start - 1] in "/\\" and not (start > 1 and text[start - 2] in "/\\")
+        )
         if is_filename and (not has_port or after_sep):
             return raw  # plain ``name.ext``, or ``dir/name.ext:NN`` (a line reference): a file
         return self.placeholder("HOST", raw)

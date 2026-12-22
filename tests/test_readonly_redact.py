@@ -12,6 +12,9 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.magickit.readonly_redact import (
+    MAX_DEPTH,
+    MAX_EMBED_LEVELS,
+    MAX_JSON_CANDIDATES,
     REDACTED,
     RedactionError,
     redact_result,
@@ -358,7 +361,7 @@ def test_tld_snapshot_is_bundled_and_complete_enough() -> None:
     ],
 )
 def test_japanese_adjacent_values_are_redacted(raw: str, hidden: str) -> None:
-    """Obj-1-7: Japanese written right against a value no longer counts as a word boundary."""
+    """Obj-1-7: Japanese written right against a value no longer prevents a word boundary."""
     out = _text(raw)
     assert hidden not in out
     assert "<" in out
@@ -385,15 +388,40 @@ def test_filename_exemption_refused_with_port(raw: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "raw", ["edit src/x.py:12 now", "edit src\\x.py:12 now", "edit x.py:3 now", "see a/b.md:120"]
+    "raw",
+    ["edit src/x.py:12 now", "edit src\\x.py:12 now", "edit src/x.py:3 now", "see a/b.md:120"],
 )
 def test_line_reference_in_a_path_is_kept(raw: str) -> None:
     assert _text(raw) == raw
 
 
-def test_bare_filename_line_reference_is_hidden() -> None:
-    """Accepted cost (msg-13056 DECIDED): with no directory in front, a line reference is hidden."""
-    assert _text("see server.py:232 now") == "see <HOST_1> now"
+@pytest.mark.parametrize("raw", ["server.py:232", "x.py:3", "service.zip:8"])
+def test_bare_filename_line_reference_is_hidden(raw: str) -> None:
+    """Accepted cost (msg-13056 DECIDED): with no directory in front, a line reference is hidden.
+    One digit is a port too (PR #733 gate round 1, Obj-1): ``service.zip:8`` is an endpoint."""
+    assert _text(f"see {raw} now") == "see <HOST_1> now"
+
+
+def test_overlong_port_refuses_the_exemption() -> None:
+    """PR #733 gate round 1, Obj-1: a ``:`` + digit the match did not take is still a port."""
+    out = _text("on service.zip:123456 now")
+    assert "service.zip" not in out
+
+
+@pytest.mark.parametrize(
+    "raw", ["//service.zip:8443/private", "see //service.zip:8443/private", "\\\\service.zip:8443"]
+)
+def test_protocol_relative_authority_is_hidden(raw: str) -> None:
+    """PR #733 gate round 1, Obj-2: one slash is a path element, two are an authority."""
+    assert "service.zip" not in _text(raw)
+
+
+@pytest.mark.parametrize("letter", ["\u0130", "\u0131", "\u017f", "\u212a"])
+def test_ignorecase_extra_letters_after_tld_do_not_block(letter: str) -> None:
+    """PR #733 gate round 1, Obj-3: the hostname labels are ASCII-scoped, so a case-folding
+    letter right after the TLD is not swallowed into it (``invalid\u212a`` is not a TLD)."""
+    out = _text(f"svc.example.invalid{letter} and svc.example.com{letter}")
+    assert "svc.example" not in out
 
 
 def test_filename_with_port_at_string_start_is_not_after_a_separator() -> None:
@@ -422,6 +450,59 @@ def test_embedded_json_in_dict_key_is_walked() -> None:
     assert "plainbox" not in new_key
     assert json.loads(new_key) == {"host": "<HOST_1>"}
     assert out[new_key] == 1
+
+
+def _embedded(levels: int) -> str:
+    """A string that holds JSON ``levels`` times over (``"[\"[\\\"x\\\"]\"]"`` ...)."""
+    s = "x"
+    for _ in range(levels):
+        s = json.dumps([s])
+    return s
+
+
+def test_embedded_key_inherits_the_embed_budget() -> None:
+    """PR #733 gate round 1, Obj-4: a key's embedded JSON counts against the levels already used.
+    At the top a key may hold MAX_EMBED_LEVELS levels; one level down it may hold one fewer."""
+    top = _embedded(MAX_EMBED_LEVELS)
+    redact_result({top: 1})
+    with pytest.raises(RedactionError):
+        redact_result({"text": json.dumps({top: 1})})
+    redact_result({"text": json.dumps({_embedded(MAX_EMBED_LEVELS - 1): 1})})
+    with pytest.raises(RedactionError):
+        redact_result({_embedded(MAX_EMBED_LEVELS + 1): 1})
+
+
+def _nest(levels: int, leaf: Any) -> Any:
+    out = leaf
+    for _ in range(levels):
+        out = {"a": out}
+    return out
+
+
+def test_embedded_key_inherits_the_depth_budget() -> None:
+    """PR #733 gate round 1, Obj-4: a key's embedded JSON counts against the depth already used."""
+    key = json.dumps([[["x"]]])
+    redact_result({key: 1})
+    ok = max(n for n in range(MAX_DEPTH + 2) if _depth_ok(_nest(n, {key: 1})))
+    assert ok < MAX_DEPTH - 1  # the key's own three levels count
+    with pytest.raises(RedactionError):
+        redact_result(_nest(ok + 1, {key: 1}))
+    redact_result(_nest(ok + 1, {"x": 1}))  # without the embedded key the same depth is fine
+
+
+def _depth_ok(value: Any) -> bool:
+    try:
+        redact_result(value)
+    except RedactionError:
+        return False
+    return True
+
+
+def test_embedded_key_spends_the_candidate_budget() -> None:
+    """PR #733 gate round 1, Obj-4: ``{`` positions in a key count against MAX_JSON_CANDIDATES."""
+    redact_result({"{" * MAX_JSON_CANDIDATES: 1})
+    with pytest.raises(RedactionError):
+        redact_result({"{" * (MAX_JSON_CANDIDATES + 1): 1})
 
 
 def test_embedded_json_keys_that_collapse_still_fail_closed() -> None:
