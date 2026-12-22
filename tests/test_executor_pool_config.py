@@ -51,6 +51,21 @@ def test_wildcard_capability_is_refused(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "knob", ["liveness_ttl_s", "offline_park_after_s", "version_match_park_after_s"]
+)
+@pytest.mark.parametrize("value", ["inf", "nan"])
+def test_a_non_finite_timing_knob_is_refused_at_load(tmp_path: Path, knob: str, value: str) -> None:
+    """TOML accepts ``inf``, and ``gt=0`` lets it through; ``math.ceil`` of the liveness TTL then
+    raised ``OverflowError`` in the first remote report read (gate finding 3 on #716)."""
+    pool = "".join(
+        f"{knob} = {value}\n" if line.startswith(knob) else line
+        for line in _POOL.splitlines(keepends=True)
+    )
+    with pytest.raises(ValidationError, match=knob):
+        _load(tmp_path, '[executors.a]\nprojects = ["p"]\n' + pool)
+
+
 def test_remote_row_is_read_with_a_magickit_url(tmp_path: Path) -> None:
     s = _load(
         tmp_path,

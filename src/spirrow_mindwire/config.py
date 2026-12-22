@@ -949,9 +949,9 @@ class ExecutorPoolConfig(_StrictModel):
     #   test_magickit_url_refusal_does_not_echo_credentials
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    liveness_ttl_s: float | None = Field(default=None, gt=0)
-    offline_park_after_s: float | None = Field(default=None, gt=0)
-    version_match_park_after_s: float | None = Field(default=None, gt=0)
+    liveness_ttl_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    offline_park_after_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    version_match_park_after_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     magickit_url: str | None = Field(default=None, min_length=1)
     """Magickit's HTTP root (the part before ``/v1``), where the Conductor reads the remote
     executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
