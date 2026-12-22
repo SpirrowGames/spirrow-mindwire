@@ -3723,7 +3723,7 @@ function Save-LaunchDeferred {
 # asked for is not a stop, and stays here.
 function Test-MachineParkReason {
     param([string]$StopReason)
-    return $StopReason -in @('malformed_handoff', 'no_handoff_to_human', 'no_progress_to_human',
+    return $StopReason -in @('go_gate_to_human', 'malformed_handoff', 'no_handoff_to_human', 'no_progress_to_human',
                              'self_handoff_to_human', 'stalled_to_human')
 }
 

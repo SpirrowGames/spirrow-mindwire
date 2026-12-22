@@ -257,8 +257,12 @@ def stage1_skips(head_body: str, *, posted_at: datetime | None = None) -> bool:
 # ``malformed_handoff`` joined with T-done-disposition-auto-close (design v2.4 msg-8185, boundary
 # 2): a refused terminal form is decided by the head alone, exactly like ``no_handoff_to_human``,
 # so running the same head again refuses it again. Its notice moves the head when it lands.
+# ``go_gate_to_human`` joined with T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr
+# msg-11624 D1 / msg-13034 §3): the go waits on a person's approval, which the same head cannot
+# produce by running again.
 TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
     {
+        "go_gate_to_human",
         "malformed_handoff",
         "no_handoff_to_human",
         "no_progress_to_human",

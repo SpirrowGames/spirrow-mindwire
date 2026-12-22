@@ -83,6 +83,9 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     StopReason.PR_SETTLED: None,
     # Not in §6.3. Its notice ends ``NEXT: human``, so it is read as a human stop like HUMAN.
     StopReason.SELF_HANDOFF: None,
+    # Not in §6.3 (T-naysayer-go-to-implementer-stalls-without-stop-record). A design go sent to
+    # a person for approval: read as a human stop ("承認待ち"), not a stall.
+    StopReason.GO_GATE: None,
     # Not in §6.3 (T-next-operator-is-silent). A valid ``NEXT: operator`` park, not a stall: the
     # head ends on the reserved token, so the board reads it as operator work via ``parked_lane``.
     StopReason.OPERATOR_WORK: None,

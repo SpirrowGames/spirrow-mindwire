@@ -1,0 +1,69 @@
+"""Exhaustive pins for :mod:`spirrow_mindwire.conductor.stop_detail` (msg-11624 D1, msg-11626 D3,
+msg-13117 A1/A2, msg-13119)."""
+
+from __future__ import annotations
+
+from spirrow_mindwire.conductor.core import StopReason
+from spirrow_mindwire.conductor.head_skip import TERMINAL_STOP_REASONS
+from spirrow_mindwire.conductor.stop_detail import (
+    DETAIL_TOKEN_RE,
+    DETAILS_BY_REASON,
+    NOTICE_POLICY,
+    RELAY_POST_FAILED,
+    NoticePolicy,
+    StopDetail,
+    default_detail,
+)
+
+
+def test_every_reason_has_details() -> None:
+    # Set equality, not a count (Obj-14-2).
+    assert set(DETAILS_BY_REASON) == set(StopReason)
+    assert all(DETAILS_BY_REASON[r] for r in StopReason)
+
+
+def test_every_detail_belongs_to_exactly_one_reason() -> None:
+    seen: list[StopDetail] = [d for ds in DETAILS_BY_REASON.values() for d in ds]
+    assert len(seen) == len(set(seen))
+    assert set(seen) == set(StopDetail)
+
+
+def test_every_detail_has_exactly_one_policy_row() -> None:
+    # A dict key appears once, so "one row" reduces to full coverage; the reasons covered by the
+    # policy must also equal set(StopReason) (msg-13119 A1).
+    assert set(NOTICE_POLICY) == set(StopDetail)
+    covered = {r for r, ds in DETAILS_BY_REASON.items() if ds <= set(NOTICE_POLICY)}
+    assert covered == set(StopReason)
+    assert set(NOTICE_POLICY.values()) == set(NoticePolicy)
+
+
+def test_amended_rows() -> None:
+    # msg-13117 A1 / A2.
+    assert DETAILS_BY_REASON[StopReason.NO_PROGRESS] == {StopDetail.DISPATCHED_SILENT}
+    assert DETAILS_BY_REASON[StopReason.CLAIM_REFUSED] == {StopDetail.CLAIM_REFUSED}
+    assert NOTICE_POLICY[StopDetail.CLAIM_REFUSED] is NoticePolicy.RETRY_EVENT_ONLY
+    assert "spawn_claim_refused" not in {d.value for d in StopDetail}
+    # msg-13034 §2 (4b).
+    assert DETAILS_BY_REASON[StopReason.NO_HANDOFF] == {StopDetail.MISSING, StopDetail.MALFORMED}
+    # msg-11626 D1: six human details.
+    assert len(DETAILS_BY_REASON[StopReason.HUMAN]) == 6
+
+
+def test_default_detail_only_for_single_detail_reasons() -> None:
+    assert default_detail(StopReason.HUMAN) is None
+    assert default_detail(StopReason.NO_HANDOFF) is None
+    assert default_detail(StopReason.CLAIM_REFUSED) is StopDetail.CLAIM_REFUSED
+    assert default_detail(StopReason.NO_PROGRESS) is StopDetail.DISPATCHED_SILENT
+
+
+def test_tokens_match_the_wrapper_rule() -> None:
+    for d in StopDetail:
+        assert DETAIL_TOKEN_RE.fullmatch(d.value), d
+    assert DETAIL_TOKEN_RE.fullmatch(RELAY_POST_FAILED)
+    assert RELAY_POST_FAILED not in {d.value for d in StopDetail}
+
+
+def test_go_gate_is_terminal_and_claim_refused_is_not() -> None:
+    assert StopReason.GO_GATE.value == "go_gate_to_human"
+    assert StopReason.GO_GATE.value in TERMINAL_STOP_REASONS
+    assert StopReason.CLAIM_REFUSED.value not in TERMINAL_STOP_REASONS

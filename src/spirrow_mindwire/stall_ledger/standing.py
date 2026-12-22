@@ -187,6 +187,7 @@ def spawn_refused_stops(
 #: conductor, not a person, that wrote ``NEXT: human``). Mirrors ``conductor.head_skip``.
 MACHINE_PARKS = frozenset(
     {
+        "go_gate_to_human",
         "malformed_handoff",
         "no_handoff_to_human",
         "no_progress_to_human",
