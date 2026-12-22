@@ -308,15 +308,15 @@ class Redactor:
         # (``x.zip:123456``):
         # ``tests/test_readonly_redact.py::test_overlong_port_refuses_the_exemption``.
         has_port = ":" in raw or _PORT_AFTER.match(match.string, match.end()) is not None
-        # ``match.start() > 0`` first: at index 0, ``[-1]`` would read the END of the string.
-        # ``//name.ext:NN`` is a protocol-relative authority, not a path element
+        # ``start > 0`` / ``start > 1`` first: at index 0, ``[-1]`` would read the END of the
+        # string. ``//name.ext`` is a protocol-relative authority, with or without a port,
+        # never a file name
         # (``tests/test_readonly_redact.py::test_protocol_relative_authority_is_hidden``).
         start = match.start()
         text = match.string
-        after_sep = (
-            start > 0 and text[start - 1] in "/\\" and not (start > 1 and text[start - 2] in "/\\")
-        )
-        if is_filename and (not has_port or after_sep):
+        after_sep = start > 0 and text[start - 1] in "/\\"
+        after_double_sep = after_sep and start > 1 and text[start - 2] in "/\\"
+        if is_filename and not after_double_sep and (not has_port or after_sep):
             return raw  # plain ``name.ext``, or ``dir/name.ext:NN`` (a line reference): a file
         return self.placeholder("HOST", raw)
 

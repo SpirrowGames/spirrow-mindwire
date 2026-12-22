@@ -409,10 +409,19 @@ def test_overlong_port_refuses_the_exemption() -> None:
 
 
 @pytest.mark.parametrize(
-    "raw", ["//service.zip:8443/private", "see //service.zip:8443/private", "\\\\service.zip:8443"]
+    "raw",
+    [
+        "//service.zip:8443/private",
+        "see //service.zip:8443/private",
+        "\\\\service.zip:8443",
+        "//service.zip/private",
+        "see //service.zip/private",
+        "//service.zip",
+    ],
 )
 def test_protocol_relative_authority_is_hidden(raw: str) -> None:
-    """PR #733 gate round 1, Obj-2: one slash is a path element, two are an authority."""
+    """PR #733 gate round 1, Obj-2 / round 2, Obj-1: one slash is a path element, two are an
+    authority, whether or not a port follows."""
     assert "service.zip" not in _text(raw)
 
 
@@ -480,22 +489,17 @@ def _nest(levels: int, leaf: Any) -> Any:
 
 
 def test_embedded_key_inherits_the_depth_budget() -> None:
-    """PR #733 gate round 1, Obj-4: a key's embedded JSON counts against the depth already used."""
+    """PR #733 gate round 1, Obj-4 / round 2, Obj-3: a key's embedded JSON counts against the
+    depth already used. The boundary is computed from the depth accounting, not searched for:
+    ``_nest(n, {key: 1})`` walks the ``{key: 1}`` dict at depth ``n``; the key's three lists sit
+    at ``n + 1 .. n + 3`` and the ``"x"`` inside them at ``n + 4``, which may not exceed
+    MAX_DEPTH."""
     key = json.dumps([[["x"]]])
-    redact_result({key: 1})
-    ok = max(n for n in range(MAX_DEPTH + 2) if _depth_ok(_nest(n, {key: 1})))
-    assert ok < MAX_DEPTH - 1  # the key's own three levels count
+    ok = MAX_DEPTH - 4
+    redact_result(_nest(ok, {key: 1}))
     with pytest.raises(RedactionError):
         redact_result(_nest(ok + 1, {key: 1}))
     redact_result(_nest(ok + 1, {"x": 1}))  # without the embedded key the same depth is fine
-
-
-def _depth_ok(value: Any) -> bool:
-    try:
-        redact_result(value)
-    except RedactionError:
-        return False
-    return True
 
 
 def test_embedded_key_spends_the_candidate_budget() -> None:
@@ -503,6 +507,19 @@ def test_embedded_key_spends_the_candidate_budget() -> None:
     redact_result({"{" * MAX_JSON_CANDIDATES: 1})
     with pytest.raises(RedactionError):
         redact_result({"{" * (MAX_JSON_CANDIDATES + 1): 1})
+
+
+def test_candidate_budget_is_per_string_for_keys_as_for_values() -> None:
+    """PR #733 gate round 2, Obj-2: MAX_JSON_CANDIDATES bounds ONE string (its docstring), for a
+    value and for a key alike, so a key is charged exactly as a value is. Two strings each at the
+    limit pass, as key or value; one more ``{`` in either fails closed."""
+    full = "{" * MAX_JSON_CANDIDATES
+    redact_result({"a": full, "b": full})
+    redact_result({full: 1, full + " ": 2})
+    with pytest.raises(RedactionError):
+        redact_result({"a": full, "b": full + "{"})
+    with pytest.raises(RedactionError):
+        redact_result({full: 1, full + "{": 2})
 
 
 def test_embedded_json_keys_that_collapse_still_fail_closed() -> None:
