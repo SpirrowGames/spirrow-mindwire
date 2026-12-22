@@ -27,7 +27,10 @@ It never writes the claim store and never falls back to ``declare_end`` / ``Sess
 on any outcome. All of the above is pinned by tests/test_session_board_operator_end.py
 (``test_evidence_not_holding_never_calls_the_relay``, ``test_sent_evidence_is_the_dry_run_report``,
 ``test_no_principal_is_sent``, ``test_classification_table``, ``test_404_needs_code_and_uuid``,
-``test_bad_ruling_runs_nothing`` and ``test_no_outcome_writes_the_claim_store_or_declares_end``).
+``test_bad_ruling_runs_nothing``, ``test_would_close_must_be_literal_true``,
+``test_unserialisable_evidence_is_failed_without_relay``,
+``test_dry_run_exception_is_failed_without_disclosure`` and
+``test_no_outcome_writes_the_claim_store_or_declares_end``).
 """
 
 from __future__ import annotations
@@ -110,7 +113,7 @@ def classify(response: RelayResponse, uuid: str) -> tuple[str, int, str]:
         return (
             OUTCOME_FAILED,
             EXIT_FAILED,
-            "404 without the session-not-found code: session absence not established",
+            "404 without matching session-not-found code and uuid: session absence not established",
         )
     if status in _REFUSING_STATUSES:
         named = code if isinstance(code, str) and code else response.error_type
