@@ -677,6 +677,63 @@ class StopReason(StrEnum):
     # ``blocked_target=<ADR-11 partition key>`` after ``last_msg=`` so the sweep can put the name
     # in that notification.
     UNSPAWNABLE_TARGET = "unspawnable_target_to_human"
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (design v0.2 D5, Bohr msg-11624;
+    # narrowed in msg-13034 §3, approved by Einstein msg-13115): a naysayer's design go that
+    # guard (i) sends to a person for approval, and only when Decider evaluated the go and routed
+    # it there — a stop at G1 (an unresolved ``TIER-C:``) keeps its own reason. PR-A adds the
+    # member so every receiver (stop_kind, stop_detail, StopReason.ps1)
+    # knows it before PR-B makes the conductor stop on it. Not (yet) in head_skip's TERMINAL set:
+    # that set must equal the stall ledger's MACHINE_PARKS
+    # (tests/test_unified_stop_watchdog_pr2b.py), and an approval wait is not a machine stall —
+    # left to the design thread (tests/test_stop_detail.py::test_go_gate_receivers).
+    GO_GATE = "go_gate_to_human"
+
+
+class StopDetail(StrEnum):
+    """Every value a stop's ``detail`` may take. Lower-case ``[a-z_]``, at most 40 characters:
+    the wrapper copies the token only when it matches ``^[a-z_]{1,40}$`` (msg-11624 D1)."""
+
+    # ``human`` (msg-11626, six details).
+    EXPLICIT_HUMAN = "explicit_human"
+    GUARD_I_REDIRECT = "guard_i_redirect"
+    SPAWN_GAVE_UP = "spawn_gave_up"
+    RUN_TIMEOUT = "run_timeout"
+    LAUNCH_STAND_DOWN = "launch_stand_down"
+    DISPATCH_PARKED = "dispatch_parked"
+    # ``human`` callers that fit none of the six (msg-11626 lets PR-A add a detail per such caller
+    # and name its D3 row in the PR; the gate reviews the row).
+    ROUTING_STAND_DOWN = "routing_stand_down"
+    GATE_POST_TO_HUMAN = "gate_post_to_human"
+    GATE_UNAVAILABLE = "gate_unavailable"
+    CONTINUE_CAP_UNPUSHED = "continue_cap_unpushed"
+    # ``no_handoff_to_human`` (msg-13034 §2 (4b)).
+    MISSING = "missing"
+    MALFORMED = "malformed"
+    # ``no_progress_to_human`` (msg-13117 A1: ``spawn_claim_refused`` left, ``claim_refused`` is
+    # its own reason now).
+    DISPATCHED_SILENT = "dispatched_silent"
+    # Every other reason has one detail, spelled like the reason's value.
+    SETTLED = "none"
+    CLAIM_REFUSED = "claim_refused"
+    SELF_HANDOFF = "self_handoff_to_human"
+    STALLED = "stalled_to_human"
+    PREFLIGHT_REFUSED = "preflight_refused"
+    ROUND_CAP = "round_cap"
+    EMPTY = "empty_thread"
+    HOLD = "hold"
+    CI_WAIT = "ci_wait"
+    RESUME_RETRY = "resume_retry"
+    SLICE_END = "slice_end"
+    BUDGET_YIELD = "budget_yield"
+    BUDGET_CUT = "budget_cut"
+    MERGE_WAIT = "merge_wait"
+    OPERATOR_WORK = "operator_work_to_human"
+    ADAPTER_ERROR = "adapter_error"
+    SUMMON_YIELD = "summon_yield"
+    PR_SETTLED = "pr_settled"
+    MALFORMED_HANDOFF = "malformed_handoff"
+    UNSPAWNABLE_TARGET = "unspawnable_target_to_human"
+    GO_GATE = "go_gate_to_human"
 
 
 class SummonOwnerSource(Protocol):
@@ -702,6 +759,11 @@ class ConductorOutcome:
     # ``force_naysayer_only_on_explicit_human`` would drop. With that lever off (default) this
     # is the counterfactual saving; with it on it is ~0 (those consults no longer fire). Counted.
     forced_naysayer_turns_saveable: int = 0
+    # The stop's detail (:mod:`.stop_detail`; T-naysayer-go-to-implementer-stalls-without-stop-
+    # record PR-A). Decided on every :meth:`Conductor._stop`; not on the ``conductor stopped:``
+    # line yet (PR-B writes ``detail=`` there). ``None`` only on an outcome built outside the
+    # conductor that names none.
+    stop_detail: StopDetail | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1464,7 +1526,12 @@ class Conductor:
                 parsed_ref = parse_pr_ref(handoff.token) if handoff.token else None
                 if self._orchestrator is None or parsed_ref is None:
                     return self._stop(
-                        round_index, StopReason.HUMAN, latest_msg_id, forced, forced_saveable
+                        round_index,
+                        StopReason.HUMAN,
+                        latest_msg_id,
+                        forced,
+                        forced_saveable,
+                        detail=StopDetail.GATE_UNAVAILABLE,
                     )
                 # Settled PR (msg-7560 v0.4 (b)). Before admission, and so before R0-OVERRIDE: a
                 # merged / closed PR is never re-gated (§F.1.1), whoever wrote the nomination.
@@ -1537,6 +1604,7 @@ class Conductor:
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=StopDetail.GATE_POST_TO_HUMAN,
                             )
                         # MERGE: the same two fail-safes and the same dispatch as the verdict
                         # relay's MERGE route below.
@@ -1547,6 +1615,7 @@ class Conductor:
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=StopDetail.GATE_POST_TO_HUMAN,
                             )
                         if self._slices_before_implementer(note):
                             return self._stop(
@@ -1581,6 +1650,7 @@ class Conductor:
                             _msg_id(escalation) or latest_msg_id,
                             forced,
                             forced_saveable,
+                            detail=StopDetail.GATE_POST_TO_HUMAN,
                         )
                     if decision.admission is GateAdmission.ROUTE_IMPLEMENTER:
                         # R4: first red on this head (E-CI-RED — the CI-fix edge, NOT carve-out
@@ -1601,6 +1671,7 @@ class Conductor:
                                 route_msg_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=StopDetail.GATE_POST_TO_HUMAN,
                             )
                         # Gate-only slice (msg-6313 §1'): the ci-route post is written (its marker
                         # keys the next R5) and stays the head; the implementer is resumed from it
@@ -1668,7 +1739,14 @@ class Conductor:
                     # once it was posted: a relay that failed to post still stops at the human.
                     if relay_msg_id:
                         reason = self._gate_stop_reason(reason)
-                    return self._stop(round_index, reason, last, forced, forced_saveable)
+                    return self._stop(
+                        round_index,
+                        reason,
+                        last,
+                        forced,
+                        forced_saveable,
+                        detail=StopDetail.GATE_POST_TO_HUMAN,
+                    )
                 # Gate-only slice (msg-6313 §1'): the relay is posted and stays the head; the
                 # implementer is resumed from it on a later tick, in the role lane. An advisory
                 # APPROVE that routes to the implementer (U3') is not resumable and is not sliced.
@@ -1839,6 +1917,7 @@ class Conductor:
                                 spawned.notice_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=StopDetail.SPAWN_GAVE_UP,
                             )
                         handle = spawned
                         sessions[author_identity] = handle
@@ -1854,7 +1933,12 @@ class Conductor:
                     )
                     if parked is not None:
                         return self._stop(
-                            round_index, StopReason.HUMAN, parked, forced, forced_saveable
+                            round_index,
+                            StopReason.HUMAN,
+                            parked,
+                            forced,
+                            forced_saveable,
+                            detail=StopDetail.DISPATCH_PARKED,
                         )
                     # A silent author leaves the notice as the next latest → NO_PROGRESS.
                     processed_msg_id = _msg_id(bounce_msg)
@@ -1935,6 +2019,7 @@ class Conductor:
                     forced_saveable,
                     stop_class=self._none_stop_class(handoff, latest, stop_reason),
                     blocked_target=self._blocked_target(handoff, stop_reason),
+                    detail=self._route_stop_detail(handoff),
                 )
             # T42 stall watchdog (:mod:`.stall`). Only on the first round, because the sweep's
             # count describes the head this launch started on; a later round is on a head this
@@ -1966,6 +2051,7 @@ class Conductor:
                         spawned.notice_msg_id,
                         forced,
                         forced_saveable,
+                        detail=StopDetail.SPAWN_GAVE_UP,
                     )
                 handle = spawned
                 sessions[target_identity] = handle
@@ -1987,7 +2073,14 @@ class Conductor:
                 identity=target_identity,
             )
             if parked is not None:
-                return self._stop(round_index, StopReason.HUMAN, parked, forced, forced_saveable)
+                return self._stop(
+                    round_index,
+                    StopReason.HUMAN,
+                    parked,
+                    forced,
+                    forced_saveable,
+                    detail=StopDetail.DISPATCH_PARKED,
+                )
             processed_msg_id = latest_msg_id
         return self._stop(
             self._max_rounds, StopReason.ROUND_CAP, processed_msg_id, forced, forced_saveable
@@ -3131,7 +3224,14 @@ class Conductor:
             posted = await self._post_as_conductor_relay(body)
             stop_at = _msg_id(posted) or latest_msg_id
             reason = StopReason.HUMAN if _msg_id(posted) else StopReason.SELF_HANDOFF
-            return self._stop(round_index, reason, stop_at, forced, forced_saveable)
+            return self._stop(
+                round_index,
+                reason,
+                stop_at,
+                forced,
+                forced_saveable,
+                detail=StopDetail.CONTINUE_CAP_UNPUSHED,
+            )
         if verdict is ContinueVerdict.CAP:
             proposer = self._proposer_identity() or HUMAN_TOKEN
             body = (
@@ -4552,6 +4652,30 @@ class Conductor:
         """A gate stop in a receiving thread is a settle: its post ends in ``STOP: done``."""
         return StopReason.SETTLED if self._receiving_thread else reason
 
+    def _route_stop_detail(self, handoff: Handoff) -> StopDetail | None:
+        """The detail of a stop :meth:`_route` decided (PR-A, msg-11626 / msg-13034 §2).
+
+        Named for the two reasons that have more than one detail; every other reason takes its
+        single detail in :func:`.stop_detail.resolve_stop_detail`, so the value returned for them
+        is ignored there.
+
+        - ``HUMAN``: a ROLE handoff to the implementer reaches the human only through guard (i)
+          (:meth:`_render_guard_i_redirect_notice` keys on the same shape); a set
+          ``mismatch_reason`` is a routing stand-down; anything else is a ``NEXT: human`` head.
+        - ``NO_HANDOFF``: ``malformed`` when the head wrote a control line that did not resolve (a
+          refused ``NEXT: operator``, or a ``NEXT:`` token naming nobody); ``missing`` when it
+          wrote none.
+        """
+        if handoff.kind is HandoffKind.ROLE and handoff.role is self._implementer_role:
+            return StopDetail.GUARD_I_REDIRECT
+        if handoff.mismatch_reason is not None:
+            return StopDetail.ROUTING_STAND_DOWN
+        if handoff.kind is HandoffKind.HUMAN:
+            return StopDetail.EXPLICIT_HUMAN
+        if handoff.operator_fault is not None or handoff.token:
+            return StopDetail.MALFORMED
+        return StopDetail.MISSING
+
     async def _post_admission_escalation(
         self, pr_ref: str, decision: AdmissionResult
     ) -> dict[str, Any]:
@@ -5667,7 +5791,12 @@ class Conductor:
                 )
             if isinstance(spawned, SpawnGaveUp):
                 return self._stop(
-                    round_index, StopReason.HUMAN, spawned.notice_msg_id, forced, forced_saveable
+                    round_index,
+                    StopReason.HUMAN,
+                    spawned.notice_msg_id,
+                    forced,
+                    forced_saveable,
+                    detail=StopDetail.SPAWN_GAVE_UP,
                 )
             handle = spawned
             sessions[implementer_identity] = handle
@@ -5682,7 +5811,14 @@ class Conductor:
             identity=implementer_identity,
         )
         if parked is not None:
-            return self._stop(round_index, StopReason.HUMAN, parked, forced, forced_saveable)
+            return self._stop(
+                round_index,
+                StopReason.HUMAN,
+                parked,
+                forced,
+                forced_saveable,
+                detail=StopDetail.DISPATCH_PARKED,
+            )
         return None
 
     def _check_budget(
@@ -5754,7 +5890,14 @@ class Conductor:
         blocked_target: str | None = None,
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
+        detail: StopDetail | None = None,
     ) -> ConductorOutcome:
+        # ``detail`` (:func:`.stop_detail.resolve_stop_detail`): may be left out only when the
+        # reason has one detail; a reason with several raises without one. Kept on the outcome
+        # only: the stop line does not carry it before PR-B.
+        from .stop_detail import resolve_stop_detail
+
+        stop_detail = resolve_stop_detail(reason, detail)
         # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
         # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
@@ -5786,6 +5929,7 @@ class Conductor:
             last_msg_id=last_msg_id,
             forced_naysayer_turns=forced,
             forced_naysayer_turns_saveable=forced_saveable,
+            stop_detail=stop_detail,
         )
 
 

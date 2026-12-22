@@ -111,6 +111,11 @@
 # and board faults alike, so the phrase does not say another row is open. The runner keys its
 # signature on the verdict too, so a change of cause on the same head is heard again.
 #
+# 2026-12-22 (T-naysayer-go-to-implementer-stalls-without-stop-record PR-A, design v0.2 D7, Bohr
+# msg-11624): 'go_gate_to_human' joined the MAP before the conductor stops on it (PR-B), so the
+# first such stop is heard with its own phrase instead of the drift default. A naysayer's design go
+# that guard (i) sent to a person: it waits for approval, so it notifies.
+#
 # NO TOP-LEVEL SIDE EFFECTS: this file is dot-sourced by both the runner and the tests, so
 # any assignment at script scope here would mutate the caller's scope. Do NOT set
 # $ErrorActionPreference here (PR-gate finding on #172): the runner already declares its own
@@ -138,6 +143,7 @@ function Get-StopReasonPhraseMap {
         'stalled_to_human'      = "同じ head で起動を繰り返しても進捗がないため停止しました（stall watchdog）"
         'preflight_refused'     = "preflight が起動を拒否したため、role は起動していません"
         'claim_refused'         = "session board の claim を取得できなかったため、role は起動していません（{0}）。原因が解ければ次の backoff で自動的に再開します"
+        'go_gate_to_human'      = "設計の go が出ました。実装開始の承認待ちです"
         'operator_work_to_human' = "operator の手作業待ちで停止しました"
         'malformed_handoff'     = "決着・待ちの書き方（STOP: done / BLOCKED-ON:）が受け付けられず停止しました"
         'unspawnable_target_to_human' = "指名先（{0}）は spawn できない identity のため、依頼は届いていません。本人に直接渡してください"

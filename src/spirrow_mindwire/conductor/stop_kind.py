@@ -92,6 +92,10 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     # Not in §6.3 (T-next-names-unspawnable-identity). ``NEXT:`` named an identity no adapter can
     # run; like SELF_HANDOFF its notice ends ``NEXT: human``, so it is read as a human stop.
     StopReason.UNSPAWNABLE_TARGET: None,
+    # Not in §6.3 (T-naysayer-go-to-implementer-stalls-without-stop-record D5). A design go sent to
+    # a person for approval; its notice ends ``NEXT: human`` and carries ``parked_lane``, so it is
+    # read as a human stop like HUMAN — waiting for approval, not a stall.
+    StopReason.GO_GATE: None,
     # Its notice carries the stop marker, so R-RELAY-STOP gives the same value.
     StopReason.STALLED: StopKind.STALLED,
     # Never returned by ``Conductor.run``: the run exits 1, and R-QUAR's log tail decides.

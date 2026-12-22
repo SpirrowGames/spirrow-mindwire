@@ -103,11 +103,14 @@ $map = Get-StopReasonPhraseMap
 # 2026-12-09 (T-session-board-recover-without-claim-store D-1): grew to twelve with 'claim_refused' —
 # the session board claim did not clear and no role was started; the operator hears it once per
 # (verdict, head), and it is no longer folded into 'no_progress_to_human'.
-$expectedKeys = @('human', 'no_handoff_to_human', 'no_progress_to_human', 'self_handoff_to_human', 'stalled_to_human', 'preflight_refused', 'claim_refused', 'operator_work_to_human', 'malformed_handoff', 'unspawnable_target_to_human', 'round_cap', 'empty_thread')
+# 2026-12-22 (T-naysayer-go-to-implementer-stalls-without-stop-record PR-A, D7): grew to thirteen
+# with 'go_gate_to_human' — a design go sent to a person for approval waits on that person, so it
+# is heard with its own phrase before the conductor first stops on it (PR-B).
+$expectedKeys = @('human', 'go_gate_to_human', 'no_handoff_to_human', 'no_progress_to_human', 'self_handoff_to_human', 'stalled_to_human', 'preflight_refused', 'claim_refused', 'operator_work_to_human', 'malformed_handoff', 'unspawnable_target_to_human', 'round_cap', 'empty_thread')
 foreach ($k in $expectedKeys) {
     CheckTrue "map has key '$k'" ($map.ContainsKey($k))
 }
-Check 'map has exactly 12 keys (narrowing = notification loss, §4 §W-4)' 12 $map.Count
+Check 'map has exactly 13 keys (narrowing = notification loss, §4 §W-4)' 13 $map.Count
 
 Write-Host 'Get-StopReasonPhraseMap — returns a fresh hashtable each call (no shared state)'
 $m1 = Get-StopReasonPhraseMap

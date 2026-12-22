@@ -102,6 +102,7 @@ from .conductor.core import (
     CONDUCTOR_RELAY_AUTHOR,
     ConductorStopSlot,
     ConductorStopSnapshot,
+    StopDetail,
     StopReason,
 )
 from .conductor.handoff import conditional_proceed_notice
@@ -1745,6 +1746,7 @@ async def run_conductor(
             stop_reason=StopReason.BUDGET_CUT,
             last_msg_id=None,
             forced_naysayer_turns=0,
+            stop_detail=StopDetail.BUDGET_CUT,
         )
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=0 "
@@ -1772,6 +1774,7 @@ async def run_conductor(
         stop_reason=StopReason.HUMAN,
         last_msg_id=posted,
         forced_naysayer_turns=0,
+        stop_detail=StopDetail.RUN_TIMEOUT,
     )
     logger.info(
         "conductor stopped: reason=%s rounds=%d forced_naysayer=0 "
@@ -1819,6 +1822,7 @@ async def _run_conductor_once(
             stop_reason=StopReason.HUMAN,
             last_msg_id=posted,
             forced_naysayer_turns=0,
+            stop_detail=StopDetail.LAUNCH_STAND_DOWN,
         )
         logger.info(
             "conductor stopped: reason=%s rounds=0 forced_naysayer=0 "
