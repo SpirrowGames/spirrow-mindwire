@@ -3327,7 +3327,7 @@ function Get-ConductorVerdict {
 
     $line = $Output | Where-Object { $_ -match 'conductor stopped:' } | Select-Object -Last 1
     $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null
-                  claim_verdict = $null; claim_holder = $null }
+                  claim_verdict = $null; claim_holder = $null; detail = $null }
     if (-not $line) { return $verdict }
     if ($line -match 'reason=(\S+)') { $verdict.reason = $Matches[1] }
     if ($line -match 'error_code=(\S+)') { $verdict.error_code = $Matches[1] }
@@ -3340,6 +3340,10 @@ function Get-ConductorVerdict {
     if ($line -match '(^|\s)blocked_target=(\S+)') { $verdict.blocked_target = $Matches[2] }
     if ($line -match '(^|\s)claim_verdict=(\S+)') { $verdict.claim_verdict = $Matches[2] }
     if ($line -match '(^|\s)claim_holder=(\S+)') { $verdict.claim_holder = $Matches[2] }
+    # `detail=` (msg-11624 D1, PR-A receiving side): copied only when the token matches the same
+    # rule as stop_detail.DETAIL_TOKEN_RE (`^[a-z_]{1,40}$`); anything else leaves it $null, so a
+    # malformed value never reaches a card or a log key. Pinned by tests/Test-SweepHeadCache.ps1.
+    if ($line -match '(^|\s)detail=(\S+)') { $d = $Matches[2]; if ($d -cmatch '^[a-z_]{1,40}$') { $verdict.detail = $d } }
     return $verdict
 }
 
