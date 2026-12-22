@@ -448,6 +448,20 @@ class _CleanupClaimState(StrEnum):
     LEFT_OPEN_UNCONFIRMED = "left_open_unconfirmed"
 
 
+@dataclass(frozen=True)
+class _CleanupSnapshot:
+    """What the end attempt of a raised run owns: claims, refused set and per-claim states.
+
+    One value, so the attempt is either wholly on a snapshot (it reads ``claims`` /
+    ``refused``, writes ``states`` and never touches live bookkeeping) or wholly on the live
+    state — never a mix of the two (PR #727 gate round 2 advisory).
+    """
+
+    claims: dict[str, SessionClaim]
+    refused: frozenset[str]
+    states: dict[str, _CleanupClaimState]
+
+
 class ConductorDispatcher(Protocol):
     """The slice of :class:`~spirrow_mindwire.dispatcher.core.Dispatcher` the conductor drives.
 
@@ -1208,7 +1222,8 @@ class Conductor:
         claims = dict(self._board_claims)
         refused = frozenset(self._board_refused)
         states = dict.fromkeys(claims, _CleanupClaimState.PENDING)
-        coro = self._end_board_sessions(sessions, states=states, claims=claims, refused=refused)
+        snapshot = _CleanupSnapshot(claims=claims, refused=refused, states=states)
+        coro = self._end_board_sessions(sessions, snapshot=snapshot)
         try:
             task = asyncio.create_task(coro)
         except BaseException as exc:
@@ -5207,9 +5222,7 @@ class Conductor:
         self,
         sessions: dict[str, SessionHandle],
         *,
-        states: dict[str, _CleanupClaimState] | None = None,
-        claims: dict[str, SessionClaim] | None = None,
-        refused: frozenset[str] | None = None,
+        snapshot: _CleanupSnapshot | None = None,
     ) -> None:
         """End each claimed row whose session is confirmed gone (design v8 §2-2).
 
@@ -5223,23 +5236,29 @@ class Conductor:
         :meth:`_report_unresolved_claims`. Pinned by
         tests/test_conductor_session_board_wiring.py.
 
-        ``states`` is given only for the end attempt of a raised run
-        (:meth:`_start_abort_cleanup`). Then each claim's outcome is written into it, and an
+        ``snapshot`` is given only for the end attempt of a raised run
+        (:meth:`_start_abort_cleanup`). Then each claim's outcome is written into its
+        ``states``, and an
         ``Exception`` from one claim's handling is logged by type, leaves that claim
         ``PENDING`` and the loop goes on to the next claim (pinned by
         tests/test_conductor_session_board_wiring.py::test_claim_outcomes_split_within_one_attempt).
-        It then also works on the ``claims`` / ``refused`` snapshot it is given and leaves the
+        It then also works on the snapshot's ``claims`` / ``refused`` and leaves the
         live ``_board_claims`` alone (pinned by
         tests/test_conductor_session_board_wiring.py::test_late_attempt_leaves_live_claims_alone).
-        Without ``states`` (a run that returned) such an exception propagates, as before.
+        Without ``snapshot`` (a run that returned) such an exception propagates, as before.
         """
         board = self._session_board
         dispatcher = self._board_dispatcher
         if board is None or dispatcher is None:
             return
-        detached = states is not None
-        refused_set = refused if refused is not None else frozenset(self._board_refused)
-        todo = claims if claims is not None else self._board_claims
+        if snapshot is not None:
+            refused_set = snapshot.refused
+            todo = snapshot.claims
+            states: dict[str, _CleanupClaimState] | None = snapshot.states
+        else:
+            refused_set = frozenset(self._board_refused)
+            todo = self._board_claims
+            states = None
         for identity, claim in list(todo.items()):
             try:
                 state = await self._end_board_session(
@@ -5257,7 +5276,7 @@ class Conductor:
                 continue
             if states is not None:
                 states[identity] = state
-            if not detached:
+            else:
                 self._board_claims.pop(identity, None)
 
     @staticmethod
