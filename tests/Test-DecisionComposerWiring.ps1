@@ -75,6 +75,8 @@ $needed = @(
     'New-MaterialUrl',
     'Get-ComposerReadHead',
     'Get-ParkedLaneFields',
+    # magickit "判例による一次対応" §C: the human-stop carrier.
+    'Get-HumanStopFields',
     'Get-RulesHashField',
     # T-material-put-sends-rules-list: the rules list carrier and the one-shot retry predicate.
     'ConvertFrom-RulesJson',
@@ -851,6 +853,42 @@ foreach ($shape in @('hashtable', 'pscustomobject')) {
     CheckTrue "${shape}: empty operator_task is not sent" (-not ($keys -contains 'operator_task')) $json
 }
 
+# The human stop of the head (cli.py `_human_stop_extras`; magickit "判例による一次対応" §C): the
+# two keys are carried as strings when present and left out when absent or empty. Both envelope
+# shapes are driven, as above.
+Write-Host ''
+Write-Host '(a3b) Push-DecisionMaterial — human_stop / human_stop_pr_ref on the PUT body'
+foreach ($shape in @('hashtable', 'pscustomobject')) {
+    $json = Invoke-ParkedPush (New-ParkedEnvelope $shape @{
+            parked_lane = 'decision'; human_stop = 'already_reviewed'; human_stop_pr_ref = 'acme/widgets#7' })
+    $b = $json | ConvertFrom-Json
+    Check "${shape}: human_stop=already_reviewed is carried" 'already_reviewed' $b.human_stop
+    Check "${shape}: human_stop_pr_ref is carried" 'acme/widgets#7' $b.human_stop_pr_ref
+
+    $json = Invoke-ParkedPush (New-ParkedEnvelope $shape @{ human_stop = 'guard_i_redirect' })
+    $b = $json | ConvertFrom-Json
+    Check "${shape}: human_stop=guard_i_redirect is carried" 'guard_i_redirect' $b.human_stop
+    CheckTrue "${shape}: no human_stop_pr_ref when extras has none" `
+        (-not ($b.PSObject.Properties.Name -contains 'human_stop_pr_ref')) $json
+
+    $json = Invoke-ParkedPush (New-ParkedEnvelope $shape @{})
+    $keys = ($json | ConvertFrom-Json).PSObject.Properties.Name
+    foreach ($k in @('human_stop', 'human_stop_pr_ref')) {
+        CheckTrue "${shape}: no extras key -> $k absent from the body" (-not ($keys -contains $k)) $json
+    }
+    $json = Invoke-ParkedPush (New-ParkedEnvelope $shape @{ human_stop = ''; human_stop_pr_ref = '' })
+    $keys = ($json | ConvertFrom-Json).PSObject.Properties.Name
+    foreach ($k in @('human_stop', 'human_stop_pr_ref')) {
+        CheckTrue "${shape}: empty $k is not sent" (-not ($keys -contains $k)) $json
+    }
+    # v0.3 D4: a null value is not sent either (neither empty string nor null reaches the body).
+    $json = Invoke-ParkedPush (New-ParkedEnvelope $shape @{ human_stop = $null; human_stop_pr_ref = $null })
+    $keys = ($json | ConvertFrom-Json).PSObject.Properties.Name
+    foreach ($k in @('human_stop', 'human_stop_pr_ref')) {
+        CheckTrue "${shape}: null $k is not sent" (-not ($keys -contains $k)) $json
+    }
+}
+
 # --------- (b) fail-open: a throwing / 4xx / 5xx PUT does NOT change the notification --------
 Write-Host ''
 Write-Host '(b) Send-HumanParkAlert — a throwing PUT is fail-open: notification body unchanged'
@@ -1560,6 +1598,13 @@ foreach ($shape in @('hashtable', 'pscustomobject')) {
     $logged = $script:logLines -join "`n"
     CheckTrue "${shape}: pushed log line carries rules_hash=<sha>" `
         ($logged -match "material push: p/T-rh head=msg-777 .*rules_hash=$rulesSha rules_snapshot=saved") $logged
+
+    $commitSha = 'c' * 40
+    $json = Invoke-RulesHashPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_snapshot = 'saved'; rules_commit = $commitSha; rules_origin = 'judged' })
+    $logged = $script:logLines -join "`n"
+    CheckTrue "${shape}: log line carries rules_commit and rules_origin after the snapshot" `
+        ($logged -match "rules_hash=$rulesSha rules_snapshot=saved rules_commit=$commitSha rules_origin=judged ") $logged
+    CheckTrue "${shape}: rules_commit is not put on the PUT body" (-not ($json -match '"rules_commit"')) $json
 
     $json = Invoke-RulesHashPush (New-ParkedEnvelope $shape @{})
     CheckTrue "${shape}: rules_hash absent -> key absent from the body" `

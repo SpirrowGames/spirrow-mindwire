@@ -129,6 +129,52 @@ finally {
     else { $env:MINDWIRE_HEADSKIP_MODE = $origMode }
 }
 
+Write-Host "Release recovery (T-terminal-stop-clear-keeps-same-head-launch-count D6''-9) — a failed decide or commit-launch never reaches the spawn"
+# The operator-release design re-runs an interrupted audit on the next tick, and that is safe only
+# because no conductor is spawned while decide exits non-zero (an unaudited release) or while
+# commit-launch refuses the thread. Two halves: the helpers turn a non-zero CLI exit into ok=$false,
+# and the sweep body throws on ok=$false before the spawn (`& $inner`).
+function Invoke-BoundedUvProbe { param([string]$Label, [int]$TimeoutSeconds, [string[]]$Arguments)
+    return @{ ok = $true; code = 1; stdout = ''; stderr = 'head_skip: decide failed: release R on T-a: audit file not written' } }
+function New-ProbeInputFile { param([string]$Json, [string]$Label) return 'unused' }
+function Remove-ProbeInputFile { param([string]$Path) }
+foreach ($name in 'Invoke-HeadSkipDecide', 'Invoke-HeadSkipCommitLaunch', 'Get-ProbeOutputLines', 'Get-ProbeJsonLine') {
+    Invoke-Expression (Get-FunctionAst -Name $name).Extent.Text
+}
+$HeadSkipProbeTimeoutSeconds = 5
+$decideRes = Invoke-HeadSkipDecide -Project 'p' -Candidates @(@{ thread_id = 'T-a'; head_msg_id = 'm'; control_state = 'run' }) -StateFilePath 'unused'
+Check "decide exit 1 -> ok=false" $false $decideRes.ok
+Check "decide exit 1 -> the CLI's reason is carried" $true ("$($decideRes.error)" -like '*audit file not written*')
+$commitRes = Invoke-HeadSkipCommitLaunch -Payload @{ thread_id = 'T-a' } -StateFilePath 'unused'
+Check "commit-launch exit 1 -> ok=false" $false $commitRes.ok
+
+$ifs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true)
+function Get-ThrowingFailBranch {
+    param([string]$ResultVar)
+    foreach ($i in $ifs) {
+        $cond = $i.Clauses[0].Item1.Extent.Text
+        if ($cond -match ('^-not \$' + $ResultVar + '\.ok$')) {
+            $throws = $i.Clauses[0].Item2.FindAll({ param($n) $n -is [System.Management.Automation.Language.ThrowStatementAst] }, $true)
+            if (@($throws).Count -gt 0) { return $i }
+        }
+    }
+    return $null
+}
+$decideFail = Get-ThrowingFailBranch -ResultVar 'decideResult'
+$commitFail = Get-ThrowingFailBranch -ResultVar 'commitResult'
+Check "sweep throws when decide is not ok" $true ($null -ne $decideFail)
+Check "sweep throws when commit-launch is not ok" $true ($null -ne $commitFail)
+$spawn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -like '& $inner*' }, $true)) | Select-Object -First 1
+Check "the conductor spawn (& `$inner) is found" $true ($null -ne $spawn)
+# LIMIT (gate #701 r1 #9): the two checks below compare source offsets, so they establish lexical
+# order only. They would still pass if a surrounding catch swallowed the throw and went on to the
+# spawn, or if the matching throw sat in an unrelated nested branch. They are not a behavioural test
+# of the control flow; the helper exit-code checks above are the behavioural half.
+if ($null -ne $decideFail -and $null -ne $commitFail -and $null -ne $spawn) {
+    Check "decide's throw comes before the spawn" $true ($decideFail.Extent.StartOffset -lt $spawn.Extent.StartOffset)
+    Check "commit-launch's throw comes before the spawn" $true ($commitFail.Extent.StartOffset -lt $spawn.Extent.StartOffset)
+}
+
 Write-Host "Get-ConductorVerdict — 'last_msg=None' is absence, not a head called 'None'"
 # Unchanged carry-over from the prior test suite. The wrapper's own verdict parsing still owns
 # this rule regardless of what happens on the head-skip side.
@@ -148,6 +194,32 @@ $v = Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=17 f
 Check "real id parsed" 'msg-2167' $v.last_msg
 Check "rounds parsed" 17 $v.rounds
 Check "no error_code on an ordinary stop line" $null $v.error_code
+
+Write-Host ""
+Write-Host "Get-ConductorVerdict / claim_refused line (T-session-board-recover-without-claim-store D-1)"
+# The Python side of this line is pinned by tests/test_conductor_session_board_wiring.py::
+# test_stop_line_names_verdict_and_holder_not_token.
+foreach ($name in 'Get-StopPhraseDetail', 'Get-StopNotificationSignature') {
+    $fn = Get-FunctionAst -Name $name
+    if (-not $fn) { throw "function not found in sweep script: $name" }
+    Invoke-Expression $fn.Extent.Text
+}
+$claimLine = 'conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 forced_naysayer_saveable=0 last_msg=msg-7 claim_verdict=duplicate claim_holder=22222222-2222-4222-8222-222222222222'
+$v = Get-ConductorVerdict -Output @($claimLine)
+Check "claim_refused reason parsed" 'claim_refused' $v.reason
+Check "claim_verdict parsed" 'duplicate' $v.claim_verdict
+Check "claim_holder parsed" '22222222-2222-4222-8222-222222222222' $v.claim_holder
+Check "claim detail names verdict and holder" 'verdict: duplicate, holder: 22222222-2222-4222-8222-222222222222' (Get-StopPhraseDetail -Verdict $v)
+Check "claim signature keys on the verdict" 'claim_refused:duplicate:msg-7' (Get-StopNotificationSignature -Verdict $v)
+$v2 = Get-ConductorVerdict -Output @('conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 forced_naysayer_saveable=0 last_msg=msg-7 claim_verdict=unreadable')
+Check "fault: detail has no holder" 'verdict: unreadable' (Get-StopPhraseDetail -Verdict $v2)
+Check "same head, other verdict: signature differs" $true ((Get-StopNotificationSignature -Verdict $v2) -ne (Get-StopNotificationSignature -Verdict $v))
+$v3 = Get-ConductorVerdict -Output @('conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 last_msg=msg-7')
+Check "no claim_verdict field: empty detail (reads 不明)" '' (Get-StopPhraseDetail -Verdict $v3)
+$vu = Get-ConductorVerdict -Output @('conductor stopped: reason=unspawnable_target_to_human rounds=0 forced_naysayer=0 last_msg=msg-8 blocked_target=fermi')
+Check "other reasons keep their blocked_target" 'fermi' (Get-StopPhraseDetail -Verdict $vu)
+Check "other reasons keep reason:last_msg" 'unspawnable_target_to_human:msg-8' (Get-StopNotificationSignature -Verdict $vu)
+Check "an ordinary line has no claim_verdict" $null (Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9')).claim_verdict
 
 Write-Host ""
 Write-Host "Get-ConductorVerdict / quarantine wording — adapter_error line (msg-4440 D-3)"

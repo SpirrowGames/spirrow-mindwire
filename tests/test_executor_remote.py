@@ -10,8 +10,10 @@ memory carries over.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,35 +219,44 @@ def _run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
+class _Driver(RemoteTurnDriver):
+    """``_start`` sets the id the next dispatch mints."""
+
+    next_id = "r1"
+
+
 def _driver(
     tmp_path: Path,
     requests: FakeRequests,
     poster: FakePoster,
     *,
     live: Callable[[str], bool] = lambda _name: True,
-) -> RemoteTurnDriver:
-    return RemoteTurnDriver(
+) -> _Driver:
+    d = _Driver(
         store=InflightStore(tmp_path),
         requests=requests,
         poster=poster,
         executor_live=live,
+        new_id=lambda: d.next_id,
     )
+    return d
 
 
-def _start(driver: RemoteTurnDriver, request_id: str = "r1") -> Any:
-    return _run(
-        driver.start(
-            project=PROJECT,
-            thread_id=THREAD,
-            executor=EXECUTOR,
-            tag="executor/v1",
-            handoff_msg_id="msg-100",
-            author="implementer-1",
-            role="implementer",
-            payload={"k": "v"},
-            request_id=request_id,
-        )
-    )
+_START_KW: dict[str, Any] = {
+    "project": PROJECT,
+    "thread_id": THREAD,
+    "executor": EXECUTOR,
+    "tag": "executor/v1",
+    "handoff_msg_id": "msg-100",
+    "author": "implementer-1",
+    "role": "implementer",
+    "payload": {"k": "v"},
+}
+
+
+def _start(driver: _Driver, request_id: str = "r1") -> Any:
+    driver.next_id = request_id
+    return _run(driver.start(**_START_KW))
 
 
 def _result(body: str = BODY, **extra: Any) -> dict[str, Any]:
@@ -466,7 +477,7 @@ def test_completion_racing_mark_lost_is_posted(tmp_path: Path) -> None:
 # --- posting / posted (v5 (l)(m), v6 (j')(k')(n)) -----------------------------------------------
 
 
-def _to_posting(tmp_path: Path, req: FakeRequests, poster: FakePoster) -> RemoteTurnDriver:
+def _to_posting(tmp_path: Path, req: FakeRequests, poster: FakePoster) -> _Driver:
     d = _driver(tmp_path, req, poster)
     _start(d)
     req.claim("r1")
@@ -812,6 +823,57 @@ def test_reserved_executor_clears_and_reselects(tmp_path: Path) -> None:
     assert list(req.rows) == ["r2"]
 
 
+def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
+    """PR #716 finding 1: park; no withdraw, poll or ack, even after a restart."""
+    req = FakeRequests()
+    req.rows["r1"] = _Row(state="queued")
+    original = req.create
+
+    async def mismatch(**kw: Any) -> RequestRow:
+        req.calls.append("create")
+        raise TurnRequestConflictError("request_id_mismatch")
+
+    req.create = mismatch  # type: ignore[method-assign]
+    out = _start(_driver(tmp_path, req, FakePoster()))
+    assert isinstance(out, RemotePark) and out.code == "executor.request_id_conflict"
+    assert out.body is None
+    restarted = _driver(tmp_path, req, FakePoster())
+    again = _run(restarted.step())
+    assert again == out
+    assert restarted.inflight().state == "parked"  # type: ignore[union-attr]
+    assert req.calls == ["create"]
+    assert req.rows["r1"].state == "queued" and not req.rows["r1"].acked
+    restarted.settle("r1")
+    assert restarted.inflight() is None
+    assert isinstance(_run(restarted.step()), Idle)
+    req.create = original  # type: ignore[method-assign]
+    assert isinstance(_start(restarted, request_id="r2"), Pending)
+    assert "withdraw" not in req.calls and "ack" not in req.calls
+
+
+def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
+    """PR #718 finding 1 (cut): ids are minted, never supplied."""
+    assert "request_id" not in inspect.signature(RemoteTurnDriver.start).parameters
+    req = FakeRequests()
+    d = RemoteTurnDriver(
+        store=InflightStore(tmp_path),
+        requests=req,
+        poster=FakePoster(),
+        executor_live=lambda _name: True,
+    )
+    with pytest.raises(TypeError):
+        _run(d.start(request_id="r1", **_START_KW))  # type: ignore[call-arg]
+    assert d.inflight() is None and req.calls == []
+    assert isinstance(_run(d.start(**_START_KW)), Pending)
+    first = d.inflight().request_id  # type: ignore[union-attr]
+    InflightStore(tmp_path).save(None)
+    assert isinstance(_run(d.start(**_START_KW)), Pending)
+    second = d.inflight().request_id  # type: ignore[union-attr]
+    assert first != second
+    assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in (first, second))
+    assert sorted(req.rows) == sorted([first, second])
+
+
 def test_other_create_conflicts_propagate_and_keep_creating(tmp_path: Path) -> None:
     req = FakeRequests()
 
@@ -885,6 +947,11 @@ def test_record_keeps_no_request_payload(tmp_path: Path) -> None:
 
 # --- PR-gate round 2 ----------------------------------------------------------------------------
 
+_CONFLICT = {
+    **_REC,
+    "state": "parked",
+    "outcome": {"code": "executor.request_id_conflict", "reason": "r", "body": None},
+}
 _POSTED_OUT = {
     "msg_id": "msg-7",
     "body": BODY,
@@ -918,6 +985,10 @@ _POSTED_OUT = {
         {**_REC, "state": "sent", "outcome": _POSTED_OUT},
         {**_REC, "state": "sent", "request_id": 7},
         {**_REC, "state": "posting", "post_options": "report"},
+        # PR #718 finding 4: a conflict park must be acked.
+        {**_CONFLICT, "acked": False},
+        _CONFLICT,
+        {**_CONFLICT, "acked": False, "delivered": True},
     ],
 )
 def test_malformed_terminal_record_raises_before_any_ack(
@@ -946,6 +1017,7 @@ def test_well_formed_terminal_records_load(tmp_path: Path) -> None:
             "outcome": {"code": "c", "reason": "r", "body": "b"},
             "acked": True,
         },
+        {**_CONFLICT, "acked": True},
     ):
         store.path.write_text(json.dumps({"version": 1, "inflight": inflight}), encoding="utf-8")
         rec = store.load()

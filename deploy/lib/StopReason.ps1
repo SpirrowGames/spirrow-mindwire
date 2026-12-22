@@ -102,6 +102,15 @@
 # with it, so the operator hears "the role was not started" — not STALLED's "launched and posted
 # nothing", which is what three refusals used to become (msg-9782 §1). It does not say 判断待ち.
 #
+# 2026-12-09 (T-session-board-recover-without-claim-store, Bohr msg-11737 D-1 / msg-11739
+# Obj-1-6): 'claim_refused' joined the MAP. The session board claim did not clear, so no role was
+# started; until then this stop read as 'no_progress_to_human'. Its phrase is a TEMPLATE like
+# 'unspawnable_target_to_human': `{0}` is the claim detail the sweep builds from the stop line's
+# `claim_verdict=` / `claim_holder=` fields (Get-ClaimRefusedDetail in the runner), passed in the
+# -BlockedTarget slot, with 不明 when the line has none. The verdict covers duplicate, stale read
+# and board faults alike, so the phrase does not say another row is open. The runner keys its
+# signature on the verdict too, so a change of cause on the same head is heard again.
+#
 # NO TOP-LEVEL SIDE EFFECTS: this file is dot-sourced by both the runner and the tests, so
 # any assignment at script scope here would mutate the caller's scope. Do NOT set
 # $ErrorActionPreference here (PR-gate finding on #172): the runner already declares its own
@@ -128,6 +137,7 @@ function Get-StopReasonPhraseMap {
         'self_handoff_to_human' = "自己ハンドオフ（author == next）のため人間の介入が必要です"
         'stalled_to_human'      = "同じ head で起動を繰り返しても進捗がないため停止しました（stall watchdog）"
         'preflight_refused'     = "preflight が起動を拒否したため、role は起動していません"
+        'claim_refused'         = "session board の claim を取得できなかったため、role は起動していません（{0}）。原因が解ければ次の backoff で自動的に再開します"
         'operator_work_to_human' = "operator の手作業待ちで停止しました"
         'malformed_handoff'     = "決着・待ちの書き方（STOP: done / BLOCKED-ON:）が受け付けられず停止しました"
         'unspawnable_target_to_human' = "指名先（{0}）は spawn できない identity のため、依頼は届いていません。本人に直接渡してください"
@@ -150,8 +160,8 @@ function Get-StopReasonPhrase {
     # The default phrase MUST NOT contain the substring "判断待ち" (pinned in
     # Test-StopReasonPhrase.ps1). Empty / $null $StopReason takes the same default path.
     #
-    # -BlockedTarget fills the `{0}` of a template phrase ('unspawnable_target_to_human', see the
-    # file header): the stop line's `blocked_target=` value, or 不明 when it is empty / $null. A
+    # -BlockedTarget fills the `{0}` of a template phrase ('unspawnable_target_to_human' and
+    # 'claim_refused', see the file header): the stop line's `blocked_target=` value, or 不明 when it is empty / $null. A
     # phrase without `{0}` is returned verbatim whatever -BlockedTarget says. Replace, not -f, so
     # a target holding `{` cannot throw.
     param([string]$StopReason, [string]$BlockedTarget = '')

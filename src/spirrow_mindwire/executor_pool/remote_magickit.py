@@ -12,7 +12,9 @@ Two adapters, one per boundary of :class:`~.remote.RemoteTurnDriver`:
     409 ``{"error"}`` is a named conflict.
   * ``status`` — ``GET /turn-requests/{id}``: 200 the row; 404 ``None``.
   * ``ack`` — ``POST /turn-requests/{id}/ack``: 200 the row; 404 ``None``; 409 a named conflict.
-  * ``mark_lost`` — ``POST /turn-requests/{id}/lost``: 200 ``True``; 409 ``False``.
+  * ``mark_lost`` — ``POST /turn-requests/{id}/lost``: 200 ``True``; 409 ``False``; a
+    ``transitioned`` that disagrees is a protocol error (pinned by
+    ``tests/test_executor_remote_magickit.py::test_contradictory_lost_answer_is_a_protocol_error``).
 
   A transport error, a timeout or a 5xx is :class:`~.remote.TurnRequestUnreachableError` (the
   driver stays where it is and retries next tick). Any other answer — a 422, an unexpected code,
@@ -31,7 +33,8 @@ was about: a row for another request is a :class:`TurnRequestProtocolError` on e
 returns one (create, withdrawal, status, ack). Pinned by
 ``tests/test_executor_remote_magickit.py::test_row_for_another_request_is_a_protocol_error``.
 ``status`` is Magickit's caller-facing name (``pending``, ``claimed``, ``completed``, ``acked``,
-``rejected``, ``withdrawn``, ``lost``), read as-is.
+``rejected``, ``withdrawn``, ``lost``); any other is a protocol error (pinned by
+``tests/test_executor_remote_magickit.py::test_unknown_row_status_is_a_protocol_error``).
 """
 
 from __future__ import annotations
@@ -64,6 +67,20 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 
 _WITHDRAW_OUTCOMES: tuple[str, ...] = get_args(WithdrawOutcome)
 
+#: Magickit's caller-facing row statuses.
+ROW_STATUSES: frozenset[str] = frozenset(
+    {"pending", "claimed", "completed", "acked", "rejected", "withdrawn", "lost"}
+)
+
+#: The row statuses each withdrawal outcome may come with; any other pair is a protocol error.
+#: Pinned by
+#: ``tests/test_executor_remote_magickit.py::test_contradictory_withdrawal_is_a_protocol_error``.
+_WITHDRAW_ROW_STATUSES: dict[str, frozenset[str]] = {
+    "withdrawn": frozenset({"withdrawn", "rejected"}),
+    "claimed": frozenset({"claimed"}),
+    "completed": frozenset({"completed", "acked", "lost"}),
+}
+
 #: Magickit #175's refusal of a key whose stored post was made with other arguments.
 IDEMPOTENCY_KEY_REUSED = "IdempotencyKeyReused"
 
@@ -86,6 +103,8 @@ def _row(data: Any, expected_id: str) -> RequestRow:
     status = data.get("status")
     if not isinstance(request_id, str) or not isinstance(status, str):
         raise TurnRequestProtocolError(f"turn request row lacks id/status: {data!r}")
+    if status not in ROW_STATUSES:
+        raise TurnRequestProtocolError(f"turn request row has an unknown status: {status!r}")
     if request_id != expected_id:
         raise TurnRequestProtocolError(
             f"asked about turn request {expected_id}, answered with {request_id}"
@@ -210,7 +229,12 @@ class HttpTurnRequestClient:
         outcome = data.get("outcome") if isinstance(data, Mapping) else None
         if outcome not in _WITHDRAW_OUTCOMES:
             raise TurnRequestProtocolError(f"withdrawal answered an unknown outcome: {data!r}")
-        return cast(WithdrawOutcome, outcome), _row(data.get("turn_request"), request_id)
+        row = _row(data.get("turn_request"), request_id)
+        if row.status not in _WITHDRAW_ROW_STATUSES[outcome]:
+            raise TurnRequestProtocolError(
+                f"withdrawal answered {outcome} with a row in status {row.status}"
+            )
+        return cast(WithdrawOutcome, outcome), row
 
     async def status(self, request_id: str) -> RequestRow | None:
         response = await self._send("GET", f"/{request_id}", None)
@@ -232,11 +256,16 @@ class HttpTurnRequestClient:
 
     async def mark_lost(self, request_id: str) -> bool:
         response = await self._send("POST", f"/{request_id}/lost", None)
-        if response.status_code == 200:
-            return True
-        if response.status_code == 409:
-            return False
-        raise _unexpected(response)
+        if response.status_code not in (200, 409):
+            raise _unexpected(response)
+        expected: bool = response.status_code == 200
+        data = _json(response)
+        transitioned = data.get("transitioned") if isinstance(data, Mapping) else None
+        if not isinstance(transitioned, bool) or transitioned is not expected:
+            raise TurnRequestProtocolError(
+                f"lost transition answered {response.status_code} with {data!r}"
+            )
+        return expected
 
 
 def _answer(result: Any) -> PostAnswer:
@@ -347,6 +376,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "IDEMPOTENCY_KEY_REUSED",
     "RETRY_WITHOUT_DISPOSITION",
+    "ROW_STATUSES",
     "TURN_REQUESTS_PATH",
     "HttpTurnRequestClient",
     "MagickitRemotePoster",

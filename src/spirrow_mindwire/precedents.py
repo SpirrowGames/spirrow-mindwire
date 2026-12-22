@@ -480,6 +480,24 @@ SnapshotLoader = Callable[[str], Sequence[Mapping[str, Any]]]
 """``injected_hash -> rows``; raises when the snapshot cannot be read (:func:`read_snapshot`)."""
 
 
+def _snapshot_pair(row: Mapping[str, Any]) -> tuple[str, int]:
+    """One snapshot row's ``(precedent_id, version)``, refusing anything that would need coercion.
+
+    ``precedent_id`` must be a non-empty ``str`` and ``version`` an ``int`` that is not a
+    ``bool``: ``int(1.9)`` or ``int(True)`` would otherwise turn a malformed row into a match
+    for ``@v1``. A bad row raises ``ValueError``, so :func:`resolve_citation` reports the whole
+    snapshot as ``snapshot_unreadable``
+    (``tests/test_precedent_citations.py::test_malformed_snapshot_row_is_unreadable_never_a_match``).
+    """
+    pid = row["precedent_id"]
+    version = row["version"]
+    if not isinstance(pid, str) or not pid:
+        raise ValueError(f"snapshot row precedent_id is not a non-empty str: {pid!r}")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(f"snapshot row version is not an int: {version!r}")
+    return pid, version
+
+
 def resolve_citation(
     citation: PrecedentCitation,
     marker: PrecedentsMarker | None,
@@ -505,7 +523,7 @@ def resolve_citation(
         return CitationStatus.NO_SNAPSHOT_STORE
     try:
         rows = load_snapshot(marker.injected_hash)
-        pairs = {(str(r["precedent_id"]), int(r["version"])) for r in rows}
+        pairs = {_snapshot_pair(r) for r in rows}
     except Exception:  # an unreadable snapshot is a recorded cause, never a stopped extraction
         logger.warning("precedents: snapshot %s unreadable", marker.injected_hash, exc_info=True)
         return CitationStatus.SNAPSHOT_UNREADABLE
