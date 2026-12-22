@@ -124,6 +124,30 @@ def test_operator_merge_checks_gate_approval_base_and_ancestry() -> None:
     assert "merge の手順 1 の「gate 承認」" in OPERATOR
 
 
+def test_operator_checks_base_name_before_sha_retry() -> None:
+    """Gate round 3 #1: a PR retargeted to main must stop, not loop on SHA retry."""
+    merge = OPERATOR.split("## merge の仕方", 1)[1].split("\n## ", 1)[0]
+    step2 = merge.split("2. **merge の前に", 1)[1].split("\n3. ", 1)[0]
+    step3 = merge.split("3. **merge 直前に base を読み直す**", 1)[1].split("\n4. ", 1)[0]
+    for step, retry in (
+        (step2, "違えば fetch からやり直す"),
+        (step3, "`baseRefOid` が動いていたら 2. からやり直す"),
+    ):
+        name = step.index('`baseRefName == "develop"`')
+        sha = step.index("`baseRefOid == B`")
+        assert name < sha < step.index(retry)
+        assert "merge せず止まる" in step[:sha] or "merge せず止まり" in step[:sha]
+        assert "base が `develop`" in step[name:sha]
+
+
+def test_operator_credential_guard_does_not_claim_merge_ready() -> None:
+    """Gate round 3 #2 (advisory): a failed guard reports prerequisites as unverified."""
+    merge = OPERATOR.split("## merge の仕方", 1)[1].split("\n## ", 1)[0]
+    guard = merge.split("0. ", 1)[1].split("\n1. ", 1)[0]
+    assert "merge 可能な状態として" not in guard
+    assert "残りの merge 前提は未確認" in guard
+
+
 def test_operator_recreates_develop_from_the_verified_release_merge() -> None:
     assert "git push origin origin/main:refs/heads/develop" not in OPERATOR
     assert "`git push origin <M>:refs/heads/develop`" in OPERATOR
