@@ -4920,7 +4920,27 @@ class Conductor:
         if not posts:
             return 1, None
         round_number = len(posts) + 1
-        return round_number, render_review_round_line(round_number, _msg_id(posts[-1]))
+        return round_number, render_review_round_line(
+            round_number, _msg_id(posts[-1]), self._hand_backs_since_go(posts)
+        )
+
+    def _hand_backs_since_go(self, naysayer_posts: list[dict[str, Any]]) -> int:
+        """The naysayer's hand-backs to the proposer after its latest go to the implementer.
+
+        Read from the handoff target alone, as ``count_dispute_rounds`` does; the body's prose is
+        never parsed. A handoff to anyone else neither counts nor resets. The number is shown to
+        the naysayer, whose protocol text holds the one-hand-back bound; nothing routes on it.
+        """
+        count = 0
+        for post in naysayer_posts:
+            target = resolve_handoff(
+                _content(post), self._roster, next_participant=_next_participant(post)
+            ).role
+            if target is Role.IMPLEMENTER:
+                count = 0
+            elif target is Role.PROPOSER:
+                count += 1
+        return count
 
     async def _spawn(
         self, role: Role, identity: str
