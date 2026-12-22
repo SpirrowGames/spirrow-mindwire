@@ -1839,7 +1839,9 @@ async def test_a_routed_adapter_declares_v1_on_every_turn_whatever_tier_route_ti
     decisions = iter(TierDecision(t, allowed_backends(t), "test sequence") for t in tiers)
     order: list[str] = []
 
-    async def turn_tier(_event: Any, _prompt: str, **_kw: Any) -> TierDecision:
+    async def turn_tier(
+        _event: Any, _prompt: str, *, system_prompt: str | None = None
+    ) -> TierDecision:
         decision = next(decisions)
         order.append(decision.tier)
         return decision
@@ -1987,7 +1989,7 @@ async def test_a_design_time_turn_in_the_codex_limit_band_is_marked_for_the_ledg
     asked: list[str] = []
     adapter = _turn_adapter(tmp_path, opts=[], turn_rows=_turn_rows_ok(asked))
 
-    async def decide(*_: object, **__: object) -> TierDecision:
+    async def decide(*_: object, system_prompt: str | None = None) -> TierDecision:
         return TierDecision(
             "naysayer-gemini", frozenset({"gemini"}), "over limit", in_codex_limit_band=in_band
         )
