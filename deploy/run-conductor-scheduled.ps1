@@ -5845,6 +5845,45 @@ function Get-PrecedentsHashField {
     return @{ hash = $null; note = 'precedents_hash=withheld (local: not the pv1 form magickit B-6 accepts)' }
 }
 
+# ConvertFrom-Json for the operator-material lookup, with every string kept exactly as written
+# (PR #730 gate round 1, Obj-1-2). pwsh's ConvertFrom-Json turns an ISO-8601-looking string into a
+# [datetime], so a task such as `2026-12-22T09:00:00Z` would reach the PUT reformatted in the
+# host's culture; -DateKind String would stop that but exists only from pwsh 7.5. This reads with
+# System.Text.Json instead, which never converts a string, on every pwsh 7. Objects come back as
+# PSCustomObject, arrays as object[], numbers as [long] or [double]. Empty text gives $null;
+# unparseable text throws. Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: ISO
+# timestamp task kept verbatim') and
+# tests/test_operator_material.py::test_iso_timestamp_task_reaches_the_wrapper_verbatim.
+function ConvertFrom-OperatorMaterialJson {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        $conv = {
+            param($el)
+            switch ($el.ValueKind) {
+                'Object' {
+                    $o = [ordered]@{}
+                    foreach ($p in $el.EnumerateObject()) { $o[$p.Name] = & $conv $p.Value }
+                    return [PSCustomObject]$o
+                }
+                'Array' { return , @(foreach ($e in $el.EnumerateArray()) { & $conv $e }) }
+                'String' { return $el.GetString() }
+                'Number' {
+                    [long]$n = 0
+                    if ($el.TryGetInt64([ref]$n)) { return $n }
+                    return $el.GetDouble()
+                }
+                'True' { return $true }
+                'False' { return $false }
+                default { return $null }
+            }
+        }
+        return & $conv $doc.RootElement
+    }
+    finally { $doc.Dispose() }
+}
+
 # The fields of an operator-work material PUT for the thread's current head. A SEAM, like
 # Get-JevMaterial: the tests override it so Push-OperatorWorkMaterial never shells out.
 # Asks spirrow_mindwire.decision_request.operator_material (its docstring is the contract). Returns
@@ -5864,9 +5903,10 @@ function Get-OperatorWorkMaterial {
         if ($tail) { $why = "$why — $tail" }
         return @{ fields = $null; skip = $null; error = $why }
     }
-    try { $obj = "$($r.stdout)" | ConvertFrom-Json -ErrorAction Stop }
+    try { $obj = ConvertFrom-OperatorMaterialJson -Text "$($r.stdout)" }
     catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
     if ($null -eq $obj) { return @{ fields = $null; skip = $null; error = 'output empty' } }
+    if ($obj -isnot [System.Management.Automation.PSCustomObject]) { return @{ fields = $null; skip = $null; error = 'output is not a JSON object' } }
     $names = $obj.PSObject.Properties.Name
     if ($names -contains 'fields' -and $null -ne $obj.fields) { return @{ fields = $obj.fields; skip = $null; error = $null } }
     if ($names -contains 'skip') { return @{ fields = $null; skip = "$($obj.skip)"; error = $null } }
@@ -5884,7 +5924,8 @@ function Get-OperatorWorkMaterial {
 # here can stop the ping. Every outcome writes ONE log line, and the line says WHO stopped the PUT,
 # so a refusal is only ever reported as magickit's when magickit answered (Einstein msg-11983):
 #   outcome 'skipped'      -- `operator material push skipped (local): ...` -- we did not send: the
-#                             head could not be read, or the head now read is not work by hand.
+#                             head could not be read, the head now read is not work by hand, or
+#                             it is not the head the stop is on ($ExpectedHeadId).
 #   outcome 'put_error'    -- `operator material push FAILED (transport, no magickit response): ...`
 #                             -- sent, but no HTTP answer came back (DNS, refused, timeout, TLS).
 #   outcome 'rejected'     -- `operator material push REJECTED by magickit (HTTP 4xx): ...` --
@@ -5901,7 +5942,12 @@ function Push-OperatorWorkMaterial {
         [string]$Key,
         [string]$Signature,
         [string]$Project,
-        [string]$ThreadId
+        [string]$ThreadId,
+        # The head the stop (and so the ping and $Signature) describes. The lookup reads the head
+        # again; if that is a different message, even another work-by-hand one, the PUT is skipped
+        # locally so the card can never describe a different head from the ping (PR #730 gate
+        # round 1, Obj-1-1). Pinned in tests/Test-DecisionComposerWiring.ps1 ('head moved').
+        [string]$ExpectedHeadId
     )
     if (Test-NotificationSuppressed -State $NotifyState -Key $Key -Signature $Signature) {
         return @{ outcome = 'suppressed'; reason = $null; put = $null }
@@ -5912,12 +5958,16 @@ function Push-OperatorWorkMaterial {
     $fields = if ($null -ne $lookup) { $lookup.fields } else { $null }
     $head = Get-EnvelopeField -Object $fields -Name 'head_msg_id'
     $task = Get-EnvelopeField -Object $fields -Name 'operator_task'
+    $lane = Get-EnvelopeField -Object $fields -Name 'parked_lane'
     $why = $null
     if ($null -eq $lookup) { $why = 'no lookup result' }
     elseif ($null -eq $fields) {
         $why = if (-not [string]::IsNullOrEmpty($lookup.skip)) { "$($lookup.skip)" } else { "head unreadable: $($lookup.error)" }
     }
     elseif ([string]::IsNullOrEmpty($head)) { $why = 'fields carry no head_msg_id' }
+    elseif ([string]::IsNullOrEmpty($ExpectedHeadId)) { $why = "no expected head to compare with (read $head)" }
+    elseif ("$head" -cne $ExpectedHeadId) { $why = "head moved: the stop is on $ExpectedHeadId, the lookup read $head" }
+    elseif ("$lane" -cne 'operator_work') { $why = "fields carry parked_lane=$lane, not operator_work" }
     elseif ([string]::IsNullOrEmpty($task)) { $why = 'fields carry no operator_task' }
     if ($null -ne $why) {
         Confirm-LogWorthKeeping
@@ -5927,7 +5977,7 @@ function Push-OperatorWorkMaterial {
 
     $body = [ordered]@{
         head_msg_id   = "$head"
-        parked_lane   = 'operator_work'
+        parked_lane   = "$lane"
         operator_task = "$task"
     }
     $prec = Get-PrecedentsHashField -Fields $fields
@@ -6772,7 +6822,7 @@ function Send-HumanParkAlert {
         if ($StopReason -eq 'operator_work_to_human' -and (Test-MaterialPutOperatorWork)) {
             try {
                 Push-OperatorWorkMaterial -NotifyState $NotifyState -Key $Key -Signature $Signature `
-                    -Project $Project -ThreadId $ThreadId | Out-Null
+                    -Project $Project -ThreadId $ThreadId -ExpectedHeadId $LastMsgId | Out-Null
             }
             catch {
                 Confirm-LogWorthKeeping

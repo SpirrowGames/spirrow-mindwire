@@ -505,6 +505,11 @@ _PRECEDENTS_KEYS: tuple[str, ...] = (
 )
 
 
+def _is_precedents_key(key: str) -> bool:
+    """``key`` names a :data:`_PRECEDENTS_KEYS` entry in any letter case."""
+    return key.casefold() in _PRECEDENTS_KEYS
+
+
 def _precedents_extras(head_body: str) -> dict[str, str]:
     """The head's precedents marker as envelope extras (rev.2 D-3).
 
@@ -961,8 +966,12 @@ def main(argv: list[str] | None = None) -> int:
         merged.update(parked_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The precedents keys follow the parked-lane rule: the fetched head is their only source.
-    if precedents_extras or any(k in envelope.extras for k in _PRECEDENTS_KEYS):
-        merged = {k: v for k, v in envelope.extras.items() if k not in _PRECEDENTS_KEYS}
+    # Matched case-insensitively: the wrapper reads the envelope with PowerShell, whose property
+    # lookup ignores case, so a composer ``PRECEDENTS_HASH`` would otherwise be read as
+    # ``precedents_hash`` (PR #730 gate round 1, Obj-1-3;
+    # ``tests/test_operator_material.py::test_cli_composer_precedents_keys_dropped_any_case``).
+    if precedents_extras or any(_is_precedents_key(k) for k in envelope.extras):
+        merged = {k: v for k, v in envelope.extras.items() if not _is_precedents_key(k)}
         merged.update(precedents_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The human-stop keys (_HUMAN_STOP_KEYS) are this CLI's alone, like the parked-lane keys: a
