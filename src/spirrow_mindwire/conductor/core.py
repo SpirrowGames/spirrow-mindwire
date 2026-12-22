@@ -559,6 +559,13 @@ class StopReason(StrEnum):
     SETTLED = "none"  # NEXT: none — thread settled
     NO_HANDOFF = "no_handoff_to_human"  # Obj3: missing / unparseable NEXT → human fallback
     NO_PROGRESS = "no_progress_to_human"  # dispatched role posted nothing new → human fallback
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr msg-11624 D1, msg-13034 §3,
+    # go from Einstein): guard (i)'s Decider evaluated a design go and sends it to a person for
+    # approval. Distinct from ``HUMAN`` so the material can carry it and magickit can route it as
+    # ``go_gate_to_human`` ("承認待ち"). A stop at G1 keeps its G1 reason. Added on the receiving
+    # side first (PR-A); nothing returns it until PR-B. Terminal in head_skip (pinned by
+    # tests/test_stop_detail.py::test_go_gate_is_terminal_and_claim_refused_is_not).
+    GO_GATE = "go_gate_to_human"
     # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741 and
     # approved by Einstein's review of v3): the session board claim did not clear (duplicate, stale
     # read or a board fault), so no role was spawned. Until then these stops were NO_PROGRESS, which

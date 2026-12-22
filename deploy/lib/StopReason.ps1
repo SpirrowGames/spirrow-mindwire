@@ -138,6 +138,7 @@ function Get-StopReasonPhraseMap {
         'stalled_to_human'      = "同じ head で起動を繰り返しても進捗がないため停止しました（stall watchdog）"
         'preflight_refused'     = "preflight が起動を拒否したため、role は起動していません"
         'claim_refused'         = "session board の claim を取得できなかったため、role は起動していません（{0}）。原因が解ければ次の backoff で自動的に再開します"
+        'go_gate_to_human'      = "設計の go が人の承認待ちで停止しました"
         'operator_work_to_human' = "operator の手作業待ちで停止しました"
         'malformed_handoff'     = "決着・待ちの書き方（STOP: done / BLOCKED-ON:）が受け付けられず停止しました"
         'unspawnable_target_to_human' = "指名先（{0}）は spawn できない identity のため、依頼は届いていません。本人に直接渡してください"

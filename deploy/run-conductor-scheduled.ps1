@@ -1713,9 +1713,15 @@ function Register-CandidateSuccess {
     param(
         [hashtable]$RetryState,
         [string]$Key,
-        [datetime]$Now
+        [datetime]$Now,
+        [string]$StopReason = ''
     )
     if (-not $RetryState.pending.ContainsKey($Key)) { return $false }
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr msg-13117 A3, go in msg-13120):
+    # an exit-0 `reason=claim_refused` spawned no role, so it has not shown that the failure is
+    # gone. Keep retry-pending and log no `retry-recovered` (pinned by tests/Test-SweepRetry.ps1,
+    # "claim_refused exit 0 keeps pending").
+    if ($StopReason -eq 'claim_refused') { return $false }
     [void]$RetryState.pending.Remove($Key)
     $at = $Now.ToUniversalTime().ToString('o')
     Add-RetryEvent -RetryState $RetryState -At $at -Key $Key -Kind 'retry-recovered'
@@ -3321,7 +3327,7 @@ function Get-ConductorVerdict {
 
     $line = $Output | Where-Object { $_ -match 'conductor stopped:' } | Select-Object -Last 1
     $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null
-                  claim_verdict = $null; claim_holder = $null }
+                  claim_verdict = $null; claim_holder = $null; detail = $null }
     if (-not $line) { return $verdict }
     if ($line -match 'reason=(\S+)') { $verdict.reason = $Matches[1] }
     if ($line -match 'error_code=(\S+)') { $verdict.error_code = $Matches[1] }
@@ -3334,6 +3340,10 @@ function Get-ConductorVerdict {
     if ($line -match '(^|\s)blocked_target=(\S+)') { $verdict.blocked_target = $Matches[2] }
     if ($line -match '(^|\s)claim_verdict=(\S+)') { $verdict.claim_verdict = $Matches[2] }
     if ($line -match '(^|\s)claim_holder=(\S+)') { $verdict.claim_holder = $Matches[2] }
+    # `detail=` (msg-11624 D1, PR-A receiving side): copied only when the token matches the same
+    # rule as stop_detail.DETAIL_TOKEN_RE (`^[a-z_]{1,40}$`); anything else leaves it $null, so a
+    # malformed value never reaches a card or a log key. Pinned by tests/Test-SweepHeadCache.ps1.
+    if ($line -match '(^|\s)detail=(\S+)') { $d = $Matches[2]; if ($d -cmatch '^[a-z_]{1,40}$') { $verdict.detail = $d } }
     return $verdict
 }
 
@@ -9462,7 +9472,7 @@ try {
         }
         # Exit 0 — the ONLY thing that clears a pending retry (D-3). Exit 2 already `continue`d
         # above without touching retry-pending, so it neither consumes nor clears a retry.
-        if (Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc) {
+        if (Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc -StopReason $verdict.reason) {
             $retryRecovered++
             Write-Log "retry-recovered $($cand.key): exit=0 reason=$($verdict.reason) rounds=$($verdict.rounds) last_msg=$($verdict.last_msg) — retry-pending cleared"
         }
