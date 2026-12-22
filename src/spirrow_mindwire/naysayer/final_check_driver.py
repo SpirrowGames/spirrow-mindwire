@@ -5,23 +5,12 @@ This module strings the pure parts of :mod:`.final_check` and the file I/O of
 passed in as a :class:`FinalCheckPorts` callable, so the order of the steps — the part the
 design's one-shot guarantee (msg-12644 D-2) rests on — is tested without the network.
 
-The order (design v2 §1, v5 §1/§2, v6 §1/§3, v2 §5):
-
-1. Take the per-PR lock (held to the end).
-2. Read the PR's reviews strictly. A failed read stops here: the state table cannot tell a
-   delivered decision from an undelivered one without it (v6 §1).
-3. Read the sidecar (under the outbox lock, briefly) and run :func:`decide_state`.
-4. Rows 1..4 act without the model. Row 5 (no claim) returns ``None`` unless the cap is hit; the
-   caller then runs its normal path.
-5. Cap hit: append ``fc_claim`` *before* anything else is read or called. From here on the PR's
-   final check is spent, whatever happens next (v2 §1 B1).
-6. ``prepare`` builds the open objection set, the interdiff and the prompt, or names the reason
-   it could not (v2 §2/§3, v3 §3, v6 §5). A reason goes to the human without a model call.
-7. One model call. No retry, no fallback (msg-12781). ``ModelUnavailableError`` (Lexora's 502)
-   is ``model_unavailable``; a cost row whose backend is not codex is ``backend_unverified``.
-8. :func:`judge_output` decides; ``fc_result`` is appended.
-9. Right before the post, head and CI are read again; a change appends ``fc_override`` and the
-   human body is posted instead (v2 §5).
+The order (design v2 §1/§5, v5 §1/§2, v6 §1/§3): per-PR lock (held to the end) → strict review
+read (a failure stops: v6 §1) → ``entry`` from that same snapshot → sidecar → :func:`decide_state`
+(rows 1..4 act without the model; row 5 without the cap returns ``None``) → ``fc_claim``, before
+anything else (the final check is spent from here, v2 §1 B1) → ``prepare`` (a reason goes to the
+human without a call) → one model call, no retry or fallback (msg-12781) → codex check →
+:func:`judge_output` → ``fc_result`` → head/CI re-read → post.
 
 Who reads the posts and where they go when the thread is gone (OBL-CHATROOM-PRODUCER-READER-
 SURFACE): every post goes through the caller's ``post`` port, which is the PR gate's existing
@@ -74,8 +63,10 @@ class ModelInterruptedError(RuntimeError):
 
 @dataclass(frozen=True)
 class Prepared:
-    """What the model is asked about. Built by the caller's ``prepare`` port."""
+    """What the model is asked about. Built by the caller's ``prepare`` port; ``system`` and
+    ``prompt`` are exactly the pair the byte budget was measured on."""
 
+    system: str
     prompt: str
     objections: Sequence[OpenObjection]
     hunk_refs: Sequence[str]
@@ -103,17 +94,28 @@ class HeadCi:
 
 
 @dataclass(frozen=True)
+class Entry:
+    """What the locked review snapshot says. ``start``: cap hit, a new head, and the last
+    verdict went out through the outbox (v5 §4)."""
+
+    start: bool
+    latest_verdict_review_id_on_head: str | None
+
+
+@dataclass(frozen=True)
 class FinalCheckPorts:
     #: The PR's reviews, read strictly (raises on any failure).
     fetch_reviews: Callable[[], Awaitable[Sequence[Any]]]
     #: Open objection set + interdiff + prompt, or the reason they are incomplete.
     prepare: Callable[[], Awaitable[Prepared | Refused]]
-    #: One call to the naysayer tier. Raises :class:`ModelUnavailableError` on a 502.
-    call_model: Callable[[str], Awaitable[ModelReply]]
+    #: One call (system, user) to the naysayer tier. Raises :class:`ModelUnavailableError` on a 502.
+    call_model: Callable[[str, str], Awaitable[ModelReply]]
     #: Head and CI, read again right before the post.
     recheck: Callable[[], Awaitable[HeadCi]]
     #: Post one body: ``outcome`` is ``approve`` (APPROVE review) or ``human`` (COMMENT).
     post: Callable[[str, str], Awaitable[None]]
+    #: Reads :class:`Entry` from the reviews fetched under the per-PR lock.
+    entry: Callable[[Sequence[Any]], Awaitable[Entry]]
 
 
 @dataclass(frozen=True)
@@ -183,8 +185,6 @@ async def run_final_check(
     pr_slug: str,
     head_sha: str,
     ci_success: bool,
-    cap_hit: bool,
-    latest_verdict_review_id_on_head: str | None,
     gate_login: str,
     store: FinalCheckStore,
     ports: FinalCheckPorts,
@@ -197,13 +197,14 @@ async def run_final_check(
     async with store.pr_lock(pr):
         reviews = await ports.fetch_reviews()
         markers = trusted_fc_markers(reviews, gate_login=gate_login)
+        entry = await ports.entry(reviews)
         sidecar = await store.read()
         decision = decide_state(
             pr=pr,
             head_sha=head_sha,
             sidecar=sidecar,
             markers=markers,
-            latest_verdict_review_id_on_head=latest_verdict_review_id_on_head,
+            latest_verdict_review_id_on_head=entry.latest_verdict_review_id_on_head,
             ci_success=ci_success,
         )
         if decision.action is Action.REVISIT_HUMAN:
@@ -214,6 +215,11 @@ async def run_final_check(
             return FinalCheckResult("restore_approval", OUTCOME_APPROVE, decision.claim_id)
         if decision.action in (Action.REPOST_HUMAN, Action.OVERRIDE_HUMAN):
             assert decision.claim_id is not None
+            if decision.recover_head is not None:  # the sidecar lost this claim
+                rec = claim_record(
+                    claim_id=decision.claim_id, pr=pr, head_sha=decision.recover_head
+                )
+                await store.append(rec)
             if decision.action is Action.OVERRIDE_HUMAN:
                 await store.append(
                     override_record(
@@ -229,7 +235,7 @@ async def run_final_check(
             return FinalCheckResult(
                 decision.action.value, OUTCOME_HUMAN, decision.claim_id, decision.reasons, True
             )
-        if not cap_hit:
+        if not entry.start:
             return None
 
         claim_id = new_claim_id()
@@ -240,7 +246,7 @@ async def run_final_check(
                 store, ports, pr, pr_slug, claim_id, (material.reason,), material.facts, head_sha
             )
         try:
-            reply = await ports.call_model(material.prompt)
+            reply = await ports.call_model(material.system, material.prompt)
         except (ModelUnavailableError, ModelInterruptedError) as exc:
             reason = (
                 R_MODEL_UNAVAILABLE
@@ -348,6 +354,7 @@ def _log(pr: str, step: str, claim_id: str | None, reasons: Sequence[str]) -> No
 
 __all__ = [
     "ALLOWED_BACKEND",
+    "Entry",
     "FinalCheckPorts",
     "FinalCheckResult",
     "HeadCi",

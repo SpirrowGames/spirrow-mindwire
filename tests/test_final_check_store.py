@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -90,11 +91,23 @@ async def test_invalid_record_never_written(tmp_path: Path) -> None:
     assert not store.sidecar_path.exists()
 
 
-async def test_lock_order_pr_then_outbox(tmp_path: Path) -> None:
+async def test_lock_order_pr_then_outbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _store(tmp_path)
+    pr_held: list[bool] = []
+    real = store.outbox.locked
+
+    def spy() -> Any:
+        probe = LedgerLock(store.pr_lock_path(PR))
+        got = probe.acquire({"probe": True})
+        if got:
+            probe.release({"released": True})
+        pr_held.append(not got)
+        return real()
+
+    monkeypatch.setattr(store.outbox, "locked", spy)
     async with store.pr_lock(PR):
         await store.read()
-    assert store.acquired == [("pr", PR), ("outbox", None)]
+    assert pr_held == [True]
 
 
 async def test_pr_lock_refused_inside_outbox_lock(tmp_path: Path) -> None:

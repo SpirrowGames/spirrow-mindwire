@@ -11,6 +11,7 @@ import pytest
 from spirrow_mindwire.github.client import ReviewInfo
 from spirrow_mindwire.naysayer import final_check as fc
 from spirrow_mindwire.naysayer.final_check_driver import (
+    Entry,
     FinalCheckPorts,
     HeadCi,
     ModelReply,
@@ -57,21 +58,10 @@ def _store(tmp_path: Path) -> FinalCheckStore:
 
 
 def _approve_json() -> str:
-    return json.dumps(
-        {
-            "items": [{"obj_id": "Obj-6-1", "status": "fixed_per_min", "hunks": ["H1"]}],
-            "hunks": [
-                {
-                    "ref": "H1",
-                    "fixes": ["Obj-6-1"],
-                    "extra_behavior": "none",
-                    "weakens_verification": False,
-                    "lines": "x",
-                }
-            ],
-            "regressions": [],
-        }
-    )
+    hunk = {"ref": "H1", "fixes": ["Obj-6-1"], "extra_behavior": "none",
+            "weakens_verification": False, "lines": "x"}  # fmt: skip
+    item = {"obj_id": "Obj-6-1", "status": "fixed_per_min", "hunks": ["H1"]}
+    return json.dumps({"items": [item], "hunks": [hunk], "regressions": []})
 
 
 class _World:
@@ -82,9 +72,10 @@ class _World:
         self.posts: list[tuple[str, str]] = []
         self.model_calls = 0
         self.reply: ModelReply | Exception = ModelReply(_approve_json(), "codex")
-        self.material: Prepared | Refused = Prepared("prompt", [OBJ], ["H1"], {"L": "l"})
+        self.material: Prepared | Refused = Prepared("sys", "prompt", [OBJ], ["H1"], {"L": "l"})
         self.now = HeadCi(H, True)
         self.fail_post = False
+        self.entry_value = Entry(True, None)
 
     async def fetch(self) -> list[ReviewInfo]:
         return list(self.reviews)
@@ -92,7 +83,10 @@ class _World:
     async def prepare(self) -> Prepared | Refused:
         return self.material
 
-    async def call(self, _prompt: str) -> ModelReply:
+    async def entry(self, _reviews: Any) -> Entry:
+        return self.entry_value
+
+    async def call(self, _system: str, _prompt: str) -> ModelReply:
         self.model_calls += 1
         if isinstance(self.reply, Exception):
             raise self.reply
@@ -113,7 +107,9 @@ class _World:
         )
 
     def ports(self) -> FinalCheckPorts:
-        return FinalCheckPorts(self.fetch, self.prepare, self.call, self.recheck, self.post)
+        return FinalCheckPorts(
+            self.fetch, self.prepare, self.call, self.recheck, self.post, self.entry
+        )
 
 
 async def _run(
@@ -125,13 +121,12 @@ async def _run(
     head: str = H,
     ci: bool = True,
 ) -> Any:
+    w.entry_value = Entry(cap_hit, latest)
     return await run_final_check(
         pr=PR,
         pr_slug=PR,
         head_sha=head,
         ci_success=ci,
-        cap_hit=cap_hit,
-        latest_verdict_review_id_on_head=latest,
         gate_login=GATE,
         store=store,
         ports=w.ports(),
@@ -256,3 +251,19 @@ async def test_legacy_escalation_stops_without_claim(tmp_path: Path) -> None:
     )
     res = await _run(_store(tmp_path), w)
     assert res.action == "revisit_human" and w.model_calls == 0 and w.posts == []
+
+
+async def test_marker_only_approval_recovers_claim_then_hands_to_human(tmp_path: Path) -> None:
+    """Sidecar lost after a dismissed final APPROVE: the claim is re-appended from the marker
+    (original head) before the override, and the human COMMENT goes out (round 1 B1)."""
+    w = _World()
+    store = _store(tmp_path)
+    await _run(store, w)
+    approved = w.reviews[-1]
+    w.reviews[-1] = ReviewInfo(GATE, "DISMISSED", H, None, approved.review_id, approved.body)
+    store.sidecar_path.unlink()
+    result = await _run(store, w, cap_hit=False, head=H2)
+    assert result.action == "override_human" and result.reasons == (fc.R_SPENT,)
+    assert w.posts[-1][0] == fc.OUTCOME_HUMAN and w.model_calls == 1
+    record = (await store.read()).claims[result.claim_id]
+    assert record.head_sha == H and record.override_reason == fc.R_SPENT

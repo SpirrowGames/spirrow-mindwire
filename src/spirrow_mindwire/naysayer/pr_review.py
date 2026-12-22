@@ -46,7 +46,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, TypedDict, cast
@@ -101,6 +101,7 @@ from .final_check import R_DELTA_UNREADABLE as FC_R_DELTA_UNREADABLE
 from .final_check import R_NO_OPEN_OBJECTIONS as FC_R_NO_OPEN_OBJECTIONS
 from .final_check import DeltaFacts, check_delta
 from .final_check_driver import (
+    Entry,
     FinalCheckPorts,
     HeadCi,
     ModelInterruptedError,
@@ -111,7 +112,6 @@ from .final_check_driver import (
     run_final_check,
 )
 from .final_check_material import (
-    FINAL_CHECK_INSTRUCTIONS,
     build_prompt,
     ledger_refusal,
     open_objection_set,
@@ -4074,31 +4074,37 @@ class NaysayerPrReviewDriver:
         * H = L and L is CHANGES_REQUESTED → a COMMENT hold that names no claim: the final
           check waits for a fix push (a critique-less RC is never re-posted, msg-4802 C-1).
 
-        A failed strict read of the reviews raises: the gate stops loudly (v6 §1).
+        A failed strict read of the reviews raises: the gate stops loudly (v6 §1). Every input
+        below comes from the one strict snapshot the driver reads under the per-PR lock (pinned by
+        tests/test_final_check_gate.py::test_cap_hit_new_head_runs_final_check_and_approves).
         """
         assert self._outbox is not None and ci.head_sha is not None
         head = ci.head_sha
-        reviews = await self._github.fetch_pr_reviews_strict(pr)
-        prior = [r for r in reviews if r.login == self._review_login]
-        verdicts = sorted(
-            (r for r in prior if r.state in _VERDICT_STATES), key=lambda r: r.submitted_at or ""
-        )
-        cap_hit = self._max_review_rounds <= len(verdicts)
-        latest = verdicts[-1] if verdicts else None
-        on_head = [v for v in verdicts if v.commit_id == head]
-        latest_on_head = on_head[-1].review_id if on_head else None
         store = FinalCheckStore(
             self._outbox,
             pr_lock_timeout_s=_FINAL_CHECK_PR_LOCK_TIMEOUT_S,
             sleep=self._sleep,
         )
-        start = False
-        if cap_hit and latest is not None and latest.commit_id not in (None, head):
-            assert latest.commit_id is not None
-            start = await store.l_recorded(
-                pr=pr.slug, head_sha=latest.commit_id, review_id=latest.review_id
-            )
+        prior: list[ReviewInfo] = []
+        verdicts: list[ReviewInfo] = []
         posted: list[str] = []
+
+        async def entry(reviews: Sequence[ReviewInfo]) -> Entry:
+            prior[:] = [r for r in reviews if r.login == self._review_login]
+            verdicts[:] = sorted(
+                (r for r in prior if r.state in _VERDICT_STATES), key=lambda r: r.submitted_at or ""
+            )
+            on_head = [v for v in verdicts if v.commit_id == head]
+            latest_on_head = on_head[-1].review_id if on_head else None
+            last = verdicts[-1] if verdicts else None
+            if self._max_review_rounds > len(verdicts) or last is None or not last.commit_id:
+                return Entry(False, latest_on_head)
+            if last.commit_id == head:
+                return Entry(False, latest_on_head)
+            recorded = await store.l_recorded(
+                pr=pr.slug, head_sha=last.commit_id, review_id=last.review_id
+            )
+            return Entry(recorded, latest_on_head)
 
         async def post(outcome: str, body: str) -> None:
             event = ReviewEvent.APPROVE if outcome == FC_OUTCOME_APPROVE else ReviewEvent.COMMENT
@@ -4112,8 +4118,7 @@ class NaysayerPrReviewDriver:
             posted.append(receipt.body)
 
         async def prepare() -> Prepared | Refused:
-            assert latest is not None
-            return await self._final_check_material(pr, ci, latest, verdicts)
+            return await self._final_check_material(pr, ci, verdicts[-1], verdicts)
 
         async def recheck() -> HeadCi:
             now = await self._github.fetch_ci_status(pr)
@@ -4127,14 +4132,17 @@ class NaysayerPrReviewDriver:
             pr_slug=pr.slug,
             head_sha=head,
             ci_success=ci.state is CiState.SUCCESS,
-            cap_hit=start,
-            latest_verdict_review_id_on_head=latest_on_head,
             gate_login=self._review_login,
             store=store,
-            ports=FinalCheckPorts(fetch, prepare, self._final_check_call, recheck, post),
+            ports=FinalCheckPorts(fetch, prepare, self._final_check_call, recheck, post, entry),
         )
+        latest = verdicts[-1] if verdicts else None
         if result is None:
-            if not cap_hit or latest is None or latest.commit_id != head:
+            if (
+                self._max_review_rounds > len(verdicts)
+                or latest is None
+                or latest.commit_id != head
+            ):
                 return None
             if latest.state == "APPROVED":
                 skip = self._skip_unchanged_response(pr, ci, prior)
@@ -4258,7 +4266,7 @@ class NaysayerPrReviewDriver:
         )
         if isinstance(prompt, str):
             return Refused(prompt, facts)
-        return Prepared(prompt[1], oset.objections, [ref for ref, _ in hunks], facts)
+        return Prepared(*prompt, oset.objections, [ref for ref, _ in hunks], facts)
 
     async def _final_check_delta(
         self, pr: PrRef, base_ref: str, last: str, head: str
@@ -4296,7 +4304,7 @@ class NaysayerPrReviewDriver:
         )
         return facts, (built if built.text is not None else None)
 
-    async def _final_check_call(self, user_prompt: str) -> ModelReply:
+    async def _final_check_call(self, system_prompt: str, user_prompt: str) -> ModelReply:
         """One call to the naysayer tier, no retry, no fallback (msg-12781), and the backend that
         answered read back from the cost rows — fail-closed here, unlike the normal gate's log
         line (v3 §1, v4 §5): an unread backend is ``None``, which the driver refuses."""
@@ -4305,7 +4313,7 @@ class NaysayerPrReviewDriver:
             completion = await self._lexora.chat_completion(
                 model=NAYSAYER_MODEL_TIER,
                 messages=[
-                    ChatMessage(role="system", content=FINAL_CHECK_INSTRUCTIONS),
+                    ChatMessage(role="system", content=system_prompt),
                     ChatMessage(role="user", content=user_prompt),
                 ],
                 max_tokens=min(self._max_tokens, CODEX_OUTPUT_RESERVE_TOKENS),

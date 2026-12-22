@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.naysayer import final_check as fc
+from spirrow_mindwire.naysayer.final_check_material import FINAL_CHECK_INSTRUCTIONS
 
 GATE = "spirrowgames-ops"
 H1 = "a" * 40
@@ -235,6 +236,7 @@ def test_state_override_rows() -> None:
 def test_state_dismissed_approval_without_sidecar_still_claims() -> None:
     d = _state((), [_approve_rev(state="DISMISSED")])
     assert d.action is fc.Action.OVERRIDE_HUMAN and d.claim_id == C1
+    assert d.recover_head == H1 and _state([CLAIM]).recover_head is None
 
 
 def test_state_approval_without_sidecar_is_not_restored() -> None:
@@ -265,32 +267,12 @@ def _answer(
     hunks: list[dict[str, Any]] | None = None,
     regressions: Sequence[dict[str, Any]] = (),
 ) -> str:
-    items = (
-        items
-        if items is not None
-        else [
-            {"obj_id": "Obj-6-1", "status": "fixed_per_min", "hunks": ["H1"]},
-            {"obj_id": "Obj-6-2", "status": "fixed_per_cut", "hunks": ["H2"]},
-        ]
-    )
-    hunks = (
-        hunks
-        if hunks is not None
-        else [
-            {
-                "ref": "H1",
-                "fixes": ["Obj-6-1"],
-                "extra_behavior": "none",
-                "weakens_verification": False,
-            },
-            {
-                "ref": "H2",
-                "fixes": ["Obj-6-2"],
-                "extra_behavior": "none",
-                "weakens_verification": False,
-            },
-        ]
-    )
+    if items is None:
+        items = [{"obj_id": f"Obj-6-{n}", "status": s, "hunks": [f"H{n}"]}
+                 for n, s in ((1, "fixed_per_min"), (2, "fixed_per_cut"))]  # fmt: skip
+    if hunks is None:
+        hunks = [{"ref": f"H{n}", "fixes": [f"Obj-6-{n}"], "extra_behavior": "none",
+                  "weakens_verification": False} for n in (1, 2)]  # fmt: skip
     return json.dumps({"items": items, "hunks": hunks, "regressions": list(regressions)})
 
 
@@ -492,3 +474,69 @@ async def test_interdiff_same_base_keeps_in_file_changes() -> None:
     assert "-default = False" in got.text and "+default = True" in got.text
     assert "-x = 1" not in got.text
     assert "+new" in got.text
+
+
+# --- round 1 PR-gate findings ------------------------------------------------------------------
+
+
+def test_state_restore_needs_claim_and_marker_head_to_agree() -> None:
+    moved_claim = fc.claim_record(claim_id=C1, pr=PR, head_sha=H2)
+    assert _state([moved_claim, APPROVED], [_approve_rev()], latest="10").reasons == ("head_moved",)
+    marker_h2 = Rev(GATE, "APPROVED", _body(_marker(C1, "approve", H2, ()), "APPROVE"), "10", H1)
+    assert _state([CLAIM, APPROVED], [marker_h2], latest="10").reasons == ("head_moved",)
+
+
+@pytest.mark.parametrize(
+    "above",
+    [
+        "````\n```\n",  # a shorter run does not close a four-backtick fence
+        "```\n``` not a closer\n",  # text after the run does not close it
+        "~~~~\n~~~\n",
+        "```\n        ```\n",  # indented 4+ beyond the opener: content, not a closer
+    ],
+)
+def test_trusted_markers_reject_fenced_marker(above: str) -> None:
+    body = _body(_marker(), text=above.rstrip("\n"))
+    assert fc.trusted_fc_markers([Rev(GATE, "COMMENTED", body, "11", H1)], gate_login=GATE) == []
+
+
+def test_trusted_markers_read_after_closed_long_fence() -> None:
+    body = _body(_marker(), text="````\nx\n`````")
+    assert (
+        len(fc.trusted_fc_markers([Rev(GATE, "COMMENTED", body, "11", H1)], gate_login=GATE)) == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "item_over, hunk_over",
+    [
+        ({"obj_id": []}, {}),
+        ({}, {"ref": {}}),
+        ({"hunks": ["H1", "H1"]}, {}),
+        ({}, {"fixes": ["Obj-6-1"] * 2}),
+    ],
+)
+def test_judge_malformed_or_duplicate_ids_are_incomplete(
+    item_over: dict[str, Any], hunk_over: dict[str, Any]
+) -> None:
+    items = [{"obj_id": "Obj-6-1", "status": "fixed_per_min", "hunks": ["H1"]} | item_over]
+    hunks = [{"ref": "H1", "fixes": ["Obj-6-1"], "extra_behavior": "none",
+              "weakens_verification": False} | hunk_over]  # fmt: skip
+    j = fc.judge_output(_answer(items, hunks), objections=[OBJ_A], hunk_refs=["H1"])
+    assert j.reasons == ("output_incomplete",)
+
+
+def test_judge_duplicate_json_key_does_not_approve() -> None:
+    text = _answer().replace(
+        '"weakens_verification": false',
+        '"weakens_verification": true, "weakens_verification": false',
+        1,
+    )
+    assert _judge(text).reasons == ("final_check_unparsed",)
+
+
+def test_judge_prompt_schema_regression_reaches_the_card() -> None:
+    assert '"regressions": [{"evidence":' in FINAL_CHECK_INSTRUCTIONS
+    j = _judge(_answer(regressions=[{"evidence": "new branch skips validation"}]))
+    assert j.reasons == ("regression_in_delta",)
+    assert j.regressions == ("new branch skips validation",)

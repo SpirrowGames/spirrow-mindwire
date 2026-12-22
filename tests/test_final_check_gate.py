@@ -27,6 +27,7 @@ from spirrow_mindwire.lexora.client import ChatCompletion, ChatMessage, LexoraHT
 from spirrow_mindwire.naysayer import final_check as fc
 from spirrow_mindwire.naysayer import pr_review as pr_review_mod
 from spirrow_mindwire.naysayer.final_check_material import FINAL_CHECK_INSTRUCTIONS
+from spirrow_mindwire.naysayer.final_check_store import FinalCheckStore
 from spirrow_mindwire.naysayer.pr_review import NaysayerPrReviewDriver
 from spirrow_mindwire.naysayer.principles import (
     CODEX_BACKEND,
@@ -34,6 +35,7 @@ from spirrow_mindwire.naysayer.principles import (
     TIER_ALLOWED_BACKENDS,
 )
 from spirrow_mindwire.naysayer.review_outbox import ReviewOutbox
+from spirrow_mindwire.stall_ledger.lock import LedgerLock
 
 pytestmark = pytest.mark.anyio
 
@@ -89,6 +91,8 @@ class _GitHub:
                 )
             )
         self.submitted: list[tuple[ReviewEvent, str]] = []
+        self.lock_path: Path | None = None
+        self.read_locked: list[bool] = []
         self.facts = {
             (BASE, L): CompareFacts(
                 status="ahead", merge_base_sha=M, paths=("a.py",), complete=True
@@ -108,6 +112,12 @@ class _GitHub:
         return list(self.reviews)
 
     async def fetch_pr_reviews_strict(self, pr: PrRef) -> list[ReviewInfo]:
+        if self.lock_path is not None:  # round 1 B2: is the per-PR lock held during the read?
+            probe = LedgerLock(self.lock_path)
+            got = probe.acquire({"probe": True})
+            if got:
+                probe.release({"released": True})
+            self.read_locked.append(not got)
         return list(self.reviews)
 
     async def fetch_pr_base_and_head(self, pr: PrRef) -> tuple[str, str]:
@@ -184,21 +194,10 @@ class _Lexora:
 
 
 def _approve_answer() -> str:
-    return json.dumps(
-        {
-            "items": [{"obj_id": "Obj-6-1", "status": "fixed_per_min", "hunks": ["H1"]}],
-            "hunks": [
-                {
-                    "ref": "H1",
-                    "fixes": ["Obj-6-1"],
-                    "extra_behavior": "none",
-                    "weakens_verification": False,
-                    "lines": "x = 3",
-                }
-            ],
-            "regressions": [],
-        }
-    )
+    hunk = {"ref": "H1", "fixes": ["Obj-6-1"], "extra_behavior": "none",
+            "weakens_verification": False, "lines": "x = 3"}  # fmt: skip
+    item = {"obj_id": "Obj-6-1", "status": "fixed_per_min", "hunks": ["H1"]}
+    return json.dumps({"items": [item], "hunks": [hunk], "regressions": []})
 
 
 async def _no_rows(_trace_id: str) -> list[dict[str, Any]]:
@@ -210,13 +209,15 @@ class _Record:
         self.backend = backend
 
 
-def _outbox(tmp_path: Path, *, l_recorded: bool = True) -> ReviewOutbox:
+def _outbox(
+    tmp_path: Path, *, l_recorded: bool = True, event: str = "REQUEST_CHANGES"
+) -> ReviewOutbox:
     (tmp_path / "pr-gate").mkdir(exist_ok=True)
     path = tmp_path / "pr-gate" / "review-outbox.jsonl"
     if l_recorded:
         lines = [
             {"v": 1, "kind": "intent", "attempt_id": "a1", "pr": "o/r#7", "head_sha": L,
-             "event": "REQUEST_CHANGES", "at": "2026-12-06T00:00:00Z"},
+             "event": event, "at": "2026-12-06T00:00:00Z"},
             {"v": 1, "kind": "submitted", "attempt_id": "a1", "review_id": 15,
              "at": "2026-12-06T00:00:01Z"},
         ]  # fmt: skip
@@ -260,8 +261,9 @@ def _pr() -> PrRef:
 async def test_cap_hit_new_head_runs_final_check_and_approves(
     tmp_path: Path, codex_backend: list[str]
 ) -> None:
-    gh, lx = _GitHub(), _Lexora(_approve_answer())
-    driver = _driver(gh, lx, _outbox(tmp_path))
+    gh, lx, outbox = _GitHub(), _Lexora(_approve_answer()), _outbox(tmp_path)
+    gh.lock_path = FinalCheckStore(outbox, pr_lock_timeout_s=1.0).pr_lock_path("o/r#7")
+    driver = _driver(gh, lx, outbox)
     outcome = await driver.review(_pr(), post_critique=_post)
     assert outcome.verdict is ReviewEvent.APPROVE
     assert len(lx.calls) == 1 and lx.calls[0][0] == NAYSAYER_MODEL_TIER
@@ -274,6 +276,7 @@ async def test_cap_hit_new_head_runs_final_check_and_approves(
     again = await driver.review(_pr(), post_critique=_post)
     assert again.verdict is ReviewEvent.APPROVE and len(lx.calls) == 1
     assert len(gh.submitted) == 1 and again.principles_version is None
+    assert gh.read_locked == [True, True]  # one snapshot per visit, under the per-PR lock
 
 
 async def test_l_not_in_outbox_keeps_legacy_cap_escalation(
@@ -327,15 +330,7 @@ async def test_lexora_502_is_model_unavailable(tmp_path: Path, codex_backend: li
 
 async def test_last_verdict_approve_goes_human(tmp_path: Path, codex_backend: list[str]) -> None:
     gh, lx = _GitHub(l_state="APPROVED"), _Lexora(_approve_answer())
-    outbox = _outbox(tmp_path, l_recorded=False)
-    lines = [
-        {"v": 1, "kind": "intent", "attempt_id": "a1", "pr": "o/r#7", "head_sha": L,
-         "event": "APPROVE", "at": "2026-12-06T00:00:00Z"},
-        {"v": 1, "kind": "submitted", "attempt_id": "a1", "review_id": 15,
-         "at": "2026-12-06T00:00:01Z"},
-    ]  # fmt: skip
-    outbox.path.write_bytes(b"".join(json.dumps(x).encode() + b"\n" for x in lines))
-    await _driver(gh, lx, outbox).review(_pr(), post_critique=_post)
+    await _driver(gh, lx, _outbox(tmp_path, event="APPROVE")).review(_pr(), post_critique=_post)
     assert lx.calls == [] and fc.R_CHANGED_AFTER_APPROVE in gh.submitted[-1][1]
 
 

@@ -146,7 +146,7 @@ Answer with ONE JSON object and nothing else:
 "hunks": ["H1", ...]}],
  "hunks": [{"ref": "H1", "fixes": ["Obj-..."], "extra_behavior": "none|present|unknown", \
 "weakens_verification": false, "lines": "short note"}],
- "regressions": ["..."]}
+ "regressions": [{"evidence": "what regressed and where"}]}
 Every objection id and every hunk ref below must appear exactly once."""
 
 

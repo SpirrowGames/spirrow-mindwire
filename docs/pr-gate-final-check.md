@@ -77,7 +77,8 @@ refuses an answer a backend other than codex gave; it does not undo a call alrea
 later switch to the human — exists, that record is gone: e.g. after the claim only, after
 `fc_result` but before the post, after a rejected POST, or a `fc_override{human}` after an
 earlier final APPROVE. Losing the whole sidecar never turns into a wrong approval: restoring an
-approval needs `fc_result{approve}` as well as the APPROVED marker.
+approval needs `fc_result{approve}` for the same head as well as the APPROVED marker; a claim known
+only from its marker is re-appended (`fc_claim` with the marker's head) and handed to the human.
 
 ## Tally
 

@@ -1,20 +1,12 @@
 """The final check's file I/O: the per-PR lock and the sidecar (T-pr-gate-cap-final-closure-check).
 
-Design v5 §1 and v6 §3:
-
-* **Per-PR lock** ``<outbox>.fc.<owner>__<repo>__<n>.lock``, an OS lock (the same
-  :class:`~spirrow_mindwire.stall_ledger.lock.LedgerLock` the outbox uses), held for the whole
-  final check of one PR — claim, model call, result, post. One PR's final check never waits on
-  another's.
-* **Sidecar** ``<outbox>.final_check.jsonl``, read and appended only while holding the existing
-  outbox lock (:meth:`ReviewOutbox.locked`), briefly, never across the model call.
-* **Lock order** is always per-PR lock → outbox lock. :meth:`FinalCheckStore.pr_lock` refuses
-  to start while this store holds the outbox lock (pinned by
-  tests/test_final_check_store.py::test_pr_lock_refused_inside_outbox_lock).
-
-The sidecar and the outbox are kept, moved and backed up as one unit. What is lost when the
-sidecar alone is lost: any record whose matching final-check marker is not yet on GitHub — the
-latest result, or a later switch to the human (v6 §4, v7 §2).
+Design v5 §1 and v6 §3. The per-PR lock ``<outbox>.fc.<owner>__<repo>__<n>.lock`` (the same OS
+:class:`~spirrow_mindwire.stall_ledger.lock.LedgerLock` the outbox uses) is held for one PR's
+whole final check; the sidecar is read and appended only under the outbox lock, briefly. The
+lock order is always per-PR → outbox: :meth:`FinalCheckStore.pr_lock` refuses to start in
+the outbox lock (pinned by
+tests/test_final_check_store.py::test_pr_lock_refused_inside_outbox_lock).
+What is lost with the sidecar alone: see ``docs/pr-gate-final-check.md`` (v6 §4, v7 §2).
 """
 
 from __future__ import annotations
@@ -69,8 +61,6 @@ class FinalCheckStore:
         self._sleep = sleep
         self._monotonic = monotonic
         self._outbox_held = False
-        #: Acquisition order, for the lock-order test: ("pr", name) / ("outbox", None).
-        self.acquired: list[tuple[str, str | None]] = []
 
     def pr_lock_path(self, pr: str) -> Path:
         return self.outbox.path.with_name(f"{self.outbox.path.name}.fc.{pr_lock_name(pr)}.lock")
@@ -88,7 +78,6 @@ class FinalCheckStore:
                     f"final-check lock for {pr} still held after {self._pr_lock_timeout_s:.0f}s"
                 )
             await self._sleep(_POLL_S)
-        self.acquired.append(("pr", pr))
         try:
             yield
         finally:
@@ -98,7 +87,6 @@ class FinalCheckStore:
     async def _outbox_lock(self) -> AsyncIterator[None]:
         async with self.outbox.locked():
             self._outbox_held = True
-            self.acquired.append(("outbox", None))
             try:
                 yield
             finally:

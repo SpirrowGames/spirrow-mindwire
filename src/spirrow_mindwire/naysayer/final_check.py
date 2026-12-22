@@ -4,18 +4,12 @@ Rulings: msg-12644 D-1..D-4 (Takahito, 2026-12-17) and msg-12781 (Takahito, 2026
 Bohr v2 (msg-12676) .. v10 (msg-12805), go'd by Einstein after v10. This module holds the pure
 parts of that design; the driver (:mod:`.pr_review`) does the I/O around them.
 
-* **Markers** (v9 §1, v10 §1). Every review the final check posts carries one hidden line,
-  :func:`render_marker`, as the last non-blank line before the verdict footer. Whether a GitHub
-  review counts as final-check evidence is decided by :func:`trusted_fc_markers` and by nothing
-  else: the state table and the tally both read its result.
-* **Sidecar** (v4 §1, v5 §1, v6 §3). ``<outbox>.final_check.jsonl`` — the claim, the result and a
-  later switch to the human (``fc_claim`` / ``fc_result`` / ``fc_override``). A separate file
-  from the review outbox so that an older driver, whose outbox reader refuses unknown kinds, is
-  not stopped by these records. It is parsed as strictly as the outbox (:func:`parse_sidecar`).
-* **State table** (v5 §2 with v6 §1/§2): :func:`decide_state`.
-* **Model output** (v2 §4, v3 §2): :func:`judge_output` — the model classifies, the driver
-  decides; REQUEST_CHANGES cannot come out of it (D-2).
-* **Tally** (v9 §2): :func:`tally`.
+Markers (v9 §1, v10 §1): :func:`render_marker` / :func:`trusted_fc_markers`, the only reader
+the state table and the tally use. Sidecar (v4 §1, v5 §1, v6 §3): ``<outbox>.final_check.jsonl``,
+a file apart from the outbox so an older outbox reader is not stopped by these kinds;
+:func:`parse_sidecar`. State table (v5 §2, v6 §1/§2): :func:`decide_state`. Model output (v2 §4,
+v3 §2): :func:`judge_output`. Tally (v9 §2): :func:`tally`. Operator view:
+``docs/pr-gate-final-check.md``.
 
 What the driver guarantees and what it does not (v2 §4): it guarantees that every open blocking
 objection and every hunk of the delta is answered, and that no answer outside the allowed set
@@ -30,7 +24,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, TypeGuard
 
 # ---------------------------------------------------------------------------------------------
 # Reason codes (every way the final check hands to the human).
@@ -160,18 +154,30 @@ def _line_before_footer(body: str) -> tuple[str, list[str]] | None:
     return above[-1], above[:-1]
 
 
+_FENCE_RE = re.compile(r"^( *)(`{3,}|~{3,})(.*)$")
+
+
 def _inside_fence(lines: Iterable[str]) -> bool:
-    """True when the lines leave a ``` / ~~~ code fence open."""
-    open_fence: str | None = None
+    """True when the lines leave a code fence open. A fence closes only on a line of the same
+    character, at least as long as the opener, with nothing after it but whitespace, indented
+    at most 3 columns more than the opener; a backtick opener's info string has no backtick
+    (pinned by tests/test_final_check.py::test_trusted_markers_reject_fenced_*)."""
+    open_fence: tuple[str, int] | None = None
     for line in lines:
-        stripped = line.lstrip()
-        for fence in ("```", "~~~"):
-            if stripped.startswith(fence):
-                if open_fence is None:
-                    open_fence = fence
-                elif open_fence == fence:
-                    open_fence = None
-                break
+        match = _FENCE_RE.match(line.expandtabs(4))
+        if match is None:
+            continue
+        indent, run, rest = len(match.group(1)), match.group(2), match.group(3)
+        if open_fence is None:
+            if not (run[0] == "`" and "`" in rest):
+                open_fence = (run[0] * len(run), indent)
+        elif (
+            run[0] == open_fence[0][0]
+            and len(run) >= len(open_fence[0])
+            and not rest.strip()
+            and indent <= open_fence[1] + 3
+        ):
+            open_fence = None
     return open_fence is not None
 
 
@@ -397,6 +403,9 @@ class Decision:
     claim_id: str | None = None
     reasons: tuple[str, ...] = ()
     card: Mapping[str, Any] = field(default_factory=dict)
+    #: Set when the claim is known only from a GitHub marker (the sidecar lost it): the driver
+    #: re-appends ``fc_claim`` with this original head before the ``fc_override``.
+    recover_head: str | None = None
 
 
 def decide_state(
@@ -410,6 +419,8 @@ def decide_state(
 ) -> Decision:
     """Rows 1..5 of the state table, first match wins, checked before the cap (v5 §2).
 
+    Row 3 needs the sidecar's claim head, the marker's head, the review's commit and
+    ``head_sha`` to agree; any disagreement is ``head_moved`` to the human.
     ``markers`` is :func:`trusted_fc_markers` over this PR's reviews; the caller has already
     stopped if the review list could not be read (v6 §1). ``latest_verdict_review_id_on_head`` is
     the id of the gate's newest APPROVED / CHANGES_REQUESTED review whose commit is ``head_sha``.
@@ -454,8 +465,8 @@ def decide_state(
     elif not live:
         reason = R_SPENT  # dismissed
     else:
-        on_head = [m for m in live if m.commit_id == head_sha]
-        if not on_head:
+        on_head = [m for m in live if m.commit_id == head_sha and m.head_sha == head_sha]
+        if not on_head or record.head_sha != head_sha:
             reason = R_HEAD_MOVED
         elif latest_verdict_review_id_on_head not in {m.review_id for m in on_head}:
             reason = R_SPENT  # a later verdict on this head superseded the final APPROVE
@@ -463,7 +474,10 @@ def decide_state(
             reason = R_CI_CHANGED
         else:
             return Decision(Action.RESTORE_APPROVAL, claim_id=claim_id)
-    card = dict(record.result_card) if record is not None else {}
+    if record is None:
+        recover = approvals[0].head_sha
+        return Decision(Action.OVERRIDE_HUMAN, claim_id, (reason,), {}, recover_head=recover)
+    card = dict(record.result_card)
     return Decision(Action.OVERRIDE_HUMAN, claim_id=claim_id, reasons=(reason,), card=card)
 
 
@@ -506,15 +520,15 @@ def judge_output(
     """Decide APPROVE or human from the model's JSON. There is no third outcome (D-2).
 
     The answer must cover exactly the given objection ids and hunk refs, with no duplicates and
-    no unknown references; a ``fixed_*`` item must name at least one hunk, and the hunk must
-    name it back; ``fixed_per_min`` needs a usable ``fix_min`` and ``fixed_per_cut`` a usable
-    ``fix_cut`` (non-empty, not ``none:``). Anything else is ``output_incomplete`` /
-    ``final_check_unparsed``. APPROVE needs every item fixed, every hunk tied to a fix, no extra
-    behaviour, no weakened verification and no regression. Pinned by
-    tests/test_final_check.py::test_judge_*.
+    no unknown references, every id a string and no JSON object key repeated; a ``fixed_*``
+    item must name at least one hunk, and the hunk must name it back; ``fixed_per_min`` needs a
+    usable ``fix_min`` and ``fixed_per_cut`` a usable ``fix_cut`` (non-empty, not ``none:``).
+    Anything else is ``output_incomplete`` / ``final_check_unparsed``. APPROVE needs every item
+    fixed, every hunk tied to a fix, no extra behaviour, no weakened verification and no
+    regression. Pinned by tests/test_final_check.py::test_judge_*.
     """
     try:
-        data = json.loads(_strip_fence(text))
+        data = json.loads(_strip_fence(text), object_pairs_hook=_no_duplicate_keys)
     except ValueError:
         return Judgement(OUTCOME_HUMAN, (R_UNPARSED,))
     if not isinstance(data, dict):
@@ -535,11 +549,9 @@ def judge_output(
         if not isinstance(item, dict):
             return incomplete
         obj_id, status, refs = item.get("obj_id"), item.get("status"), item.get("hunks")
-        if obj_id not in by_id or obj_id in statuses or status not in _STATUSES:
+        if not isinstance(obj_id, str) or obj_id not in by_id or obj_id in statuses:
             return incomplete
-        if not isinstance(refs, list) or not all(
-            isinstance(r, str) and r in want_refs for r in refs
-        ):
+        if status not in _STATUSES or not _distinct_strs(refs, want_refs):
             return incomplete
         statuses[obj_id] = status
         item_hunks[obj_id] = set(refs)
@@ -554,13 +566,14 @@ def judge_output(
         ref, fixes = hunk.get("ref"), hunk.get("fixes")
         ex, wk = hunk.get("extra_behavior"), hunk.get("weakens_verification")
         if (
-            ref not in want_refs
+            not isinstance(ref, str)
+            or ref not in want_refs
             or ref in hunk_fixes
             or ex not in _EXTRA
             or not isinstance(wk, bool)
         ):
             return incomplete
-        if not isinstance(fixes, list) or not all(isinstance(f, str) and f in by_id for f in fixes):
+        if not _distinct_strs(fixes, by_id):
             return incomplete
         hunk_fixes[ref] = set(fixes)
         extra[ref] = ex
@@ -598,6 +611,21 @@ def judge_output(
     if reasons:
         return Judgement(OUTCOME_HUMAN, tuple(reasons), tuple(found))
     return Judgement(OUTCOME_APPROVE, ())
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A repeated key makes the answer ambiguous, so it does not parse (a ``ValueError``)."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return out
+
+
+def _distinct_strs(value: Any, allowed: Iterable[str]) -> TypeGuard[list[str]]:
+    """A list of distinct strings, each one of ``allowed``."""
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return False
+    return len(set(value)) == len(value) and set(value) <= set(allowed)
 
 
 def _strip_fence(text: str) -> str:
