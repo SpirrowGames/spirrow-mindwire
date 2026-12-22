@@ -237,9 +237,11 @@ from .handoff import (
     build_roster_notice,
     declares_no_tier_c,
     malformed_notice,
+    next_participant_of,
     parse_next_token,
     posted_at_of,
     resolve_handoff,
+    resolve_head_handoff,
     scope_fermi_handoff,
 )
 from .head_skip import stage1_skips
@@ -1398,20 +1400,18 @@ class Conductor:
             # never changes the routing below.
             self._record_decision_lines(messages)
 
-            handoff = resolve_handoff(
-                _content(latest),
-                self._roster,
-                # Layer 3 (Bohr msg-179 §3): the structured envelope field wins over the body's
-                # ``NEXT:`` line, and the body is used only as a lint against it (§3-2 — same
-                # resolver, no second parser). msg-1438's silent 2-day stall was exactly the case
-                # a judgement-page decide carried this field but no ``NEXT:`` line; without this
-                # read the conductor stopped on NO_HANDOFF. Absent field ⇒ backward-compatible
-                # body-only routing (rows 1-2 of §3-1's truth table).
-                next_participant=_next_participant(latest),
-                # Boundary 5: a legacy ``NEXT: none`` posted after the cutoff is MALFORMED (and,
-                # once its cutoff is set, a ``NEXT: operator``).
-                posted_at=posted_at_of(latest),
-            )
+            # One shared head resolution (T-conductor-passes-thread-to-session-tools, Obj-3-3):
+            # ``mindwire turn-eligible`` calls the same function, so the manual lane cannot
+            # disagree with this routing. It forwards both inputs beyond the body:
+            # Layer 3 (Bohr msg-179 §3): the structured envelope field wins over the body's
+            # ``NEXT:`` line, and the body is used only as a lint against it (§3-2 — same
+            # resolver, no second parser). msg-1438's silent 2-day stall was exactly the case
+            # a judgement-page decide carried this field but no ``NEXT:`` line; without this
+            # read the conductor stopped on NO_HANDOFF. Absent field ⇒ backward-compatible
+            # body-only routing (rows 1-2 of §3-1's truth table).
+            # Boundary 5: a legacy ``NEXT: none`` posted after the cutoff is MALFORMED (and,
+            # once its cutoff is set, a ``NEXT: operator``) -- decided by the posting time.
+            handoff = resolve_head_handoff(latest, self._roster)
             # D2 (msg-8871 / msg-8874): ``NEXT: Fermi`` only on a thread Fermi owns. Applied to
             # the handoff every branch below reads, so the refusal reaches ``_route`` as a
             # malformed head -- stopped, with its notice, ahead of the spawnability check that
@@ -5862,23 +5862,8 @@ def _content(msg: dict[str, Any]) -> str:
 
 
 def _next_participant(msg: dict[str, Any]) -> str | None:
-    """The structured ``next_participant`` envelope field on ``msg``, or ``None``.
-
-    Layer 3 (Bohr msg-179 §3): ``next_participant`` is a top-level field on the message shipped
-    by ``chatroom_get_thread`` in the second segment of the roll-out. Reads that carry it are
-    routed by the FIELD (with the body's ``NEXT:`` line kept only as a lint); reads that do not
-    fall through to body-only resolution — the pre-Layer-3 behaviour.
-
-    An explicitly-null field is treated the same as an absent one (a magickit that ships the key
-    with a null value has stated the same fact as omitting it: the sender did not name a target).
-    Non-string values are ignored defensively: the JSON contract says "string or null", but a bad
-    downstream must never crash the read — the field is dropped and the body's ``NEXT:`` line
-    stays authoritative (which is what the field's absence already meant).
-    """
-    value = msg.get("next_participant")
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
+    """Forwards to :func:`~spirrow_mindwire.conductor.handoff.next_participant_of` (rules there)."""
+    return next_participant_of(msg)
 
 
 def roster_role(roster: Mapping[str, Role], author: str) -> Role | None:
