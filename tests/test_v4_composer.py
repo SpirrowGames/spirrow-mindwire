@@ -7,7 +7,6 @@ rev.5 §2 msg-12869 for the flag).
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 import pytest
@@ -174,6 +173,13 @@ class TestTierCSubstitution:
     def test_unread_head_is_treated_as_tier_c(self) -> None:
         out = _apply_tier_c_substitution(self._referred(), None)
         assert out.extras["refer_back_kind"] == "needs_supplement"
+        # PR #721 gate round 2, Obj-2-1: the reason must not claim the head IS Tier-C,
+        # only that it has to be treated as such.
+        reason = out.extras["refer_back_reason"]
+        assert reason == TIER_C_SUBSTITUTED_REASON
+        assert "must be treated as Tier-C" in reason
+        assert "cannot be ruled out" in reason
+        assert "is Tier-C" not in reason
 
     def test_needs_supplement_and_non_referred_are_untouched(self) -> None:
         env = self._referred("needs_supplement")
@@ -243,11 +249,13 @@ def test_cli_prompt_version_choices_follow_the_registry(
     with pytest.raises(SystemExit) as exc:
         main(["--prompt-version", "99"])
     assert exc.value.code == 2
+    # PR #721 gate round 2, Obj-2-3: no parsing of argparse's (English) wording. The
+    # CLI holds the registry object itself, and every registry version shows in the
+    # rejection output.
+    from spirrow_mindwire.decision_request import cli as cli_mod
+
+    # getattr: cli re-uses the name without re-exporting it.
+    assert getattr(cli_mod, "RUNNABLE_PROMPT_VERSIONS") is RUNNABLE_PROMPT_VERSIONS  # noqa: B009
     err = capsys.readouterr().err
-    # argparse's wording differs by Python version: 3.12 prints
-    # ``choose from 3, 4``, newer releases quote each choice (``'3', '4'``).
-    # Compare the listed choices, not the formatting.
-    m = re.search(r"choose from ([^)]*)\)", err)
-    assert m is not None, err
-    listed = [c.strip().strip("'") for c in m.group(1).split(",")]
-    assert listed == list(RUNNABLE_PROMPT_VERSIONS)
+    for v in RUNNABLE_PROMPT_VERSIONS:
+        assert v in err

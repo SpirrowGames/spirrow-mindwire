@@ -2,8 +2,9 @@
 
 Thread T-decision-composer-prompt-v4-question-etiquette, rev.2/rev.3 §4 (msg-12836,
 msg-12838). Prompt side only: the source document is in spirrow-docs and is not read in
-CI (rev.2 §4); the source-side columns stay empty and marked until someone fills them in
-from the document.
+CI (rev.2 §4). The table carries no source-side columns: source-side verification is
+deferred until a checker for it exists, and every row is unchecked against the source
+document (PR #721 gate round 1, Obj-1-8; round 2, Obj-2-4).
 """
 
 from __future__ import annotations
