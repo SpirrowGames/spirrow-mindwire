@@ -88,6 +88,7 @@ $needed = @(
     # and the operator-work PUT (its lookup is lifted, kept, then replaced by a stub like jev's).
     'Test-MaterialPutOperatorWork',
     'Get-PrecedentsHashField',
+    'ConvertFrom-OperatorMaterialJson',
     'Get-OperatorWorkMaterial',
     'Push-OperatorWorkMaterial',
     'Test-NotificationSuppressed',
@@ -1898,14 +1899,14 @@ Check 'over 500: one PUT, no retry' 1 $script:materialCallCount
 CheckTrue 'over 500: the line says magickit rejected it, with the HTTP status and the length' `
     ((Get-Logged) -match '^operator material push REJECTED by magickit \(HTTP 400\): p/T-op head=msg-9 operator_task_chars=509 .*InvalidMaterialPayload') (Get-Logged)
 Check 'over 500: the ping still fires' 1 $script:notificationCallCount
-$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
 Check 'over 500: outcome rejected' 'rejected' $r.outcome
 Check 'over 500: reason names the magickit status' 'magickit_http_400' $r.reason
 
 # 5xx: magickit answered, but did not refuse the material.
 $script:materialReturn = @{ ok = $false; status = 503; body = 'busy'; elapsed_ms = 5; error = 'HTTP 503' }
 $script:logLines.Clear()
-$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
 Check '5xx: outcome server_error' 'server_error' $r.outcome
 CheckTrue '5xx: the line says magickit answered 5xx, not rejected' ((Get-Logged) -match '^operator material push FAILED \(magickit answered HTTP 503\)') (Get-Logged)
 CheckTrue '5xx: never called a rejection' (-not ((Get-Logged) -match 'REJECTED')) (Get-Logged)
@@ -1913,13 +1914,13 @@ CheckTrue '5xx: never called a rejection' (-not ((Get-Logged) -match 'REJECTED')
 # Transport failure: no response at all, so never reported as magickit's refusal.
 $script:materialReturn = @{ ok = $false; status = $null; body = $null; elapsed_ms = 10000; error = 'HttpRequestException: No such host is known.' }
 $script:logLines.Clear()
-$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
 Check 'transport: outcome put_error' 'put_error' $r.outcome
 CheckTrue 'transport: the line says no magickit response' ((Get-Logged) -match '^operator material push FAILED \(transport, no magickit response\): .* — HttpRequestException: No such host is known\.') (Get-Logged)
 CheckTrue 'transport: never called a rejection' (-not ((Get-Logged) -match 'REJECTED')) (Get-Logged)
 $script:materialThrow = 'seam exploded'
 $script:logLines.Clear()
-$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op'
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId 'msg-9'
 $script:materialThrow = $null
 Check 'throwing PUT seam: outcome put_error' 'put_error' $r.outcome
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
@@ -1928,7 +1929,12 @@ $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"re
 foreach ($case in @(
         @{ name = 'head is not operator work'; ret = @{ fields = $null; skip = 'head msg-10 is lane=decision, not operator_work'; error = $null }; why = 'head msg-10 is lane=decision, not operator_work' },
         @{ name = 'head unreadable'; ret = @{ fields = $null; skip = $null; error = 'timed out' }; why = 'head unreadable: timed out' },
-        @{ name = 'no task in fields'; ret = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; operator_task = '' }; skip = $null; error = $null }; why = 'fields carry no operator_task' },
+        @{ name = 'no task in fields'; ret = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = '' }; skip = $null; error = $null }; why = 'fields carry no operator_task' },
+        # PR #730 gate round 1, Obj-1-1: another work-by-hand head arrived between the stop
+        # (msg-9, which the ping and the signature describe) and the lookup.
+        @{ name = 'head moved'; ret = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-10'; parked_lane = 'operator_work'; operator_task = 'another task' }; skip = $null; error = $null }; why = 'head moved: the stop is on msg-9, the lookup read msg-10' },
+        # Obj-1-6: the lane the lookup returned is checked, not assumed.
+        @{ name = 'lane not operator_work'; ret = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'decision'; operator_task = 'x' }; skip = $null; error = $null }; why = 'fields carry parked_lane=decision, not operator_work' },
         @{ name = 'no head in fields'; ret = @{ fields = [PSCustomObject]@{ operator_task = 'x' }; skip = $null; error = $null }; why = 'fields carry no head_msg_id' }
     )) {
     $script:opLookupReturn = $case.ret
@@ -1938,6 +1944,12 @@ foreach ($case in @(
     CheckTrue "local [$($case.name)]: the line says local and why" `
         ((Get-Logged) -match ('^operator material push skipped \(local\): p/T-op — ' + [regex]::Escape($case.why))) (Get-Logged)
 }
+# No expected head (an empty LastMsgId): nothing to compare with, so nothing is sent.
+$script:opLookupReturn = @{ fields = $opFields; skip = $null; error = $null }
+$script:logLines.Clear()
+$r = Push-OperatorWorkMaterial -NotifyState @{} -Key 'p/T-op' -Signature 's' -Project 'p' -ThreadId 'T-op' -ExpectedHeadId ''
+Check 'no expected head: outcome skipped' 'skipped' $r.outcome
+CheckTrue 'no expected head: logged as local' ((Get-Logged) -match '^operator material push skipped \(local\): p/T-op — no expected head to compare with \(read msg-9\)') (Get-Logged)
 function Get-OperatorWorkMaterial { param([string]$Project, [string]$ThreadId) throw 'boom' }
 Invoke-OpAlert
 Check 'throwing lookup: no PUT' 0 $script:materialCallCount
@@ -2015,6 +2027,19 @@ Check 'real op: timeout -> error' 'timed out' $g.error
 $script:probeReturn = @{ ok = $false; timedOut = $false; code = 1; stdout = ''; stderr = 'operator_material: thread unreadable: X'; error = $null }
 $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
 CheckTrue 'real op: exit 1 -> error with stderr' ("$($g.error)" -match '^exit 1 — operator_material: thread unreadable') "$($g.error)"
+# PR #730 gate round 1, Obj-1-2: an ISO-8601-looking task stays the text the head carries.
+foreach ($iso in @('2026-12-22T09:00:00Z', '2026-12-22', '2026-12-22T09:00:00+09:00')) {
+    $script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = ('{"fields": {"head_msg_id": "msg-9", "parked_lane": "operator_work", "operator_task": "' + $iso + '"}}'); stderr = ''; error = $null }
+    $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+    CheckTrue "real op: ISO timestamp task kept verbatim [$iso] (a string)" ($g.fields.operator_task -is [string]) "$($g.fields.operator_task.GetType().Name)"
+    Check "real op: ISO timestamp task kept verbatim [$iso]" $iso $g.fields.operator_task
+}
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = ''; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: empty -> error' 'output empty' $g.error
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '[1]'; stderr = ''; error = $null }
+$g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
+Check 'real op: not an object -> error' 'output is not a JSON object' $g.error
 $script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = 'nope'; stderr = ''; error = $null }
 $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
 Check 'real op: unparseable -> error' 'output unparseable' $g.error
