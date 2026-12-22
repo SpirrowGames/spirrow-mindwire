@@ -812,12 +812,46 @@ async def _drain(conductor: Conductor) -> None:
     raise AssertionError("end attempt task still running")
 
 
+# How long past the configured wait ``run`` may take to come back: scheduling slack only. A
+# cleanup that waits for the stubborn halt instead never comes back, and one that waits anywhere
+# near the default 30 s bound does not either (PR #727 gate round 1, objection 2).
+_RUN_RETURN_MARGIN_S = 2.0
+
+
+async def _settle(halt: _StubbornHalt, conductor: Conductor, run_task: Any) -> None:
+    """Always called from ``finally``: release the stubborn halt, then let ``run`` and every end
+    attempt task finish, so a failed assertion cannot leave ``asyncio.run``'s shutdown waiting on
+    a task that swallows every cancel. Never raises: the test's own failure stays the reported
+    one."""
+    import asyncio
+
+    halt.release.set()
+    if run_task is not None and not run_task.done():
+        await asyncio.wait({run_task}, timeout=5)
+        if not run_task.done():
+            run_task.cancel()
+    pending = set(conductor._abort_cleanup_tasks)
+    if pending:
+        await asyncio.wait(pending, timeout=5)
+
+
+async def _run_within(run_task: Any, bound: float) -> BaseException | None:
+    """Wait at most ``bound`` for ``run_task`` (an independent deadline); its exception."""
+    import asyncio
+
+    done, _ = await asyncio.wait({run_task}, timeout=bound)
+    assert run_task in done, f"run did not come back within {bound}s"
+    exc: BaseException | None = run_task.exception()
+    return exc
+
+
 def test_cleanup_swallowing_cancel_does_not_hold_run(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """(a) msg-11700's counter-example: the attempt swallows the cancel and keeps waiting. ``run``
-    still returns within the bound, re-raising the same exception object; the attempt got the
-    cancel; the claim is reported ``timeout`` once and never ``interrupted``."""
+    still returns within the bound (checked against its own deadline), re-raising the same
+    exception object; the attempt got the cancel; the claim is reported ``timeout`` once and
+    never ``interrupted``."""
     import asyncio
 
     monkeypatch.setattr(core_mod, "BOARD_CLEANUP_TIMEOUT_S", 0.05)
@@ -833,13 +867,15 @@ def test_cleanup_swallowing_cancel_does_not_hold_run(
         halt = _StubbornHalt()
         disp.halt = halt  # type: ignore[method-assign]
         conductor = _conductor(chat, disp, board, sink)
-        with pytest.raises(RuntimeError) as raised:
-            await conductor.run()
-        assert raised.value is boom
-        await asyncio.wait_for(halt.cancel_seen.wait(), 1)
-        assert len(conductor._abort_cleanup_tasks) == 1  # still running, held strongly
-        assert _cleanup_reasons(caplog) == [(_UUID, "timeout")]
-        halt.release.set()
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            raised = await _run_within(run_task, 0.05 + _RUN_RETURN_MARGIN_S)
+            assert raised is boom
+            await asyncio.wait_for(halt.cancel_seen.wait(), 1)
+            assert len(conductor._abort_cleanup_tasks) == 1  # still running, held strongly
+            assert _cleanup_reasons(caplog) == [(_UUID, "timeout")]
+        finally:
+            await _settle(halt, conductor, run_task)
         await _drain(conductor)
 
     asyncio.run(_main())
@@ -852,8 +888,9 @@ def test_cancel_while_waiting_reraises_original_runtime_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """(b)/(f) The run raised ``RuntimeError``; a cancel arrives while ``run`` waits for the
-    attempt. ``run`` raises that same ``RuntimeError`` object (not ``CancelledError``), the
-    attempt got the cancel, and the claim is reported ``interrupted`` once, never ``timeout``."""
+    attempt. ``run`` raises that same ``RuntimeError`` object (not ``CancelledError``) well
+    before the default bound, the attempt got the cancel, and the claim is reported
+    ``interrupted`` once, never ``timeout``."""
     import asyncio
 
     caplog.set_level(logging.INFO)
@@ -868,15 +905,16 @@ def test_cancel_while_waiting_reraises_original_runtime_error(
         halt = _StubbornHalt()
         disp.halt = halt  # type: ignore[method-assign]
         conductor = _conductor(chat, disp, board, sink)
-        task = asyncio.create_task(conductor.run())
-        await halt.entered.wait()
-        task.cancel()
-        with pytest.raises(RuntimeError) as raised:
-            await task
-        assert raised.value is boom
-        await asyncio.wait_for(halt.cancel_seen.wait(), 1)
-        assert _cleanup_reasons(caplog) == [(_UUID, "interrupted")]
-        halt.release.set()
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            await asyncio.wait_for(halt.entered.wait(), _RUN_RETURN_MARGIN_S)
+            run_task.cancel()
+            raised = await _run_within(run_task, _RUN_RETURN_MARGIN_S)
+            assert raised is boom
+            await asyncio.wait_for(halt.cancel_seen.wait(), 1)
+            assert _cleanup_reasons(caplog) == [(_UUID, "interrupted")]
+        finally:
+            await _settle(halt, conductor, run_task)
         await _drain(conductor)
 
     asyncio.run(_main())
@@ -905,10 +943,14 @@ def test_late_cleanup_exception_is_collected(
         halt = _StubbornHalt(then=_CleanupBoom())
         disp.halt = halt  # type: ignore[method-assign]
         conductor = _conductor(chat, disp, board)
-        with pytest.raises(RuntimeError, match="adapter blew up"):
-            await conductor.run()
-        await asyncio.wait_for(halt.cancel_seen.wait(), 1)
-        halt.release.set()
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            raised = await _run_within(run_task, 0.05 + _RUN_RETURN_MARGIN_S)
+            assert isinstance(raised, RuntimeError)
+            assert "adapter blew up" in str(raised)
+            await asyncio.wait_for(halt.cancel_seen.wait(), 1)
+        finally:
+            await _settle(halt, conductor, run_task)
         await _drain(conductor)
         gc.collect()
         await asyncio.sleep(0)
@@ -921,6 +963,90 @@ def test_late_cleanup_exception_is_collected(
         for r in caplog.records
     )
     assert _cleanup_reasons(caplog) == [(_UUID, "timeout")]
+
+
+def test_cleanup_task_start_failure_reports_and_reraises_original(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The loop's task factory raises when the end attempt task is created: ``run`` still
+    re-raises the run's own exception object, the claim is reported ``failed`` once, the failure
+    is logged, and the unscheduled coroutine is closed (no never-awaited warning) (PR #727 gate
+    round 1, objection 1)."""
+    import asyncio
+    import gc
+    import warnings
+
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    boom = RuntimeError("adapter blew up")
+    _raising_dispatch(disp, boom)
+    sink: list[RowOpenNotice] = []
+    refused_coros: list[Any] = []
+
+    def _factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> Any:
+        if getattr(coro, "__qualname__", "").endswith("_end_board_sessions"):
+            refused_coros.append(coro)
+            raise RuntimeError("task factory refused")
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    async def _main() -> None:
+        asyncio.get_running_loop().set_task_factory(_factory)
+        conductor = _conductor(chat, disp, _BoardMcp(), sink)
+        with pytest.raises(RuntimeError) as raised:
+            await asyncio.wait_for(conductor.run(), _RUN_RETURN_MARGIN_S)
+        assert raised.value is boom
+        assert conductor._abort_cleanup_tasks == set()
+        assert conductor._board_claims == {}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(_main())
+        gc.collect()
+    assert len(refused_coros) == 1
+    assert refused_coros[0].cr_frame is None  # closed, never started
+    assert not [w for w in caught if "never awaited" in str(w.message)]
+    assert any(
+        "session_board.cleanup_start_failed" in r.getMessage() and "RuntimeError" in r.getMessage()
+        for r in caplog.records
+    )
+    assert _cleanup_reasons(caplog) == [(_UUID, "failed")]
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_late_attempt_leaves_live_claims_alone(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An attempt abandoned on timeout that ends its claim late does not touch the live
+    ``_board_claims``: a newer claim for the same identity, taken meanwhile, is still there
+    (PR #727 gate round 1, objection 3)."""
+    import asyncio
+
+    monkeypatch.setattr(core_mod, "BOARD_CLEANUP_TIMEOUT_S", 0.05)
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    conductor = _conductor(chat, disp, _BoardMcp(), [])
+    conductor._board_claims = {"A": _claim("A", _UUID_A)}
+    sessions = {"A": _handle("A", Role.IMPLEMENTER)}
+    newer = _claim("A", _UUID_B)
+
+    async def _main() -> None:
+        halt = _StubbornHalt()
+        disp.halt = halt  # type: ignore[method-assign]
+        try:
+            await asyncio.wait_for(
+                conductor._end_board_sessions_after_raise(sessions), 0.05 + _RUN_RETURN_MARGIN_S
+            )
+            assert conductor._board_claims == {}
+            conductor._board_claims = {"A": newer}
+        finally:
+            await _settle(halt, conductor, None)
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    assert conductor._board_claims == {"A": newer}
+    assert _cleanup_reasons(caplog) == [(_UUID_A, "timeout")]
 
 
 def _claim(identity: str, uuid: str) -> Any:
@@ -1051,6 +1177,7 @@ def test_cleanup_cancelled_before_start_records_cancelled(
 
     async def _main() -> None:
         task, claims, states = conductor._start_abort_cleanup(sessions)
+        assert task is not None
         task.cancel()
         await conductor._await_board_cleanup(task, claims, states)
         await _drain(conductor)

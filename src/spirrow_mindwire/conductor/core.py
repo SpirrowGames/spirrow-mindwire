@@ -1151,7 +1151,16 @@ class Conductor:
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
-            await self._end_board_sessions_after_raise(sessions)
+            try:
+                await self._end_board_sessions_after_raise(sessions)
+            except BaseException as cleanup_exc:
+                # Belt and braces: nothing the end attempt raises replaces the run's own
+                # exception (msg-13038 §2; PR #727 gate round 1, objection 1).
+                logger.error(
+                    "session_board.cleanup_raised thread=%s (%s)",
+                    self._thread_ref.thread_id,
+                    type(cleanup_exc).__name__,
+                )
             raise orig
         try:
             await self._end_board_sessions(sessions)
@@ -1160,7 +1169,12 @@ class Conductor:
         return outcome
 
     async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
-        """The end attempt of a run whose rounds raised (D-1). Never raises.
+        """The end attempt of a run whose rounds raised (D-1).
+
+        Re-raising is :meth:`run`'s job: it logs anything this raises and re-raises the run's own
+        exception, and a task that cannot even be started reports every claim ``failed`` (pinned
+        by tests/test_conductor_session_board_wiring.py::
+        test_cleanup_task_start_failure_reports_and_reraises_original).
 
         The attempt runs as its own task and this coroutine only waits for it, at most
         :data:`BOARD_CLEANUP_TIMEOUT_S` (msg-13034 §1). That bounds how long :meth:`run` waits,
@@ -1172,15 +1186,39 @@ class Conductor:
         that keeps swallowing cancels holds up the process exit there.
         """
         task, claims, states = self._start_abort_cleanup(sessions)
+        if task is None:
+            # The attempt could not even be scheduled: every claim is still pending.
+            self._record_pending_claims(claims, states, CLEANUP_REASON_FAILED)
+            return
         await self._await_board_cleanup(task, claims, states)
 
     def _start_abort_cleanup(
         self, sessions: dict[str, SessionHandle]
-    ) -> tuple[asyncio.Task[None], dict[str, SessionClaim], dict[str, _CleanupClaimState]]:
-        """Start the end attempt task of a raised run; every claim starts ``PENDING``."""
+    ) -> tuple[asyncio.Task[None] | None, dict[str, SessionClaim], dict[str, _CleanupClaimState]]:
+        """Start the end attempt task of a raised run; every claim starts ``PENDING``.
+
+        The task works on a snapshot of the claims (and of the refused set): it never touches
+        the live ``_board_claims``, which only the waiter drops (:meth:`_record_pending_claims`),
+        so an attempt that ends late cannot remove a later claim (PR #727 gate round 1,
+        objection 3). If the task cannot be created (a task factory that raises, …) the
+        coroutine is closed unstarted, the failure logged, and ``None`` returned in place of the
+        task; the caller then reports every claim ``failed`` (pinned by
+        tests/test_conductor_session_board_wiring.py::test_cleanup_task_start_failure_reports_and_reraises_original).
+        """
         claims = dict(self._board_claims)
+        refused = frozenset(self._board_refused)
         states = dict.fromkeys(claims, _CleanupClaimState.PENDING)
-        task = asyncio.create_task(self._end_board_sessions(sessions, states=states))
+        coro = self._end_board_sessions(sessions, states=states, claims=claims, refused=refused)
+        try:
+            task = asyncio.create_task(coro)
+        except BaseException as exc:
+            coro.close()
+            logger.warning(
+                "session_board.cleanup_start_failed thread=%s (%s)",
+                self._thread_ref.thread_id,
+                type(exc).__name__,
+            )
+            return None, claims, states
         self._abort_cleanup_tasks.add(task)
         task.add_done_callback(self._abort_cleanup_done)
         return task, claims, states
@@ -5170,6 +5208,8 @@ class Conductor:
         sessions: dict[str, SessionHandle],
         *,
         states: dict[str, _CleanupClaimState] | None = None,
+        claims: dict[str, SessionClaim] | None = None,
+        refused: frozenset[str] | None = None,
     ) -> None:
         """End each claimed row whose session is confirmed gone (design v8 §2-2).
 
@@ -5188,17 +5228,22 @@ class Conductor:
         ``Exception`` from one claim's handling is logged by type, leaves that claim
         ``PENDING`` and the loop goes on to the next claim (pinned by
         tests/test_conductor_session_board_wiring.py::test_claim_outcomes_split_within_one_attempt).
+        It then also works on the ``claims`` / ``refused`` snapshot it is given and leaves the
+        live ``_board_claims`` alone (pinned by
+        tests/test_conductor_session_board_wiring.py::test_late_attempt_leaves_live_claims_alone).
         Without ``states`` (a run that returned) such an exception propagates, as before.
         """
         board = self._session_board
         dispatcher = self._board_dispatcher
         if board is None or dispatcher is None:
             return
-        refused = set(self._board_refused)
-        for identity, claim in list(self._board_claims.items()):
+        detached = states is not None
+        refused_set = refused if refused is not None else frozenset(self._board_refused)
+        todo = claims if claims is not None else self._board_claims
+        for identity, claim in list(todo.items()):
             try:
                 state = await self._end_board_session(
-                    board, dispatcher, sessions.get(identity), identity in refused, claim
+                    board, dispatcher, sessions.get(identity), identity in refused_set, claim
                 )
             except Exception as exc:
                 if states is None:
@@ -5212,7 +5257,8 @@ class Conductor:
                 continue
             if states is not None:
                 states[identity] = state
-            self._board_claims.pop(identity, None)
+            if not detached:
+                self._board_claims.pop(identity, None)
 
     @staticmethod
     async def _end_board_session(
