@@ -114,6 +114,20 @@ Check "success on a thread with nothing pending is a no-op" $false (Register-Can
 $r3 = Register-CandidateFailure -RetryState $state -Key $key -Record (New-Pending -At $t1.ToString('o')) -Now $t1
 Check "after a recovery, the next failure is a FIRST failure again" 'retry-scheduled' $r3.action
 
+Write-Host "claim_refused exit 0 keeps pending (msg-13117 A3); a normal exit 0 still clears it"
+$state = ConvertTo-RetryPendingState -Raw @{}
+[void](Register-CandidateFailure -RetryState $state -Key $key -Record (New-Pending -At $t0.ToString('o')) -Now $t0)
+$eventsBefore = @($state.events).Count
+Check "claim_refused: no recovery reported" $false (Register-CandidateSuccess -RetryState $state -Key $key -Now $t1 -StopReason 'claim_refused')
+Check "claim_refused: pending kept" $true $state.pending.ContainsKey($key)
+Check "claim_refused: no retry-recovered event" $eventsBefore @($state.events).Count
+Check "normal exit 0 after it: recovery reported" $true (Register-CandidateSuccess -RetryState $state -Key $key -Now $t1 -StopReason 'none')
+Check "normal exit 0 after it: pending cleared" $false $state.pending.ContainsKey($key)
+Check "normal exit 0 after it: event retry-recovered" 'retry-recovered' $state.events[-1].kind
+$sweepSrc = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/run-conductor-scheduled.ps1'))
+Check "the sweep passes the stop reason to Register-CandidateSuccess" $true `
+    ($sweepSrc.Contains('Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc -StopReason $verdict.reason'))
+
 Write-Host "State file round-trip — records read back as PSCustomObject still drive the transitions"
 # Fresh temp fixture (never this checkout's own state dir), same convention as Test-Lease.
 $file = Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-retry-pending-{0}.json" -f [guid]::NewGuid().ToString('N'))

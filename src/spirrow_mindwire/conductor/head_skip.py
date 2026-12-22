@@ -272,6 +272,14 @@ TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
 )
 
 
+#: The terminal reasons a person resolves (an approval), not a machine cause. The stall ledger's
+#: ``MACHINE_PARKS`` and the sweep's ``Test-MachineParkReason`` are :data:`TERMINAL_STOP_REASONS`
+#: minus this set, so such a park keeps the decision notification (pinned by
+#: tests/test_unified_stop_watchdog_pr2b.py::
+#: test_the_machine_parks_are_head_skips_terminal_reasons_and_the_wrappers).
+PERSON_TERMINAL_STOP_REASONS: frozenset[str] = frozenset({"go_gate_to_human"})
+
+
 # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741): a run
 # that stopped because the session board claim did not clear spawned no role. Deliberately NOT
 # in :data:`TERMINAL_STOP_REASONS`: the claim is decided by the board, not by the head, so the

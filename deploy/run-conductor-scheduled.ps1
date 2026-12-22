@@ -1713,9 +1713,15 @@ function Register-CandidateSuccess {
     param(
         [hashtable]$RetryState,
         [string]$Key,
-        [datetime]$Now
+        [datetime]$Now,
+        [string]$StopReason = ''
     )
     if (-not $RetryState.pending.ContainsKey($Key)) { return $false }
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr msg-13117 A3, go in msg-13120):
+    # an exit-0 `reason=claim_refused` spawned no role, so it has not shown that the failure is
+    # gone. Keep retry-pending and log no `retry-recovered` (pinned by tests/Test-SweepRetry.ps1,
+    # "claim_refused exit 0 keeps pending").
+    if ($StopReason -eq 'claim_refused') { return $false }
     [void]$RetryState.pending.Remove($Key)
     $at = $Now.ToUniversalTime().ToString('o')
     Add-RetryEvent -RetryState $RetryState -At $at -Key $Key -Kind 'retry-recovered'
@@ -3723,7 +3729,7 @@ function Save-LaunchDeferred {
 # asked for is not a stop, and stays here.
 function Test-MachineParkReason {
     param([string]$StopReason)
-    return $StopReason -in @('go_gate_to_human', 'malformed_handoff', 'no_handoff_to_human', 'no_progress_to_human',
+    return $StopReason -in @('malformed_handoff', 'no_handoff_to_human', 'no_progress_to_human',
                              'self_handoff_to_human', 'stalled_to_human')
 }
 
@@ -9462,7 +9468,7 @@ try {
         }
         # Exit 0 — the ONLY thing that clears a pending retry (D-3). Exit 2 already `continue`d
         # above without touching retry-pending, so it neither consumes nor clears a retry.
-        if (Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc) {
+        if (Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc -StopReason $verdict.reason) {
             $retryRecovered++
             Write-Log "retry-recovered $($cand.key): exit=0 reason=$($verdict.reason) rounds=$($verdict.rounds) last_msg=$($verdict.last_msg) — retry-pending cleared"
         }

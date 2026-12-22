@@ -184,10 +184,13 @@ def spawn_refused_stops(
 
 
 #: head_skip's terminal stop reasons: the conductor parked the thread on a machine cause (it is the
-#: conductor, not a person, that wrote ``NEXT: human``). Mirrors ``conductor.head_skip``.
+#: conductor, not a person, that wrote ``NEXT: human``). Mirrors ``conductor.head_skip``'s
+#: ``TERMINAL_STOP_REASONS`` minus ``PERSON_TERMINAL_STOP_REASONS``: ``go_gate_to_human`` is a
+#: design go waiting on a person's approval, not a machine cause (pinned by
+#: tests/test_unified_stop_watchdog_pr2b.py::
+#: test_the_machine_parks_are_head_skips_terminal_reasons_and_the_wrappers).
 MACHINE_PARKS = frozenset(
     {
-        "go_gate_to_human",
         "malformed_handoff",
         "no_handoff_to_human",
         "no_progress_to_human",
