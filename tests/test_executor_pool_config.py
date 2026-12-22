@@ -5,8 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from spirrow_mindwire.config import MindwireSettings, load_settings
+from spirrow_mindwire.config import (
+    ExecutorLocalConfig,
+    ExecutorPoolConfig,
+    MindwireSettings,
+    load_settings,
+)
 
 _POOL = (
     "[executor_pool]\nliveness_ttl_s = 120\noffline_park_after_s = 1800\n"
@@ -45,12 +51,47 @@ def test_wildcard_capability_is_refused(tmp_path: Path) -> None:
         )
 
 
-def test_remote_row_is_refused_in_unit_4a(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="no remote transport"):
+@pytest.mark.parametrize(
+    "knob", ["liveness_ttl_s", "offline_park_after_s", "version_match_park_after_s"]
+)
+@pytest.mark.parametrize("value", ["inf", "nan"])
+def test_a_non_finite_timing_knob_is_refused_at_load(tmp_path: Path, knob: str, value: str) -> None:
+    """TOML accepts ``inf``, and ``gt=0`` lets it through; ``math.ceil`` of the liveness TTL then
+    raised ``OverflowError`` in the first remote report read (gate finding 3 on #716)."""
+    pool = "".join(
+        f"{knob} = {value}\n" if line.startswith(knob) else line
+        for line in _POOL.splitlines(keepends=True)
+    )
+    with pytest.raises(ValidationError, match=knob):
+        _load(tmp_path, '[executors.a]\nprojects = ["p"]\n' + pool)
+
+
+def test_remote_row_is_read_with_a_magickit_url(tmp_path: Path) -> None:
+    s = _load(
+        tmp_path,
+        '[executors.sg-proof-dev-01]\ntransport = "remote"\ncapabilities = ["ue"]\n'
+        'projects = ["spirrow-playproof"]\n' + _POOL + 'magickit_url = "http://mk:8000"\n',
+    )
+    assert s.executors["sg-proof-dev-01"].transport == "remote"
+    assert s.executor_pool.magickit_url == "http://mk:8000"
+
+
+def test_remote_row_without_a_magickit_url_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="magickit_url must be set"):
         _load(
             tmp_path,
-            '[executors.sg-proof-dev-01]\ntransport = "remote"\ncapabilities = ["ue"]\n'
+            '[executors.sg-proof-dev-01]\ntransport = "remote"\n'
             'projects = ["spirrow-playproof"]\n' + _POOL,
+        )
+
+
+def test_remote_row_with_empty_projects_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _load(
+            tmp_path,
+            '[executors.sg-proof-dev-01]\ntransport = "remote"\nprojects = []\n'
+            + _POOL
+            + 'magickit_url = "http://mk:8000"\n',
         )
 
 
@@ -70,3 +111,108 @@ def test_executors_without_pool_numbers_is_refused(tmp_path: Path) -> None:
 def test_row_without_projects_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         _load(tmp_path, "[executors.a]\nslots = 1\n" + _POOL)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://mk:invalid",
+        "mk:8000",
+        "ftp://mk",
+        "http://",
+        "http://mk/?a=1",
+        "http://mk/#f",
+        "http://mk:0",
+        "http://mk:65536",
+        "https://operator:secret@mk.example",
+        "https://operator@mk.example",
+        "http://@mk",
+    ],
+    ids=[
+        "bad-port",
+        "no-scheme",
+        "not-http",
+        "no-host",
+        "query",
+        "fragment",
+        "port-0",
+        "port-65536",
+        "userinfo-password",
+        "userinfo-user",
+        "userinfo-empty",
+    ],
+)
+def test_magickit_url_must_be_a_plain_http_root(url: str) -> None:
+    with pytest.raises(ValidationError, match=r"\[executor_pool\]\.magickit_url"):
+        ExecutorPoolConfig(magickit_url=url)
+    with pytest.raises(ValidationError, match=r"\[executor_local\]\.magickit_url"):
+        ExecutorLocalConfig(name="sg-proof-dev-01", projects={"p": "p"}, magickit_url=url)
+
+
+@pytest.mark.parametrize(
+    "url", ["http://mk:8000", "https://mk.example/base/", "http://mk:1", "http://mk:65535"]
+)
+def test_magickit_url_plain_http_roots_are_accepted(url: str) -> None:
+    assert ExecutorPoolConfig(magickit_url=url).magickit_url == url
+
+
+def test_magickit_url_refusal_does_not_echo_credentials() -> None:
+    for model in (
+        lambda u: ExecutorPoolConfig(magickit_url=u),
+        lambda u: ExecutorLocalConfig(name="sg-proof-dev-01", projects={"p": "p"}, magickit_url=u),
+    ):
+        for url in (
+            "https://operator:secret@mk.example",
+            "http://operator:secret@mk:invalid",
+            "https://operator:se/cret@mk.example",
+        ):
+            with pytest.raises(ValidationError) as info:
+                model(url)
+            assert "secret" not in str(info.value)
+            assert "se/cret" not in str(info.value)
+            assert info.value.__cause__ is None
+
+
+def test_magickit_url_refusal_through_load_does_not_echo_credentials(tmp_path: Path) -> None:
+    url = "https://operator:secret@mk.example"
+    for body in (
+        _POOL + f'magickit_url = "{url}"\n',
+        f'[executor_local]\nname = "sg-proof-dev-01"\nmagickit_url = "{url}"\n'
+        '[executor_local.projects]\np = "p"\n',
+    ):
+        with pytest.raises(Exception) as info:
+            _load(tmp_path, body)
+        assert "userinfo" in str(info.value)
+        assert "secret" not in str(info.value)
+
+
+# Long enough that pydantic abbreviates the input and the abbreviation drops the ``@``.
+_LONG_CREDENTIAL_URL = "https://u:secret" + "x" * 100 + "@mk.example/" + "y" * 100
+
+
+@pytest.mark.parametrize("url", [_LONG_CREDENTIAL_URL, "https://u:se/cret@mk.example"])
+def test_long_credential_url_refusal_through_load_echoes_no_password(
+    tmp_path: Path, url: str
+) -> None:
+    for section, body in (
+        ("executor_pool", _POOL + f'magickit_url = "{url}"\n'),
+        (
+            "executor_local",
+            f'[executor_local]\nname = "sg-proof-dev-01"\nmagickit_url = "{url}"\n'
+            '[executor_local.projects]\np = "p"\n',
+        ),
+    ):
+        with pytest.raises(Exception) as info:
+            _load(tmp_path, body)
+        text = str(info.value)
+        assert f"[{section}].magickit_url" in text
+        assert "secret" not in text
+        assert "se/cret" not in text and "cret@" not in text
+
+
+@pytest.mark.parametrize("name", ["a/../b", "..", ".", "a?b", "a#b", "a b", "a%2Fb", "-a"])
+def test_executor_local_name_must_fit_the_url_with_a_magickit_url(name: str) -> None:
+    with pytest.raises(ValidationError, match="cannot be sent to Magickit"):
+        ExecutorLocalConfig(name=name, projects={"p": "p"}, magickit_url="http://mk:8000")
+    # Without a URL the name never becomes a path segment: stdout reporting is unchanged (INV-0).
+    assert ExecutorLocalConfig(name=name, projects={"p": "p"}).name == name
