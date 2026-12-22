@@ -501,16 +501,28 @@ def _imports_of(tree: ast.AST) -> list[str]:
     return names
 
 
+def _names_operator_end(name: str) -> bool:
+    """True when a dotted import name has ``session_board_operator_end`` as a whole component, so
+    ``session_board_operator_end_metrics`` is not mistaken for it (gate round 2 advisory)."""
+    return "session_board_operator_end" in name.split(".")
+
+
 def test_import_scan_ignores_prose_and_sees_imports() -> None:
     prose = ast.parse('"""mentions session_board_operator_end"""\n# session_board_operator_end\n')
-    assert not any("session_board_operator_end" in n for n in _imports_of(prose))
+    assert not any(_names_operator_end(n) for n in _imports_of(prose))
+    for code in (
+        "from . import session_board_operator_end_metrics",
+        "import spirrow_mindwire.session_board_operator_end_metrics",
+        "from .session_board_operator_end_x import y",
+    ):
+        assert not any(_names_operator_end(n) for n in _imports_of(ast.parse(code)))
     for code in (
         "from .session_board_operator_end import operator_end_row",
         "from . import session_board_operator_end",
         "import spirrow_mindwire.session_board_operator_end",
         "importlib.import_module('spirrow_mindwire.session_board_operator_end')",
     ):
-        assert any("session_board_operator_end" in n for n in _imports_of(ast.parse(code)))
+        assert any(_names_operator_end(n) for n in _imports_of(ast.parse(code)))
 
 
 def test_nothing_public_reaches_operator_end_row() -> None:
@@ -522,7 +534,7 @@ def test_nothing_public_reaches_operator_end_row() -> None:
         for p in src.rglob("*.py")
         if p.name != "session_board_operator_end.py"
         and any(
-            "session_board_operator_end" in name
+            _names_operator_end(name)
             for name in _imports_of(ast.parse(p.read_text(encoding="utf-8")))
         )
     ]
