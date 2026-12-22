@@ -163,7 +163,7 @@ def _inside_fence(lines: Iterable[str]) -> bool:
 
     Top level only: an opener or closer is indented at most 3 columns, whatever the opener's
     own indent; a closer uses the opener's character, is at least as long, and has nothing after
-    it but whitespace; a backtick opener's info string has no backtick. A fence run indented 4+
+    it but spaces or tabs; a backtick opener's info string has no backtick. A fence run indented 4+
     outside a fence, or any fence run after a blockquote or list-item line, cannot be placed
     without the container and counts as open (rejected, the conservative side). Pinned by
     tests/test_final_check.py::test_trusted_markers_reject_fenced_marker."""
@@ -189,7 +189,7 @@ def _inside_fence(lines: Iterable[str]) -> bool:
             indent <= 3
             and run[0] == open_fence[0]
             and len(run) >= len(open_fence)
-            and not rest.strip()
+            and not rest.strip(" \t")
         ):
             open_fence = None
     return open_fence is not None

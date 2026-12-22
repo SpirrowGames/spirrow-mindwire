@@ -501,6 +501,7 @@ def test_state_restore_needs_claim_and_marker_head_to_agree() -> None:
         "```\n> ```\n",  # inside a fence, a prefixed run is content, not a closer
         "```\n- ```\n",
         "```\n1. ```\n",
+        "```\n```\u00a0\n",  # only spaces/tabs may follow a closer
     ],
 )
 def test_trusted_markers_reject_fenced_marker(above: str) -> None:
