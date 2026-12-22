@@ -139,6 +139,13 @@ class ComposeProgress:
         for a in attempts[:-1]:
             if a.state is not AttemptState.FAILED:
                 raise ComposeAttemptError("only the last attempt may be running or done")
+        # A result is matched to its attempt by token alone, so two attempts sharing one
+        # would let an expired attempt's late result resolve the running one (PR #721
+        # gate round 1, Obj-1-5). Pinned by
+        # tests/test_compose_attempts.py::test_restored_progress_with_duplicate_tokens_is_refused.
+        tokens = [a.attempt_token for a in attempts]
+        if any(not t for t in tokens) or len(set(tokens)) != len(tokens):
+            raise ComposeAttemptError("attempt tokens must be non-empty and distinct")
         return cls(attempts)
 
 
@@ -183,16 +190,30 @@ def start_attempt(
     Refused unless :func:`next_step` is ``START``: never a fourth attempt, never two
     running at once, never after ``done``. Pinned by
     tests/test_compose_attempts.py::test_start_refused_unless_next_step_is_start.
+
+    The new token is refused when it is empty or equals an earlier attempt's token
+    (PR #721 gate round 1, Obj-1-5; pinned by
+    tests/test_compose_attempts.py::test_start_refuses_a_reused_token). A ``deadline``
+    whose ``now + deadline`` cannot be represented falls back to
+    :data:`DEFAULT_ATTEMPT_DEADLINE` (PR #721 gate round 1, Obj-1-6; pinned by
+    tests/test_compose_attempts.py::test_representable_but_overflowing_deadline_falls_back).
     """
     if next_step(progress) is not NextStep.START:
         raise ComposeAttemptError(f"cannot start an attempt at {next_step(progress)}")
     if deadline <= timedelta(0):
         raise ComposeAttemptError("deadline must be positive")
+    token = token_factory()
+    if not token or token in {a.attempt_token for a in progress.attempts}:
+        raise ComposeAttemptError("attempt token must be non-empty and not reused")
+    try:
+        deadline_at = now + deadline
+    except OverflowError:
+        deadline_at = now + DEFAULT_ATTEMPT_DEADLINE
     attempt = Attempt(
         attempt_no=len(progress.attempts) + 1,
-        attempt_token=token_factory(),
+        attempt_token=token,
         started_at=now,
-        deadline_at=now + deadline,
+        deadline_at=deadline_at,
         state=AttemptState.RUNNING,
     )
     return ComposeProgress((*progress.attempts, attempt))
@@ -292,8 +313,9 @@ def deadline_from_durations(durations_seconds: Iterable[float]) -> timedelta:
     p95 is nearest-rank (the ceil(0.95 * n)-th smallest). Only finite, positive
     measurements count (a zero from rounded telemetry, a negative, NaN or infinity is
     dropped), and a result that is not a positive, representable timedelta falls back to
-    the default, so the value always satisfies :func:`start_attempt` (PR #720 gate
-    round 1, Obj-1-8). Pinned by tests/test_compose_attempts.py::test_deadline_from_durations
+    the default (PR #720 gate round 1, Obj-1-8). A representable duration can still
+    overflow once added to a start time; :func:`start_attempt` guards that (PR #721 gate
+    round 1, Obj-1-6). Pinned by tests/test_compose_attempts.py::test_deadline_from_durations
     and tests/test_compose_attempts.py::test_deadline_ignores_unusable_measurements.
     """
     values = sorted(

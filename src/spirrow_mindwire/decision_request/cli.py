@@ -84,6 +84,7 @@ from .claude_code import (
     DEFAULT_MODEL,
     DEFAULT_PROMPT_VERSION,
     DEFAULT_TIMEOUT_SECONDS,
+    RUNNABLE_PROMPT_VERSIONS,
     ClaudeCodeComposer,
 )
 from .exceptions import (
@@ -900,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--prompt-version",
         default=DEFAULT_PROMPT_VERSION,
-        choices=("3", "4"),
+        choices=RUNNABLE_PROMPT_VERSIONS,
         help=(
             "Composer prompt version (default %(default)s). '4' turns on the question-etiquette "
             "path (refer-back, required recommendation); it stays off until the recovery path "

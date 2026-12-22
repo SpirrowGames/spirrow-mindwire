@@ -224,7 +224,7 @@ recovery path and Magickit's board contract are deployed (design rev.5 §2).
 PROMPT_DIGESTS: Mapping[str, str] = {
     "2": "4b7a8119a514a14ec9728440958149accf9ff5173457cc9aa438932af59859c4",
     "3": "00b9fa523f56729135a1208ad9ecafa06adfb4d58405b0e9c40c0a2a87f74c4b",
-    "4": "dff82e18355d1102f291222aee153621f14369a7d8b789f950e78990198d609f",
+    "4": "21b8e9f218f3e16fb7b4f9d3484c9671235fb8d842005cbdf2fc101a1156f6bb",
 }
 """Version string -> ``sha256(_SYSTEM_PROMPT.encode('utf-8')).hexdigest()``
 of the prompt text that shipped under that version.
@@ -1346,7 +1346,9 @@ Hard rules:
 
 11. A choice of means is not a question for the human. Before you write
     shape H, classify what the thread is asking. Take the FIRST case
-    that fits.
+    that fits. Every "shape H" below is still subject to rule 5: if no
+    fact in the tail supports a recommendation, use shape R with kind
+    "needs_supplement" instead.
     (a) The thread has settled how to solve the problem, and only
         whether it proceeds is left. Shape H with the two options of
         rule 2: proceed, and do not proceed.
@@ -1407,6 +1409,11 @@ _PROMPTS_BY_VERSION: Mapping[str, str] = {"3": _SYSTEM_PROMPT_V3, "4": _SYSTEM_P
 """Every prompt version this module can still run. Each text is pinned to its
 PROMPT_DIGESTS row by tests/test_claude_code_composer.py::TestPromptDigestPin."""
 
+RUNNABLE_PROMPT_VERSIONS: tuple[str, ...] = tuple(sorted(_PROMPTS_BY_VERSION, key=int))
+"""The version names a caller may pass, read from :data:`_PROMPTS_BY_VERSION` so the
+CLI's ``--prompt-version`` choices cannot drift from it (PR #721 gate round 1, Obj-1-7).
+Pinned by tests/test_v4_composer.py::test_cli_prompt_version_choices_follow_the_registry."""
+
 
 __all__ = [
     "DEFAULT_CLAUDE_CLI",
@@ -1415,6 +1422,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "PROMPT_DIGESTS",
     "PROMPT_VERSION",
+    "RUNNABLE_PROMPT_VERSIONS",
     "ClaudeCodeComposer",
     "SubprocessResult",
     "SubprocessRunner",

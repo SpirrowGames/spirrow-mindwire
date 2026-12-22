@@ -9,6 +9,7 @@ import pytest
 from spirrow_mindwire.decision_request.exceptions import DecisionComposerError
 from spirrow_mindwire.decision_request.recovery_contract import ReferBackKind
 from spirrow_mindwire.decision_request.v4_answer import (
+    TIER_C_SUBSTITUTED_REASON,
     ReferBack,
     substitute_for_tier_c,
     validate_v4_answer,
@@ -141,7 +142,40 @@ def test_tier_c_substitution() -> None:
     out = substitute_for_tier_c(means)
     assert out.kind is ReferBackKind.NEEDS_SUPPLEMENT
     assert out.tier_c_substituted is True
-    assert (out.reason, out.goal_msg_id) == (means.reason, means.goal_msg_id)
+    assert out.reason == TIER_C_SUBSTITUTED_REASON
+    assert out.goal_msg_id == means.goal_msg_id
     supplement = _run(_refer(kind="needs_supplement", goal_msg_id=None))
     assert isinstance(supplement, ReferBack)
     assert substitute_for_tier_c(supplement) == supplement
+
+
+def test_tier_c_substitution_drops_a_delegating_reason() -> None:
+    # PR #721 gate round 1, Obj-1-1: a means_only reason that tells the agents to decide
+    # must not survive into the Tier-C needs_supplement.
+    delegating = (
+        "The goal is established in msg-1. The agents should choose the implementation themselves."
+    )
+    means = _run(_refer(reason=delegating))
+    assert isinstance(means, ReferBack)
+    out = substitute_for_tier_c(means)
+    assert out.reason == TIER_C_SUBSTITUTED_REASON
+    assert delegating not in out.reason
+
+
+def test_human_with_an_empty_tail_is_refused() -> None:
+    # PR #721 gate round 1, Obj-1-3: no tail fact can support a recommendation.
+    with pytest.raises(DecisionComposerError, match="empty tail"):
+        validate_v4_answer(_human(), tail_msg_ids=set(), tail_used=0)
+
+
+@pytest.mark.parametrize("goal", ["msg-404", 42, "", "   ", ["msg-1"]])
+def test_needs_supplement_with_a_bad_goal_is_refused(goal: Any) -> None:
+    # PR #721 gate round 1, Obj-1-4: a non-null goal must be a msg-id of the tail.
+    with pytest.raises(DecisionComposerError, match="goal_msg_id"):
+        _run(_refer(kind="needs_supplement", goal_msg_id=goal))
+
+
+def test_needs_supplement_with_a_tail_goal_validates() -> None:
+    out = _run(_refer(kind="needs_supplement", goal_msg_id="msg-2"))
+    assert isinstance(out, ReferBack)
+    assert out.goal_msg_id == "msg-2"

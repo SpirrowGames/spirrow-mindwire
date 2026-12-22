@@ -19,6 +19,7 @@ from spirrow_mindwire.decision_request.claude_code import (
     SubprocessResult,
 )
 from spirrow_mindwire.decision_request.cli import _apply_tier_c_substitution, compose_once
+from spirrow_mindwire.decision_request.v4_answer import TIER_C_SUBSTITUTED_REASON
 from spirrow_mindwire.decision_request.value_objects import (
     ComposerStatus,
     DecisionRequestEnvelope,
@@ -162,7 +163,8 @@ class TestTierCSubstitution:
         assert out.error == "referred back to the agents (needs_supplement)"
         assert "means_only" not in (out.error or "")
         assert out.extras["refer_back_goal"] == "msg-1"
-        assert out.extras["refer_back_reason"] == REFER["reason"]
+        # PR #721 gate round 1, Obj-1-1: the model's means_only reason is not carried over.
+        assert out.extras["refer_back_reason"] == TIER_C_SUBSTITUTED_REASON
 
     def test_plain_head_keeps_means_only(self) -> None:
         env = self._referred()
@@ -224,3 +226,21 @@ def test_cli_capped_head_without_raw_body_is_treated_as_tier_c(
     assert row["extras"]["refer_back_kind"] == "needs_supplement"
     assert row["extras"]["refer_back_tier_c_substituted"] == "true"
     assert row["error"] == "referred back to the agents (needs_supplement)"
+
+
+def test_cli_prompt_version_choices_follow_the_registry(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # PR #721 gate round 1, Obj-1-7: one list of runnable versions, read by the CLI.
+    from spirrow_mindwire.decision_request.claude_code import (
+        _PROMPTS_BY_VERSION,
+        RUNNABLE_PROMPT_VERSIONS,
+    )
+    from spirrow_mindwire.decision_request.cli import main
+
+    assert set(RUNNABLE_PROMPT_VERSIONS) == set(_PROMPTS_BY_VERSION)
+    with pytest.raises(SystemExit) as exc:
+        main(["--prompt-version", "99"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert f"choose from {', '.join(RUNNABLE_PROMPT_VERSIONS)}" in err

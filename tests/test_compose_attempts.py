@@ -225,3 +225,41 @@ def test_deadline_ignores_unusable_measurements() -> None:
     assert deadline_from_durations([0.0, -1.0, nan, inf, -inf]) == DEFAULT_ATTEMPT_DEADLINE
     assert deadline_from_durations([inf, 30.0, 0.0]) == timedelta(seconds=60)
     assert deadline_from_durations([1e300]) == DEFAULT_ATTEMPT_DEADLINE
+
+
+def test_restored_progress_with_duplicate_tokens_is_refused() -> None:
+    # PR #721 gate round 1, Obj-1-5: a timed-out attempt 1 and a running attempt 2
+    # sharing a token would let attempt 1's late result resolve attempt 2.
+    tf = _tokens()
+    p = _start(ComposeProgress(), tf=tf)
+    p = expire(p, now=T0 + DL)
+    p = _start(p, now=T0 + DL, tf=tf)
+    raw = p.to_dict()
+    raw["attempts"][1]["attempt_token"] = raw["attempts"][0]["attempt_token"]
+    with pytest.raises(ComposeAttemptError, match="distinct"):
+        ComposeProgress.from_dict(raw)
+    raw = p.to_dict()
+    raw["attempts"][1]["attempt_token"] = ""
+    with pytest.raises(ComposeAttemptError, match="distinct"):
+        ComposeProgress.from_dict(raw)
+
+
+def test_start_refuses_a_reused_token() -> None:
+    # PR #721 gate round 1, Obj-1-5: a new token never equals an earlier attempt's.
+    p = _start(ComposeProgress(), tf=lambda: "same")
+    p = expire(p, now=T0 + DL)
+    with pytest.raises(ComposeAttemptError, match="reused"):
+        _start(p, now=T0 + DL, tf=lambda: "same")
+    with pytest.raises(ComposeAttemptError, match="reused"):
+        _start(p, now=T0 + DL, tf=lambda: "")
+
+
+def test_representable_but_overflowing_deadline_falls_back() -> None:
+    # PR #721 gate round 1, Obj-1-6: 2e11 s gives a representable 4e11 s timedelta,
+    # but T0 + 4e11 s is past datetime.max.
+    deadline = deadline_from_durations([2e11])
+    assert deadline == timedelta(seconds=4e11)
+    with pytest.raises(OverflowError):
+        _ = T0 + deadline
+    p = start_attempt(ComposeProgress(), now=T0, deadline=deadline, token_factory=_tokens())
+    assert _cur(p).deadline_at == T0 + DEFAULT_ATTEMPT_DEADLINE

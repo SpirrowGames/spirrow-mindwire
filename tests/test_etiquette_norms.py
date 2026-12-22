@@ -13,7 +13,6 @@ import pytest
 from spirrow_mindwire.decision_request.claude_code import _SYSTEM_PROMPT_V4
 from spirrow_mindwire.decision_request.etiquette_norms import (
     ETIQUETTE_NORMS,
-    SOURCE_UNVERIFIED,
     EtiquetteNorm,
     prompt_rule_sha256,
     prompt_rule_text,
@@ -33,18 +32,13 @@ def test_table_covers_the_three_etiquette_rules() -> None:
 
 
 def test_source_side_is_explicit_about_its_evidence() -> None:
-    # A row is either visibly unverified (no section sha) or carries the sha that was
-    # checked against the document. Prompt-sha stability alone proves nothing about the
-    # document (PR #720 gate round 1, Obj-1-14), so the table must say which it is.
+    # Prompt-sha stability alone proves nothing about the document (PR #720 gate round
+    # 1, Obj-1-14). No source-side check exists yet, so the table carries no field that
+    # could claim one; each row says where its section came from (PR #721 Obj-1-8).
     for norm in ETIQUETTE_NORMS:
         assert norm.source_section_basis
-        if norm.source_status == SOURCE_UNVERIFIED:
-            assert norm.source_section_sha256 is None
-        else:
-            assert norm.source_section is not None
-            sha = norm.source_section_sha256
-            assert sha is not None and len(sha) == 64
-            assert all(c in "0123456789abcdef" for c in sha)
+    assert "source_section_sha256" not in EtiquetteNorm.__dataclass_fields__
+    assert "source_status" not in EtiquetteNorm.__dataclass_fields__
 
 
 def test_rule_text_is_bounded_by_the_next_rule_and_output_shape() -> None:

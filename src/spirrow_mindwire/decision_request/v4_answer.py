@@ -69,20 +69,32 @@ def refer_back_diagnostic(kind: ReferBackKind) -> str:
     return f"referred back to the agents ({kind.value})"
 
 
+TIER_C_SUBSTITUTED_REASON = (
+    "This question is Tier-C: only a human may decide it, so the agents must not settle "
+    "it themselves. Add the information a human needs to decide it, then ask again."
+)
+"""The reason a Tier-C substitution carries in place of the model's own. The model's
+``means_only`` reason tells the agents to choose the means themselves, which is exactly
+what a Tier-C question forbids, so it is not carried over (PR #721 gate round 1, Obj-1-1).
+Pinned by tests/test_v4_answer.py::test_tier_c_substitution_drops_a_delegating_reason."""
+
+
 def substitute_for_tier_c(refer_back: ReferBack) -> ReferBack:
     """The refer-back as it stands on a Tier-C head: ``means_only`` becomes
-    ``needs_supplement`` (rev.2 §2: a Tier-C question is never one the agents may settle
-    themselves); any other kind is returned unchanged.
+    ``needs_supplement`` with the fixed :data:`TIER_C_SUBSTITUTED_REASON` (rev.2 §2: a
+    Tier-C question is never one the agents may settle themselves); any other kind is
+    returned unchanged.
 
     The one place this rule lives (PR #720 gate round 1, Obj-1-11); the CLI applies it
     where the head's full body is known. Pinned by
-    tests/test_v4_answer.py::test_tier_c_substitution.
+    tests/test_v4_answer.py::test_tier_c_substitution and
+    tests/test_v4_answer.py::test_tier_c_substitution_drops_a_delegating_reason.
     """
     if refer_back.kind is not ReferBackKind.MEANS_ONLY:
         return refer_back
     return ReferBack(
         kind=ReferBackKind.NEEDS_SUPPLEMENT,
-        reason=refer_back.reason,
+        reason=TIER_C_SUBSTITUTED_REASON,
         goal_msg_id=refer_back.goal_msg_id,
         tier_c_substituted=True,
     )
@@ -103,13 +115,16 @@ def validate_v4_answer(
 
     - a decoded answer that is not a JSON object (an array, ``null``, a scalar);
     - ``route`` missing or not one of ``human`` / ``refer_back``;
-    - human route: anything the v3 shape check rejects, fewer than 2 options, a
+    - human route: an empty ``tail_msg_ids`` (rule 5 needs a tail fact behind the
+      recommendation, and an empty tail has none), anything the v3 shape check
+      rejects, fewer than 2 options, a
       missing / blank ``recommendation``, a recommendation that names no option, a
       blank ``recommendation_reason``;
     - refer_back route: an unknown ``kind``, a blank ``reason``, any of
       ``question`` / ``options`` / ``recommendation`` / ``recommendation_reason``
-      present with any non-null value (an empty string or list included), and for
-      ``means_only`` a ``goal_msg_id`` that is not one of ``tail_msg_ids``.
+      present with any non-null value (an empty string or list included), a non-null
+      ``goal_msg_id`` that is not a non-blank string in ``tail_msg_ids`` (either kind),
+      and for ``means_only`` a missing ``goal_msg_id``.
 
     The Tier-C substitution is not done here: see :func:`substitute_for_tier_c`.
     """
@@ -117,6 +132,11 @@ def validate_v4_answer(
         raise DecisionComposerError(f"v4 answer must be a JSON object; got {type(answer).__name__}")
     route = answer.get("route")
     if route == ROUTE_HUMAN:
+        if not tail_msg_ids:
+            raise DecisionComposerError(
+                "v4 human answer with an empty tail: no tail fact can support the "
+                "recommendation (rule 5) — answer refer_back/needs_supplement instead"
+            )
         return _validate_human(answer, tail_used=tail_used)
     if route == ROUTE_REFER_BACK:
         return _validate_refer_back(answer, tail_msg_ids=tail_msg_ids)
@@ -157,8 +177,16 @@ def _validate_refer_back(
     if not isinstance(reason, str) or not reason.strip():
         raise DecisionComposerError("v4 refer_back has an empty reason")
     goal_raw = answer.get("goal_msg_id")
-    goal = goal_raw.strip() if isinstance(goal_raw, str) and goal_raw.strip() else None
-    if kind is ReferBackKind.MEANS_ONLY and (goal is None or goal not in tail_msg_ids):
+    goal: str | None = None
+    if goal_raw is not None:
+        # Every supplied goal, whatever the kind, must be a message of the tail
+        # (PR #721 gate round 1, Obj-1-4).
+        if not isinstance(goal_raw, str) or goal_raw.strip() not in tail_msg_ids:
+            raise DecisionComposerError(
+                f"v4 refer_back goal_msg_id must be null or a msg-id in the tail; got {goal_raw!r}"
+            )
+        goal = goal_raw.strip()
+    if kind is ReferBackKind.MEANS_ONLY and goal is None:
         raise DecisionComposerError(
             f"v4 means_only must cite a goal_msg_id present in the tail; got {goal_raw!r}"
         )
@@ -169,6 +197,7 @@ __all__ = [
     "REFER_BACK_EXTRAS_KEYS",
     "ROUTE_HUMAN",
     "ROUTE_REFER_BACK",
+    "TIER_C_SUBSTITUTED_REASON",
     "ReferBack",
     "refer_back_diagnostic",
     "substitute_for_tier_c",

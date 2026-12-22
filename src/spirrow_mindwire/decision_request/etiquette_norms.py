@@ -10,15 +10,15 @@ two sides instead:
   ``_SYSTEM_PROMPT_V4``, normalised by :func:`prompt_rule_text`. Changing a rule's
   wording changes its row, so a review sees which etiquette mapping moved. Pinned by
   ``tests/test_etiquette_norms.py::test_prompt_rule_shas_match_the_table``.
-* **Source side** (development PC and the loop host's preflight, skipped in CI): the
-  sha of each whole cited section of the source, reported as ``match`` / ``drift`` /
-  ``unreadable``. That check is NOT built yet.
+* **Source side** (design rev.3 §4: the sha of each whole cited section of the source,
+  reported as ``match`` / ``drift`` / ``unreadable``): NOT built. No row of this table
+  has been checked against the document.
 
-The source-side columns are deliberately EMPTY. The implementer who wrote this table
-could not read the source document, so neither the section each rule maps to (beyond
-what msg-12790 states) nor any section sha has been taken from it. Each such cell is
-``None`` with :data:`SOURCE_UNVERIFIED` as its status; whoever can read the document
-fills them in, quoting it, and the PR gate checks the quotes (rev.2 §4).
+Every row is therefore UNVERIFIED against the source (:data:`SOURCE_UNVERIFIED`). The
+implementer who wrote this table could not read the source document, so no section
+beyond what msg-12790 states has been taken from it. The fields for a source-side
+section sha and its status are added together with the check that produces them, not
+before (PR #721 gate round 1, Obj-1-8).
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ SOURCE_DOC_PATH = "docs/platform/question-etiquette.md"
 SOURCE_DOC_VERSION = "1.1"
 
 SOURCE_UNVERIFIED = "unverified"
-"""Status of a source-side cell nobody has yet checked against the document."""
+"""The source-side status of every row: nobody has checked it against the document."""
 
 
 @dataclass(frozen=True)
@@ -54,11 +54,6 @@ class EtiquetteNorm:
     source_section_basis: str
     """Where :attr:`source_section` comes from, or why it is empty."""
 
-    source_section_sha256: str | None = None
-    """Normalised sha of the whole source section. Not read: always ``None`` for now."""
-
-    source_status: str = SOURCE_UNVERIFIED
-
 
 ETIQUETTE_NORMS: tuple[EtiquetteNorm, ...] = (
     EtiquetteNorm(
@@ -70,7 +65,7 @@ ETIQUETTE_NORMS: tuple[EtiquetteNorm, ...] = (
     ),
     EtiquetteNorm(
         prompt_rule=11,
-        prompt_rule_sha256="ee95926aafe28bf891fa83c083001127d8311ff4b65de0eab0efaa71442f0145",
+        prompt_rule_sha256="fa61f95710f09d45a859d919cbeff2caef1f5fa090daf83859479dffff037008",
         etiquette_rule=(
             "Ask for a goal or a trade-off between results, not a choice of means; "
             "rewrite a means question into results, or refer it back."
