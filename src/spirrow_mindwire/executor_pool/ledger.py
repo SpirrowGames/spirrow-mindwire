@@ -10,11 +10,14 @@ the same selection path (§7 (d): "D1 ... を、この選択を通らない別�
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
 from ..config import EXECUTOR_CAPABILITY_WILDCARD, ExecutorConfig
+
+logger = logging.getLogger(__name__)
 
 Transport = Literal["local", "remote"]
 
@@ -95,6 +98,11 @@ def build_ledger(
     (ii) every sweep project is served by some executor — otherwise adding a ledger would leave a
          project that is silently never dispatched.
 
+    A ``transport = "remote"`` row whose ``projects`` is not exactly one project is dropped with
+    a warning before (ii) runs (msg-12452 §2: Magickit's one ``free_slots`` per executor cannot
+    describe two projects' free capacity), so a project it alone served fails (ii). Pinned by
+    ``tests/test_executor_pool_ledger.py::test_remote_row_with_two_projects_is_dropped``.
+
     Pinned by ``tests/test_executor_pool_ledger.py``.
     """
     if not executors:
@@ -106,6 +114,15 @@ def build_ledger(
                 f"[executors.{name}] is transport='local' but this machine is {hostname!r}: the "
                 "local executor must be the Conductor's own machine"
             )
+        if cfg.transport == "remote" and len(set(cfg.projects)) != 1:
+            logger.warning(
+                "[executors.%s] is transport='remote' with projects %s: a remote executor serves "
+                "exactly one project (its report carries one free_slots); it is left out of the "
+                "ledger",
+                name,
+                sorted(set(cfg.projects)),
+            )
+            continue
         rows.append(
             Executor(
                 name=name,
