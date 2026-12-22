@@ -57,3 +57,31 @@ def test_explicit_empty_capabilities_satisfy_only_empty_requires() -> None:
     assert local is not None
     assert local.satisfies(frozenset())
     assert not local.satisfies(frozenset({"ue"}))
+
+
+def test_remote_row_with_two_projects_is_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    ledger = build_ledger(
+        {
+            "sg-tomtebo-01": ExecutorConfig(projects=("p",)),
+            "sg-proof-dev-01": ExecutorConfig(transport="remote", projects=("p", "q")),
+            "sg-voxel-dev-01": ExecutorConfig(transport="remote", projects=("q",)),
+        },
+        hostname="sg-tomtebo-01",
+        sweep_projects=["p", "q"],
+    )
+    assert ledger.get("sg-proof-dev-01") is None
+    remote = ledger.get("sg-voxel-dev-01")
+    assert remote is not None and remote.transport == "remote"
+    assert "exactly one project" in caplog.text
+
+
+def test_project_served_only_by_a_dropped_remote_row_is_refused() -> None:
+    with pytest.raises(LedgerError, match=r"\['q'\]"):
+        build_ledger(
+            {
+                "sg-tomtebo-01": ExecutorConfig(projects=("p",)),
+                "sg-proof-dev-01": ExecutorConfig(transport="remote", projects=("p", "q")),
+            },
+            hostname="sg-tomtebo-01",
+            sweep_projects=["p", "q"],
+        )

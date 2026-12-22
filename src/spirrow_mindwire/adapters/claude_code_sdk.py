@@ -71,7 +71,9 @@ from ..exceptions import (
 )
 from ..gh_write_guard import P1_PROMPT_BLOCK
 from ..magickit.client import McpToolCaller
+from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
+from ..question_etiquette import QuestionEtiquette, join_prompt
 from ..thread_context import build_turn_prompt
 from ..ulid_util import new_ulid
 from ..value_objects import (
@@ -500,6 +502,8 @@ class ClaudeCodeSdkAdapter:
         spawn_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         readonly_mcp: McpToolCaller | None = None,
         deploy_facts: DeployFactsSources | None = None,
+        obligations: ObligationsManifest | None = None,
+        etiquette: QuestionEtiquette | None = None,
     ) -> None:
         self._cwd = cwd
         # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
@@ -512,7 +516,20 @@ class ClaudeCodeSdkAdapter:
         # in ``allowed_tools``. ``None`` attaches nothing. The ``can_use_tool`` guard must admit
         # the same names; the composition root (``build_proposer``) wires both together.
         self._readonly_mcp = readonly_mcp
-        self._system_prompt = system_prompt
+        # T-question-etiquette-obligations-and-jev PR-1 (Bohr msg-12840 D-2): the proposer renders
+        # its loop-readable obligations, injected by the composition root (``build_proposer``) the
+        # same way as the other two roles. ``None`` (or a manifest with no proposer entry) leaves
+        # the prompt exactly as given.
+        proposer_obligations = (
+            "" if obligations is None else obligations.render_role_obligations(Role.PROPOSER)
+        )
+        self._system_prompt = (
+            f"{system_prompt}\n\n{proposer_obligations}" if proposer_obligations else system_prompt
+        )
+        # The QUESTION ETIQUETTE block, read at every spawn (= every turn) from the latest revision
+        # the docs clone has fetched, and appended to that session's prompt only. ``None``
+        # appends nothing.
+        self._etiquette = etiquette
         self._builtin_tools = list(builtin_tools)
         # The budget for ``connect()`` in ``spawn``. The implementer's number, and a constructor
         # argument only: no environment override (Bohr msg-5053 D-4).
@@ -543,6 +560,9 @@ class ClaudeCodeSdkAdapter:
         telemetry = TurnTelemetryState()
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
+        etiquette_block = (
+            "" if self._etiquette is None else await asyncio.to_thread(self._etiquette.render)
+        )
         if self._readonly_mcp is not None:
             # Built per session: its read events go to this session's ``on_event_log``.
             mcp_servers[READONLY_SERVER_NAME] = build_readonly_mcp_server(
@@ -557,7 +577,7 @@ class ClaudeCodeSdkAdapter:
         options = ClaudeAgentOptions(
             cwd=self._cwd,
             # Through a file, as the other two roles do (see ``_command_line``).
-            system_prompt=system_prompt_file(self._system_prompt),
+            system_prompt=system_prompt_file(join_prompt(self._system_prompt, etiquette_block)),
             # ``tools=[]`` DISABLES every built-in (SDK 0.1.77 -> ``--tools ""``).
             # It is not "expose only what allowed_tools names" — that reading is
             # what left the implementer with no hands until T37 #1, and it is why

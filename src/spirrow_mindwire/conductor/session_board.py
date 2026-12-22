@@ -564,22 +564,30 @@ class SessionBoard:
         return False
 
     def report_row_open(
-        self, claim: SessionClaim, cause: str, exit_confirmed: bool | None = None
+        self,
+        claim: SessionClaim,
+        cause: str,
+        exit_confirmed: bool | None = None,
+        *,
+        reason: str | None = None,
     ) -> None:
         """Log and hand to the sink one row this run leaves open (D-2). Never raises.
 
         Synchronous on purpose: it runs from ``Conductor.run``'s cleanup ``finally``, where a
         cancel must not cut it short. Pinned by
         tests/test_conductor_session_board_wiring.py::test_row_open_notice_has_no_token.
+        ``reason`` (only for ``cleanup_incomplete``: how the end attempt ended, msg-13038 §1)
+        goes to the log line only; the notice handed to the sink is unchanged.
         """
         logger.warning(
             "session_board.row_left_open uuid=%s thread=%s identity=%s cause=%s "
-            "exit_confirmed=%s — needs a person to check",
+            "exit_confirmed=%s%s — needs a person to check",
             claim.cc_session_uuid,
             claim.thread_id,
             claim.identity,
             cause,
             exit_confirmed,
+            "" if reason is None else f" reason={reason}",
         )
         if self._row_open_sink is None:
             return
