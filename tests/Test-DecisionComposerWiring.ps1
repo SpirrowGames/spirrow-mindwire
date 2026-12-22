@@ -2019,6 +2019,19 @@ function Get-OperatorWorkMaterial {
     $script:opLookupCalls++
     return $script:opLookupReturn
 }
+# PR #730 gate round 3, Obj-3-1: an exception escaping Push-OperatorWorkMaterial (here from
+# New-MaterialUrl) reaches Send-HumanParkAlert's wrapper-error record, which stays one line,
+# and the raw ping still fires.
+$script:opLookupReturn = @{ fields = $opFields; skip = $null; error = $null }
+$savedNewMaterialUrl = ${function:New-MaterialUrl}
+function New-MaterialUrl { param([string]$Project, [string]$ThreadId) throw "invalid configuration`r`nadditional details`nmore" }
+Invoke-OpAlert
+Set-Item -Path function:New-MaterialUrl -Value $savedNewMaterialUrl
+Check 'one line: wrapper error -> no PUT' 0 $script:materialCallCount
+Check 'one line: wrapper error -> the ping still fires' 1 $script:notificationCallCount
+Check 'one line: wrapper error -> one Write-Log call' 1 $script:logLines.Count
+CheckTrue 'one line: wrapper error -> no line break in the message' (-not ("$($script:logLines[0])" -match "[`r`n]")) "$($script:logLines[0])"
+CheckTrue 'one line: wrapper error -> text kept' ("$($script:logLines[0])" -match '^operator material push FAILED \(local, wrapper error\): p/T-op — invalid configuration additional details more — ') "$($script:logLines[0])"
 
 # precedents_hash on the operator-work PUT: only the pv1 form is sent.
 $script:opLookupReturn = @{ fields = [PSCustomObject]@{ head_msg_id = 'msg-9'; parked_lane = 'operator_work'; operator_task = 't'; precedents_state = 'ok'; precedents_hash = $pv1; precedents_injected_hash = $pv1 }; skip = $null; error = $null }
@@ -2122,6 +2135,13 @@ Check 'real op: skip not a string -> error' 'skip is not a string' $g.error
 $script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": null, "skip": "s"}'; stderr = ''; error = $null }
 $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'
 Check 'real op: null fields falls through to skip' 's' $g.skip
+# PR #730 gate round 3, Obj-3-2: Parse accepts an escaped unpaired surrogate; GetString() throws.
+$script:probeReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = '{"fields": {"head_msg_id": "msg-9", "operator_task": "\uD800"}}'; stderr = ''; error = $null }
+$g = $null
+try { $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'; $threw = $false } catch { $threw = $true }
+CheckTrue 'real op: unpaired surrogate -> does not throw' (-not $threw)
+Check 'real op: unpaired surrogate -> output unparseable' 'output unparseable' $g.error
+CheckTrue 'real op: unpaired surrogate -> no fields' ($null -eq $g.fields)
 # PR #730 gate round 2, Obj-2-1: a multi-line stderr (a traceback) becomes one line in the error.
 $script:probeReturn = @{ ok = $false; timedOut = $false; code = 1; stdout = ''; stderr = "Traceback (most recent call last):`r`n  File `"x.py`", line 1`n`u{2028}ValueError: boom`n"; error = $null }
 $g = & $script:realGetOperatorWorkMaterial -Project 'p' -ThreadId 'T-a'

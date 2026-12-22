@@ -5846,9 +5846,11 @@ function Get-PrecedentsHashField {
 }
 
 # The operator-material lookup's stdout, read as the narrow protocol operator_material.py emits
-# (PR #730 gate round 1 Obj-1-2, round 2 Obj-2-3): one JSON object carrying either `fields` (an
-# object whose values are strings or null) or `skip` (a string). Nothing else is accepted, so the
-# wrapper maintains no general deserializer. System.Text.Json is used because pwsh's
+# (PR #730 gate round 1 Obj-1-2, round 2 Obj-2-3): one JSON object carrying `fields` (an object
+# whose values are strings or null) or `skip` (a string). A non-null `fields` wins and `skip` is
+# then not read; with no usable `fields`, `skip` must be a string. Other top-level keys are
+# ignored (round 3, Obj-3-3). No other value kinds are converted, so the wrapper maintains no
+# general deserializer. System.Text.Json is used because pwsh's
 # ConvertFrom-Json turns an ISO-8601-looking string into a [datetime] (-DateKind String exists only
 # from pwsh 7.5); GetString() returns every value exactly as written. Returns
 # @{ fields = <PSCustomObject>|$null; skip = $string|$null; error = $string|$null }. Never throws.
@@ -5883,6 +5885,10 @@ function ConvertFrom-OperatorMaterialJson {
         }
         return @{ fields = $null; skip = $null; error = 'output has neither fields nor skip' }
     }
+    # A value can pass Parse and still fail to decode (an escaped unpaired surrogate such as
+    # "\uD800" throws in GetString()); that is unparseable output too (PR #730 gate round 3,
+    # Obj-3-2). Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: unpaired surrogate').
+    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
     finally { $doc.Dispose() }
 }
 
@@ -6830,7 +6836,9 @@ function Send-HumanParkAlert {
             }
             catch {
                 Confirm-LogWorthKeeping
-                Write-Log "operator material push FAILED (local, wrapper error): $Key — $($_.Exception.Message) — 通知は継続"
+                # One line like every other operator-material outcome (PR #730 gate round 3, Obj-3-1).
+                # Pinned in tests/Test-DecisionComposerWiring.ps1 ('one line: wrapper error ...').
+                Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (local, wrapper error): $Key — $($_.Exception.Message) — 通知は継続")
             }
         }
         Send-NotificationIfChanged -State $NotifyState -Key $Key `
