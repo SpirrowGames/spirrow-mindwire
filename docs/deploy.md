@@ -510,14 +510,19 @@ its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
      is then `git@github-spirrow-docs-ro:SpirrowGames/spirrow-docs.git`.
    - **Check the host key before trusting it**, and collect it without authenticating
      (`ssh-keyscan` cannot use the proxy):
-     1. `ssh -o PubkeyAuthentication=no -o UserKnownHostsFile=<tmp> -o StrictHostKeyChecking=accept-new -T github-spirrow-docs-ro`
-        — the authentication failure here is expected; only the host key is wanted.
+     1. `ssh -o BatchMode=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o UserKnownHostsFile=<tmp> -o StrictHostKeyChecking=accept-new -T github-spirrow-docs-ro`
+        — the authentication failure here is expected; only the host key is wanted. Every
+        authentication method is off and `BatchMode=yes` forbids any prompt, so nothing (no key
+        signature, no password, no keyboard-interactive answer) is offered to a host whose key has
+        not been checked yet.
      2. `ssh-keygen -lf <tmp>` and compare the ED25519 fingerprint with GitHub's published one
         (docs.github.com "GitHub's SSH key fingerprints" and `ssh_key_fingerprints.SHA256_ED25519`
         in `https://api.github.com/meta`). If they differ, stop and report.
      3. Only when they match, append the line to `~/.ssh/known_hosts`, delete `<tmp>`, then
         authenticate normally: `ssh -o BatchMode=yes -T github-spirrow-docs-ro` answers
-        `Hi SpirrowGames/spirrow-docs! You've successfully authenticated, …`.
+        `Hi SpirrowGames/spirrow-docs! You've successfully authenticated, …`. That command exits
+        with status 1 even on success, because GitHub offers no shell; the greeting, not the exit
+        status, is the success signal.
 2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
 3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present. Also check
    `[decider.tierc.source].docs_path`: if it is set to the earlier default
