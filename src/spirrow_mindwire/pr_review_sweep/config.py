@@ -144,10 +144,28 @@ class ProjectEntry:
 
 
 @dataclass(frozen=True)
+class DesignThread:
+    """A ``pr-review``-tagged thread that is a design discussion, not a PR's ledger.
+
+    The scheduled sweep (``scheduled.py``) passes over such a thread only while its title
+    names no PR (T-pr-review-threads-outlive-their-prs msg-11703 §1 item 3). ``reason`` is
+    required and must not be a placeholder: being listed and having no PR in the title is
+    not by itself evidence the thread is not a ledger (naysayer go after msg-11703), so each
+    entry carries the evidence that it is a design thread.
+    """
+
+    project: str
+    thread_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class SweepConfig:
     """The parsed file. Ordered as written so the sweep's output order is stable."""
 
     entries: tuple[ProjectEntry, ...]
+    #: Optional ``design_threads`` table; empty when the key is absent.
+    design_threads: tuple[DesignThread, ...] = ()
 
     def entry_for_project(self, project: str) -> ProjectEntry | None:
         for entry in self.entries:
@@ -229,7 +247,31 @@ def parse_sweep_config(payload: Any) -> SweepConfig:
                 ),
             )
         )
-    return SweepConfig(entries=tuple(entries))
+    return SweepConfig(entries=tuple(entries), design_threads=_parse_design_threads(payload))
+
+
+def _parse_design_threads(payload: dict[str, Any]) -> tuple[DesignThread, ...]:
+    raw = payload.get("design_threads")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SweepConfigError("'design_threads' must be a JSON array (or be omitted)")
+    out: list[DesignThread] = []
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(raw):
+        where = f"design_threads[{index}]"
+        if not isinstance(item, dict):
+            raise SweepConfigError(f"{where}: must be a JSON object")
+        project = _require_str(item, "project", where)
+        thread_id = _require_str(item, "thread_id", where)
+        reason = _require_str(item, "reason", where)
+        if reason.casefold() in _PLACEHOLDER_JUSTIFICATIONS:
+            raise SweepConfigError(f"{where}: 'reason' is a placeholder ({reason!r})")
+        if (project, thread_id) in seen:
+            raise SweepConfigError(f"{where}: duplicate {project}/{thread_id}")
+        seen.add((project, thread_id))
+        out.append(DesignThread(project, thread_id, reason))
+    return tuple(out)
 
 
 def load_sweep_config(path: Path) -> SweepConfig:
@@ -247,6 +289,7 @@ def load_sweep_config(path: Path) -> SweepConfig:
 
 __all__ = [
     "SUPPORTED_SCHEMA_VERSION",
+    "DesignThread",
     "GateActiveSince",
     "ProjectEntry",
     "SweepConfig",

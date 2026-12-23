@@ -388,7 +388,7 @@ def _classify_exception(exc: BaseException, timeout_s: float) -> tuple[FailureKi
     return "terminal", _cap(str(exc)), "other"
 
 
-PreflightCheck = Literal["P0", "P1", "P2", "P3", "unexpected", "config"]
+PreflightCheck = Literal["P0", "P1", "P2", "P3", "P4", "unexpected", "config"]
 """Which pre-spawn check refused the run (T-preflight-failure-counts-toward-stall D-1).
 
 ``"config"`` is the D-2' inventory's finding: a daemon configuration error (``load_settings``,
@@ -1284,6 +1284,223 @@ def _ruleset_actively_enforces(
 
 
 # --------------------------------------------------------------------------- #
+# P4 — the develop branch flow (T-enforce-develop-branch-flow-all-repos D2)
+# --------------------------------------------------------------------------- #
+#
+# Design: Bohr msg-11656 §D2 (v0.1), Obj-1-4 / Obj-1-7 answered in msg-11658 (v0.2), unchanged
+# through v0.8 (msg-11662 / 11664), S2 scope msg-11711, Einstein go msg-11870 / msg-11965.
+#
+# * P4a — develop exists on the remote, and the clone has ``refs/remotes/origin/develop``.
+#   Whether develop exists is asked of the REMOTE (``git ls-remote --exit-code --heads origin
+#   refs/heads/develop``), not read off the clone's tracking refs: a clone whose configured fetch
+#   refspec names only ``main`` (``git clone --single-branch``) fetches successfully without
+#   ever obtaining develop, and a tracking-ref check would then ask a human to create a branch
+#   that exists (PR #693 gate round 1 Obj-2). When the remote has develop, the tracking ref is
+#   fetched explicitly (``+refs/heads/develop:refs/remotes/origin/develop``), whatever the
+#   refspec, because that clone ref is what gh guard D1 reads (``gh_develop_missing``). A develop
+#   deleted on the remote is caught by the remote probe itself (Obj-1-7), so P4 no longer runs a
+#   broad ``git fetch --prune origin`` first (PR #693 gate round 2 Obj-3: it only spent the
+#   shared deadline). The probe and the explicit fetch are each capped by what remains of ONE
+#   deadline fixed at entry, the same one P4b/P4c's API calls share, so together they cannot run
+#   past it; an exhausted budget defers. A fetch or probe that FAILED is not evidence that
+#   develop is missing (Obj-1-4): it defers the run as ``develop_check_unavailable`` (exit 11, no
+#   "create develop" task, the next tick checks again). Only the remote answering "no such
+#   branch" (ls-remote exit 2) refuses the run as ``develop_branch_missing`` (exit 13), with the
+#   same "create develop" HUMAN-TASK text as D1.
+# * P4b — the repository's default branch is ``main``.
+# * P4c — no ruleset applies to ``develop`` (``rules/branches/develop`` is empty): a ruleset on
+#   develop stops the loop merging there (docs/onboarding-a-project.md).
+#
+# A failing project's role is not started; other projects are not affected, because each run
+# is one project's clone. P4 runs after :func:`preflight_gate` passed, from
+# ``loop_runner._preflight``, and is a separate function so P0-P3's callers and their fixtures
+# are unchanged. It re-reads ``repos/<o>/<r>`` for P4b (one more API call per run) rather than
+# changing what ``preflight_gate`` returns.
+
+DEVELOP_BRANCH = "develop"
+REQUIRED_DEFAULT_BRANCH = "main"
+DEVELOP_BRANCH_MISSING = "develop_branch_missing"
+DEVELOP_CHECK_UNAVAILABLE = "develop_check_unavailable"
+# The explicit fetch that refreshes ``origin/develop`` whatever the clone's configured refspec.
+# MERGE-SELF's procedure (conductor.gate_records.MERGE_SELF_INSTRUCTION) fetches with the same
+# refspec, so a single-branch clone P4 admits never merges against a stale develop
+# (tests/test_preflight_p4_develop.py::
+# test_real_git_single_branch_clone_refreshes_develop_after_preflight).
+DEVELOP_TRACKING_REFSPEC = "+refs/heads/develop:refs/remotes/origin/develop"
+# The cap for ONE git operation; each is further capped by what remains of the shared deadline.
+P4_FETCH_TIMEOUT_S = 120.0
+
+GitRunner = Callable[[Path, list[str], float], None]
+"""Run ``git -C repo_dir <args>`` with a timeout; raise on a non-zero exit or a timeout."""
+
+RemoteBranchProbe = Callable[[Path, str, float], bool]
+"""Does ``origin`` of ``repo_dir`` have the branch? ``False`` only when the remote answered that it
+has no such branch; any other failure (unreachable, auth, timeout) raises."""
+
+RefReader = Callable[[Path, str], bool]
+"""Does ``repo_dir`` hold the fully-qualified ref? ``False`` only when git says it is absent;
+any other failure raises."""
+
+
+def _develop_missing_text(owner_repo: str) -> str:
+    return (
+        f"{DEVELOP_BRANCH_MISSING}: preflight P4a failed: {owner_repo} has no `develop` branch "
+        f"(`git ls-remote --heads origin refs/heads/develop` answered: no such branch). "
+        f"The role is NOT started; do not fall back to main. "
+        f"HUMAN-TASK: {owner_repo} に main の先端から develop を作る "
+        f"(default branch は main のまま、develop を名指しする ruleset は作らない; "
+        f"docs/branch-flow.md). The next fetch picks it up."
+    )
+
+
+def preflight_develop_flow(
+    repo_dir: Path,
+    *,
+    api_caller: ApiCaller | None = None,
+    remote_reader: RemoteReader | None = None,
+    git_runner: GitRunner | None = None,
+    ref_reader: RefReader | None = None,
+    remote_branch_probe: RemoteBranchProbe | None = None,
+    clock: Clock | None = None,
+    sleep: Sleep | None = None,
+    deadline_s: float = PREFLIGHT_DEADLINE_S,
+) -> None:
+    """P4a/P4b/P4c. Raise :class:`PreflightError` (check P4, exit 13) on a confirmed
+    violation, :class:`PreflightDeferredError` (exit 11) when it could not be confirmed.
+
+    Pinned by tests/test_preflight_p4_develop.py.
+    """
+    api = api_caller or _default_api_caller
+    remotes_of = remote_reader or _default_remote_reader
+    run_git = git_runner or _default_git_runner
+    has_ref = ref_reader or _default_ref_reader
+    remote_has = remote_branch_probe or _default_remote_branch_probe
+    now = clock or time.monotonic
+    deadline = now() + deadline_s
+    fetcher = _P1Fetcher(api, deadline=deadline, clock=now, sleep=sleep or time.sleep)
+
+    repos: dict[tuple[str, str], None] = {}
+    for _name, url in remotes_of(repo_dir):
+        m = _SPIRROWGAMES_REPO_RE.match(url)
+        if m:  # P2/P1 already refused any remote that does not parse
+            repos[(m["owner"], m["repo"])] = None
+    slug = ", ".join(f"{o}/{r}" for o, r in repos) or str(repo_dir)
+    first_owner, first_repo = next(iter(repos), ("", str(repo_dir)))
+
+    # P4a. The remote is the authority on whether develop exists; the clone's tracking ref is
+    # then fetched explicitly, so a narrow fetch refspec cannot hide it.
+    def _unavailable(endpoint: str, exc: BaseException) -> PreflightDeferredError:
+        return PreflightDeferredError(
+            owner=first_owner,
+            repo=first_repo,
+            endpoint=endpoint,
+            attempts=1,
+            last_stderr=_cap(str(exc) or type(exc).__name__),
+            reason=DEVELOP_CHECK_UNAVAILABLE,
+            checked=[],
+            unchecked=["refs/remotes/origin/develop"],
+        )
+
+    def _git_timeout(endpoint: str) -> float:
+        # PR #693 gate round 2 Obj-3: every git operation is capped by what is left of the ONE
+        # shared deadline fixed at entry, so the operations together cannot run past it; an
+        # exhausted budget defers like a failed fetch (never "develop is missing")
+        # (tests/test_preflight_p4_develop.py::test_git_operations_share_the_deadline,
+        # tests/test_preflight_p4_develop.py::test_exhausted_deadline_defers_before_the_fetch).
+        remaining = deadline - now()
+        if remaining <= 0:
+            raise _unavailable(endpoint, TimeoutError("preflight shared deadline reached"))
+        return min(P4_FETCH_TIMEOUT_S, remaining)
+
+    probe_endpoint = "git ls-remote --heads origin refs/heads/develop"
+    probe_timeout = _git_timeout(probe_endpoint)
+    try:
+        on_remote = remote_has(repo_dir, DEVELOP_BRANCH, probe_timeout)
+    except Exception as exc:
+        raise _unavailable(probe_endpoint, exc) from exc
+    if not on_remote:
+        raise PreflightError(_develop_missing_text(slug), check="P4")
+    tracking = f"refs/remotes/origin/{DEVELOP_BRANCH}"
+    fetch_endpoint = f"git fetch origin {DEVELOP_TRACKING_REFSPEC}"
+    fetch_timeout = _git_timeout(fetch_endpoint)
+    try:
+        run_git(repo_dir, ["fetch", "origin", DEVELOP_TRACKING_REFSPEC], fetch_timeout)
+    except Exception as exc:
+        raise _unavailable(fetch_endpoint, exc) from exc
+    try:
+        present = has_ref(repo_dir, tracking)
+    except Exception as exc:
+        raise PreflightError(
+            f"preflight P4a failed: could not read {tracking} in {repo_dir}: "
+            f"{_cap(str(exc))}. Fail-closed.",
+            check="P4",
+        ) from exc
+    if not present:
+        # The remote has develop and the explicit fetch succeeded, yet the ref is absent: an
+        # unexplained clone state, not a missing branch. Defer; never ask for develop to be made.
+        raise _unavailable(
+            f"git show-ref {tracking}",
+            RuntimeError(f"{tracking} absent after an explicit fetch of an existing develop"),
+        )
+
+    # P4b / P4c, per repo the remotes name.
+    undetermined: list[_Undetermined] = []
+    problems: list[str] = []
+    for owner, repo in repos:
+        meta = fetcher.fetch(f"repos/{owner}/{repo}")
+        if meta.kind == "undetermined":
+            undetermined.append(_Undetermined(owner, repo, meta.endpoint, meta.reason))
+            continue
+        if meta.kind == "terminal":
+            problems.append(
+                f"preflight P4b failed: could not fetch repos/{owner}/{repo}: "
+                f"{meta.detail}. Fail-closed."
+            )
+            continue
+        default_branch = meta.value.get("default_branch") if isinstance(meta.value, dict) else None
+        if default_branch != REQUIRED_DEFAULT_BRANCH:
+            problems.append(
+                f"preflight P4b failed: {owner}/{repo}'s default branch is {default_branch!r}, "
+                f"not 'main' (docs/branch-flow.md). Set it back to main."
+            )
+        rules = fetcher.fetch(f"repos/{owner}/{repo}/rules/branches/{DEVELOP_BRANCH}")
+        if rules.kind == "undetermined":
+            undetermined.append(_Undetermined(owner, repo, rules.endpoint, rules.reason))
+            continue
+        if rules.kind == "terminal":
+            problems.append(
+                f"preflight P4c failed: could not fetch rules for "
+                f"{owner}/{repo}@develop: {rules.detail}. Fail-closed."
+            )
+            continue
+        if not isinstance(rules.value, list) or rules.value:
+            ids = sorted(
+                {str(r.get("ruleset_id")) for r in rules.value if isinstance(r, dict)}
+                if isinstance(rules.value, list)
+                else {"?"}
+            )
+            problems.append(
+                f"preflight P4c failed: a ruleset applies to {owner}/{repo}@develop "
+                f"(ruleset ids {ids}); it stops the loop merging into develop. Remove develop "
+                f"from it (docs/onboarding-a-project.md)."
+            )
+    if problems:
+        raise PreflightError("\n".join(problems), check="P4")
+    if undetermined:
+        first = undetermined[0]
+        raise PreflightDeferredError(
+            owner=first.owner,
+            repo=first.repo,
+            endpoint=first.endpoint,
+            attempts=fetcher.attempts_total,
+            last_stderr=fetcher.last_detail,
+            reason=DEVELOP_CHECK_UNAVAILABLE,
+            checked=fetcher.checked,
+            unchecked=fetcher.unchecked,
+        )
+
+
+# --------------------------------------------------------------------------- #
 # Default I/O — subprocess-based; injectable for tests
 # --------------------------------------------------------------------------- #
 
@@ -1332,6 +1549,64 @@ def _default_hooks_path_reader(repo_dir: Path) -> str | None:
             proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
         )
     return proc.stdout.strip()
+
+
+def _default_git_runner(repo_dir: Path, args: list[str], timeout_s: float) -> None:
+    """``git -C repo_dir <args>``; raises on a non-zero exit (stderr carried) or a timeout."""
+    subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=timeout_s,
+    )
+
+
+def _default_remote_branch_probe(repo_dir: Path, branch: str, timeout_s: float) -> bool:
+    """``git ls-remote --exit-code --heads origin refs/heads/<branch>``: exit 0 present, exit 2
+    (no matching ref) absent, anything else — including a timeout — raises."""
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "ls-remote",
+            "--exit-code",
+            "--heads",
+            "origin",
+            f"refs/heads/{branch}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 2:
+        return False
+    raise subprocess.CalledProcessError(
+        proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+    )
+
+
+def _default_ref_reader(repo_dir: Path, ref: str) -> bool:
+    """``git show-ref --verify --quiet <ref>``: exit 0 present, 1 absent, anything else raises."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "show-ref", "--verify", "--quiet", ref],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise subprocess.CalledProcessError(
+        proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+    )
 
 
 def _default_api_caller(endpoint: str, timeout_s: float) -> Any:
@@ -1383,55 +1658,9 @@ def _default_git_toplevel(path: Path) -> Path | None:
         return None
 
 
-# --------------------------------------------------------------------------- #
-# Tier-C rules file drift — warning only (T-tier-c-six-articles-security-boundary msg-9912 A)
-# --------------------------------------------------------------------------- #
-
-
-def tierc_rules_drift(runtime: Path, template: Path | None = None) -> str | None:
-    """Compare the runtime Tier-C rules file with the packaged template; a warning or ``None``.
-
-    Design: Bohr msg-9912 A / msg-9914 Obj-1 / msg-9916 Obj-2-1 (Einstein msg-9913 / 9917: a
-    warning, never a refusal). Jev reads ``<data_dir>/config/tierc_rules.toml``, never the
-    template, and ``init-config`` never overwrites it, so a template update does not reach
-    production by itself. This names the gap at startup without stopping anything: the runtime
-    file may differ on purpose (``docs/deploy.md`` "Tier-C rules file (six articles)" records
-    why, and that record — not the absence of this warning — is what completes a deploy).
-
-    The comparison is on rule ids, ``text`` and ``note`` (as parsed), not on bytes, so comments
-    and formatting never warn. The message names both sha256 values and the ids missing from the
-    runtime file (``missing rule_6``), present only in it, or worded differently.
-
-    A runtime file that is missing or malformed raises the same
-    :class:`~spirrow_mindwire.decider.questions.TierCRulesError` the Decider's own load raises at
-    startup, so it is reported exactly as it is today; the caller decides what to do with it.
-    """
-    from .decider.questions import load_tierc_rules, tierc_rules_template_path
-
-    live = load_tierc_rules(runtime)
-    tpl = load_tierc_rules(template if template is not None else tierc_rules_template_path())
-    live_by_id = {r.id: (r.text, r.note) for r in live.rules}
-    tpl_by_id = {r.id: (r.text, r.note) for r in tpl.rules}
-    missing = [rid for rid in tpl_by_id if rid not in live_by_id]
-    extra = [rid for rid in live_by_id if rid not in tpl_by_id]
-    differ = [rid for rid in tpl_by_id if rid in live_by_id and live_by_id[rid] != tpl_by_id[rid]]
-    if not (missing or extra or differ):
-        return None
-    parts = [
-        f"tierc rules file {live.source} differs from the packaged template "
-        f"(runtime rules_sha256={live.sha256}, template rules_sha256={tpl.sha256})"
-    ]
-    if missing:
-        parts.append("missing " + ", ".join(missing))
-    if differ:
-        parts.append("worded differently " + ", ".join(differ))
-    if extra:
-        parts.append("not in the template " + ", ".join(extra))
-    parts.append('see docs/deploy.md "Tier-C rules file (six articles)"')
-    return "; ".join(parts)
-
-
 __all__ = [
+    "DEVELOP_BRANCH_MISSING",
+    "DEVELOP_CHECK_UNAVAILABLE",
     "PREFLIGHT_CALL_TIMEOUT_S",
     "PREFLIGHT_DEADLINE_S",
     "PREFLIGHT_DEFERRED_EXIT_CODE",
@@ -1455,6 +1684,6 @@ __all__ = [
     "emit_preflight_deferred_payload",
     "emit_preflight_ok",
     "emit_preflight_refused_payload",
+    "preflight_develop_flow",
     "preflight_gate",
-    "tierc_rules_drift",
 ]

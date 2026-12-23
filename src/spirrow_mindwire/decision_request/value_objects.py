@@ -238,6 +238,12 @@ class ComposerStatus(StrEnum):
     TIMEOUT = "timeout"
     ERROR = "error"
     EMPTY = "empty"
+    REFERRED = "referred"
+    """Prompt v4 only: the answer was a valid refer-back, not a card (no ``output``).
+
+    The refer-back itself travels in ``extras`` (``composer_route``, ``refer_back_kind``,
+    ``refer_back_reason``, ``refer_back_goal``). A reader that knows only ``ok`` treats
+    it like any other non-ok status and shows no card."""
 
 
 @dataclass(frozen=True)
