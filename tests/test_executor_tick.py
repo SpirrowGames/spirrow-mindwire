@@ -554,10 +554,14 @@ def test_refused_heartbeat_is_not_resent(tmp_path: Path) -> None:
 
     def during() -> None:
         _wait_for(port, 1)()
-        time.sleep(0.1)
+        # The worker ends on a refusal; once it has ended no further beat can follow.
+        for t in port.heartbeat_threads:
+            t.join(timeout=5.0)
 
     runner = FakeRunner(during=during)
     _tick(tmp_path, port=port, runner=runner, heartbeat_interval_s=0.01).run()
+    assert port.heartbeat_threads
+    assert not any(t.is_alive() for t in port.heartbeat_threads)
     assert port.names().count("heartbeat") == 1
 
 
