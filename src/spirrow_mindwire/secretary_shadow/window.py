@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from .turn_ledger import LaunchOutcome, LedgerSnapshot, RowKind
+from .turn_ledger import LAUNCH_GATE_V, LaunchOutcome, LedgerSnapshot, RowKind
 
 __all__ = ["PostSource", "Verdict", "WindowVerdict", "evaluate_window"]
 
@@ -138,24 +138,39 @@ def _cross_epoch(
     if first_idx is None or last_idx is None or last_idx < first_idx:
         return "window_position_unknown"
     project, thread = begin.get("project"), begin.get("thread")
-    open_attempts: dict[tuple[Any, Any], int] = {}  # (epoch, turn_id) -> file index
-    for i, r in enumerate(all_rows[: last_idx + 1]):
-        if r.get("launch_gate_v") is None:
+    open_attempts: dict[tuple[str, str], int] = {}  # (epoch, turn_id) -> file index
+    for i, r in enumerate(all_rows):
+        if i <= last_idx and not _launch_gate_v_ok(r.get("launch_gate_v")):
             return "launch_gate_v_missing"
         if r.get("epoch") == epoch:
             continue
         if r.get("project") != project or r.get("thread") != thread:
             continue
-        key = (r.get("epoch"), r.get("turn_id"))
-        if r.get("kind") == RowKind.LAUNCH_ATTEMPT:
+        kind = r.get("kind")
+        if kind not in (RowKind.LAUNCH_ATTEMPT, RowKind.LAUNCH_RESULT):
+            continue
+        # A foreign launch row is evidence only once it is well formed (PR #743 Obj-3):
+        # a malformed one can neither be keyed nor close an attempt, so it is undeterminable.
+        if not (_is_str(r.get("epoch")) and _row_well_formed(r)):
+            return "cross_epoch_malformed_row"
+        key = (r["epoch"], r["turn_id"])
+        if kind == RowKind.LAUNCH_ATTEMPT:
+            # Anywhere after the window began, including after its last row: the stop
+            # snapshot names A's last row only, not where B stood when it was taken, so a
+            # trailing foreign attempt may precede the snapshot (PR #743 Obj-1, fix_cut).
             if i > first_idx:
                 return "cross_epoch_overlap"
             open_attempts[key] = i
-        elif r.get("kind") == RowKind.LAUNCH_RESULT and i < first_idx:
+        elif i < first_idx:
             open_attempts.pop(key, None)
     if open_attempts:
         return "cross_epoch_open_attempt"
     return None
+
+
+def _launch_gate_v_ok(v: Any) -> bool:
+    """Only the version this module understands counts (PR #743 Obj-5): an int, not a bool."""
+    return isinstance(v, int) and not isinstance(v, bool) and v == LAUNCH_GATE_V
 
 
 def evaluate_window(

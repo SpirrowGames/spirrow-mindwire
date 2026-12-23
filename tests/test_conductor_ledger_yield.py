@@ -151,3 +151,74 @@ def test_ledger_yield_is_its_own_non_terminal_retry_stop() -> None:
     assert DETAILS_BY_REASON[StopReason.LEDGER_YIELD] == frozenset({StopDetail.LEDGER_YIELD})
     assert NOTICE_POLICY[StopDetail.LEDGER_YIELD] is NoticePolicy.RETRY_EVENT_ONLY
     assert StopDetail.LEDGER_YIELD not in DETAILS_BY_REASON[StopReason.BUDGET_YIELD]
+
+
+def _results(sink: _Sink) -> list[dict[str, Any]]:
+    return [r for r in sink.lines if r.get("kind") == "launch_result"]
+
+
+@pytest.mark.anyio
+async def test_dispatched_turn_records_launch_result_ok() -> None:
+    """PR #743 Obj-2: the saved attempt's turn_id is carried through the dispatch and closed
+    with an ``ok`` result once the dispatch returned."""
+    sink = _Sink()
+    mcp, disp = _seeded()
+    await _conductor(mcp, disp, TurnLedger(writer=sink)).run()
+    (attempt,) = sink.attempts()
+    (result,) = _results(sink)
+    assert result["turn_id"] == attempt["turn_id"]
+    assert result["role"] == attempt["role"]
+    assert result["outcome"] == "ok"
+
+
+class _RaisingDispatcher(_ScriptedDispatcher):
+    async def dispatch(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("adapter down")
+
+
+@pytest.mark.anyio
+async def test_failed_dispatch_leaves_attempt_open() -> None:
+    """PR #743 Obj-2: a dispatch that raised has no established outcome; no result is written."""
+    sink = _Sink()
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="design\n\nNEXT: Einstein")
+    disp = _RaisingDispatcher(mcp, {})
+    with pytest.raises(RuntimeError):
+        await _conductor(mcp, disp, TurnLedger(writer=sink)).run()
+    assert len(sink.attempts()) == 1
+    assert _results(sink) == []
+
+
+@pytest.mark.anyio
+async def test_successive_processes_share_a_ledger_with_closed_attempts() -> None:
+    """PR #743 Obj-2: two conductor processes (two epochs) on one ledger; each turn's attempt
+    is closed by its own result, so neither leaves an open attempt behind."""
+    sink = _Sink()
+    for _ in range(2):
+        mcp, disp = _seeded()
+        await _conductor(mcp, disp, TurnLedger(writer=sink)).run()
+    attempts = {(r["epoch"], r["turn_id"]) for r in sink.attempts()}
+    results = {(r["epoch"], r["turn_id"]) for r in _results(sink)}
+    assert len(attempts) == 2
+    assert len({e for e, _ in attempts}) == 2
+    assert attempts == results
+
+
+@pytest.mark.anyio
+async def test_pr_gate_review_runs_and_writes_no_launch_row() -> None:
+    """PR #743 Obj-4 / msg-13435 §2: the real conductor PR-gate path, ledger wired: the review
+    runs and the ledger gets no launch row (the gate is not a role turn)."""
+    from test_conductor_core import _ScriptedPrGate
+
+    from spirrow_mindwire.github.client import ReviewEvent
+
+    sink = _Sink()
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    disp = _ScriptedDispatcher(mcp, {})
+    outcome = await _conductor(mcp, disp, TurnLedger(writer=sink), orchestrator=gate).run()
+    assert gate.fired == ["acme/widgets#7"]
+    assert outcome.stop_reason is StopReason.MERGE_WAIT
+    assert sink.attempts() == []
+    assert _results(sink) == []

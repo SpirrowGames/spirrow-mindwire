@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 from spirrow_mindwire.secretary_shadow.turn_ledger import (
     LaunchOutcome,
     LedgerSnapshot,
@@ -825,14 +827,34 @@ def test_other_epoch_result_only_after_window_start_leaves_attempt_open() -> Non
 
 def test_other_epoch_only_outside_window_keeps_verdict() -> None:
     """Obj-17-2: the other epoch carries launch_gate_v=1 and left no open attempt before the
-    window; its rows after the window's last row are not read."""
+    window, and wrote nothing after the window began."""
     s = Shared()
     assert s.b_launch("I0", LaunchOutcome.FAILED)  # resolved before the window
     s.a_go()
     s.a_stop_marker()
-    boundary = s.a.snapshot()
-    assert s.b_launch("I9", None)  # after the window's last row
     assert all(r["launch_gate_v"] == 1 for r in s.rows)
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_other_epoch_launch_before_snapshot_but_after_last_row_is_undeterminable() -> None:
+    """PR #743 Obj-1: B launches between A's last row and A's snapshot. The snapshot cannot
+    place B's rows, so a foreign attempt anywhere after the window began is undeterminable."""
+    s = Shared()
+    s.a_go()
+    s.a_stop_marker()
+    assert s.b_launch("I1", LaunchOutcome.OK)
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_overlap")
+
+
+def test_other_epoch_launch_after_snapshot_is_also_undeterminable() -> None:
+    """PR #743 Obj-1 fix_cut: the reversed order (snapshot first) gives the same rows, so it
+    gets the same conservative verdict."""
+    s = Shared()
+    s.a_go()
+    s.a_stop_marker()
+    boundary = s.a.snapshot()
+    assert s.b_launch("I9", None)
     v = evaluate_window(
         s.rows,
         project=P,
@@ -841,7 +863,54 @@ def test_other_epoch_only_outside_window_keeps_verdict() -> None:
         source=PostSource.TURN_OUTPUT,
         boundary=boundary,
     )
-    assert v.verdict is Verdict.NOT_LAUNCHED
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_overlap")
+
+
+def _foreign(**over: Any) -> str:
+    row = {
+        "kind": "launch_attempt",
+        "epoch": "B0",
+        "seq": 0,
+        "project": P,
+        "thread": T,
+        "turn_id": "I0",
+        "role": "implementer",
+        "launch_gate_v": 1,
+    }
+    row.update(over)
+    return json.dumps(row)
+
+
+def test_foreign_attempt_with_unhashable_turn_id_is_undeterminable() -> None:
+    """PR #743 Obj-3: a list turn_id must not raise TypeError."""
+    s = Shared()
+    s.lines.append(_foreign(turn_id=[]))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_malformed_row")
+
+
+def test_foreign_result_without_outcome_does_not_close_attempt() -> None:
+    """PR #743 Obj-3: a result row lacking its outcome is not completion evidence."""
+    s = Shared()
+    s.lines.append(_foreign())
+    s.lines.append(_foreign(kind="launch_result", seq=1))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_malformed_row")
+
+
+@pytest.mark.parametrize("bad", [0, False, True, "", "1", 2, None])
+def test_unsupported_launch_gate_v_is_undeterminable(bad: Any) -> None:
+    """PR #743 Obj-5: only the integer version 1 counts as the save-before-launch rule."""
+    s = Shared()
+    s.lines.append(_foreign(kind="launch_result", outcome="ok", launch_gate_v=bad))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
 
 
 def test_other_epoch_other_thread_is_ignored() -> None:
@@ -876,14 +945,4 @@ def test_row_without_launch_gate_v_after_window_is_not_read() -> None:
     s.a_go()
     s.a_stop_marker()
     s.lines.append(json.dumps({"kind": "gap", "epoch": "OLD", "seq": 0, "lost_seq_ranges": []}))
-    assert s.eval().verdict is Verdict.NOT_LAUNCHED
-
-
-def test_pr_gate_review_between_writes_no_launch_row_and_keeps_verdict() -> None:
-    """Obj-18-3 (launch side): the PR gate writes no launch row, so a window it ran inside is
-    judged as before. Its post, if any, is read from the thread (R-stop), not decided here."""
-    s = Shared()
-    s.a_go()
-    # the PR gate ran here: by msg-13435 §2 it appends nothing to the turn ledger
-    s.a_stop_marker()
     assert s.eval().verdict is Verdict.NOT_LAUNCHED

@@ -5400,7 +5400,7 @@ class Conductor:
         # Budget first, then the ledger (Einstein msg-13436 Obj-18-1): a budget stop writes no
         # ``launch_attempt``. Pinned by
         # tests/test_conductor_ledger_yield.py::test_budget_yield_writes_no_launch_attempt.
-        self._check_ledger(
+        ledger_turn_id = self._check_ledger(
             role.value,
             rounds=rounds,
             last_msg_id=_msg_id(msg) or None,
@@ -5488,6 +5488,8 @@ class Conductor:
                     resume_notice_delivered=self._resume_notice_delivered,
                 )
             raise
+        if ledger_turn_id is not None:
+            self._record_launch_ok(role.value, ledger_turn_id)
         if turn is not None and self._run_phase is not None:
             self._run_phase.end_turn(turn)
         if first_resume_dispatch:
@@ -5759,8 +5761,11 @@ class Conductor:
         last_msg_id: str | None,
         forced: int,
         forced_saveable: int,
-    ) -> None:
+    ) -> str | None:
         """Raise :class:`_LedgerYield` unless the turn's ``launch_attempt`` row was saved.
+
+        Returns the saved row's ``turn_id`` (``None`` when no ledger is wired), so the dispatch
+        can close the attempt with a ``launch_result`` once its outcome is known.
 
         Only role turns pass here; the PR gate is not a role turn and writes no row (Bohr
         msg-13435 §2). No ledger wired = always passes. A save that did not finish (lock,
@@ -5769,7 +5774,7 @@ class Conductor:
         """
         ledger = self._turn_ledger
         if ledger is None:
-            return
+            return None
         turn_id = uuid.uuid4().hex
         if ledger.launch_attempt_saved(
             project=self._thread_ref.project_id,
@@ -5777,7 +5782,7 @@ class Conductor:
             turn_id=turn_id,
             role=role,
         ):
-            return
+            return turn_id
         logger.warning(
             "conductor.ledger_yield thread=%s role=%s rounds=%d: launch_attempt not saved, "
             "turn not started",
@@ -5790,6 +5795,29 @@ class Conductor:
             last_msg_id=last_msg_id,
             forced=forced,
             forced_saveable=forced_saveable,
+        )
+
+    def _record_launch_ok(self, role: str, turn_id: str) -> None:
+        """Close a saved ``launch_attempt`` after its dispatch returned (PR #743 review Obj-2).
+
+        Only a dispatch that returned records ``ok``; a dispatch that raised or was cancelled
+        leaves the attempt open, since its outcome is not established, and the evaluator then
+        reads it as unresolved. A failed result write is likewise an open attempt (the ledger
+        records the lost seq as a gap). Pinned by
+        tests/test_conductor_ledger_yield.py::test_dispatched_turn_records_launch_result_ok and
+        ::test_failed_dispatch_leaves_attempt_open.
+        """
+        ledger = self._turn_ledger
+        if ledger is None:
+            return
+        from ..secretary_shadow.turn_ledger import LaunchOutcome
+
+        ledger.launch_result(
+            project=self._thread_ref.project_id,
+            thread=self._thread_ref.thread_id,
+            turn_id=turn_id,
+            role=role,
+            outcome=LaunchOutcome.OK,
         )
 
     def _claim_refused_stop(
