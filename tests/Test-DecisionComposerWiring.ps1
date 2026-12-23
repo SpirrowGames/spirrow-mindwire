@@ -1497,8 +1497,36 @@ $r = Invoke-JevPush -Jev $null
 $b = $script:materialLastCall.BodyJson | ConvertFrom-Json
 Check 'jev absent: the PUT is still sent' 1 $script:materialCallCount
 CheckTrue 'jev absent: no jev key in the body' (-not ($b.PSObject.Properties.Name -contains 'jev')) $script:materialLastCall.BodyJson
-CheckTrue 'jev absent: log line says jev=absent' ((Get-Logged) -match 'material push: p/T-jev head=msg-777 replaced=False jev=absent rules_hash=absent rules=absent spawn_blocked=absent \(42 ms\)') (Get-Logged)
+CheckTrue 'jev absent: log line says jev=absent' ((Get-Logged) -match 'material push: p/T-jev stop_reason=human detail=- head=msg-777 replaced=False jev=absent rules_hash=absent rules=absent spawn_blocked=absent \(42 ms\)') (Get-Logged)
 Check 'jev absent: outcome pushed' 'pushed' $r.outcome
+
+Write-Host 'PR-A2 item 5 — stop_reason= / detail= on the material push line and in material-missing'
+# Two details under the same stop_reason: each line carries the value it was given, not a fixed one.
+foreach ($d in @('pr_gate_unrouted', 'pr_gate_escalated')) {
+    Reset-MaterialSpy
+    $script:logLines.Clear()
+    $script:jevReturn = @{ jev = $null; error = $null }
+    $null = Push-DecisionMaterial -NotifyState @{} -Key 'p/T-sd' -Signature "human:$d" `
+        -Project 'p' -ThreadId 'T-sd' -StopReason 'human' -Envelope $freshEnvelope -Detail $d
+    CheckTrue "push line carries stop_reason=human detail=$d" ((Get-Logged) -match "^material push: p/T-sd stop_reason=human detail=$d head=msg-777 ") (Get-Logged)
+}
+$mmD = @{}
+Set-MaterialMissing -State $mmD -Key 'k' -Signature 's1' -Reason 'r' -Project 'p' -ThreadId 'T' -LastMsgId 'm' -StopReason 'human' -Rounds 1 -Detail 'pr_gate_escalated'
+Check 'material-missing records the detail it was given' 'pr_gate_escalated' $mmD['k'].detail
+Check 'material-missing records the stop_reason with it' 'human' $mmD['k'].stop_reason
+Set-MaterialMissing -State $mmD -Key 'k2' -Signature 's1' -Reason 'r' -Project 'p' -ThreadId 'T' -LastMsgId 'm' -StopReason 'round_cap' -Rounds 1
+CheckTrue 'material-missing without a detail records null' ($null -eq $mmD['k2'].detail)
+# The retry carries the recorded detail into its push line and keeps it on a failed retry.
+$retryNow = [datetime]::Parse('2026-10-04T10:00:00Z').ToUniversalTime()
+$recD = @{ signature = 'human:msg-20'; reason = 'composer_failed'; first_seen = $retryNow.AddHours(-2).ToString('o'); last_attempt = $retryNow.AddHours(-2).ToString('o');
+    attempts = 1; project = 'p'; thread_id = 'T-rd'; last_msg_id = 'msg-20'; stop_reason = 'human'; detail = 'pr_gate_unrouted'; rounds = 2 }
+$mmR = @{ 'p/T-rd' = $recD }
+Reset-MaterialSpy
+$script:logLines.Clear()
+$script:composerReturn = @{ ok = $false; envelope = $null; error = 'still broken' }
+$null = Invoke-MaterialMissingRetry -MissingState $mmR -PendingDecisionsState @{} -LiveKeys @('p/T-rd') -Now $retryNow -Interval ([TimeSpan]::FromHours(1))
+CheckTrue 'retry: skip line carries the recorded stop_reason/detail' ((Get-Logged) -match 'material push skipped: p/T-rd stop_reason=human detail=pr_gate_unrouted ') (Get-Logged)
+Check 'retry failure: the record keeps its detail' 'pr_gate_unrouted' $mmR['p/T-rd'].detail
 
 # A failed lookup is fail-open: PUT without jev, the reason on the push line, one PUT (no retry).
 $r = Invoke-JevPush -Jev $null -Err 'timed out'
@@ -1512,7 +1540,7 @@ $script:materialReturn = @{ ok = $false; status = 400; body = '{"detail":"invali
 $r = Invoke-JevPush -Jev $jevObj
 Check 'PUT 400 with jev: one PUT, no retry without jev' 1 $script:materialCallCount
 Check 'PUT 400 with jev: outcome missing (existing fail-open path)' 'missing' $r.outcome
-CheckTrue 'PUT 400 with jev: failure line says jev=present' ((Get-Logged) -match 'material push FAILED \(non-fatal\): p/T-jev head=msg-777 jev=present rules_hash=absent rules=absent spawn_blocked=absent — HTTP 400') (Get-Logged)
+CheckTrue 'PUT 400 with jev: failure line says jev=present' ((Get-Logged) -match 'material push FAILED \(non-fatal\): p/T-jev stop_reason=human detail=- head=msg-777 jev=present rules_hash=absent rules=absent spawn_blocked=absent — HTTP 400') (Get-Logged)
 $script:materialReturn = @{ ok = $true; status = 200; body = '{"stored":true,"replaced":false}'; elapsed_ms = 42; error = $null }
 
 # A throwing seam is a wiring bug, but must not sink the push.
@@ -1599,7 +1627,7 @@ foreach ($shape in @('hashtable', 'pscustomobject')) {
     Check "${shape}: rules_hash present -> carried on the body" $rulesSha ($json | ConvertFrom-Json).rules_hash
     $logged = $script:logLines -join "`n"
     CheckTrue "${shape}: pushed log line carries rules_hash=<sha>" `
-        ($logged -match "material push: p/T-rh head=msg-777 .*rules_hash=$rulesSha rules_snapshot=saved") $logged
+        ($logged -match "material push: p/T-rh stop_reason=human detail=- head=msg-777 .*rules_hash=$rulesSha rules_snapshot=saved") $logged
 
     $commitSha = 'c' * 40
     $json = Invoke-RulesHashPush (New-ParkedEnvelope $shape @{ rules_hash = $rulesSha; rules_snapshot = 'saved'; rules_commit = $commitSha; rules_origin = 'judged' })
