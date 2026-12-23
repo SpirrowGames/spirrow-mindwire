@@ -108,7 +108,8 @@ class _Heartbeat:
     process that holds the claim token, until :meth:`stop`. A refused heartbeat (``False``)
     ends the beating and is not re-sent; a raising one is logged without its text and the next
     beat is tried. Pinned by ``tests/test_executor_tick.py::test_heartbeat_runs_during_the_turn``
-    and ``tests/test_executor_tick.py::test_refused_heartbeat_is_not_resent``."""
+    and ``tests/test_executor_tick.py::test_refused_heartbeat_is_not_resent``; the raising case by
+    ``tests/test_executor_tick.py::test_raising_heartbeat_is_logged_without_text_and_retried``."""
 
     def __init__(
         self, port: ExecutorPort, request_id: str, executor: str, token: str, interval: float
@@ -249,16 +250,19 @@ class ExecutorTick:
         beat = _Heartbeat(self.port, req.request_id, cfg.name, token, self.heartbeat_interval_s)
         beat.start()
         try:
-            result = self.runner.run(req, report)
+            try:
+                result = self.runner.run(req, report)
+            finally:
+                # Obj-r1-4: also on BaseException. Pinned by tests/test_executor_tick.py::
+                # test_heartbeat_stops_when_runner_raises_base_exception.
+                beat.stop()
         except Exception:
-            beat.stop()
             # Obj-29-1: a run that raised, at whatever stage, writes no complete; the row stays
             # and only an individual investigation clears it. The exception text is not logged
             # into the alert (it could carry server strings).
             logger.exception("executor turn %s raised", req.request_id)
             self._alert(f"executor {cfg.name}: turn {req.request_id} raised; no complete sent")
             return self._out("run_failed", report, request_id=req.request_id)
-        beat.stop()
         if not self.port.complete(result, token, executor=cfg.name):
             self._alert(f"executor {cfg.name}: complete {req.request_id} refused; not re-sent")
             return self._out("complete_refused", report, request_id=req.request_id)

@@ -35,6 +35,36 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
+# Obj-r1-3: a 422 diagnostic keeps only values from these fixed sets; anything else (which a
+# malformed endpoint could fill with the submitted token) is replaced by "other".
+# Pinned by tests/test_executor_request_http.py::test_422_log_replaces_unknown_values.
+_422_TYPES = frozenset(
+    {
+        "missing",
+        "string_type",
+        "bool_type",
+        "dict_type",
+        "literal_error",
+        "extra_forbidden",
+        "value_error",
+        "string_too_short",
+        "string_too_long",
+        "string_pattern_mismatch",
+    }
+)
+_422_FIELDS = frozenset(
+    {
+        "executor",
+        "instance_id",
+        "identity",
+        "claim_token_capable",
+        "claim_token",
+        "result",
+        "reason",
+    }
+)
+
+
 class RequestPortError(RuntimeError):
     """Magickit did not answer usably (transport error, 5xx, unreadable body)."""
 
@@ -55,8 +85,8 @@ def redacted_422(response: httpx.Response) -> list[tuple[str, str | None]]:
             fld = entry.get("field")
             out.append(
                 (
-                    typ if isinstance(typ, str) else "?",
-                    fld if isinstance(fld, str) else None,
+                    typ if typ in _422_TYPES else "other",
+                    fld if fld in _422_FIELDS else (None if fld is None else "other"),
                 )
             )
     return out
@@ -95,7 +125,7 @@ class HttpRequestPort:
 
     def _post(self, request_id: str, op: str, body: dict[str, Any]) -> httpx.Response | None:
         """The 200 response, or ``None`` for a 409 / 422 (logged, never re-sent)."""
-        if not _REQUEST_ID.match(request_id):
+        if not _REQUEST_ID.fullmatch(request_id):
             raise RequestPortError(f"{op}: request id is not one URL path segment")
         url = f"{self._base}/{request_id}/{op}"
         response = self._send("POST", url, json=body)
@@ -125,6 +155,8 @@ class HttpRequestPort:
             rows = response.json().get("turn_requests")
         except (ValueError, AttributeError):
             raise RequestPortError("GET turn-requests: unreadable body") from None
+        if not isinstance(rows, list):
+            raise RequestPortError("GET turn-requests: turn_requests is not a list")
         if not rows:
             return None
         return turn_request_from_row(rows[0])

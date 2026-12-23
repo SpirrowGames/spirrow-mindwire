@@ -80,3 +80,120 @@ def test_bad_request_id_never_reaches_the_client() -> None:
 
     with pytest.raises(RequestPortError):
         _port(handler).claim("a/../b", "e1")
+
+
+def test_trailing_newline_request_id_never_reaches_the_client() -> None:
+    """Obj-r1-2: ``$`` would accept ``r1\\n``; fullmatch does not."""
+
+    def handler(req: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("sent")
+
+    with pytest.raises(RequestPortError):
+        _port(handler).heartbeat("r1\n", "e1", TOKEN)
+
+
+def test_422_log_replaces_unknown_values(caplog: pytest.LogCaptureFixture) -> None:
+    """Obj-r1-3: type / field strings outside the fixed sets never reach the log."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": [{"type": TOKEN, "field": TOKEN}]})
+
+    with caplog.at_level(logging.WARNING):
+        assert _port(handler).heartbeat("r1", "e1", TOKEN) is False
+    assert TOKEN not in caplog.text
+    assert "other" in caplog.text
+
+
+def _row(**payload: Any) -> dict[str, Any]:
+    base = {"role": "implementer", "handoff_msg_id": "msg-1"}
+    base.update(payload)
+    return {"id": "r1", "project": "p", "thread_id": "T-x", "tag": "executor/v1", "payload": base}
+
+
+def test_next_request_query_and_empty_queue() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["method"] = req.method
+        seen["path"] = req.url.path
+        seen["params"] = dict(req.url.params)
+        return httpx.Response(200, json={"turn_requests": []})
+
+    assert _port(handler).next_request("e1") is None
+    assert seen == {
+        "method": "GET",
+        "path": "/v1/executor-pool/turn-requests",
+        "params": {"executor": "e1", "state": "pending", "limit": "1"},
+    }
+
+
+def test_next_request_decodes_a_row_with_continuation_fields() -> None:
+    row = _row(
+        branch="feature/x", branch_overridden=True, stranded_sha="abc", stranded_on="s1", extra=1
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"turn_requests": [row]})
+
+    req = _port(handler).next_request("e1")
+    assert req is not None
+    assert (req.request_id, req.project, req.thread_id, req.tag) == (
+        "r1",
+        "p",
+        "T-x",
+        "executor/v1",
+    )
+    assert (req.role, req.handoff_msg_id) == ("implementer", "msg-1")
+    assert (req.branch, req.branch_overridden) == ("feature/x", True)
+    assert (req.stranded_sha, req.stranded_on) == ("abc", "s1")
+    assert req.payload["extra"] == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"turn_requests": None},
+        {"turn_requests": False},
+        {"turn_requests": {"a": 1}},
+        {"turn_requests": ["x"]},
+        {"turn_requests": [{**_row(), "payload": None}]},
+        {"turn_requests": [{**_row(), "id": ""}]},
+        {"turn_requests": [_row(branch_overridden="yes")]},
+        {"turn_requests": [_row(branch=3)]},
+        [],
+    ],
+)
+def test_malformed_pending_answer_raises(body: Any) -> None:
+    """Obj-r1-1: only a list is a queue; anything else is RequestPortError, never "empty"."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    with pytest.raises(RequestPortError):
+        _port(handler).next_request("e1")
+
+
+def test_successful_heartbeat_complete_and_reject_wire_contract() -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append((req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json={"transitioned": True})
+
+    port = _port(handler)
+    assert port.heartbeat("r1", "e1", TOKEN) is True
+    result = TurnResult(request_id="r1", ok=True, body="b")
+    assert port.complete(result, TOKEN, executor="e1") is True
+    port.reject("r1", "e1", "why")
+    base = "/v1/executor-pool/turn-requests/r1"
+    assert sent[0] == (
+        base + "/heartbeat",
+        {"executor": "e1", "instance_id": "i-1", "claim_token": TOKEN},
+    )
+    path, body = sent[1]
+    assert path == base + "/complete"
+    assert (body["executor"], body["instance_id"], body["claim_token"]) == ("e1", "i-1", TOKEN)
+    assert body["result"]["request_id"] == "r1" and body["result"]["body"] == "b"
+    assert body["result"]["ok"] is True
+    assert sent[2] == (base + "/reject", {"executor": "e1", "reason": "why"})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ class FakePort:
     reports: list[ExecutorReport] = field(default_factory=list)
     results: list[TurnResult] = field(default_factory=list)
     heartbeat_ok: bool = True
+    heartbeat_raises_once: bool = False
 
     def publish_report(self, report: ExecutorReport) -> None:
         self.calls.append(("publish_report", report.name))
@@ -63,6 +65,9 @@ class FakePort:
 
     def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
         self.calls.append(("heartbeat", (request_id, claim_token)))
+        if self.heartbeat_raises_once:
+            self.heartbeat_raises_once = False
+            raise RuntimeError("HB-SENTINEL-TEXT")
         return self.heartbeat_ok
 
     def complete(self, result: TurnResult, claim_token: str, *, executor: str) -> bool:
@@ -559,3 +564,37 @@ def test_no_heartbeat_without_a_usable_token_or_claim(tmp_path: Path) -> None:
     port = FakePort(requests=[_req()], token="")
     _tick(tmp_path, port=port, heartbeat_interval_s=0.001).run()
     assert "heartbeat" not in port.names()
+
+
+def test_heartbeat_stops_when_runner_raises_base_exception(tmp_path: Path) -> None:
+    """Obj-r1-4: a BaseException from the runner still stops the heartbeat, and propagates."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+
+    def during() -> None:
+        _wait_for(port, 1)()
+        raise KeyboardInterrupt
+
+    tick = _tick(tmp_path, port=port, runner=FakeRunner(during=during), heartbeat_interval_s=0.01)
+    with pytest.raises(KeyboardInterrupt):
+        tick.run()
+    before = port.names().count("heartbeat")
+    time.sleep(0.1)
+    assert port.names().count("heartbeat") == before
+    assert "complete" not in port.names()
+
+
+def test_raising_heartbeat_is_logged_without_text_and_retried(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Obj-r1-7: a raising heartbeat is logged by type only and the next beat is still sent."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], heartbeat_raises_once=True)
+    runner = FakeRunner(during=_wait_for(port, 2))
+    with caplog.at_level(logging.ERROR):
+        out = _tick(tmp_path, port=port, runner=runner, heartbeat_interval_s=0.01).run()
+    assert out.status == "ran"
+    assert port.names().count("heartbeat") >= 2
+    assert port.names().count("complete") == 1
+    assert "HB-SENTINEL-TEXT" not in caplog.text
+    assert "RuntimeError" in caplog.text
