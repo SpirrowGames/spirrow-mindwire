@@ -21,7 +21,7 @@ from spirrow_mindwire import gh_write_guard as g
 SNAP = g.GitSnapshot(origin=("o", "r"), refs=frozenset({"main", "develop", "feature/x"}))
 R = "-R github.com/o/r"
 H = "<<'EOF'\nbody\nEOF"
-PRC = "gh pr create " + R + " --head feature/x --base main -t t --body-file - " + H
+PRC = "gh pr create " + R + " --head feature/x --base develop -t t --body-file - " + H
 #: A synthetic stand-in for a real value (a credential in a URL); it must never come back out.
 MARK = "ZZSYNTHMARKER" + "77b2"
 
@@ -206,15 +206,21 @@ def test_pr_create_with_the_four_arguments_and_local_refs_is_allowed() -> None:
     ("cmd", "want"),
     [
         ("gh pr create " + R + " --head feature/x -t t --body-file - " + H, "gh_ref_not_local"),
-        ("gh pr create " + R + " --base main -t t --body-file - " + H, "gh_ref_not_local"),
-        ("gh pr create " + R + " --head nope --base main -t t --body b", "gh_ref_not_local"),
-        ("gh pr create " + R + " --head feature/x --base nope -t t --body b", "gh_ref_not_local"),
-        ("gh pr create " + R + " --head feature/x --base main --body-file - " + H, "other"),
-        ("gh pr create " + R + " --head feature/x --base main -t t", "other"),
-        ("gh pr create " + R + " --head feature/x --base main -t t --body b --fill", "other"),
-        ("gh pr create " + R + " --head feature/x --base main -t t --body b --fill-first", "other"),
-        ("gh pr create " + R + " --head feature/x --base main -t t --body b --web", "other"),
-        ("gh pr create --head feature/x --base main -t t --body b", "gh_repo_not_origin"),
+        ("gh pr create " + R + " --base develop -t t --body-file - " + H, "gh_ref_not_local"),
+        ("gh pr create " + R + " --head nope --base develop -t t --body b", "gh_ref_not_local"),
+        (
+            "gh pr create " + R + " --head feature/x --base nope -t t --body b",
+            "gh_base_not_develop",
+        ),
+        ("gh pr create " + R + " --head feature/x --base develop --body-file - " + H, "other"),
+        ("gh pr create " + R + " --head feature/x --base develop -t t", "other"),
+        ("gh pr create " + R + " --head feature/x --base develop -t t --body b --fill", "other"),
+        (
+            "gh pr create " + R + " --head feature/x --base develop -t t --body b --fill-first",
+            "other",
+        ),
+        ("gh pr create " + R + " --head feature/x --base develop -t t --body b --web", "other"),
+        ("gh pr create --head feature/x --base develop -t t --body b", "gh_repo_not_origin"),
         ("cd other && " + PRC, "compound"),
         ("GIT_DIR=/elsewhere/.git " + PRC, "other"),
     ],
@@ -257,7 +263,7 @@ def test_decide_is_a_pure_function_of_cmd_and_snapshot() -> None:
 
 def test_git_needs_names_what_the_judgement_will_look_up() -> None:
     needs, names = g.git_needs(PRC)
-    assert needs and {"feature/x", "main"} <= names
+    assert needs and {"feature/x", "develop"} <= names
     assert g.git_needs("git status") == (False, frozenset())
     assert g.git_needs("gh auth setup-git") == (True, frozenset())
     # a numeric selector is looked up too (it may be a branch name); decide reads it as a number
@@ -320,9 +326,11 @@ def test_snapshot_reads_origin_and_refs_by_exit_status(monkeypatch: pytest.Monke
     assert all(c[:3] == ["git", "-C", "clone"] for c in calls)
     assert not any("a..b" in " ".join(c) for c in calls)
     assert MARK not in repr(snap)
-    # only refs/remotes/origin/main exists: --base main is allowed, --head feature/x is not
-    assert _key("gh pr create " + R + " --head main --base main -t t --body b", snap) is None
-    assert _key(PRC, snap) == "gh_ref_not_local"
+    # only refs/remotes/origin/main exists: a remote-tracking ref counts, a missing one does not
+    assert _key("gh pr view main " + R, snap) is None
+    assert _key("gh pr view feature/x " + R, snap) == "gh_ref_not_local"
+    # and with no develop at all, pr create stops on D1 instead of falling back to main
+    assert _key(PRC, snap) == "gh_develop_missing"
 
 
 @pytest.mark.parametrize(
@@ -369,7 +377,7 @@ def test_hook_output_carries_nothing_git_printed(
     assert MARK not in caplog.text
 
 
-@pytest.mark.parametrize("key", g.B_CLASSES)
+@pytest.mark.parametrize("key", [k for k in g.B_CLASSES if k not in g.D1_CLASSES])
 def test_b_texts_are_fixed_and_carry_the_placeholder_request(key: str) -> None:
     text = g.deny_text(key, g.FAMILY_PR_ISSUE)
     assert text == g.deny_text(key, g.FAMILY_API)
@@ -400,6 +408,7 @@ def test_hook_reads_the_clone_at_its_cwd(tmp_path: Path, monkeypatch: pytest.Mon
     _git(clone, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
          "--allow-empty", "-m", "init")  # fmt: skip
     _git(clone, "branch", "feature/x")
+    _git(clone, "branch", "develop")
     _git(clone, "remote", "add", "origin", "https://github.com/o/r.git")
     other = tmp_path / "other"
     other.mkdir()
@@ -411,7 +420,8 @@ def test_hook_reads_the_clone_at_its_cwd(tmp_path: Path, monkeypatch: pytest.Mon
         return asyncio.run(g.gh_write_pretooluse(data, None, {"signal": None}))  # type: ignore[arg-type]
 
     assert hook("gh pr view feature/x " + R, clone) == {}
-    assert hook("gh pr create " + R + " --head feature/x --base main -t t --body b", clone) == {}
+    assert hook("gh pr create " + R + " --head feature/x --base develop -t t --body b", clone) == {}
+    assert hook("gh pr create " + R + " --head feature/x --base main -t t --body b", clone) != {}
     assert hook("gh pr view feature/y " + R, clone) != {}
     assert hook("gh pr view 1 -R github.com/x/y", clone) != {}
     assert hook("gh pr view 1 " + R, other) != {}  # not a git clone
@@ -433,15 +443,17 @@ def test_hook_accepts_numeric_branches(tmp_path: Path) -> None:
          "--allow-empty", "-m", "init")  # fmt: skip
     _git(clone, "branch", "123")
     _git(clone, "branch", "456")
+    _git(clone, "branch", "develop")
     _git(clone, "remote", "add", "origin", "https://github.com/o/r.git")
 
     def hook(cmd: str) -> Any:
         data = {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(clone)}
         return asyncio.run(g.gh_write_pretooluse(data, None, {"signal": None}))  # type: ignore[arg-type]
 
-    assert hook("gh pr create " + R + " --head 123 --base main -t t --body b") == {}
-    assert hook("gh pr create " + R + " --head 123 --base 456 -t t --body b") == {}
-    assert hook("gh pr create " + R + " --head=123 --base=456 -t t --body b") == {}
-    assert hook("gh pr create " + R + " --head 789 --base main -t t --body b") != {}
+    assert hook("gh pr create " + R + " --head 123 --base develop -t t --body b") == {}
+    assert hook("gh pr create " + R + " --head=123 --base=develop -t t --body b") == {}
+    assert hook("gh pr create " + R + " --head 789 --base develop -t t --body b") != {}
+    # a numeric base is looked up like any branch, and then refused by D1 (base is not develop)
+    assert hook("gh pr create " + R + " --head 123 --base 456 -t t --body b") != {}
     assert hook("gh pr create " + R + " --head main --base 789 -t t --body b") != {}
     assert hook("gh pr view 1 " + R) == {}

@@ -1,123 +1,89 @@
-"""T-tier-c-six-articles-security-boundary part 2 — the runtime rules file vs the template.
+"""T6: the local Tier-C rules file is retired (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809
+§5).
 
-Spec: Bohr msg-9912 A (a warning, never a refusal — Einstein msg-9913).
+This file used to pin the startup drift warning between ``<data_dir>/config/tierc_rules.toml``
+and the packaged template. Both are gone: the six articles are read from spirrow-docs ``main``.
+What is pinned now is that the local file can no longer be mistaken for the live text:
+
+* ``[decider.tierc].rules_path`` in ``mindwire.toml`` makes the settings load fail (= no start);
+* a leftover ``<data_dir>/config/tierc_rules.toml`` is never what Jev judges with or what the PUT
+  sends (judging side: ``tests/test_tierc_rules_wiring.py::TestBuildConductor``; PUT side:
+  ``tests/test_decision_request.py::TestCliRulesOrigin::test_local_rules_file_is_never_read``);
+  the Conductor says once at start that it is not read;
+* nothing in ``src`` names the packaged template or ``init-config tierc-rules`` any more.
 """
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import ValidationError
+from test_tierc_rules_source import RULES_V1, RULES_V2, Docs
 
-from spirrow_mindwire.decider.questions import TierCRulesError, tierc_rules_template_path
-from spirrow_mindwire.preflight import tierc_rules_drift
+from spirrow_mindwire import cli
+from spirrow_mindwire.config import MindwireSettings
 
-TEMPLATE = tierc_rules_template_path()
-
-
-def _write(path: Path, rules: list[tuple[str, str]]) -> Path:
-    path.write_text(
-        "".join(f'[[rule]]\nid = "{rid}"\ntext = "{text}"\n\n' for rid, text in rules),
-        encoding="utf-8",
-    )
-    return path
+SRC = Path(__file__).resolve().parent.parent / "src" / "spirrow_mindwire"
 
 
-def test_the_shipped_template_matches_itself() -> None:
-    assert tierc_rules_drift(TEMPLATE, TEMPLATE) is None
+class TestLocalFileRetired:
+    def test_rules_path_refuses_the_settings_load(self, tmp_path: Path) -> None:
+        with pytest.raises(ValidationError, match="rules_path was removed"):
+            MindwireSettings.model_validate(
+                {"decider": {"tierc": {"rules_path": str(tmp_path / "x.toml")}}}
+            )
 
+    def test_init_config_is_gone(self) -> None:
+        with pytest.raises(SystemExit):
+            cli.main(["init-config", "tierc-rules"])
 
-def test_comments_and_formatting_do_not_warn(tmp_path: Path) -> None:
-    copy = tmp_path / "tierc_rules.toml"
-    copy.write_text("# local copy\n\n" + TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
-    assert tierc_rules_drift(copy) is None
-
-
-def test_a_file_without_rule_6_warns_and_names_it(tmp_path: Path) -> None:
-    template = _write(tmp_path / "t.toml", [("rule_1", "a"), ("rule_6", "six")])
-    runtime = _write(tmp_path / "r.toml", [("rule_1", "a")])
-    warning = tierc_rules_drift(runtime, template)
-    assert warning is not None
-    assert "missing rule_6" in warning
-    assert "runtime rules_sha256=" in warning and "template rules_sha256=" in warning
-
-
-def test_reworded_and_extra_rules_are_named(tmp_path: Path) -> None:
-    template = _write(tmp_path / "t.toml", [("rule_1", "a"), ("rule_2", "b")])
-    runtime = _write(
-        tmp_path / "r.toml", [("rule_1", "a, edited"), ("rule_2", "b"), ("rule_9", "z")]
-    )
-    warning = tierc_rules_drift(runtime, template)
-    assert warning is not None
-    assert "worded differently rule_1" in warning
-    assert "not in the template rule_9" in warning
-    assert "missing" not in warning
-
-
-def test_a_missing_runtime_file_is_reported_as_startup_reports_it(tmp_path: Path) -> None:
-    with pytest.raises(TierCRulesError, match="init-config tierc-rules"):
-        tierc_rules_drift(tmp_path / "absent.toml")
-
-
-# --------------------------------------------------------------------------- composition root
-# PR #601 round 1, Obj-3: the startup wiring itself — build_conductor warns on a differing (but
-# valid) runtime file and still builds; an identical copy builds without that warning.
-
-
-def _build_with_runtime_rules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime_text: str
-) -> object:
-    from test_loop_runner import _conductor_settings
-    from test_tierc_gate_enforce import _build
-
-    from spirrow_mindwire.config import DeciderConfig, DeciderTierCConfig, PathsConfig
-
-    monkeypatch.delenv("MINDWIRE_DECIDER_BACKEND", raising=False)
-    monkeypatch.setenv("MINDWIRE_LEXORA_URL", "http://lexora.test")
-    runtime = tmp_path / "config" / "tierc_rules.toml"
-    runtime.parent.mkdir(parents=True)
-    runtime.write_text(runtime_text, encoding="utf-8")
-    s = _conductor_settings().model_copy(
-        update={
-            "paths": PathsConfig(data_dir=tmp_path),
-            "decider": DeciderConfig(
-                backend="lexora",
-                tierc=DeciderTierCConfig(mode="annotate", questions="tierc-v2"),
-            ),
-        }
-    )
-    return _build(s).conductor
-
-
-def _without_rule_6(text: str) -> str:
-    head, sep, tail = text.partition('id = "rule_6"')
-    assert sep, "the template carries rule_6"
-    start = head.rfind("[[rule]]")
-    rest = tail.find("[[rule]]")
-    return head[:start] + ("" if rest < 0 else tail[rest:])
-
-
-def test_build_conductor_warns_on_drift_and_still_starts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    import logging
-
-    text = _without_rule_6(TEMPLATE.read_text(encoding="utf-8"))
-    with caplog.at_level(logging.WARNING):
-        cond = _build_with_runtime_rules(tmp_path, monkeypatch, text)
-    assert cond is not None
-    drift = [r.getMessage() for r in caplog.records if "rules_sha256=" in r.getMessage()]
-    assert len(drift) == 1 and "missing rule_6" in drift[0]
-
-
-def test_build_conductor_is_quiet_when_the_runtime_file_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    import logging
-
-    with caplog.at_level(logging.WARNING):
-        cond = _build_with_runtime_rules(
-            tmp_path, monkeypatch, TEMPLATE.read_text(encoding="utf-8")
+    def test_src_never_names_the_template_or_the_resolver(self) -> None:
+        names = (
+            "tierc_rules_template_path",
+            "resolve_tierc_rules_path",
+            "def tierc_rules_drift",
+            "init-config tierc-rules`",
+            "tierc_rules.default.toml",
         )
-    assert cond is not None
-    assert not [r for r in caplog.records if "rules_sha256=" in r.getMessage()]
+        offenders = [
+            f"{p.relative_to(SRC)}: {n}"
+            for p in SRC.rglob("*.py")
+            for n in names
+            if n in p.read_text(encoding="utf-8")
+        ]
+        assert offenders == []
+
+    def test_conductor_says_the_local_file_is_not_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from test_loop_runner import _conductor_settings
+        from test_tierc_gate_enforce import _build as build_conductor
+
+        from spirrow_mindwire.config import DeciderConfig, DeciderTierCConfig, PathsConfig
+
+        monkeypatch.delenv("MINDWIRE_DECIDER_BACKEND", raising=False)
+        monkeypatch.setenv("MINDWIRE_LEXORA_URL", "http://lexora.test")
+        monkeypatch.delenv("MINDWIRE_MAGICKIT_MCP_URL", raising=False)
+        docs = Docs(tmp_path / "docs")
+        docs.publish(RULES_V1)
+        docs.clone = tmp_path / "spirrow-docs-ro"
+        docs.make_clone()
+        local = tmp_path / "config" / "tierc_rules.toml"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(RULES_V2)
+        settings: Any = _conductor_settings().model_copy(
+            update={
+                "paths": PathsConfig(data_dir=tmp_path),
+                "decider": DeciderConfig(
+                    backend="lexora",
+                    tierc=DeciderTierCConfig(mode="annotate", questions="tierc-v2"),
+                ),
+            }
+        )
+        with caplog.at_level(logging.INFO):
+            build_conductor(settings)
+        said = [r.getMessage() for r in caplog.records if "is not read" in r.getMessage()]
+        assert len(said) == 1 and "tierc_rules.toml" in said[0]

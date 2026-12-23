@@ -1,0 +1,74 @@
+{
+  "provenance": {
+    "source": "spirrow-mindwire 8a0505c4 (PR #696, PR-B) src/spirrow_mindwire/session_board_without_record.py::dry_run",
+    "how": "run unmodified from a git archive of 8a0505c4, with the inputs of tests/test_session_board_without_record.py::test_dry_run_all_evidence_holds (_dry(SpyBoard([_row()]), state_dir, _checks(state_dir)))",
+    "state_dir": "a scratch directory on the implementer host; its path appears verbatim below",
+    "captured_at": "2026-12-17",
+    "captured_by": "Heisenberg (T-conclair-session-operator-end-without-claim-token)"
+  },
+  "row": {
+    "cc_session_uuid": "0f0e0d0c-0000-4000-8000-000000000001",
+    "project": "spirrow-mindwire",
+    "host": "host-a",
+    "source": "loop",
+    "thread_id": "T-x",
+    "identity": "Heisenberg"
+  },
+  "dry_run_json": {
+    "dry_run": true,
+    "evidence": {
+      "no_lease": {
+        "detail": "no lease on the thread",
+        "holds": true,
+        "resolved_state_root": "C:\\workspace\\slots\\conclair-impl\\slot-01\\.git\\mindwire-scratch\\state",
+        "state_root": "C:\\workspace\\slots\\conclair-impl\\slot-01\\.git\\mindwire-scratch\\state"
+      },
+      "no_process": {
+        "detail": "no process names the uuid",
+        "holds": true,
+        "pids": []
+      },
+      "row_open": {
+        "claim_line": {
+          "boot_id": "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d",
+          "host": "host-a",
+          "identity": "Heisenberg",
+          "log": "",
+          "project": "spirrow-mindwire",
+          "state_root": "C:\\workspace\\slots\\conclair-impl\\slot-01\\.git\\mindwire-scratch\\state",
+          "thread": "T-x",
+          "uuid": "0f0e0d0c-0000-4000-8000-000000000001",
+          "v2": true,
+          "verdict": "clear"
+        },
+        "detail": "open loop row claimed on this host",
+        "holds": true,
+        "row": {
+          "ended_at": null,
+          "identity": "Heisenberg",
+          "source": "loop",
+          "started_at": "2026-12-06T00:00:00Z",
+          "thread": "T-x"
+        }
+      },
+      "run_ended": {
+        "current_boot_id": "f9e8d7c6-b5a4-4f3e-9d2c-1b0a9f8e7d6c",
+        "detail": "boot id changed since the claim",
+        "holds": true,
+        "logged_boot_id": "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d",
+        "observed": {
+          "boot_time": null,
+          "note": "observation only, never evidence (v3 Obj-2-1)",
+          "row_started_at": "2026-12-06T00:00:00Z"
+        },
+        "run_ended": "proven"
+      }
+    },
+    "failed": [],
+    "host_premise": "hostnames are assumed unique within the deployment: a claim line naming this host's name is taken to come from this machine (no machine id is checked; SpirrowGames/spirrow-mindwire#700)",
+    "project": "spirrow-mindwire",
+    "state_dir": "C:\\workspace\\slots\\conclair-impl\\slot-01\\.git\\mindwire-scratch\\state",
+    "uuid": "0f0e0d0c-0000-4000-8000-000000000001",
+    "would_close": true
+  }
+}

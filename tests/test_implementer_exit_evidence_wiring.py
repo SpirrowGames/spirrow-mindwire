@@ -40,7 +40,7 @@ class _EvidenceJobModule(_FakeJobModule):
         self.answer = answer
         self.order: list[str] = []
 
-    def terminate_and_confirm_exit(self, state: JobState) -> Any:
+    def terminate_and_confirm_exit(self, state: JobState, **_kw: Any) -> Any:
         self.order.append("confirm" if state.handle is not None else "confirm-on-closed")
         if isinstance(self.answer, BaseException):
             raise self.answer
