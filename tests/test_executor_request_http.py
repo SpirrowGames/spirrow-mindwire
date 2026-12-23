@@ -104,6 +104,28 @@ def test_422_log_replaces_unknown_values(caplog: pytest.LogCaptureFixture) -> No
     assert "other" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"type": ["missing"], "field": "claim_token"},
+        {"type": {"k": "missing"}, "field": "claim_token"},
+        {"type": "missing", "field": ["claim_token"]},
+        {"type": "missing", "field": {"k": "claim_token"}},
+    ],
+)
+def test_422_with_unhashable_values_is_still_a_refusal(entry: dict[str, Any]) -> None:
+    """Obj-r2-1: arrays / objects in type or field never turn a 422 into an exception."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": [entry]})
+
+    port = _port(handler)
+    assert port.heartbeat("r1", "e1", TOKEN) is False
+    assert (
+        port.complete(TurnResult(request_id="r1", ok=True, body="b"), TOKEN, executor="e1") is False
+    )
+
+
 def _row(**payload: Any) -> dict[str, Any]:
     base = {"role": "implementer", "handoff_msg_id": "msg-1"}
     base.update(payload)

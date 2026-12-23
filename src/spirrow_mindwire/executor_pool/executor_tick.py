@@ -120,7 +120,7 @@ class _Heartbeat:
         self._token = token
         self._interval = interval
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread = threading.Thread(target=self._loop, name="executor-heartbeat", daemon=True)
 
     def start(self) -> None:
         self._thread.start()

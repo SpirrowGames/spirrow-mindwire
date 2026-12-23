@@ -85,8 +85,12 @@ def redacted_422(response: httpx.Response) -> list[tuple[str, str | None]]:
             fld = entry.get("field")
             out.append(
                 (
-                    typ if typ in _422_TYPES else "other",
-                    fld if fld in _422_FIELDS else (None if fld is None else "other"),
+                    typ if isinstance(typ, str) and typ in _422_TYPES else "other",
+                    (
+                        fld
+                        if isinstance(fld, str) and fld in _422_FIELDS
+                        else (None if fld is None else "other")
+                    ),
                 )
             )
     return out

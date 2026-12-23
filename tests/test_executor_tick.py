@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -579,6 +580,8 @@ def test_heartbeat_stops_when_runner_raises_base_exception(tmp_path: Path) -> No
     with pytest.raises(KeyboardInterrupt):
         tick.run()
     before = port.names().count("heartbeat")
+    assert before >= 1  # the heartbeat was really running before the interruption
+    assert not any(t.name == "executor-heartbeat" for t in threading.enumerate())
     time.sleep(0.1)
     assert port.names().count("heartbeat") == before
     assert "complete" not in port.names()
