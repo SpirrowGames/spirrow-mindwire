@@ -32,6 +32,7 @@ M4  receiving thread read; a marker for this      noop ``request-already-fired``
     the thread is resolved                        notice ``receiving-thread-closed``
 M6  no slot left today / this tick                notice ``cap``
 M7  the thread's tail is someone else's turn      wait (no notice)
+    ... and that turn is a person's (``human``)   notice ``receiving-thread-stopped``
 M8  otherwise                                     fire
 ==  ============================================  =========================================
 """
@@ -71,6 +72,9 @@ class RequestNotice(StrEnum):
     PR_PROJECT_AMBIGUOUS = "pr-project-ambiguous"
     #: The receiving thread could not be opened (msg-10373 §3). Retried every tick.
     OPEN_FAILED = "open-failed"
+    #: M7 with the receiving thread's tail handed to ``human`` (a conductor notice parked it):
+    #: no AI acts there, so the wait is told once (T-gate-request-receiving-thread-leftovers §1).
+    RECEIVING_THREAD_STOPPED = "receiving-thread-stopped"
 
 
 #: Noop: this request has fired already (M4). Nothing is written.
@@ -88,6 +92,11 @@ _NOTICE_TEXT: Mapping[str, str] = {
     RequestNotice.RECEIVING_THREAD_CLOSED: (
         "この PR の gate 受け皿スレッドが既に閉じているので、gate は起動しません。"
         "loop の担当者に連絡してください。"
+    ),
+    RequestNotice.RECEIVING_THREAD_STOPPED: (
+        "この PR の gate 受け皿スレッドが運用側の確認待ちで止まっているため、"
+        "gate はまだ起動していません。"
+        "確認が終わった時点でレビュー依頼が残っていれば、自動で拾われます。"
     ),
     RequestNotice.OPEN_FAILED: (
         "受け皿スレッドを作れなかったため gate を起動できていません。運用側で確認します。"
