@@ -29,27 +29,48 @@ Row kinds (:class:`RowKind`):
 Writing is observation, never gating: a failed write is logged at WARNING and the caller goes on
 exactly as it would without the ledger
 (``tests/test_secretary_shadow_turn_ledger.py::test_write_failure_never_raises``).
+
+Cross-process serialization (msg-13409 §3.1, kept by msg-13411 §1): every conductor run is its
+own process with its own epoch, and all of them append to the same file (msg-13061 §1). The
+default file writer therefore holds an OS lock on the side file ``turn_ledger.jsonl.lock``
+(:class:`~spirrow_mindwire.stall_ledger.lock.LedgerLock`, never deleted, released by the OS when
+the holder dies) around each open-append-close. Two processes appending at once keep every row
+and each epoch's seqs stay contiguous in file order
+(``tests/test_secretary_shadow_turn_ledger.py::test_concurrent_processes_lose_no_row``). The
+wait is bounded by ``lock_wait_s`` (finite and >= 0; no retry once the clock reads past it); a
+lock not taken in time is a failed write like any other: the seq becomes a hole, a ``gap`` row
+follows, and the caller is not raised into
+(``tests/test_secretary_shadow_turn_ledger.py::test_lock_timeout_is_a_failed_write``).
+The lock covers the ledger write only; it does not order the conductor's own work.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+from ..stall_ledger.lock import LedgerLock
 
 __all__ = [
+    "LOCK_WAIT_S",
     "TURN_LEDGER_FILENAME",
     "LaunchOutcome",
+    "LedgerLockTimeoutError",
     "LedgerSnapshot",
     "PostAttempt",
     "RowKind",
     "TurnLedger",
+    "lock_path_for",
     "read_turn_ledger",
 ]
 
@@ -57,6 +78,13 @@ _log = logging.getLogger(__name__)
 
 TURN_LEDGER_FILENAME = "turn_ledger.jsonl"
 GAP_RANGES_MAX = 32
+#: Upper bound on waiting for the cross-process append lock, in seconds.
+LOCK_WAIT_S = 2.0
+_LOCK_POLL_S = 0.01
+
+
+class LedgerLockTimeoutError(OSError):
+    """The append lock was not taken within ``lock_wait_s``; handled as a failed write."""
 
 
 class RowKind(StrEnum):
@@ -103,11 +131,69 @@ class PostAttempt:
 Writer = Callable[[str], None]
 
 
-def _file_writer(path: Path) -> Writer:
+def lock_path_for(path: Path) -> Path:
+    """The side lock file of a ledger file: ``<name>.lock`` next to it."""
+    return path.with_name(path.name + ".lock")
+
+
+class _Lock(Protocol):
+    def acquire(self, payload: dict[str, Any]) -> bool: ...
+
+
+def _check_lock_wait_s(lock_wait_s: float) -> float:
+    """``lock_wait_s`` must be a finite number >= 0: NaN or infinity would make the wait unbounded
+    (``tests/test_secretary_shadow_turn_ledger.py::test_lock_wait_must_be_finite_and_nonnegative``).
+    """
+    if isinstance(lock_wait_s, bool) or not isinstance(lock_wait_s, int | float):
+        raise ValueError(f"lock_wait_s must be a number, not {lock_wait_s!r}")
+    if not math.isfinite(lock_wait_s) or lock_wait_s < 0:
+        raise ValueError(f"lock_wait_s must be finite and >= 0, not {lock_wait_s!r}")
+    return float(lock_wait_s)
+
+
+def _acquire_within(
+    lock: _Lock,
+    lock_wait_s: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Take ``lock`` or raise :class:`LedgerLockTimeoutError` once ``lock_wait_s`` has passed.
+
+    The first attempt is immediate. Each later attempt sleeps at most the budget left and is
+    made only if the clock, read after that sleep, is still before the deadline; so no attempt
+    starts at or after the deadline
+    (``tests/test_secretary_shadow_turn_ledger.py::test_no_lock_attempt_after_the_deadline``).
+    """
+    payload = {"pid": os.getpid()}
+    deadline = clock() + lock_wait_s
+    if lock.acquire(payload):
+        return
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(_LOCK_POLL_S, remaining))
+        if clock() >= deadline:
+            break
+        if lock.acquire(payload):
+            return
+    raise LedgerLockTimeoutError(f"append lock not taken within {lock_wait_s:g}s")
+
+
+def _file_writer(path: Path, lock_wait_s: float) -> Writer:
+    lock_wait_s = _check_lock_wait_s(lock_wait_s)
+    lock_path = lock_path_for(path)
+
     def write(line: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        lock = LedgerLock(lock_path)
+        _acquire_within(lock, lock_wait_s)
+        try:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        finally:
+            lock.release()
 
     return write
 
@@ -115,7 +201,8 @@ def _file_writer(path: Path) -> Writer:
 class TurnLedger:
     """Appends R-turn rows for one conductor process (one ``epoch``).
 
-    ``writer`` is injectable for tests; by default rows go to ``path``.
+    ``writer`` is injectable for tests; by default rows go to ``path`` under the cross-process
+    append lock, waiting at most ``lock_wait_s`` for it.
     """
 
     def __init__(
@@ -124,11 +211,13 @@ class TurnLedger:
         *,
         writer: Writer | None = None,
         epoch: str | None = None,
+        lock_wait_s: float = LOCK_WAIT_S,
     ) -> None:
+        lock_wait_s = _check_lock_wait_s(lock_wait_s)
         if writer is None:
             if path is None:
                 raise ValueError("TurnLedger needs a path or a writer")
-            writer = _file_writer(path)
+            writer = _file_writer(path, lock_wait_s)
         self._write = writer
         self.epoch = epoch or uuid.uuid4().hex
         self._lock = threading.Lock()
