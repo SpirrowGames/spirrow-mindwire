@@ -939,6 +939,10 @@ $ParkedHumansProbeTimeoutSeconds = 120
 # scripts/jev_material.py (2e-2b-2): a local file read, no network. Same bound as its siblings; on a
 # timeout the PUT goes out without `jev` (display only, fail-open).
 $JevMaterialProbeTimeoutSeconds = 120
+# spirrow_mindwire.decision_request.operator_material (T-discretion-precedents-inject-into-role-turns
+# PR-3): one chatroom_get_thread read of the parked head. Same bound as its siblings; on a timeout
+# the operator-work PUT is skipped (logged as local) and the raw ping still fires.
+$OperatorMaterialProbeTimeoutSeconds = 120
 # scripts/unregistered_threads.py: one paged chatroom_list_threads walk per project (msg-5889 D-2).
 $UnregisteredThreadsProbeTimeoutSeconds = 120
 # scripts/open_prs_by_project.py (T-digest-lacks-project-liveness-view): one GitHub listing per
@@ -5519,7 +5523,7 @@ function Get-JevMaterial {
     catch { return @{ jev = $null; error = "invocation failed: $($_.Exception.Message)" } }
     if (-not $r.ok) {
         $why = if ($r.timedOut) { 'timed out' } elseif ($r.error) { "$($r.error)" } else { "exit $($r.code)" }
-        $tail = "$($r.stderr)".Trim()
+        $tail = (ConvertTo-SingleLogLine "$($r.stderr)").Trim()
         if ($tail.Length -gt 120) { $tail = $tail.Substring(0, 120) + '…' }
         if ($tail) { $why = "$why — $tail" }
         return @{ jev = $null; error = $why }
@@ -5815,6 +5819,221 @@ function Get-RulesRejectionCode {
 # Log lines (DM-5, msg-1445 §3): every branch produces exactly one line and calls Confirm-
 # LogWorthKeeping so nothing gets dropped by the idle-tick collapse. Textually pinned so an
 # operator grep can tell success from a skip from a failure.
+# The switch for PR-3 of T-discretion-precedents-inject-into-role-turns (design rev.3 Obj-2-2,
+# Bohr msg-11555; Einstein go msg-11983): `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on` turns on both
+#   * the decision-material PUT on an `operator_work_to_human` stop (Push-OperatorWorkMaterial), and
+#   * `precedents_hash` on every decision-material PUT (Get-PrecedentsHashField).
+# Any other value (unset included) is OFF, and OFF sends exactly what was sent before this change:
+# no operator-work PUT, no precedents key, and the same push log lines. Pinned in
+# tests/Test-DecisionComposerWiring.ps1 ('(f) ... switch off' and '(p) ... switch off').
+# Turn it on only after magickit's A-6 (operator_task) and B-6 (precedents_hash) receiving contract
+# is merged AND deployed; check deploy_history first (msg-11555).
+function Test-MaterialPutOperatorWork {
+    return ("$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK".Trim().ToLowerInvariant() -eq 'on')
+}
+
+# `precedents_hash` for a material PUT body, read from the precedents keys the Python side copied
+# off the head's marker (cli.py `_precedents_extras`, operator_material.py). Returns @{ hash; note }:
+#   hash -- the value to send, or $null to leave the key out (never sent as null).
+#   note -- the push-log token: `precedents_hash=sent`, `precedents_hash=absent (state=<s>)` (the
+#           head's marker had no hash; `no_marker` when it had no marker), or
+#           `precedents_hash=withheld (local: ...)` when the marker's hash is not the form magickit
+#           B-6 accepts (`^pv1:[0-9a-f]{64}$`, a 400 otherwise, which would drop the whole material).
+#           mindwire's marker today carries a bare 64-hex hash of its own formula; aligning it with
+#           magickit's B-5 `pv1:` hash is PR-4's work, so until then this withholds it. The note says
+#           `local` because the refusal is ours, not magickit's (Einstein msg-11983).
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('(p) Get-PrecedentsHashField').
+function Get-PrecedentsHashField {
+    param($Fields)
+    $state = Get-EnvelopeField -Object $Fields -Name 'precedents_state'
+    $hash = Get-EnvelopeField -Object $Fields -Name 'precedents_hash'
+    if ([string]::IsNullOrEmpty($hash)) {
+        $s = if ([string]::IsNullOrEmpty($state)) { 'no_marker' } else { "$state" }
+        return @{ hash = $null; note = "precedents_hash=absent (state=$s)" }
+    }
+    if ("$hash" -cmatch '\Apv1:[0-9a-f]{64}\z') { return @{ hash = "$hash"; note = 'precedents_hash=sent' } }
+    return @{ hash = $null; note = 'precedents_hash=withheld (local: not the pv1 form magickit B-6 accepts)' }
+}
+
+# The operator-material lookup's stdout, read as the narrow protocol operator_material.py emits
+# (PR #730 gate round 1 Obj-1-2, round 2 Obj-2-3): one JSON object carrying `fields` (an object
+# whose values are strings or null) or `skip` (a string). A non-null `fields` wins and `skip` is
+# then not read; with no usable `fields`, `skip` must be a string. Other top-level keys are
+# ignored (round 3, Obj-3-3). No other value kinds are converted, so the wrapper maintains no
+# general deserializer. System.Text.Json is used because pwsh's
+# ConvertFrom-Json turns an ISO-8601-looking string into a [datetime] (-DateKind String exists only
+# from pwsh 7.5); GetString() returns every value exactly as written. Returns
+# @{ fields = <PSCustomObject>|$null; skip = $string|$null; error = $string|$null }. Never throws.
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: ...', incl. 'ISO timestamp task kept
+# verbatim' and 'non-string field -> error') and
+# tests/test_operator_material.py::test_iso_timestamp_task_reaches_the_wrapper_verbatim.
+function ConvertFrom-OperatorMaterialJson {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @{ fields = $null; skip = $null; error = 'output empty' } }
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($Text) }
+    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne 'Object') { return @{ fields = $null; skip = $null; error = 'output is not a JSON object' } }
+        $f = [System.Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('fields', [ref]$f) -and $f.ValueKind -ne 'Null') {
+            if ($f.ValueKind -ne 'Object') { return @{ fields = $null; skip = $null; error = 'fields is not a JSON object' } }
+            $o = [ordered]@{}
+            foreach ($p in $f.EnumerateObject()) {
+                switch ($p.Value.ValueKind) {
+                    'String' { $o[$p.Name] = $p.Value.GetString() }
+                    'Null' { $o[$p.Name] = $null }
+                    default { return @{ fields = $null; skip = $null; error = "fields.$($p.Name) is not a string" } }
+                }
+            }
+            return @{ fields = [PSCustomObject]$o; skip = $null; error = $null }
+        }
+        $k = [System.Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('skip', [ref]$k)) {
+            if ($k.ValueKind -ne 'String') { return @{ fields = $null; skip = $null; error = 'skip is not a string' } }
+            return @{ fields = $null; skip = $k.GetString(); error = $null }
+        }
+        return @{ fields = $null; skip = $null; error = 'output has neither fields nor skip' }
+    }
+    # A value can pass Parse and still fail to decode (an escaped unpaired surrogate such as
+    # "\uD800" throws in GetString()); that is unparseable output too (PR #730 gate round 3,
+    # Obj-3-2). Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: unpaired surrogate').
+    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
+    finally { $doc.Dispose() }
+}
+
+# One physical log line from text that may carry line breaks (a probe's stderr traceback, an
+# exception message, a transport error): CR, LF, NEL, LS and PS runs become one space, so each
+# outcome of Push-OperatorWorkMaterial stays ONE line (PR #730 gate round 2, Obj-2-1). Pinned in
+# tests/Test-DecisionComposerWiring.ps1 ('one line: ...').
+function ConvertTo-SingleLogLine {
+    param([string]$Text)
+    return ($Text -replace "[\r\n\u0085\u2028\u2029]+", ' ')
+}
+
+# The fields of an operator-work material PUT for the thread's current head. A SEAM, like
+# Get-JevMaterial: the tests override it so Push-OperatorWorkMaterial never shells out.
+# Asks spirrow_mindwire.decision_request.operator_material (its docstring is the contract). Returns
+# @{ fields = <object>|$null; skip = $string|$null; error = $string|$null }. Never throws.
+function Get-OperatorWorkMaterial {
+    param([string]$Project, [string]$ThreadId)
+    try {
+        $r = Invoke-BoundedUvProbe -Label "operator-material-$Project" -TimeoutSeconds $OperatorMaterialProbeTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.decision_request.operator_material',
+                '--project', $Project, '--thread-id', $ThreadId)
+    }
+    catch { return @{ fields = $null; skip = $null; error = "invocation failed: $($_.Exception.Message)" } }
+    if (-not $r.ok) {
+        $why = if ($r.timedOut) { 'timed out' } elseif ($r.error) { "$($r.error)" } else { "exit $($r.code)" }
+        $tail = (ConvertTo-SingleLogLine "$($r.stderr)").Trim()
+        if ($tail.Length -gt 120) { $tail = $tail.Substring(0, 120) + '…' }
+        if ($tail) { $why = "$why — $tail" }
+        return @{ fields = $null; skip = $null; error = $why }
+    }
+    return ConvertFrom-OperatorMaterialJson -Text "$($r.stdout)"
+}
+
+# The decision-material PUT of an `operator_work_to_human` stop (PR-3, design rev.1 D-6 / rev.3
+# Obj-2-2; magickit A-6). Called by Send-HumanParkAlert only while Test-MaterialPutOperatorWork is
+# on. No composer: the body is `head_msg_id`, `parked_lane=operator_work`, `operator_task` (the
+# HUMAN-TASK text exactly as the head carries it -- never cut, never excerpted) and, when
+# Get-PrecedentsHashField allows it, `precedents_hash`. D2' (msg-5934) is amended for this PUT only:
+# the Discord ping stays the raw fallback and the parked index keeps its 5 keys (W6).
+#
+# Same dedup predicate as the notification (DM-3). Fail-open like Push-DecisionMaterial: nothing
+# here can stop the ping. Every outcome writes ONE log line, and the line says WHO stopped the PUT,
+# so a refusal is only ever reported as magickit's when magickit answered (Einstein msg-11983):
+#   outcome 'skipped'      -- `operator material push skipped (local): ...` -- we did not send: the
+#                             head could not be read, the head now read is not work by hand, or
+#                             it is not the head the stop is on ($ExpectedHeadId).
+#   outcome 'put_error'    -- `operator material push FAILED (transport, no magickit response): ...`
+#                             -- sent, but no HTTP answer came back (DNS, refused, timeout, TLS).
+#   outcome 'rejected'     -- `operator material push REJECTED by magickit (HTTP 4xx): ...` --
+#                             magickit answered 4xx. A task over A-6's 500 characters lands here: it
+#                             is sent whole and magickit's 400 is the record; the line carries
+#                             `operator_task_chars=<n>` (code points, as Python counts them).
+#   outcome 'server_error' -- `operator material push FAILED (magickit answered HTTP 5xx): ...`.
+#   outcome 'pushed'       -- `operator material push: ...`.
+# No retry: the next signature (a new head) sends again; the same signature is deduped like the ping.
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('(f2) ... switch on').
+function Push-OperatorWorkMaterial {
+    param(
+        [hashtable]$NotifyState,
+        [string]$Key,
+        [string]$Signature,
+        [string]$Project,
+        [string]$ThreadId,
+        # The head the stop (and so the ping and $Signature) describes. The lookup reads the head
+        # again; if that is a different message, even another work-by-hand one, the PUT is skipped
+        # locally so the card can never describe a different head from the ping (PR #730 gate
+        # round 1, Obj-1-1). Pinned in tests/Test-DecisionComposerWiring.ps1 ('head moved').
+        [string]$ExpectedHeadId
+    )
+    if (Test-NotificationSuppressed -State $NotifyState -Key $Key -Signature $Signature) {
+        return @{ outcome = 'suppressed'; reason = $null; put = $null }
+    }
+    $lookup = $null
+    try { $lookup = Get-OperatorWorkMaterial -Project $Project -ThreadId $ThreadId }
+    catch { $lookup = @{ fields = $null; skip = $null; error = "unhandled from Get-OperatorWorkMaterial: $($_.Exception.Message)" } }
+    $fields = if ($null -ne $lookup) { $lookup.fields } else { $null }
+    $head = Get-EnvelopeField -Object $fields -Name 'head_msg_id'
+    $task = Get-EnvelopeField -Object $fields -Name 'operator_task'
+    $lane = Get-EnvelopeField -Object $fields -Name 'parked_lane'
+    $why = $null
+    if ($null -eq $lookup) { $why = 'no lookup result' }
+    elseif ($null -eq $fields) {
+        $why = if (-not [string]::IsNullOrEmpty($lookup.skip)) { "$($lookup.skip)" } else { "head unreadable: $($lookup.error)" }
+    }
+    elseif ([string]::IsNullOrEmpty($head)) { $why = 'fields carry no head_msg_id' }
+    elseif ([string]::IsNullOrEmpty($ExpectedHeadId)) { $why = "no expected head to compare with (read $head)" }
+    elseif ("$head" -cne $ExpectedHeadId) { $why = "head moved: the stop is on $ExpectedHeadId, the lookup read $head" }
+    elseif ("$lane" -cne 'operator_work') { $why = "fields carry parked_lane=$lane, not operator_work" }
+    elseif ([string]::IsNullOrEmpty($task)) { $why = 'fields carry no operator_task' }
+    if ($null -ne $why) {
+        Confirm-LogWorthKeeping
+        Write-Log (ConvertTo-SingleLogLine "operator material push skipped (local): $Key — $why")
+        return @{ outcome = 'skipped'; reason = "local: $why"; put = $null }
+    }
+
+    $body = [ordered]@{
+        head_msg_id   = "$head"
+        parked_lane   = "$lane"
+        operator_task = "$task"
+    }
+    $prec = Get-PrecedentsHashField -Fields $fields
+    if ($null -ne $prec.hash) { $body['precedents_hash'] = $prec.hash }
+    $bodyJson = $body | ConvertTo-Json -Depth 4 -Compress
+    $url = New-MaterialUrl -Project $Project -ThreadId $ThreadId
+    try { $result = Invoke-MaterialPut -Url $url -BodyJson $bodyJson }
+    catch {
+        $result = @{
+            ok = $false; status = $null; body = $null; elapsed_ms = 0
+            error = "unhandled from Invoke-MaterialPut: $($_.Exception.GetType().Name): $($_.Exception.Message)"
+        }
+    }
+    $taskNote = "operator_task_chars=$(@("$task".EnumerateRunes()).Count)"
+    Confirm-LogWorthKeeping
+    if ($result.ok) {
+        Write-Log (ConvertTo-SingleLogLine "operator material push: $Key head=$head $taskNote $($prec.note) ($($result.elapsed_ms) ms) url=$url")
+        return @{ outcome = 'pushed'; reason = $null; put = $result }
+    }
+    if ($result.status) {
+        $snippet = if ($result.body) {
+            $flat = ($result.body -replace "\s+", ' ').Trim()
+            if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
+        } else { '<no body>' }
+        $code = [int]$result.status
+        if ($code -ge 400 -and $code -lt 500) {
+            Write-Log (ConvertTo-SingleLogLine "operator material push REJECTED by magickit (HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続")
+            return @{ outcome = 'rejected'; reason = "magickit_http_$code"; put = $result }
+        }
+        Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (magickit answered HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続")
+        return @{ outcome = 'server_error'; reason = "magickit_http_$code"; put = $result }
+    }
+    Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (transport, no magickit response): $Key head=$head $taskNote $($prec.note) — $($result.error) — 通知は継続")
+    return @{ outcome = 'put_error'; reason = 'transport'; put = $result }
+}
+
 function Push-DecisionMaterial {
     param(
         [hashtable]$NotifyState,
@@ -5945,6 +6164,13 @@ function Push-DecisionMaterial {
     $spawnBlocked = Get-SpawnBlockedField -Envelope $Envelope
     if ($null -ne $spawnBlocked.map) { $body['spawn_blocked'] = $spawnBlocked.map }
     $spawnNote = $spawnBlocked.note
+    # PR-3 (T-discretion-precedents-inject-into-role-turns): `precedents_hash`, only while the
+    # switch is on. Off, neither the body nor the log line changes (Test-MaterialPutOperatorWork).
+    if (Test-MaterialPutOperatorWork) {
+        $prec = Get-PrecedentsHashField -Fields (Get-EnvelopeField -Object $Envelope -Name 'extras')
+        if ($null -ne $prec.hash) { $body['precedents_hash'] = $prec.hash }
+        $spawnNote = "$spawnNote $($prec.note)"
+    }
     # PR #171 pre-merge review round 2: the guard here must NOT use `if ($x)`. PowerShell
     # evaluates the string literal `"0"` as $false under implicit boolean cast, so a composer
     # output where `question` or `recommendation` or `recommendation_reason` equals "0"
@@ -6603,14 +6829,28 @@ function Send-HumanParkAlert {
     )
 
     # T-next-operator-is-silent D4' (Bohr msg-5932 / msg-5934): operator work is not a decision,
-    # so there is no question for the composer to write and no decision material to push. The
-    # notification is the raw ping alone — the phrase and last_msg, never the task text (the
-    # author's free text stays off every machine-read surface, D2'); the task itself is on the
-    # digest's operator-work lane.
+    # so there is no question for the composer to write. The notification is the raw ping alone —
+    # the phrase and last_msg, never the task text; the task itself is on the digest's
+    # operator-work lane. D2' is amended for the decision-material PUT only
+    # (T-discretion-precedents-inject-into-role-turns PR-3, D-6): while
+    # MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on, Push-OperatorWorkMaterial sends the task text to
+    # magickit's card BEFORE the ping, fail-open. Off (the default), nothing is pushed.
     # T-session-board-recover-without-claim-store D-1: a refused session board claim is not a
     # decision either. Nobody has to choose anything; the blocking row has to end, and the next
     # backoff launch resumes on its own once it has. Same raw ping, no composer, no card.
     if ($StopReason -in @('operator_work_to_human', 'claim_refused')) {
+        if ($StopReason -eq 'operator_work_to_human' -and (Test-MaterialPutOperatorWork)) {
+            try {
+                Push-OperatorWorkMaterial -NotifyState $NotifyState -Key $Key -Signature $Signature `
+                    -Project $Project -ThreadId $ThreadId -ExpectedHeadId $LastMsgId | Out-Null
+            }
+            catch {
+                Confirm-LogWorthKeeping
+                # One line like every other operator-material outcome (PR #730 gate round 3, Obj-3-1).
+                # Pinned in tests/Test-DecisionComposerWiring.ps1 ('one line: wrapper error ...').
+                Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (local, wrapper error): $Key — $($_.Exception.Message) — 通知は継続")
+            }
+        }
         Send-NotificationIfChanged -State $NotifyState -Key $Key `
             -Signature $Signature -Message $RawFallback
         return

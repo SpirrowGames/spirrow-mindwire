@@ -563,6 +563,35 @@ def _parked_lane_extras(head_body: str) -> dict[str, str]:
     return out
 
 
+#: The envelope extras keys carrying the head's precedents marker (T-discretion-precedents-inject-
+#: into-role-turns PR-3; rev.2 D-3, msg-11553: the PUT copies the marker of the head the CLI read).
+#: Only :func:`main` writes them, like :data:`_PARKED_LANE_KEYS`: a same-named key from the composer
+#: is dropped. They are LOCAL until the wrapper's ``MINDWIRE_MATERIAL_PUT_OPERATOR_WORK`` switch is
+#: on: ``Get-PrecedentsHashField`` in ``deploy/run-conductor-scheduled.ps1`` decides what is sent.
+_PRECEDENTS_KEYS: tuple[str, ...] = (
+    "precedents_state",
+    "precedents_hash",
+    "precedents_injected_hash",
+)
+
+
+def _is_precedents_key(key: str) -> bool:
+    """``key`` names a :data:`_PRECEDENTS_KEYS` entry in any letter case."""
+    return key.casefold() in _PRECEDENTS_KEYS
+
+
+def _precedents_extras(head_body: str) -> dict[str, str]:
+    """The head's precedents marker as envelope extras (rev.2 D-3).
+
+    A head with no marker (Fermi, a person, a relay) gives no key at all, never an empty one
+    (``tests/test_operator_material.py::test_cli_precedents_extras_absent_without_marker``).
+    Hashes appear only for ``state=ok``, as on the marker (:func:`marker_fields`).
+    """
+    from spirrow_mindwire.precedents import marker_fields, parse_precedents_marker
+
+    return {k: str(v) for k, v in marker_fields(parse_precedents_marker(head_body)).items()}
+
+
 #: The envelope extras keys carrying the conductor human stop of the head the composer read
 #: (:mod:`spirrow_mindwire.conductor.human_stop`; magickit "判例による一次対応" §C). Only
 #: :func:`main` writes them, like the parked-lane keys.
@@ -924,6 +953,8 @@ def main(argv: list[str] | None = None) -> int:
     # Parked-lane keys (_PARKED_LANE_KEYS): written AFTER the composer-extras merge below so the
     # tail fetch is their only source (Bohr msg-6236 §4).
     parked_extras: dict[str, str] = {}
+    # Precedents keys (_PRECEDENTS_KEYS): same single-source rule as the parked-lane keys.
+    precedents_extras: dict[str, str] = {}
     human_stop_extras: dict[str, str] = {}
     # The full body of the head the composer read, for the v4 Tier-C substitution.
     head_body_for_tier_c: str | None = None
@@ -985,15 +1016,13 @@ def main(argv: list[str] | None = None) -> int:
                 # trailing TIER-C marker, so without the raw body the head stays unknown
                 # (None = treated as Tier-C; PR #720 gate round 1, Obj-1-4).
                 head_body_for_tier_c = head_body_raw
-                parked_extras = _parked_lane_extras(
-                    head_body_raw if head_body_raw is not None else fetched_tail[-1].body
-                )
+                head_body = head_body_raw if head_body_raw is not None else fetched_tail[-1].body
+                parked_extras = _parked_lane_extras(head_body)
+                # PR-3 (rev.2 D-3): the precedents marker of the same head, same branch.
+                precedents_extras = _precedents_extras(head_body)
                 # The human stop of the same head (magickit "判例による一次対応" §C), from the
                 # same pre-cap body and the head's author.
-                human_stop_extras = _human_stop_extras(
-                    fetched_tail[-1].author,
-                    head_body_raw if head_body_raw is not None else fetched_tail[-1].body,
-                )
+                human_stop_extras = _human_stop_extras(fetched_tail[-1].author, head_body)
 
     composer = _build_composer(
         args.backend,
@@ -1022,6 +1051,15 @@ def main(argv: list[str] | None = None) -> int:
     if parked_extras or any(k in envelope.extras for k in _PARKED_LANE_KEYS):
         merged = {k: v for k, v in envelope.extras.items() if k not in _PARKED_LANE_KEYS}
         merged.update(parked_extras)
+        envelope = dataclasses.replace(envelope, extras=merged)
+    # The precedents keys follow the parked-lane rule: the fetched head is their only source.
+    # Matched case-insensitively: the wrapper reads the envelope with PowerShell, whose property
+    # lookup ignores case, so a composer ``PRECEDENTS_HASH`` would otherwise be read as
+    # ``precedents_hash`` (PR #730 gate round 1, Obj-1-3;
+    # ``tests/test_operator_material.py::test_cli_composer_precedents_keys_dropped_any_case``).
+    if precedents_extras or any(_is_precedents_key(k) for k in envelope.extras):
+        merged = {k: v for k, v in envelope.extras.items() if not _is_precedents_key(k)}
+        merged.update(precedents_extras)
         envelope = dataclasses.replace(envelope, extras=merged)
     # The human-stop keys (_HUMAN_STOP_KEYS) are this CLI's alone, like the parked-lane keys: a
     # same-named key from the composer is dropped, and with no head read none is sent. The match
