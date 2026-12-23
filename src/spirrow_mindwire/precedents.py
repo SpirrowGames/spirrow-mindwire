@@ -113,10 +113,17 @@ class FetchState(StrEnum):
     INVALID = "invalid"
     OVER_CAP_ASK = "over_cap_ask"
     SNAPSHOT_FAILED = "snapshot_failed"
+    #: PR-4 D4-2: magickit's ``precedents_hash`` differs from the one mindwire recomputes with
+    #: B-5's formula, so the whole set is dropped.
+    HASH_MISMATCH = "hash_mismatch"
 
 
 class PrecedentSourceUnavailableError(Exception):
     """Raised by a :class:`PrecedentSource` that could not reach or read its backend."""
+
+
+class PrecedentHashMismatchError(Exception):
+    """Raised by a source whose backend's claimed hash differs from the recomputed one (D4-2)."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,9 @@ class RawPrecedentSet:
 
     rows: Sequence[Mapping[str, Any]]
     precedents_hash: str
+    #: PR-4 D4-2: magickit's own B-5 hash (``pv1:<64 hex>``) of the set, already recomputed and
+    #: matched by the source that read it. ``None`` for a source that is not magickit.
+    magickit_hash: str | None = None
 
 
 class PrecedentSource(Protocol):
@@ -178,6 +188,148 @@ def canonical_json(rows: Sequence[Mapping[str, Any]]) -> str:
 def precedents_hash(rows: Sequence[Mapping[str, Any]]) -> str:
     """sha256 hex (64 chars) of :func:`canonical_json`. ``set_hash`` and ``injected_hash`` alike."""
     return hashlib.sha256(canonical_json(rows).encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# magickit's B-5 hash (PR-4 D4-2)
+# --------------------------------------------------------------------------- #
+
+#: The 7 fields magickit's ``precedents_active`` returns per precedent, and B-5 hashes
+#: (magickit msg-2312 / msg-2314: ``projects`` is not hashed and not returned).
+MAGICKIT_KEYS = (
+    "precedent_id",
+    "version",
+    "kind",
+    "narrows",
+    "principle",
+    "applies_when",
+    "does_not_apply_when",
+)
+_PV1_RE = re.compile(r"\Apv1:[0-9a-f]{64}\Z")
+
+
+def _b5_norm(value: Any) -> Any:
+    """B-5: every string NFC-normalised and stripped; list order kept as stored."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value).strip()
+    if isinstance(value, list | tuple):
+        return [_b5_norm(v) for v in value]
+    return value
+
+
+def magickit_precedents_hash(project: str, rows: Sequence[Mapping[str, Any]]) -> str:
+    """``pv1:<sha256 hex>`` of B-5's canonical form (magickit msg-2312, kept by msg-2314).
+
+    The 7 fields of each row, strings NFC + strip, rows in ``precedent_id`` order, wrapped as
+    ``{"project": P, "precedents": [...]}`` and dumped with ``ensure_ascii=False,
+    sort_keys=True, separators=(",", ":")``. Defined for an empty set too.
+    """
+    items = [{key: _b5_norm(row[key]) for key in MAGICKIT_KEYS} for row in rows]
+    items.sort(key=lambda r: r["precedent_id"])
+    doc = {"project": _b5_norm(project), "precedents": items}
+    text = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "pv1:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def is_pv1_hash(value: object) -> bool:
+    """Whether ``value`` has the form magickit's B-6 accepts (``^pv1:[0-9a-f]{64}$``)."""
+    return isinstance(value, str) and _PV1_RE.match(value) is not None
+
+
+# --------------------------------------------------------------------------- #
+# The magickit source (PR-4 D4-1)
+# --------------------------------------------------------------------------- #
+
+#: The magickit tool that returns one project's active precedents (magickit B1, #172).
+PRECEDENTS_TOOL = "precedents_active"
+#: How long one turn waits for the read before the set is ``unavailable``.
+MAGICKIT_FETCH_TIMEOUT_S = 15.0
+
+
+class AsyncToolCaller(Protocol):
+    """The shape of :class:`spirrow_mindwire.magickit.client.McpToolCaller` this module needs."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
+
+
+def adapt_magickit_payload(payload: Any, project: str) -> RawPrecedentSet:
+    """Turn ``precedents_active``'s answer into a :class:`RawPrecedentSet` (D4-1, D4-2).
+
+    Shape faults raise :class:`InvalidPrecedentSetError` (state ``invalid``). magickit's
+    ``precedents_hash`` is recomputed with :func:`magickit_precedents_hash`; a difference raises
+    :class:`PrecedentHashMismatchError` (state ``hash_mismatch``). Either way nothing of the set
+    is used. magickit returns only the active rows of ``project`` (B-5), so each row is given
+    ``status="active"`` and ``projects=[project]`` before :func:`check_set` sees it.
+    """
+    if not isinstance(payload, Mapping):
+        raise InvalidPrecedentSetError("precedents_active did not return an object")
+    if payload.get("ok") is False:
+        raise PrecedentSourceUnavailableError(f"precedents_active refused: {payload!r}"[:300])
+    if payload.get("project") != project:
+        raise InvalidPrecedentSetError(
+            f"precedents_active answered for {payload.get('project')!r}, not {project!r}"
+        )
+    rows = payload.get("precedents")
+    if not isinstance(rows, list):
+        raise InvalidPrecedentSetError("precedents is not a list")
+    claimed = payload.get("precedents_hash")
+    if not is_pv1_hash(claimed):
+        raise InvalidPrecedentSetError(f"precedents_hash {claimed!r} is not pv1:<64 hex>")
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise InvalidPrecedentSetError("a row is not an object")
+        missing = [key for key in MAGICKIT_KEYS if key not in row]
+        if missing:
+            raise InvalidPrecedentSetError(
+                f"{row.get('precedent_id')!r}: missing {', '.join(missing)}"
+            )
+    computed = magickit_precedents_hash(project, rows)
+    if computed != claimed:
+        raise PrecedentHashMismatchError(f"magickit sent {claimed}, mindwire computed {computed}")
+    full = [
+        {**{key: row[key] for key in MAGICKIT_KEYS}, "status": "active", "projects": [project]}
+        for row in rows
+    ]
+    try:
+        local = precedents_hash(full)
+    except (TypeError, KeyError) as exc:
+        raise InvalidPrecedentSetError(f"rows cannot be hashed: {exc}") from exc
+    return RawPrecedentSet(rows=full, precedents_hash=local, magickit_hash=computed)
+
+
+class MagickitPrecedentSource:
+    """Reads ``precedents_active`` over the daemon's own magickit MCP client (D4-1).
+
+    The daemon's client, never a role's MCP (ADR-26: no new tools for roles). :meth:`fetch` is
+    synchronous because :meth:`PrecedentsInjector.prepare` is; the call runs on a worker thread
+    with its own event loop and is bounded by ``timeout_s``. Any transport or tool failure is
+    :class:`PrecedentSourceUnavailableError` (state ``unavailable``).
+    """
+
+    def __init__(self, mcp: AsyncToolCaller, *, timeout_s: float = MAGICKIT_FETCH_TIMEOUT_S):
+        self._mcp = mcp
+        self._timeout_s = timeout_s
+
+    def fetch(self, project: str) -> RawPrecedentSet | None:
+        import asyncio
+        import concurrent.futures
+
+        async def _call() -> Any:
+            return await self._mcp.call_tool(PRECEDENTS_TOOL, {"project": project})
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(asyncio.run, _call())
+            payload = future.result(timeout=self._timeout_s)
+        except concurrent.futures.TimeoutError as exc:
+            raise PrecedentSourceUnavailableError(
+                f"precedents_active timed out after {self._timeout_s}s"
+            ) from exc
+        except Exception as exc:
+            raise PrecedentSourceUnavailableError(f"{type(exc).__name__}: {exc}") from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return adapt_magickit_payload(payload, project)
 
 
 # --------------------------------------------------------------------------- #
@@ -660,6 +812,11 @@ class PrecedentsInjector:
     ) -> tuple[PreparedPrecedents, list[Mapping[str, Any]]]:
         try:
             raw = self._source.fetch(project)
+        except PrecedentHashMismatchError as exc:
+            logger.warning("precedents: hash mismatch for %s: %s", project, exc)
+            return _empty(FetchState.HASH_MISMATCH, str(exc)), []
+        except InvalidPrecedentSetError as exc:
+            return _empty(FetchState.INVALID, str(exc)), []
         except Exception as exc:  # any source failure is "unavailable", never a stopped turn
             logger.warning("precedents: source unavailable for %s: %s", project, exc)
             return _empty(FetchState.UNAVAILABLE, f"{type(exc).__name__}: {exc}"), []

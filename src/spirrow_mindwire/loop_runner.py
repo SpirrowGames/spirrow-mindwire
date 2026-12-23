@@ -183,7 +183,12 @@ from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
-from .precedents import NoPrecedentSource, PrecedentsInjector
+from .precedents import (
+    MagickitPrecedentSource,
+    NoPrecedentSource,
+    PrecedentsInjector,
+    PrecedentSource,
+)
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -1287,6 +1292,24 @@ def _resolve_continue_cap(configured: int | None) -> int:
     return DEFAULT_CONTINUE_CAP if configured is None else configured
 
 
+#: PR-4 D4-4: the switch for the live precedents read. Only the exact value ``on`` turns it on.
+PRECEDENTS_FETCH_ENV = "MINDWIRE_PRECEDENTS_FETCH"
+
+
+def precedents_source(
+    mcp: McpToolCaller, environ: Mapping[str, str] | None = None
+) -> PrecedentSource:
+    """The source the injector reads from: magickit when the switch is ``on``, else none.
+
+    Off by default (T-discretion-precedents-inject-into-role-turns PR-4 D4-4), pinned by
+    ``tests/test_precedents_magickit_source.py::test_precedents_source_switch``.
+    """
+    env = os.environ if environ is None else environ
+    if env.get(PRECEDENTS_FETCH_ENV, "").strip().casefold() == "on":
+        return MagickitPrecedentSource(mcp)
+    return NoPrecedentSource()
+
+
 def build_conductor(
     settings: MindwireSettings,
     *,
@@ -1455,11 +1478,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
-            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
-            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
-            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. PR-4
+            # D4-1/D4-4: magickit's ``precedents_active`` over the daemon's own client only when
+            # MINDWIRE_PRECEDENTS_FETCH=on; otherwise NoPrecedentSource (a ``no_source`` log row
+            # and marker on every turn, so the absence is recorded).
             precedents_injector=PrecedentsInjector(
-                NoPrecedentSource(), settings.paths.data_dir / "state"
+                precedents_source(mcp), settings.paths.data_dir / "state"
             ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
