@@ -31,6 +31,7 @@ thread. Its reader is magickit's B-7 aggregation; its own trail is the logger an
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -41,7 +42,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +216,14 @@ def send_pending(
                     # Skipped lines are saved once, before the POST, not one write per line.
                     write_cursor(cursor_path, offset)
                     saved = offset
+                # Checked again right before dispatch: preparing the record and the cursor
+                # write above may take the time that was left, or see a cancel arrive
+                # (tests/test_precedent_usages.py::
+                # test_cancel_during_record_preparation_starts_no_post).
+                stop = _stop()
+                if stop is not None:
+                    report.stopped = stop
+                    break
                 posts += 1
                 try:
                     status, answer = post(body)
@@ -250,6 +259,17 @@ def send_pending(
     return report
 
 
+#: How long past ``deadline`` the sending worker waits for its request thread to finish.
+_POST_GRACE_S = 0.25
+
+
+class _RequestThread:
+    """At most one outstanding HTTP request thread per process (shared by every poster)."""
+
+    inflight: ClassVar[concurrent.futures.Future[Any] | None] = None
+    lock: ClassVar[threading.Lock] = threading.Lock()
+
+
 def http_poster(
     base_url: str,
     *,
@@ -259,11 +279,20 @@ def http_poster(
 ) -> Poster:
     """POST to ``<base_url>/v1/precedents/usages``, direct to the tailnet host (no proxy).
 
-    httpx's own timeout applies to each network operation, not to the request as a whole, so
-    the whole request — connect, send and the full response body — runs under one
-    ``asyncio.wait_for`` of ``timeout``, cut to the time left before ``deadline``. Past it the
-    request is cancelled, its connection closed, and the POST is a transport error
-    (tests/test_precedent_usages.py::test_http_poster_cuts_a_trickling_response_at_the_deadline).
+    The request runs on its own daemon thread with its own event loop, and the sending worker
+    waits for it only until ``deadline`` (plus a short grace), so neither a slow client setup
+    nor a resolver stuck in ``getaddrinfo`` keeps the sender — and the shared lock — past the
+    run's budget (tests/test_precedent_usages.py::test_http_poster_stuck_resolver_is_left_behind,
+    tests/test_precedent_usages.py::test_http_poster_budget_counts_client_setup). Inside that
+    thread the whole request is under one ``asyncio.wait_for`` whose limit is taken from the
+    absolute deadline after the client is built, so a trickling response is cut as well
+    (tests/test_precedent_usages.py::test_http_poster_cuts_a_trickling_response_at_the_deadline);
+    an exhausted budget sends nothing
+    (tests/test_precedent_usages.py::test_http_poster_exhausted_budget_sends_nothing). A
+    request thread left behind is daemon and never touches the cursor; while it is still
+    running, a new POST is a transport error instead of a second thread
+    (tests/test_precedent_usages.py::test_http_poster_stuck_resolver_is_left_behind). If it is
+    accepted late, the next pass resends the record and B-7 answers ``replayed``.
     ``transport`` is for tests only.
     """
     import asyncio
@@ -272,22 +301,56 @@ def http_poster(
 
     url = base_url.rstrip("/") + USAGES_PATH
 
-    async def _post(body: Mapping[str, Any], limit: float) -> tuple[int, bytes]:
+    def _end() -> float:
+        return (
+            time.monotonic() + timeout
+            if deadline is None
+            else min(deadline, time.monotonic() + timeout)
+        )
+
+    async def _post(body: Mapping[str, Any], end: float) -> tuple[int, bytes]:
         # trust_env=False: never through HTTPS_PROXY / the notification proxy (as board.py).
-        async with httpx.AsyncClient(timeout=limit, trust_env=False, transport=transport) as client:
-            response = await asyncio.wait_for(client.post(url, json=dict(body)), limit)
+        async with httpx.AsyncClient(trust_env=False, transport=transport) as client:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no budget left after client setup")
+            client.timeout = httpx.Timeout(left)
+            response = await asyncio.wait_for(client.post(url, json=dict(body)), left)
             return response.status_code, response.content
 
     def post(body: Mapping[str, Any]) -> tuple[int, Any]:
-        limit = timeout
-        if deadline is not None:
-            limit = max(0.1, min(timeout, deadline - time.monotonic()))
+        end = _end()
+        if end - time.monotonic() <= 0:
+            raise UsageTransportError("no budget left before the POST")
+        future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def _run() -> None:
+            try:
+                result = asyncio.run(_post(body, end))
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+        with _RequestThread.lock:
+            previous = _RequestThread.inflight
+            if previous is not None and not previous.done():
+                raise UsageTransportError("an earlier POST is still running")
+            try:
+                threading.Thread(target=_run, name="precedent-usage-post", daemon=True).start()
+            except RuntimeError as exc:
+                raise UsageTransportError(f"cannot start the request thread: {exc}") from exc
+            _RequestThread.inflight = future
         try:
-            status, content = asyncio.run(_post(body, limit))
+            status, content = future.result(
+                timeout=max(0.0, end - time.monotonic()) + _POST_GRACE_S
+            )
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+            raise UsageTransportError(f"no answer within the budget: {exc}") from exc
         except httpx.HTTPError as exc:
             raise UsageTransportError(type(exc).__name__) from exc
-        except TimeoutError as exc:
-            raise UsageTransportError(f"timed out after {limit:.1f}s") from exc
+        except Exception as exc:
+            raise UsageTransportError(f"{type(exc).__name__}: {exc}") from exc
         try:
             answer: Any = json.loads(content)
         except ValueError:
