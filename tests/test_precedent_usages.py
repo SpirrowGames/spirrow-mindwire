@@ -182,3 +182,86 @@ def test_batch_limit(paths: tuple[Path, Path]) -> None:
     report = pu.send_pending(log, cursor, server.post, max_records=2)
     assert (report.sent, report.stopped) == (2, "batch limit")
     assert pu.send_pending(log, cursor, server.post, max_records=10).sent == 3
+
+
+@pytest.mark.parametrize("value", [None, "", "off", "1", "yes"])
+def test_switch_off_sends_nothing(tmp_path: Path, value: str | None) -> None:
+    _write(tmp_path / "tier_c_decisions_log.jsonl", [_row("msg-1")])
+    server = _Server()
+    env = {} if value is None else {pu.ENV_SWITCH: value}
+    assert pu.send_if_enabled(tmp_path, environ=env, poster=server.post) is None
+    assert server.calls == []
+    assert not (tmp_path / pu.CURSOR_FILENAME).exists()
+
+
+def test_switch_on_sends(tmp_path: Path) -> None:
+    _write(tmp_path / "tier_c_decisions_log.jsonl", [_row("msg-1")])
+    server = _Server()
+    report = pu.send_if_enabled(tmp_path, environ={pu.ENV_SWITCH: " ON "}, poster=server.post)
+    assert report is not None and report.sent == 1
+
+
+def test_switch_on_without_base_url_stops(tmp_path: Path) -> None:
+    report = pu.send_if_enabled(tmp_path, environ={pu.ENV_SWITCH: "on"})
+    assert report is not None and report.stopped == f"{pu.ENV_BASE_URL} unset"
+
+
+def test_http_poster_posts_to_the_b7_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"replayed": True})
+
+    real_client = httpx.Client
+
+    def fake_client(**kw: Any) -> httpx.Client:
+        assert kw.get("trust_env") is False
+        return real_client(transport=httpx.MockTransport(handler), timeout=kw.get("timeout"))
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    status, answer = pu.http_poster("http://magickit.test/")({"msg_id": "m"})
+    assert (status, answer) == (200, {"replayed": True})
+    assert str(seen[0].url) == "http://magickit.test/v1/precedents/usages"
+    assert seen[0].method == "POST" and json.loads(seen[0].content) == {"msg_id": "m"}
+
+
+def test_http_poster_transport_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("slow", request=request)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(pu.UsageTransportError):
+        pu.http_poster("http://magickit.test")({"msg_id": "m"})
+
+
+def test_send_precedent_usages_never_raises(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import asyncio
+
+    from spirrow_mindwire.loop_runner import send_precedent_usages
+
+    def boom(state_dir: Path) -> pu.SendReport | None:
+        raise OSError("disk")
+
+    asyncio.run(send_precedent_usages(tmp_path, send=boom))
+    assert "send pass failed" in caplog.text
+
+    seen: list[Path] = []
+
+    def ok(state_dir: Path) -> pu.SendReport | None:
+        seen.append(state_dir)
+        return pu.SendReport(sent=1)
+
+    asyncio.run(send_precedent_usages(tmp_path, send=ok))
+    assert seen == [tmp_path]

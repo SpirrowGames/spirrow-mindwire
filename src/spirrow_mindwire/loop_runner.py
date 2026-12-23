@@ -76,6 +76,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import precedent_usages
 from .adapters._sdk_result import emit_sdk_error_marker, find_sdk_error_signal
 from .adapters.claude_code_sdk import ClaudeCodeSdkAdapter, _PathScopeGuard
 from .adapters.decider_lexora import build_decider
@@ -1292,6 +1293,32 @@ def _resolve_continue_cap(configured: int | None) -> int:
     return DEFAULT_CONTINUE_CAP if configured is None else configured
 
 
+async def send_precedent_usages(
+    state_dir: Path, *, send: Callable[[Path], precedent_usages.SendReport | None] | None = None
+) -> None:
+    """PR-4 D4-3: one B-7 send pass after the run, off the event loop. Never raises.
+
+    Off unless MINDWIRE_PRECEDENT_USAGES_SEND=on (``precedent_usages.send_if_enabled``). Inside
+    the run's budget, so a slow magickit is cut with the run. Pinned by
+    ``tests/test_precedent_usages.py::test_send_precedent_usages_never_raises``.
+    """
+    fn = send if send is not None else precedent_usages.send_if_enabled
+    try:
+        report = await asyncio.to_thread(fn, state_dir)
+    except Exception:
+        logger.warning("precedent usages: send pass failed", exc_info=True)
+        return
+    if report is not None:
+        logger.info(
+            "precedent usages: sent=%d replayed=%d rejected=%d unsendable=%d stopped=%s",
+            report.sent,
+            report.replayed,
+            report.rejected,
+            report.unsendable,
+            report.stopped,
+        )
+
+
 #: PR-4 D4-4: the switch for the live precedents read. Only the exact value ``on`` turns it on.
 PRECEDENTS_FETCH_ENV = "MINDWIRE_PRECEDENTS_FETCH"
 
@@ -1751,7 +1778,7 @@ async def run_conductor(
     chatroom = PostPhaseMcp(mcp, run_phase)
 
     async def _body() -> ConductorOutcome:
-        return await _run_conductor_once(
+        outcome = await _run_conductor_once(
             settings,
             mcp=chatroom,
             stop_slot=stop_slot,
@@ -1763,6 +1790,8 @@ async def run_conductor(
             summon_owner_project=summon_owner_project,
             resume_notice=resume_notice,
         )
+        await send_precedent_usages(settings.paths.data_dir / "state")
+        return outcome
 
     outcome, timed_out = await run_with_budget(
         _body,

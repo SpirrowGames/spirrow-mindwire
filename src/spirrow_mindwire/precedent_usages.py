@@ -41,6 +41,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 USAGES_PATH = "/v1/precedents/usages"
+#: PR-4 D4-4: the sender's switch. Only the exact value ``on`` (any case, trimmed) turns it on.
+ENV_SWITCH = "MINDWIRE_PRECEDENT_USAGES_SEND"
+#: magickit's base URL, the same one the decision-material PUT and the stops board use.
+ENV_BASE_URL = "MINDWIRE_DECISION_DASHBOARD_URL"
 CURSOR_FILENAME = "precedent_usages_cursor.json"
 #: The roles whose citations are usages. A naysayer citation is a violation row, not a usage.
 _USAGE_ROLES = frozenset({"proposer", "implementer"})
@@ -176,3 +180,49 @@ def send_pending(
         offset = next_offset
         write_cursor(cursor_path, offset)
     return report
+
+
+def http_poster(base_url: str, *, timeout: float = 20.0) -> Poster:
+    """POST to ``<base_url>/v1/precedents/usages``, direct to the tailnet host (no proxy)."""
+    import httpx
+
+    url = base_url.rstrip("/") + USAGES_PATH
+
+    def post(body: Mapping[str, Any]) -> tuple[int, Any]:
+        try:
+            # trust_env=False: never through HTTPS_PROXY / the notification proxy (as board.py).
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
+                response = client.post(url, json=dict(body))
+        except httpx.HTTPError as exc:
+            raise UsageTransportError(type(exc).__name__) from exc
+        try:
+            answer: Any = response.json()
+        except ValueError:
+            answer = None
+        return response.status_code, answer
+
+    return post
+
+
+def send_if_enabled(
+    state_dir: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    poster: Poster | None = None,
+) -> SendReport | None:
+    """One send pass when the switch is on; ``None`` (nothing read, nothing sent) when off.
+
+    Off by default (tests/test_precedent_usages.py::test_switch_off_sends_nothing). An unset
+    base URL is a stopped report, not an exception.
+    """
+    env = os.environ if environ is None else environ
+    if env.get(ENV_SWITCH, "").strip().casefold() != "on":
+        return None
+    if poster is None:
+        base_url = env.get(ENV_BASE_URL, "").strip()
+        if not base_url:
+            return SendReport(stopped=f"{ENV_BASE_URL} unset")
+        poster = http_poster(base_url)
+    return send_pending(
+        state_dir / "tier_c_decisions_log.jsonl", state_dir / CURSOR_FILENAME, poster
+    )
