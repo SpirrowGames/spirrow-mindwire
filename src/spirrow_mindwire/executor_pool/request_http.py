@@ -73,7 +73,8 @@ def redacted_422(response: httpx.Response) -> list[tuple[str, str | None]]:
     """``(type, field)`` per 422 ``detail`` entry; nothing else of the body survives."""
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
+        # tests/test_executor_request_http.py::test_422_with_unparseable_body_is_still_a_refusal
         return []
     detail = body.get("detail") if isinstance(body, Mapping) else None
     out: list[tuple[str, str | None]] = []

@@ -126,6 +126,24 @@ def test_422_with_unhashable_values_is_still_a_refusal(entry: dict[str, Any]) ->
     )
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"[" * 2000 + b"]" * 2000, b"not json"],
+    ids=["deeply-nested", "not-json"],
+)
+def test_422_with_unparseable_body_is_still_a_refusal(content: bytes) -> None:
+    """Obj-r3-1: a body the JSON decoder cannot read (RecursionError included) is a refusal."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, content=content)
+
+    port = _port(handler)
+    assert port.heartbeat("r1", "e1", TOKEN) is False
+    assert (
+        port.complete(TurnResult(request_id="r1", ok=True, body="b"), TOKEN, executor="e1") is False
+    )
+
+
 def _row(**payload: Any) -> dict[str, Any]:
     base = {"role": "implementer", "handoff_msg_id": "msg-1"}
     base.update(payload)

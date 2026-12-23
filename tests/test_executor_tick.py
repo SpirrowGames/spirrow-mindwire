@@ -43,6 +43,7 @@ class FakePort:
     results: list[TurnResult] = field(default_factory=list)
     heartbeat_ok: bool = True
     heartbeat_raises_once: bool = False
+    heartbeat_threads: list[threading.Thread] = field(default_factory=list)
 
     def publish_report(self, report: ExecutorReport) -> None:
         self.calls.append(("publish_report", report.name))
@@ -66,6 +67,7 @@ class FakePort:
 
     def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
         self.calls.append(("heartbeat", (request_id, claim_token)))
+        self.heartbeat_threads.append(threading.current_thread())
         if self.heartbeat_raises_once:
             self.heartbeat_raises_once = False
             raise RuntimeError("HB-SENTINEL-TEXT")
@@ -581,8 +583,9 @@ def test_heartbeat_stops_when_runner_raises_base_exception(tmp_path: Path) -> No
         tick.run()
     before = port.names().count("heartbeat")
     assert before >= 1  # the heartbeat was really running before the interruption
-    assert not any(t.name == "executor-heartbeat" for t in threading.enumerate())
-    time.sleep(0.1)
+    # the tested tick's own worker was joined: no process-wide thread scan, no sleep
+    assert port.heartbeat_threads
+    assert not any(t.is_alive() for t in port.heartbeat_threads)
     assert port.names().count("heartbeat") == before
     assert "complete" not in port.names()
 
