@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,8 +15,10 @@ from spirrow_mindwire.secretary_shadow.turn_ledger import (
     GAP_RANGES_MAX,
     LaunchOutcome,
     TurnLedger,
+    lock_path_for,
     read_turn_ledger,
 )
+from spirrow_mindwire.stall_ledger.lock import LedgerLock
 
 
 class FlakyWriter:
@@ -214,3 +220,104 @@ def test_contiguous_failure_after_cap_extends_nothing_kept() -> None:
     led.launch_attempt(project="p", thread="t", turn_id="C", role="implementer")
     assert led._omitted_ranges == 2
     assert led._lost[-1] == kept_last
+
+
+# -- cross-process serialization (msg-13409 §3.1 / msg-13411 §1-2) -----------------------------
+
+_CHILD = """
+import sys, time
+from pathlib import Path
+from spirrow_mindwire.secretary_shadow.turn_ledger import TurnLedger
+path, epoch, n, go = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), Path(sys.argv[4])
+led = TurnLedger(path, epoch=epoch, lock_wait_s=30.0)
+while not go.exists():
+    time.sleep(0.005)
+for i in range(n):
+    led.launch_attempt(project="p", thread="t", turn_id=f"{epoch}-{i}", role="implementer")
+assert led.snapshot().unwritten_pending is False
+"""
+
+
+def _assert_epochs_contiguous_in_file_order(rows: list[dict[str, object]], n: int) -> None:
+    by_epoch: dict[object, list[object]] = {}
+    for r in rows:
+        by_epoch.setdefault(r["epoch"], []).append(r["seq"])
+    for seqs in by_epoch.values():
+        assert seqs == list(range(n))
+
+
+def test_concurrent_processes_lose_no_row(tmp_path: Path) -> None:
+    """Real processes appending at once keep every row; each epoch's seqs run 0..n-1 in the
+    order they were stored (msg-13411 §2, msg-13060 §3.3)."""
+    path = tmp_path / "state" / "turn_ledger.jsonl"
+    go = tmp_path / "go"
+    n, procs = 150, 4
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = {**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", _CHILD, str(path), f"P{k}", str(n), str(go)], env=env
+        )
+        for k in range(procs)
+    ]
+    go.write_text("go")
+    for c in children:
+        assert c.wait(timeout=120) == 0
+    rows, malformed = read_turn_ledger(path)
+    assert malformed == 0
+    assert len(rows) == n * procs
+    assert all(r["kind"] == "launch_attempt" for r in rows)  # no gap: no write failed
+    assert {r["epoch"] for r in rows} == {f"P{k}" for k in range(procs)}
+    _assert_epochs_contiguous_in_file_order(rows, n)
+
+
+def test_concurrent_threads_store_seqs_in_order(tmp_path: Path) -> None:
+    """Inside one process the seq is taken and written under one lock, so the file order is the
+    seq order (msg-13060 §3.3: a write order flipped after numbering would show here)."""
+    path = tmp_path / "l.jsonl"
+    led = TurnLedger(path, epoch="E")
+    per, workers = 50, 8
+
+    def work(k: int) -> None:
+        for i in range(per):
+            led.launch_attempt(project="p", thread="t", turn_id=f"{k}-{i}", role="implementer")
+
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    rows, malformed = read_turn_ledger(path)
+    assert malformed == 0
+    _assert_epochs_contiguous_in_file_order(rows, per * workers)
+
+
+def test_lock_timeout_is_a_failed_write(tmp_path: Path) -> None:
+    """A lock not taken within lock_wait_s is a failed write: no exception reaches the caller,
+    the seq is a hole, and the next write after the lock frees carries the gap row."""
+    path = tmp_path / "l.jsonl"
+    led = TurnLedger(path, epoch="E", lock_wait_s=0.05)
+    holder = LedgerLock(lock_path_for(path))
+    assert holder.acquire({"pid": os.getpid()})
+    try:
+        seq = led.launch_attempt(project="p", thread="t", turn_id="A", role="implementer")
+    finally:
+        holder.release()
+    assert seq == 0
+    assert led.snapshot().unwritten_pending is True
+    assert read_turn_ledger(path) == ([], 0)
+    led.launch_attempt(project="p", thread="t", turn_id="B", role="implementer")
+    rows, _ = read_turn_ledger(path)
+    assert [(r["seq"], r["kind"]) for r in rows] == [(1, "gap"), (2, "launch_attempt")]
+    assert rows[0]["lost_seq_ranges"] == [[0, 0]]
+    assert led.snapshot().unwritten_pending is False
+
+
+def test_lock_file_is_a_side_file(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "turn_ledger.jsonl"
+    TurnLedger(path, epoch="E").launch_attempt(
+        project="p", thread="t", turn_id="A", role="implementer"
+    )
+    assert lock_path_for(path) == tmp_path / "state" / "turn_ledger.jsonl.lock"
+    assert lock_path_for(path).exists()
+    assert len(read_turn_ledger(path)[0]) == 1
