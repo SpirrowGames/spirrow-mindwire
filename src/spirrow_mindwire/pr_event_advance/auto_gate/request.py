@@ -31,8 +31,9 @@ M4  receiving thread read; a marker for this      noop ``request-already-fired``
     ``(repo, pr, event)``
     the thread is resolved                        notice ``receiving-thread-closed``
 M6  no slot left today / this tick                notice ``cap``
-M7  the thread's tail is someone else's turn      wait (no notice)
-    ... and that turn is a person's (``human``)   notice ``receiving-thread-stopped``
+M7  the thread's tail is someone else's turn,     wait (no notice)
+    not a person's
+    the tail's turn is a person's (``human``)     notice ``receiving-thread-stopped``
 M8  otherwise                                     fire
 ==  ============================================  =========================================
 """

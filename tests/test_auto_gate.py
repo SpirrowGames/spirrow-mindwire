@@ -1599,6 +1599,38 @@ async def test_human_tail_by_body_or_field_alone_is_noticed(
     assert '"reason": "receiving-thread-stopped"' in notice
 
 
+@pytest.mark.parametrize(
+    ("tail", "noticed"),
+    [
+        # An earlier human handoff superseded by the gate: the gate is running, so silence.
+        (
+            f"異常を検知しました。\n\nNEXT: human\n\n再開します。\n\nNEXT: pr-review {_REPO}#7",
+            False,
+        ),
+        # The reverse: the last line hands to a person, so the stop is noticed.
+        (
+            f"gate を回しています。\n\nNEXT: pr-review {_REPO}#7\n\n異常です。\n\nNEXT: human",
+            True,
+        ),
+    ],
+)
+async def test_only_the_last_next_line_of_the_body_decides_a_human_tail(
+    tmp_path: Path, tail: str, noticed: bool
+) -> None:
+    """PR #739 gate round 1: a historical ``NEXT: human`` does not count, only the last line."""
+    mcp = _parked_receiving_thread(tail, next_participant=None)
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    report = await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 0
+    if noticed:
+        [notice] = _notices(gh)
+        assert '"reason": "receiving-thread-stopped"' in notice
+    else:
+        assert _notices(gh) == []
+        assert report.waits == {WAIT_QUEUED_BEHIND: [f"{_REPO}#7"]}
+
+
 async def test_request_behind_a_running_gate_waits_silently(tmp_path: Path) -> None:
     """v1.1 §1: a tail handed to ``pr-review`` (the gate is running) waits with no notice."""
     mcp = _parked_receiving_thread(f"gate\n\nNEXT: pr-review {_REPO}#7", next_participant=None)

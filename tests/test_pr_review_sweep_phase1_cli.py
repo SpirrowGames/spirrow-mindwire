@@ -125,7 +125,7 @@ def test_any_other_tool_raises(tool: str) -> None:
     assert mcp.calls == []
 
 
-def test_receiving_threads_close_with_their_pr() -> None:
+def test_phase1_classifies_receiving_threads_against_their_pr() -> None:
     """Phase 1 still classifies a receiving thread against its PR.
 
     §C-10 ("closes with its PR") is withdrawn (T-gate-request-receiving-thread-leftovers
