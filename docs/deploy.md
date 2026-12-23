@@ -470,9 +470,10 @@ runs on that cached version and every judgement says `fetch 失敗、コミッ�
 If that line shows up, check the executor's SSH setup (the `Host` entry, the key, the proxy) as the
 user the conductor runs as. Startup is refused, among other cases, when the clone is missing
 (`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_missing_clone_refuses_even_when_magickit_answers`)
-or its `origin/main` has no valid rules file (an unparsable file:
-`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_broken_main_at_start_refuses`; no file at
-all is a read error: `tests/test_tierc_rules_source.py::TestCloneFallback::test_missing_file_on_main_raises`); an
+or its `origin/main` holds an unparsable rules file
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_broken_main_at_start_refuses`). An
+`origin/main` with no rules file at all is a read error of the clone
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_missing_file_on_main_raises`), so an
 existing clone is not on its own a usable cached version. A `rules_path` left in
 `mindwire.toml` also refuses startup (the settings do not load). A leftover
 `<data_dir>/config/tierc_rules.toml` is not read; the conductor says so once at startup.
