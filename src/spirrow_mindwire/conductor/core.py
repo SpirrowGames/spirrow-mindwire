@@ -2349,7 +2349,13 @@ class Conductor:
                 )
             missing = missing_decision_entries(entries, msg_id=msg_id, logged=logged)
             try:
-                append_log_entries(log_path, missing, thread=thread, msg_id=msg_id)
+                append_log_entries(
+                    log_path,
+                    missing,
+                    thread=thread,
+                    msg_id=msg_id,
+                    project=self._thread_ref.project_id,
+                )
             except Exception:
                 # Kept pending: the next round re-reads the log and writes only what is missing.
                 logger.warning(
