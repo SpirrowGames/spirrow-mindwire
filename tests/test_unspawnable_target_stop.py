@@ -145,7 +145,9 @@ def test_an_operator_key_holding_equals_fails_at_load() -> None:
 
 def test_the_shipped_defaults_pass_the_equals_check() -> None:
     table = normalize_embodiment_table(None)
-    assert table == {"fermi": "web_ai_chat", "noether": "duet_app"}
+    # The exact shipped list is asserted only in
+    # tests/test_spawn_blocked_material.py::test_shipped_defaults_are_fermi_and_noether.
+    assert set(table) == {normalize_identity_key(name) for name in DEFAULT_IDENTITY_EMBODIMENT}
     for name in DEFAULT_IDENTITY_EMBODIMENT:
         key = normalize_identity_key(name)
         assert "=" not in key and not any(c.isspace() for c in key)
@@ -235,8 +237,7 @@ async def test_an_unspawnable_fermi_override_still_loads_and_stops(embodiment: s
 def test_an_identity_outside_the_shipped_defaults_may_still_be_terminal() -> None:
     """The refusal covers shipped defaults only: an ordinary persona keeps its override."""
     assert normalize_embodiment_table({"Bohr": "terminal_coding_agent"}) == {
-        "fermi": "web_ai_chat",
-        "noether": "duet_app",
+        **normalize_embodiment_table({}),
         "bohr": "terminal_coding_agent",
     }
 
