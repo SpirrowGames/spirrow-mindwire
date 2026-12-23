@@ -3105,3 +3105,39 @@ async def test_a_human_quoting_the_record_does_not_set_the_clock(_no_reread_dela
     outcome = await _conductor(mcp, disp, orchestrator=gate, rollup_source=source).run()
     assert outcome.stop_reason is StopReason.CI_WAIT
     assert len(mcp.posts) == 1 and "ADMISSION: R1e" in mcp.posts[0]["content"]
+
+
+def _conductor_stop_line(caplog: pytest.LogCaptureFixture) -> str:
+    (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    return line
+
+
+@pytest.mark.anyio
+async def test_pr_gate_relay_to_human_stops_with_pr_gate_escalated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # msg-13200: the relay that routes to the human is the stop's last msg, so the head explains
+    # the stop (HEAD_EXPLAINS) and the detail is ``pr_gate_escalated``.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.COMMENT)
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, orchestrator=gate).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert "detail=pr_gate_escalated" in _conductor_stop_line(caplog).split()
+
+
+@pytest.mark.anyio
+async def test_pr_review_without_orchestrator_stops_with_pr_gate_unrouted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # msg-13200: no orchestrator posts nothing this tick, so the detail is ``pr_gate_unrouted``
+    # (its NEW_NOTICE post is the next step of PR-A2).
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()

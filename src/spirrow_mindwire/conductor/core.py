@@ -1471,7 +1471,12 @@ class Conductor:
                 parsed_ref = parse_pr_ref(handoff.token) if handoff.token else None
                 if self._orchestrator is None or parsed_ref is None:
                     return self._stop(
-                        round_index, StopReason.HUMAN, latest_msg_id, forced, forced_saveable
+                        round_index,
+                        StopReason.HUMAN,
+                        latest_msg_id,
+                        forced,
+                        forced_saveable,
+                        detail="pr_gate_unrouted",
                     )
                 # Settled PR (msg-7560 v0.4 (b)). Before admission, and so before R0-OVERRIDE: a
                 # merged / closed PR is never re-gated (§F.1.1), whoever wrote the nomination.
@@ -1534,26 +1539,33 @@ class Conductor:
                         note_id = _msg_id(note)
                         implementer_identity = self._implementer_identity
                         if note_route is not _R6Route.MERGE:
+                            note_reason = self._gate_stop_reason(
+                                StopReason.MERGE_WAIT
+                                if note_route is _R6Route.MERGE_WAIT
+                                else StopReason.HUMAN
+                            )
                             return self._stop(
                                 round_index,
-                                self._gate_stop_reason(
-                                    StopReason.MERGE_WAIT
-                                    if note_route is _R6Route.MERGE_WAIT
-                                    else StopReason.HUMAN
-                                ),
+                                note_reason,
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=_human_detail(
+                                    note_reason,
+                                    "pr_gate_escalated" if note_id else "pr_gate_unrouted",
+                                ),
                             )
                         # MERGE: the same two fail-safes and the same dispatch as the verdict
                         # relay's MERGE route below.
                         if not note_id or not implementer_identity:
+                            failsafe_reason = self._gate_stop_reason(StopReason.HUMAN)
                             return self._stop(
                                 round_index,
-                                self._gate_stop_reason(StopReason.HUMAN),
+                                failsafe_reason,
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=_human_detail(failsafe_reason, "pr_gate_unrouted"),
                             )
                         if self._slices_before_implementer(note):
                             return self._stop(
@@ -1582,12 +1594,17 @@ class Conductor:
                         escalation = await self._post_admission_escalation(
                             parsed_ref.slug, decision
                         )
+                        escalation_reason = self._gate_stop_reason(StopReason.HUMAN)
                         return self._stop(
                             round_index,
-                            self._gate_stop_reason(StopReason.HUMAN),
+                            escalation_reason,
                             _msg_id(escalation) or latest_msg_id,
                             forced,
                             forced_saveable,
+                            detail=_human_detail(
+                                escalation_reason,
+                                "pr_gate_escalated" if _msg_id(escalation) else "pr_gate_unrouted",
+                            ),
                         )
                     if decision.admission is GateAdmission.ROUTE_IMPLEMENTER:
                         # R4: first red on this head (E-CI-RED — the CI-fix edge, NOT carve-out
@@ -1602,12 +1619,14 @@ class Conductor:
                             # Same two fail-safes as the REQUEST_CHANGES path: without a msg_id
                             # the no-progress guard cannot track the continue path, and without
                             # exactly one implementer persona there is nobody to dispatch.
+                            route_reason = self._gate_stop_reason(StopReason.HUMAN)
                             return self._stop(
                                 round_index,
-                                self._gate_stop_reason(StopReason.HUMAN),
+                                route_reason,
                                 route_msg_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail=_human_detail(route_reason, "pr_gate_unrouted"),
                             )
                         # Gate-only slice (msg-6313 §1'): the ci-route post is written (its marker
                         # keys the next R5) and stays the head; the implementer is resumed from it
@@ -1675,7 +1694,21 @@ class Conductor:
                     # once it was posted: a relay that failed to post still stops at the human.
                     if relay_msg_id:
                         reason = self._gate_stop_reason(reason)
-                    return self._stop(round_index, reason, last, forced, forced_saveable)
+                    # The relay explains the stop only when it was posted and routes to nobody
+                    # the conductor dispatches; any other fail-safe here is unrouted (msg-13200).
+                    relay_explains = (
+                        bool(relay_msg_id) and relay_route not in _IMPLEMENTER_DISPATCH_ROUTES
+                    )
+                    return self._stop(
+                        round_index,
+                        reason,
+                        last,
+                        forced,
+                        forced_saveable,
+                        detail=_human_detail(
+                            reason, "pr_gate_escalated" if relay_explains else "pr_gate_unrouted"
+                        ),
+                    )
                 # Gate-only slice (msg-6313 §1'): the relay is posted and stays the head; the
                 # implementer is resumed from it on a later tick, in the role lane. An advisory
                 # APPROVE that routes to the implementer (U3') is not resumable and is not sliced.
@@ -1846,6 +1879,7 @@ class Conductor:
                                 spawned.notice_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail="spawn_gave_up",
                             )
                         handle = spawned
                         sessions[author_identity] = handle
@@ -1861,7 +1895,12 @@ class Conductor:
                     )
                     if parked is not None:
                         return self._stop(
-                            round_index, StopReason.HUMAN, parked, forced, forced_saveable
+                            round_index,
+                            StopReason.HUMAN,
+                            parked,
+                            forced,
+                            forced_saveable,
+                            detail="dispatch_parked",
                         )
                     # A silent author leaves the notice as the next latest → NO_PROGRESS.
                     processed_msg_id = _msg_id(bounce_msg)
@@ -1895,6 +1934,7 @@ class Conductor:
                 # treatment the R3/R5 admission escalation gets — so the sweep records the stop
                 # against the message a human will actually open.
                 notice = self._terminal_notice(handoff, _author(latest), stop_reason)
+                guard_i_redirected = False
                 # T44 (Bohr msg-4569 異議 1): an identity that did not resolve is a stand-down, and
                 # the thread HAS resolved, so the report goes to this thread — never elsewhere. The
                 # decision is the one ``_route`` already made (``spawn_blocked`` / NO_HANDOFF on a
@@ -1928,6 +1968,7 @@ class Conductor:
                         handoff, latest, messages, stop_reason
                     )
                     if redirect_body is not None:
+                        guard_i_redirected = True
                         posted = await self._post_as_conductor_relay(redirect_body)
                         latest_msg_id = _msg_id(posted) or latest_msg_id
                     else:
@@ -1942,6 +1983,10 @@ class Conductor:
                     forced_saveable,
                     stop_class=self._none_stop_class(handoff, latest, stop_reason),
                     blocked_target=self._blocked_target(handoff, stop_reason),
+                    detail=_human_detail(
+                        stop_reason,
+                        "guard_i_redirect" if guard_i_redirected else "explicit_human",
+                    ),
                 )
             # T42 stall watchdog (:mod:`.stall`). Only on the first round, because the sweep's
             # count describes the head this launch started on; a later round is on a head this
@@ -1973,6 +2018,7 @@ class Conductor:
                         spawned.notice_msg_id,
                         forced,
                         forced_saveable,
+                        detail="spawn_gave_up",
                     )
                 handle = spawned
                 sessions[target_identity] = handle
@@ -1994,7 +2040,14 @@ class Conductor:
                 identity=target_identity,
             )
             if parked is not None:
-                return self._stop(round_index, StopReason.HUMAN, parked, forced, forced_saveable)
+                return self._stop(
+                    round_index,
+                    StopReason.HUMAN,
+                    parked,
+                    forced,
+                    forced_saveable,
+                    detail="dispatch_parked",
+                )
             processed_msg_id = latest_msg_id
         return self._stop(
             self._max_rounds, StopReason.ROUND_CAP, processed_msg_id, forced, forced_saveable
@@ -3138,7 +3191,14 @@ class Conductor:
             posted = await self._post_as_conductor_relay(body)
             stop_at = _msg_id(posted) or latest_msg_id
             reason = StopReason.HUMAN if _msg_id(posted) else StopReason.SELF_HANDOFF
-            return self._stop(round_index, reason, stop_at, forced, forced_saveable)
+            return self._stop(
+                round_index,
+                reason,
+                stop_at,
+                forced,
+                forced_saveable,
+                detail=_human_detail(reason, "explicit_human"),
+            )
         if verdict is ContinueVerdict.CAP:
             proposer = self._proposer_identity() or HUMAN_TOKEN
             body = (
@@ -5674,7 +5734,12 @@ class Conductor:
                 )
             if isinstance(spawned, SpawnGaveUp):
                 return self._stop(
-                    round_index, StopReason.HUMAN, spawned.notice_msg_id, forced, forced_saveable
+                    round_index,
+                    StopReason.HUMAN,
+                    spawned.notice_msg_id,
+                    forced,
+                    forced_saveable,
+                    detail="spawn_gave_up",
                 )
             handle = spawned
             sessions[implementer_identity] = handle
@@ -5689,7 +5754,14 @@ class Conductor:
             identity=implementer_identity,
         )
         if parked is not None:
-            return self._stop(round_index, StopReason.HUMAN, parked, forced, forced_saveable)
+            return self._stop(
+                round_index,
+                StopReason.HUMAN,
+                parked,
+                forced,
+                forced_saveable,
+                detail="dispatch_parked",
+            )
         return None
 
     def _check_budget(
@@ -5828,6 +5900,16 @@ class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an e
         self.last_msg_id = last_msg_id
         self.forced = forced
         self.forced_saveable = forced_saveable
+
+
+def _human_detail(reason: StopReason, detail: str) -> str | None:
+    """``detail`` when the stop is on :attr:`StopReason.HUMAN`, else ``None`` (the default).
+
+    A gate stop can turn into SETTLED (receiving thread) or MERGE_WAIT, whose single detail
+    ``_stop`` fills in itself; passing a human detail there would raise (pinned by
+    tests/test_stop_detail.py::test_stop_rejects_detail_of_another_reason).
+    """
+    return detail if reason is StopReason.HUMAN else None
 
 
 def _bounced_msg_ids(messages: list[dict[str, Any]]) -> frozenset[str]:
