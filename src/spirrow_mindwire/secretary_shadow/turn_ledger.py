@@ -42,6 +42,20 @@ lock not taken in time is a failed write like any other: the seq becomes a hole,
 follows, and the caller is not raised into
 (``tests/test_secretary_shadow_turn_ledger.py::test_lock_timeout_is_a_failed_write``).
 The lock covers the ledger write only; it does not order the conductor's own work.
+
+Save before launch (msg-13432 §1-3, msg-13435 §1, Einstein's go msg-13433 / round 18): the
+dispatcher starts a role turn only once its ``launch_attempt`` row is known to be on disk.
+:meth:`TurnLedger.launch_attempt_saved` returns ``True`` only when the lock was taken and the
+write and the close both finished for **that** row; no exception, an advanced seq or a later
+``gap`` row are not taken as proof
+(``tests/test_secretary_shadow_turn_ledger.py::test_launch_attempt_saved_false_on_every_failure_point``).
+Both entries share one append path, so a failed seq of the checked entry is a hole with a
+``gap`` row exactly as for any other row
+(``tests/test_secretary_shadow_turn_ledger.py::test_unsaved_launch_attempt_is_a_hole_with_a_gap``).
+Every row carries ``launch_gate_v`` (:data:`LAUNCH_GATE_V`): an epoch written before the rule
+existed has no such field, and an evaluator must not take it for one that followed the rule
+(msg-13432 §3). It is on every row rather than only the first one, because the first row of an
+epoch is exactly the one a failed write can lose.
 """
 
 from __future__ import annotations
@@ -62,6 +76,7 @@ from typing import Any, Protocol
 from ..stall_ledger.lock import LedgerLock
 
 __all__ = [
+    "LAUNCH_GATE_V",
     "LOCK_WAIT_S",
     "TURN_LEDGER_FILENAME",
     "LaunchOutcome",
@@ -81,6 +96,8 @@ GAP_RANGES_MAX = 32
 #: Upper bound on waiting for the cross-process append lock, in seconds.
 LOCK_WAIT_S = 2.0
 _LOCK_POLL_S = 0.01
+#: Version of the save-before-launch rule the writing process followed (msg-13432 §3).
+LAUNCH_GATE_V = 1
 
 
 class LedgerLockTimeoutError(OSError):
@@ -240,16 +257,24 @@ class TurnLedger:
 
     # -- rows -------------------------------------------------------------------------------
 
-    def _append_locked(self, kind: RowKind, fields: dict[str, Any]) -> int:
+    def _append_locked(self, kind: RowKind, fields: dict[str, Any]) -> tuple[int, bool]:
+        """Write one row; return its seq and whether the writer returned normally for it."""
         seq = self._next_seq
         self._next_seq += 1
-        row = {"kind": str(kind), "epoch": self.epoch, "seq": seq, **fields}
+        row = {
+            "kind": str(kind),
+            "epoch": self.epoch,
+            "seq": seq,
+            "launch_gate_v": LAUNCH_GATE_V,
+            **fields,
+        }
         try:
             self._write(json.dumps(row, ensure_ascii=False, sort_keys=True))
         except Exception as exc:  # observation never gates: swallow and remember the hole
             _log.warning("turn ledger: write of %s seq=%d failed: %s", kind, seq, exc)
             self._note_lost(seq)
-        return seq
+            return seq, False
+        return seq, True
 
     def _note_lost(self, seq: int) -> None:
         """Keep lost seqs as inclusive ``[first, last]`` ranges.
@@ -272,6 +297,13 @@ class TurnLedger:
             self._omitted_ranges += 1
 
     def _append(self, kind: RowKind, fields: dict[str, Any]) -> int:
+        return self._append_checked(kind, fields)[0]
+
+    def _append_checked(self, kind: RowKind, fields: dict[str, Any]) -> tuple[int, bool]:
+        """The one append path: a pending ``gap`` row first, then the row itself.
+
+        The returned flag is about the row itself only, never about the ``gap`` row before it.
+        """
         with self._lock:
             if self._lost and kind is not RowKind.GAP:
                 ranges = [list(r) for r in self._lost]
@@ -291,10 +323,24 @@ class TurnLedger:
             return self._append_locked(kind, fields)
 
     def launch_attempt(self, *, project: str, thread: str, turn_id: str, role: str) -> int:
-        return self._append(
+        return self.launch_attempt_checked(
+            project=project, thread=thread, turn_id=turn_id, role=role
+        )[0]
+
+    def launch_attempt_checked(
+        self, *, project: str, thread: str, turn_id: str, role: str
+    ) -> tuple[int, bool]:
+        """Append the ``launch_attempt`` row; return its seq and whether it was saved."""
+        return self._append_checked(
             RowKind.LAUNCH_ATTEMPT,
             {"project": project, "thread": thread, "turn_id": turn_id, "role": role},
         )
+
+    def launch_attempt_saved(self, *, project: str, thread: str, turn_id: str, role: str) -> bool:
+        """``True`` only when this ``launch_attempt`` row was written and closed (msg-13432 §2)."""
+        return self.launch_attempt_checked(
+            project=project, thread=thread, turn_id=turn_id, role=role
+        )[1]
 
     def launch_result(
         self, *, project: str, thread: str, turn_id: str, role: str, outcome: LaunchOutcome
