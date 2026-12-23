@@ -80,7 +80,10 @@ class StdoutReportPort:
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         raise RuntimeError("report-only port takes no request")
 
-    def complete(self, result: TurnResult, claim_token: str) -> bool:
+    def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
+        raise RuntimeError("report-only port takes no request")
+
+    def complete(self, result: TurnResult, claim_token: str, *, executor: str) -> bool:
         raise RuntimeError("report-only port takes no request")
 
 

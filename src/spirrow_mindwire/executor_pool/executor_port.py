@@ -107,6 +107,10 @@ class ExecutorPort(Protocol):
         """Refuse a request *before* claiming it — a pre-claim failure (D5) the Conductor may
         route to another executor. The executor never parks a thread (§2.1 D11)."""
 
-    def complete(self, result: TurnResult, claim_token: str) -> bool:
+    def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
+        """Keep a claimed request alive, with the claim's token. ``False`` means Magickit refused
+        it (409 / 422); the tick then sends no further heartbeat for that run."""
+
+    def complete(self, result: TurnResult, claim_token: str, *, executor: str) -> bool:
         """Return the result of a claimed request, with the claim's token. ``False`` means Magickit
         refused it (409 / 422); the tick never re-sends (msg-13354 §3)."""

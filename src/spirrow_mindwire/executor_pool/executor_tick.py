@@ -30,6 +30,7 @@ Every step is injected, so the tests run it against fakes (``tests/test_executor
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +99,47 @@ def version_mismatch_reason(running: str | None, requested: str) -> str:
     return f"実行機バージョン不一致: 手元 {running or '(none)'} / 依頼 {requested}"
 
 
+#: Seconds between heartbeats while a claimed turn runs (sent from this process, condition 10).
+HEARTBEAT_INTERVAL_S = 60.0
+
+
+class _Heartbeat:
+    """Sends ``port.heartbeat`` every ``interval`` seconds from a daemon thread of the tick
+    process that holds the claim token, until :meth:`stop`. A refused heartbeat (``False``)
+    ends the beating and is not re-sent; a raising one is logged without its text and the next
+    beat is tried. Pinned by ``tests/test_executor_tick.py::test_heartbeat_runs_during_the_turn``
+    and ``tests/test_executor_tick.py::test_refused_heartbeat_is_not_resent``."""
+
+    def __init__(
+        self, port: ExecutorPort, request_id: str, executor: str, token: str, interval: float
+    ) -> None:
+        self._port = port
+        self._request_id = request_id
+        self._executor = executor
+        self._token = token
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                ok = self._port.heartbeat(self._request_id, self._executor, self._token)
+            except Exception as exc:
+                logger.error("heartbeat %s failed: %s", self._request_id, type(exc).__name__)
+                continue
+            if not ok:
+                logger.error("heartbeat %s refused; no further heartbeat", self._request_id)
+                return
+
+
 @dataclass
 class ExecutorTick:
     config: ExecutorLocalConfig | None
@@ -110,6 +152,7 @@ class ExecutorTick:
     leased: Callable[[], Mapping[str, Collection[str]]]
     clock: Callable[[], float]
     accept_requests: bool = True
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
     _alerts: list[str] = field(default_factory=list)
 
     def run(self) -> TickOutcome:
@@ -203,16 +246,20 @@ class ExecutorTick:
             # not started and nothing is sent; the row stays claimed for the Conductor (10).
             self._alert(f"executor {cfg.name}: claim {req.request_id} carried no usable token")
             return self._out("claim_token_invalid", report, request_id=req.request_id)
+        beat = _Heartbeat(self.port, req.request_id, cfg.name, token, self.heartbeat_interval_s)
+        beat.start()
         try:
             result = self.runner.run(req, report)
         except Exception:
+            beat.stop()
             # Obj-29-1: a run that raised, at whatever stage, writes no complete; the row stays
             # and only an individual investigation clears it. The exception text is not logged
             # into the alert (it could carry server strings).
             logger.exception("executor turn %s raised", req.request_id)
             self._alert(f"executor {cfg.name}: turn {req.request_id} raised; no complete sent")
             return self._out("run_failed", report, request_id=req.request_id)
-        if not self.port.complete(result, token):
+        beat.stop()
+        if not self.port.complete(result, token, executor=cfg.name):
             self._alert(f"executor {cfg.name}: complete {req.request_id} refused; not re-sent")
             return self._out("complete_refused", report, request_id=req.request_id)
         return self._out("ran", report, request_id=req.request_id)
