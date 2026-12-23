@@ -717,3 +717,173 @@ def test_pre_window_hole_without_after_launch_rows_is_not_launched() -> None:
     v = r.eval()
     assert v.verdict is Verdict.NOT_LAUNCHED
     assert v.spawn_failed is False
+
+
+# -- other epochs in the same file (msg-13409 §3.2, msg-13432 §3, msg-13435 §2) -----------------
+
+
+class Shared:
+    """Two ledgers (two conductor processes) appending to one file, in call order."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.a = TurnLedger(writer=self.lines.append, epoch="A")
+        self.b = TurnLedger(writer=self._write_b, epoch="B")
+        self.b_fail_next = 0
+
+    def _write_b(self, line: str) -> None:
+        if self.b_fail_next:
+            self.b_fail_next -= 1
+            raise OSError("x")
+        self.lines.append(line)
+
+    @property
+    def rows(self) -> list[dict[str, Any]]:
+        return [json.loads(x) for x in self.lines]
+
+    def a_go(self) -> None:
+        self.a.launch_attempt(project=P, thread=T, turn_id="N1", role="naysayer")
+        self.a.launch_result(
+            project=P, thread=T, turn_id="N1", role="naysayer", outcome=LaunchOutcome.OK
+        )
+        att = self.a.post_begin(project=P, thread=T, post_kind="turn_output", turn_id="N1")
+        self.a.post_done(att, project=P, thread=T, msg_id=ORIGIN, turn_epoch="A")
+
+    def b_launch(self, turn_id: str, outcome: LaunchOutcome | None) -> bool:
+        saved = self.b.launch_attempt_saved(
+            project=P, thread=T, turn_id=turn_id, role="implementer"
+        )
+        if saved and outcome is not None:
+            self.b.launch_result(
+                project=P, thread=T, turn_id=turn_id, role="implementer", outcome=outcome
+            )
+        return saved
+
+    def a_stop_marker(self) -> None:
+        """A's last row before the stop (any row of A for this thread)."""
+        self.a.launch_attempt(project=P, thread="other", turn_id="Z", role="proposer")
+
+    def eval(self) -> Any:
+        return evaluate_window(
+            self.rows,
+            project=P,
+            thread=T,
+            origin_msg_id=ORIGIN,
+            source=PostSource.TURN_OUTPUT,
+            boundary=self.a.snapshot(),
+        )
+
+
+def test_round14_sequence_other_epoch_cannot_launch_unrecorded() -> None:
+    """Round 14: B's launch_attempt and outcome both fail. Under save-before-launch B does not
+    launch (saved is False), so the window's not_launched is true, not a misjudgement."""
+    s = Shared()
+    s.a_go()
+    s.b_fail_next = 1
+    launched = s.b_launch("I1", LaunchOutcome.OK)
+    assert launched is False  # the dispatcher would stop on ledger_yield here
+    s.a_stop_marker()
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_other_epoch_attempt_inside_window_is_undeterminable() -> None:
+    s = Shared()
+    s.a_go()
+    assert s.b_launch("I1", None)  # saved, then B stopped before its result
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_overlap")
+
+
+def test_other_epoch_attempt_with_result_inside_window_is_undeterminable() -> None:
+    s = Shared()
+    s.a_go()
+    assert s.b_launch("I1", LaunchOutcome.OK)
+    s.a_stop_marker()
+    assert s.eval().reason == "cross_epoch_overlap"
+
+
+def test_other_epoch_open_attempt_before_window_is_undeterminable() -> None:
+    s = Shared()
+    assert s.b_launch("I0", None)  # B's attempt before the window, never resolved
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_open_attempt")
+
+
+def test_other_epoch_result_only_after_window_start_leaves_attempt_open() -> None:
+    s = Shared()
+    assert s.b_launch("I0", None)
+    s.a_go()
+    s.b.launch_result(
+        project=P, thread=T, turn_id="I0", role="implementer", outcome=LaunchOutcome.OK
+    )
+    s.a_stop_marker()
+    assert s.eval().reason == "cross_epoch_open_attempt"
+
+
+def test_other_epoch_only_outside_window_keeps_verdict() -> None:
+    """Obj-17-2: the other epoch carries launch_gate_v=1 and left no open attempt before the
+    window; its rows after the window's last row are not read."""
+    s = Shared()
+    assert s.b_launch("I0", LaunchOutcome.FAILED)  # resolved before the window
+    s.a_go()
+    s.a_stop_marker()
+    boundary = s.a.snapshot()
+    assert s.b_launch("I9", None)  # after the window's last row
+    assert all(r["launch_gate_v"] == 1 for r in s.rows)
+    v = evaluate_window(
+        s.rows,
+        project=P,
+        thread=T,
+        origin_msg_id=ORIGIN,
+        source=PostSource.TURN_OUTPUT,
+        boundary=boundary,
+    )
+    assert v.verdict is Verdict.NOT_LAUNCHED
+
+
+def test_other_epoch_other_thread_is_ignored() -> None:
+    s = Shared()
+    s.a_go()
+    s.b.launch_attempt(project=P, thread="elsewhere", turn_id="I1", role="implementer")
+    s.a_stop_marker()
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_row_without_launch_gate_v_before_window_is_undeterminable() -> None:
+    s = Shared()
+    old = {
+        "kind": "launch_result",
+        "epoch": "OLD",
+        "seq": 0,
+        "project": P,
+        "thread": "x",
+        "turn_id": "q",
+        "role": "implementer",
+        "outcome": "ok",
+    }
+    s.lines.append(json.dumps(old))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
+
+
+def test_row_without_launch_gate_v_after_window_is_not_read() -> None:
+    s = Shared()
+    s.a_go()
+    s.a_stop_marker()
+    s.lines.append(json.dumps({"kind": "gap", "epoch": "OLD", "seq": 0, "lost_seq_ranges": []}))
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_pr_gate_review_between_writes_no_launch_row_and_keeps_verdict() -> None:
+    """Obj-18-3 (launch side): the PR gate writes no launch row, so a window it ran inside is
+    judged as before. Its post, if any, is read from the thread (R-stop), not decided here."""
+    s = Shared()
+    s.a_go()
+    # the PR gate ran here: by msg-13435 §2 it appends nothing to the turn ledger
+    s.a_stop_marker()
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED

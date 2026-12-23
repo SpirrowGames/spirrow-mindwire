@@ -16,6 +16,27 @@ never changes the verdict
 ``tests/test_secretary_shadow_window.py::test_post_stop_sibling_post_begin_does_not_change_verdict``,
 ``tests/test_secretary_shadow_window.py::test_post_stop_origin_launch_does_not_satisfy_origin``).
 
+Rows of other epochs (other conductor processes, msg-13061 §1) are read in file order, which the
+cross-process append lock makes one order for all writers (msg-13409 §3.1). Every role turn is
+launched only after its ``launch_attempt`` row was saved (msg-13432 §1, msg-13435 §1), so a role
+turn of another epoch always leaves that row; three rules turn its presence into
+``undeterminable`` (msg-13409 §3.2, msg-13432 §3, msg-13435 §2):
+
+* ``launch_gate_v_missing`` — a row of any epoch at or before the window's last row lacks
+  ``launch_gate_v``: its writer did not follow the save-before-launch rule, so its launches may
+  have left no row at all
+  (``tests/test_secretary_shadow_window.py::test_row_without_launch_gate_v_before_window_is_undeterminable``).
+* ``cross_epoch_overlap`` (a) — another epoch's ``launch_attempt`` for this thread lies between
+  the window's first and last rows in file order
+  (``tests/test_secretary_shadow_window.py::test_other_epoch_attempt_inside_window_is_undeterminable``).
+* ``cross_epoch_open_attempt`` (b) — another epoch's ``launch_attempt`` for this thread lies
+  before the window's last row and its ``launch_result`` is not in the file before the window's
+  first row
+  (``tests/test_secretary_shadow_window.py::test_other_epoch_open_attempt_before_window_is_undeterminable``).
+
+Only ``launch_attempt`` rows are counted for (a) and (b); the PR gate's review is not a role turn
+and writes no launch row (msg-13435 §2).
+
 This covers the R-turn half of D-1/D-2 (msg-12853 §2 (a)). The thread-excerpt half (b) — no
 implementer post in the excerpt R-stop fixed — is read from R-stop and is not decided here.
 """
@@ -101,6 +122,42 @@ def _row_well_formed(r: dict[str, Any]) -> bool:
     return False
 
 
+def _cross_epoch(
+    all_rows: list[dict[str, Any]], *, epoch: str, begin: dict[str, Any], last_seq: int
+) -> str | None:
+    """The reason another epoch's rows make the window undeterminable, or ``None``."""
+    first_idx = next((i for i, r in enumerate(all_rows) if r is begin), None)
+    last_idx = next(
+        (
+            i
+            for i, r in enumerate(all_rows)
+            if r.get("epoch") == epoch and _is_int(r.get("seq")) and r.get("seq") == last_seq
+        ),
+        None,
+    )
+    if first_idx is None or last_idx is None or last_idx < first_idx:
+        return "window_position_unknown"
+    project, thread = begin.get("project"), begin.get("thread")
+    open_attempts: dict[tuple[Any, Any], int] = {}  # (epoch, turn_id) -> file index
+    for i, r in enumerate(all_rows[: last_idx + 1]):
+        if r.get("launch_gate_v") is None:
+            return "launch_gate_v_missing"
+        if r.get("epoch") == epoch:
+            continue
+        if r.get("project") != project or r.get("thread") != thread:
+            continue
+        key = (r.get("epoch"), r.get("turn_id"))
+        if r.get("kind") == RowKind.LAUNCH_ATTEMPT:
+            if i > first_idx:
+                return "cross_epoch_overlap"
+            open_attempts[key] = i
+        elif r.get("kind") == RowKind.LAUNCH_RESULT and i < first_idx:
+            open_attempts.pop(key, None)
+    if open_attempts:
+        return "cross_epoch_open_attempt"
+    return None
+
+
 def evaluate_window(
     rows: Iterable[dict[str, Any]],
     *,
@@ -119,10 +176,11 @@ def evaluate_window(
     ``reference_only`` even when every row is in place.
     """
     epoch = boundary.epoch
+    all_rows = list(rows)  # file order
     # The one collection every lookup below reads: this epoch, at or below the stop boundary.
     visible = [
         r
-        for r in rows
+        for r in all_rows
         if r.get("epoch") == epoch and _is_int(r.get("seq")) and _seq(r) <= boundary.max_seq
     ]
     seqs = [_seq(r) for r in visible]
@@ -222,6 +280,10 @@ def evaluate_window(
             return _undet("seq_hole")
         if not _row_well_formed(row):
             return _undet("malformed_row")
+
+    overlap = _cross_epoch(all_rows, epoch=epoch, begin=begin, last_seq=boundary.max_seq)
+    if overlap is not None:
+        return _undet(overlap)
 
     def is_impl_launch_row(r: dict[str, Any]) -> bool:
         return (
