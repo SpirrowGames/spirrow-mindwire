@@ -76,6 +76,10 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     # when it does not clear, the stall watchdog's STALLED notice is the stop.
     StopReason.BUDGET_YIELD: None,
     StopReason.BUDGET_CUT: None,
+    # Not in §6.3 (T-secretary-guard-carveout msg-13435 §1). The turn ledger could not save the
+    # role turn's launch_attempt: like BUDGET_YIELD, the head is unchanged and the next tick
+    # re-runs it; when it does not clear, the stall watchdog's STALLED notice is the stop.
+    StopReason.LEDGER_YIELD: None,
     # Not in §6.3. A merge waiting on the PR list, not a stall; 1b resumes it.
     StopReason.MERGE_WAIT: None,
     # Not in §6.3 (T-merged-pr-fact-never-reaches-design-thread). The PR was already merged or

@@ -48,6 +48,7 @@ class StopDetail(StrEnum):
     RESUME_RETRY = "resume_retry"
     SLICE_END = "slice_end"
     BUDGET_YIELD = "budget_yield"
+    LEDGER_YIELD = "ledger_yield"
     BUDGET_CUT = "budget_cut"
     MERGE_WAIT = "merge_wait"
     OPERATOR_WORK_TO_HUMAN = "operator_work_to_human"
@@ -93,6 +94,7 @@ DETAILS_BY_REASON: dict[StopReason, frozenset[StopDetail]] = {
     StopReason.RESUME_RETRY: frozenset({_SD.RESUME_RETRY}),
     StopReason.SLICE_END: frozenset({_SD.SLICE_END}),
     StopReason.BUDGET_YIELD: frozenset({_SD.BUDGET_YIELD}),
+    StopReason.LEDGER_YIELD: frozenset({_SD.LEDGER_YIELD}),
     StopReason.BUDGET_CUT: frozenset({_SD.BUDGET_CUT}),
     StopReason.MERGE_WAIT: frozenset({_SD.MERGE_WAIT}),
     StopReason.OPERATOR_WORK: frozenset({_SD.OPERATOR_WORK_TO_HUMAN}),
@@ -127,6 +129,7 @@ NOTICE_POLICY: dict[StopDetail, NoticePolicy] = {
     _SD.RESUME_RETRY: _NP.RETRY_EVENT_ONLY,
     _SD.SLICE_END: _NP.RETRY_EVENT_ONLY,
     _SD.BUDGET_YIELD: _NP.RETRY_EVENT_ONLY,
+    _SD.LEDGER_YIELD: _NP.RETRY_EVENT_ONLY,
     _SD.BUDGET_CUT: _NP.RETRY_EVENT_ONLY,
     _SD.SUMMON_YIELD: _NP.RETRY_EVENT_ONLY,
     _SD.PREFLIGHT_REFUSED: _NP.RETRY_EVENT_ONLY,

@@ -63,6 +63,10 @@
 #               nothing and leave the head as it was; the next tick re-runs it, and a head that keeps
 #               stopping this way is stood down by the stall watchdog ('stalled_to_human', in the
 #               map). A cut-off that may have written outside is still 'human' with its notice.
+#   'ledger_yield' — the stage S turn ledger could not save the role turn's launch_attempt row, so
+#               the turn was not started (T-secretary-guard-carveout, Bohr msg-13435 §1). Like
+#               budget_yield: posts nothing, head unchanged, the next tick re-runs it, and a head
+#               that keeps yielding is stood down by the stall watchdog ('stalled_to_human').
 #   'summon_yield' — the thread yielded to an active Summon (T-human-call-priority-interrupt, Bohr
 #               msg-6743 §3 / msg-6755 v1.6): a person called the loop to another thread on purpose,
 #               so each bystander's stop is not news. Where a forgotten Summon is heard is the
