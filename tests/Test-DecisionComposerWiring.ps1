@@ -1528,6 +1528,32 @@ $null = Invoke-MaterialMissingRetry -MissingState $mmR -PendingDecisionsState @{
 CheckTrue 'retry: skip line carries the recorded stop_reason/detail' ((Get-Logged) -match 'material push skipped: p/T-rd stop_reason=human detail=pr_gate_unrouted ') (Get-Logged)
 Check 'retry failure: the record keeps its detail' 'pr_gate_unrouted' $mmR['p/T-rd'].detail
 
+# PR #737 gate round 1, Obj-2: the primary alert path carries the stop line's detail through
+# Send-HumanParkAlert into the push line and the material-missing record, and the sweep binds the
+# verdict's detail to that parameter.
+Reset-MaterialSpy
+$script:logLines.Clear()
+$script:jevReturn = @{ jev = $null; error = $null }
+$script:composerReturn = @{ ok = $true; envelope = $freshEnvelope; error = $null }
+Send-HumanParkAlert -PendingDecisionsState @{} -NotifyState @{} -MaterialMissingState @{} `
+    -Key 'p/T-ha' -Project 'p' -ThreadId 'T-ha' -Signature 'human:msg-30' -LastMsgId 'msg-30' `
+    -StopReason 'human' -Rounds 2 -RawFallback 'raw ping' -StopDetail 'pr_gate_escalated'
+CheckTrue 'alert: push line carries the verdict detail' ((Get-Logged) -match '(?m)^material push: p/T-ha stop_reason=human detail=pr_gate_escalated head=msg-777 ') (Get-Logged)
+Reset-MaterialSpy
+$script:logLines.Clear()
+$mmA = @{}
+$script:composerReturn = @{ ok = $false; envelope = $null; error = 'composer down' }
+Send-HumanParkAlert -PendingDecisionsState @{} -NotifyState @{} -MaterialMissingState $mmA `
+    -Key 'p/T-hm' -Project 'p' -ThreadId 'T-hm' -Signature 'human:msg-31' -LastMsgId 'msg-31' `
+    -StopReason 'human' -Rounds 2 -RawFallback 'raw ping' -StopDetail 'pr_gate_unrouted'
+CheckTrue 'alert, missing material: skip line carries the verdict detail' ((Get-Logged) -match 'material push skipped: p/T-hm stop_reason=human detail=pr_gate_unrouted ') (Get-Logged)
+Check 'alert, missing material: the record keeps the verdict detail' 'pr_gate_unrouted' $mmA['p/T-hm'].detail
+$script:composerReturn = @{ ok = $true; envelope = $freshEnvelope; error = $null }
+$alertCalls = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Send-HumanParkAlert' }, $true)
+CheckTrue 'sweep binds -StopDetail $verdict.detail on its Send-HumanParkAlert call' `
+    (@($alertCalls | Where-Object { $_.Extent.Text -match '-StopDetail\s+\$verdict\.detail\b' }).Count -ge 1) `
+    ((@($alertCalls | ForEach-Object { $_.Extent.Text }) -join ' || '))
+
 # A failed lookup is fail-open: PUT without jev, the reason on the push line, one PUT (no retry).
 $r = Invoke-JevPush -Jev $null -Err 'timed out'
 $b = $script:materialLastCall.BodyJson | ConvertFrom-Json

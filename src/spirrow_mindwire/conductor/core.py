@@ -1575,7 +1575,8 @@ class Conductor:
                                 detail="pr_gate_unrouted",
                                 pr_token=parsed_ref.slug,
                                 why=(
-                                    "既にレビュー済みの注記を投稿できなかった"
+                                    "既にレビュー済みの注記の msg_id を取得できず、"
+                                    "投稿を確認できなかった"
                                     if not note_id
                                     else "implementer が居ない"
                                 )
@@ -1621,7 +1622,8 @@ class Conductor:
                             pr_token=parsed_ref.slug,
                             why=(
                                 "PR-gate が人に渡すと判断しましたが、"
-                                "その理由の投稿ができませんでした: "
+                                "その理由の投稿結果の msg_id を取得できず、"
+                                "投稿を確認できませんでした: "
                                 f"{decision.reason}"
                             ),
                         )
@@ -1648,7 +1650,7 @@ class Conductor:
                                 detail="pr_gate_unrouted",
                                 pr_token=parsed_ref.slug,
                                 why=(
-                                    "CI の差し戻しを投稿できなかった"
+                                    "CI の差し戻しの msg_id を取得できず、投稿を確認できなかった"
                                     if not route_msg_id
                                     else "implementer が居ない"
                                 )
@@ -1734,7 +1736,7 @@ class Conductor:
                         detail="pr_gate_escalated" if relay_explains else "pr_gate_unrouted",
                         pr_token=parsed_ref.slug,
                         why=(
-                            "PR-gate の結果を投稿できなかった"
+                            "PR-gate の結果の msg_id を取得できず、投稿を確認できなかった"
                             if not relay_msg_id
                             else "implementer が居ない"
                             if not implementer_identity
@@ -4240,7 +4242,8 @@ class Conductor:
         ``detail`` is the human detail the site would carry. When the final reason is not
         :attr:`StopReason.HUMAN` (``SETTLED`` in a receiving thread, ``MERGE_WAIT``) it is dropped
         and nothing is posted. When the stop is HUMAN with ``pr_gate_unrouted`` — nothing this
-        tick explains the stop — the NEW_NOTICE is posted here, once, and becomes the last msg.
+        tick confirmably explains the stop; NOTICE_POLICY maps it to NEW_NOTICE — the notice is
+        posted here, once, and becomes the last msg.
         A notice that comes back without a msg_id writes the stop line with
         ``relay_post_failed=1`` and raises :class:`RelayPostFailedError` (non-zero exit, the
         StandDownError precedent of msg-11624 D3). Pinned by ``tests/test_conductor_core.py::
@@ -4249,8 +4252,13 @@ class Conductor:
         ``::test_merge_wait_gate_stop_posts_no_unrouted_notice`` and
         ``tests/test_gate_request_receiving.py::test_receiving_thread_verdict_dispatches_nobody_and_settles``.
         """
+        from .stop_detail import NOTICE_POLICY, NoticePolicy, StopDetail
+
         human_detail = _human_detail(reason, detail)
-        if human_detail != "pr_gate_unrouted":
+        if (
+            human_detail is None
+            or NOTICE_POLICY.get(StopDetail(human_detail)) is not NoticePolicy.NEW_NOTICE
+        ):
             return self._stop(
                 rounds, reason, last_msg_id, forced, forced_saveable, detail=human_detail
             )
@@ -4269,7 +4277,11 @@ class Conductor:
         return self._stop(rounds, reason, notice_id, forced, forced_saveable, detail=human_detail)
 
     async def _post_pr_gate_unrouted_notice(self, pr_token: str | None, why: str) -> str:
-        """Post the NEW_NOTICE for a PR-gate stop that posted nothing this tick (msg-13200).
+        """Post the NEW_NOTICE for a PR-gate stop with no confirmed explanation (msg-13200).
+
+        "No confirmed explanation" means no post this tick whose msg_id came back explaining the
+        failed handoff: the gate may have fired, and an earlier post (e.g. the CI-route post with
+        no implementer, or a post whose response lacked a msg_id) may stand in the thread.
 
         The ``pr_gate_unrouted`` detail (msg-13200 / msg-13209): without this post the head stays
         the implementer's ``NEXT: pr-review ...`` and the stop is visible only as a
@@ -4281,9 +4293,9 @@ class Conductor:
 
         Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE):
 
-        - Intended reader: the human who owns the thread — the PR gate was not fired, so the PR
-          still needs its review started — and head_skip on the next tick, which SKIPs the final
-          ``NEXT: human``.
+        - Intended reader: the human who owns the thread — the conductor could not safely continue
+          the PR-gate handoff, so a person has to pick it up — and head_skip on the next tick,
+          which SKIPs the final ``NEXT: human``.
         - Fallback when the thread is gone: :meth:`_post_as_conductor_relay` turns a
           :class:`ThreadResolvedError` into an empty msg_id, and :meth:`_pr_gate_stop` then writes
           the stop line with ``relay_post_failed=1`` and raises :class:`RelayPostFailedError`
@@ -4300,7 +4312,10 @@ class Conductor:
         result = await self._post_as_conductor_relay(body)
         msg_id = _msg_id(result)
         if not msg_id:
-            logger.error("pr_gate_unrouted notice did not land (no msg_id); stop keeps prior head")
+            logger.error(
+                "pr_gate_unrouted notice returned no msg_id (publication unconfirmed); "
+                "stop keeps prior head"
+            )
         return msg_id
 
     async def _post_as_conductor_relay(self, body: str) -> dict[str, Any]:

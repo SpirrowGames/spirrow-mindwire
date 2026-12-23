@@ -3144,7 +3144,7 @@ async def test_pr_review_without_orchestrator_stops_with_pr_gate_unrouted(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # msg-13200: no orchestrator posts nothing this tick, so the detail is ``pr_gate_unrouted``
-    # (its NEW_NOTICE post is the next step of PR-A2).
+    # (and _pr_gate_stop posts its NEW_NOTICE, per NOTICE_POLICY).
     mcp = _FakeChatroomMcp()
     mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
     disp = _ScriptedDispatcher(mcp, {})
@@ -3239,7 +3239,7 @@ async def test_failed_admission_escalation_posts_one_unrouted_notice(
         ).run()
     assert outcome.stop_reason is StopReason.HUMAN
     (notice,) = _conductor_relay_posts(mcp)
-    assert "理由の投稿ができませんでした" in notice["content"]
+    assert "理由の投稿結果の msg_id を取得できず、投稿を確認できませんでした" in notice["content"]
     assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
     line = _conductor_stop_line(caplog).split()
     assert "detail=pr_gate_unrouted" in line
@@ -3304,7 +3304,7 @@ async def test_ci_route_without_msg_id_goes_through_the_shared_unrouted_notice(
     assert outcome.stop_reason is StopReason.HUMAN
     assert disp.dispatches == []
     (notice,) = _conductor_relay_posts(mcp)
-    assert "CI の差し戻しを投稿できなかった" in notice["content"]
+    assert "CI の差し戻しの msg_id を取得できず、投稿を確認できなかった" in notice["content"]
     assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
     assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()
     assert mcp._messages[-1]["msg_id"] == outcome.last_msg_id

@@ -579,7 +579,7 @@ async def test_merge_note_that_did_not_land_posts_the_unrouted_notice() -> None:
     # (``_post_already_reviewed_note``: ``relay_route is RelayRoute.MERGE and implementer``), so
     # on that route the reachable pr_gate_unrouted stop is the note coming back without a msg_id.
     # The note's post still stands in the thread; ONE new conductor notice follows it, is the
-    # stop's last msg, and says the note did not land.
+    # stop's last msg, and says the note's posting could not be confirmed (no msg_id).
     mcp = _NoMsgIdForAuthorsMcp(RELAY_AUTHOR)
     _seed_triaged(mcp)
     gate = _BaseReadingGate(mcp, "develop")
@@ -590,6 +590,8 @@ async def test_merge_note_that_did_not_land_posts_the_unrouted_notice() -> None:
     assert note["author"] == RELAY_AUTHOR
     assert render_merge_self_line(_PR, _HEAD) in note["content"]
     assert notice["author"] == "conductor-relay"
-    assert "既にレビュー済みの注記を投稿できなかった" in notice["content"]
+    assert (
+        "既にレビュー済みの注記の msg_id を取得できず、投稿を確認できなかった" in notice["content"]
+    )
     assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
     assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
