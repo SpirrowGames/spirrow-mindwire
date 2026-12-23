@@ -55,7 +55,7 @@ __all__ = [
 # Mirrors Prismind's enum (see module docstring). ``unknown`` is the value ADR-12 gives an actor
 # no name applies to; it is NOT spawnable — "we do not know what runs this" is not a licence to
 # start a terminal session under its name.
-# ``duet_app`` is the Claude Duet app (T-noether-duet-background-identity D-1 / D-3); it may be
+# ``duet_app`` is the Claude Duet app (T-noether-duet-background-identity D-1 / D-6); it may be
 # listed here only once Prismind's enum carries it (the subset rule above).
 EMBODIMENT_VALUES: tuple[str, ...] = (
     "web_ai_chat",
