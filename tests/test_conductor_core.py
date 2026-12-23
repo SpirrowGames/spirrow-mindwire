@@ -3249,6 +3249,31 @@ async def test_failed_admission_escalation_posts_one_unrouted_notice(
 
 
 @pytest.mark.anyio
+async def test_landed_admission_escalation_posts_no_extra_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # msg-13235 round 2 (pr_gate_escalated): the R3 escalation post landed, so it already explains
+    # the stop — no conductor notice is added, and the stop's last msg is the escalation post.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
+    before = len(mcp.posts)
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(
+            mcp, disp, orchestrator=gate, rollup_source=_stuck_rollup_source()
+        ).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert _conductor_relay_posts(mcp) == []
+    (escalation,) = mcp.posts[before:]
+    assert escalation["author"] == "pr-gate-relay"
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=pr_gate_escalated" in line
+    assert mcp._messages[-1]["msg_id"] == outcome.last_msg_id
+    assert f"last_msg={outcome.last_msg_id}" in line
+
+
+@pytest.mark.anyio
 async def test_failed_escalation_and_failed_notice_exit_nonzero_with_relay_post_failed(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -108,11 +108,11 @@ def test_stop_writes_explicit_detail(caplog: pytest.LogCaptureFixture) -> None:
     assert "detail=spawn_gave_up" in line.split()
 
 
-def test_stop_without_detail_on_multi_detail_reason_writes_none(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    line = _stop_line(caplog, StopReason.HUMAN)
-    assert not any(f.startswith("detail=") for f in line.split())
+def test_stop_without_detail_on_human_raises() -> None:
+    # msg-13235 round 2: every ``human`` caller passes its detail, so omitting it is an error.
+    stub = SimpleNamespace(_resume_notice_delivered=False)
+    with pytest.raises(ValueError):
+        Conductor._stop(stub, 1, StopReason.HUMAN, "m-1", 0, 0)  # type: ignore[arg-type]
 
 
 def test_stop_rejects_detail_of_another_reason() -> None:

@@ -5958,13 +5958,17 @@ class Conductor:
         # ``detail=`` (T-naysayer-go-to-implementer-stalls-without-stop-record, PR-A2): the
         # stop_detail token for ``reason``. Omitted by the caller, it is the reason's only detail
         # (``default_detail``); a reason with several details and no explicit one writes no
-        # ``detail=`` yet. A detail outside ``DETAILS_BY_REASON[reason]`` raises ValueError
+        # ``detail=``, except ``HUMAN``, where an omitted detail raises ValueError (pinned by
+        # tests/test_stop_detail.py::test_stop_without_detail_on_human_raises). A detail outside
+        # ``DETAILS_BY_REASON[reason]`` raises ValueError
         # (pinned by tests/test_stop_detail.py::test_stop_rejects_detail_of_another_reason).
         # It goes after ``claim_holder=`` and before ``stop_class=``, so the existing adjacency pins
         # (``last_msg=`` then ``blocked_target=`` / ``claim_verdict=``; ``endswith`` on the trailing
         # fields) are unchanged.
         from .stop_detail import DETAILS_BY_REASON, RELAY_POST_FAILED, default_detail
 
+        if detail is None and reason is StopReason.HUMAN:
+            raise ValueError("a human stop must name its detail")
         if detail is None:
             resolved = default_detail(reason)
             detail = resolved.value if resolved is not None else None
