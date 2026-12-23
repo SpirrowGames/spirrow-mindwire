@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from spirrow_mindwire.config import ExecutorLocalConfig
-from spirrow_mindwire.executor_pool.executor_port import TurnRequest, TurnResult
+from spirrow_mindwire.executor_pool.executor_port import ClaimGrant, TurnRequest, TurnResult
 from spirrow_mindwire.executor_pool.executor_report import (
     OUTSIDE_POOL,
     UNRESOLVABLE,
@@ -31,6 +31,9 @@ PROJECT = "spirrow-playproof"
 class FakePort:
     requests: list[TurnRequest] = field(default_factory=list)
     claimable: bool = True
+    # What the claim answer carries as its token; a sentinel default stands for a good one.
+    token: object = "tok-DUMMY-SECRET-0001"
+    complete_ok: bool = True
     publish_raises: bool = False
     calls: list[tuple[str, object]] = field(default_factory=list)
     reports: list[ExecutorReport] = field(default_factory=list)
@@ -49,16 +52,17 @@ class FakePort:
         self.calls.append(("next_request", executor))
         return self.requests[0] if self.requests else None
 
-    def claim(self, request_id: str, executor: str) -> bool:
+    def claim(self, request_id: str, executor: str) -> ClaimGrant | None:
         self.calls.append(("claim", request_id))
-        return self.claimable
+        return ClaimGrant(request_id, self.token) if self.claimable else None
 
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         self.calls.append(("reject", (request_id, reason)))
 
-    def complete(self, result: TurnResult) -> None:
-        self.calls.append(("complete", result.request_id))
+    def complete(self, result: TurnResult, claim_token: str) -> bool:
+        self.calls.append(("complete", (result.request_id, claim_token)))
         self.results.append(result)
+        return self.complete_ok
 
     def names(self) -> list[str]:
         return [c[0] for c in self.calls]
@@ -302,12 +306,57 @@ def test_lost_claim_starts_no_turn(tmp_path: Path) -> None:
     assert "complete" not in port.names()
 
 
-def test_runner_that_raises_still_returns_a_failed_result(tmp_path: Path) -> None:
+def test_runner_that_raises_sends_no_complete(tmp_path: Path) -> None:
+    """Obj-29-1: a run that raised writes no complete; the row stays claimed (Conductor: 10)."""
     _slots(tmp_path)
     port = FakePort(requests=[_req()])
     out = _tick(tmp_path, port=port, runner=FakeRunner(raises=True)).run()
-    assert out.status == "ran"
-    assert port.results[0].ok is False and "boom" in (port.results[0].error or "")
+    assert out.status == "run_failed" and out.alerts
+    assert "complete" not in port.names() and port.results == []
+
+
+def test_complete_carries_the_claim_answers_token(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+    _tick(tmp_path, port=port).run()
+    assert ("complete", ("r1", "tok-DUMMY-SECRET-0001")) in port.calls
+
+
+@pytest.mark.parametrize("token", [None, "", 0, 1, True, b"tok", ["tok"], {"t": "tok"}])
+def test_unusable_claim_token_starts_nothing(tmp_path: Path, token: object) -> None:
+    """Obj-33-3: a claim answer whose token is missing, empty or not a ``str`` starts no run and
+    sends neither heartbeat nor complete."""
+    _slots(tmp_path)
+    port, runner = FakePort(requests=[_req()], token=token), FakeRunner()
+    out = _tick(tmp_path, port=port, runner=runner).run()
+    assert out.status == "claim_token_invalid" and runner.ran == []
+    assert port.names() == ["publish_report", "next_request", "claim"]
+
+
+def test_refused_complete_is_sent_once(tmp_path: Path) -> None:
+    """Obj-33-3: a well-formed token whose complete is refused is sent exactly once."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], complete_ok=False)
+    out = _tick(tmp_path, port=port).run()
+    assert out.status == "complete_refused"
+    assert port.names().count("complete") == 1
+
+
+def test_token_never_reaches_outcome_or_alerts(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    for port in (
+        FakePort(requests=[_req()]),
+        FakePort(requests=[_req()], complete_ok=False),
+    ):
+        out = _tick(tmp_path, port=port, runner=FakeRunner()).run()
+        assert "DUMMY-SECRET" not in repr(out)
+    port = FakePort(requests=[_req()])
+    out = _tick(tmp_path, port=port, runner=FakeRunner(raises=True)).run()
+    assert "DUMMY-SECRET" not in repr(out)
+
+
+def test_claim_grant_repr_hides_the_token() -> None:
+    assert "DUMMY-SECRET" not in repr(ClaimGrant("r1", "tok-DUMMY-SECRET-0001"))
 
 
 def test_unpublished_report_takes_no_request(tmp_path: Path) -> None:

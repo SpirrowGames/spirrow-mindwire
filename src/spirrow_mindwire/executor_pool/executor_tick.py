@@ -18,8 +18,11 @@ Order inside one tick:
    A request whose tag is not this process's running version, or whose project
    this executor does not serve, is rejected *before* it is claimed (a pre-claim failure, D5).
    Otherwise it is claimed; a lost claim (withdrawn or taken) does nothing. A claimed request
-   is run and its result returned — a runner that raises still returns a failed result, so a
-   claimed request never ends without one.
+   is run and its result returned with the claim token. A claim without a usable token starts
+   nothing and sends nothing; a runner that raises sends no complete, and a refused complete is
+   not re-sent (4c-3, Obj-33-3 / Obj-29-1; pinned by
+   ``tests/test_executor_tick.py::test_unusable_claim_token_starts_nothing``,
+   ``::test_runner_that_raises_sends_no_complete`` and ``::test_refused_complete_is_sent_once``).
 
 Every step is injected, so the tests run it against fakes (``tests/test_executor_tick.py``).
 """
@@ -33,7 +36,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from ..config import ExecutorLocalConfig
-from .executor_port import ExecutorPort, TurnRequest, TurnResult
+from .executor_port import ExecutorPort, TurnRequest, TurnResult, usable_claim_token
 from .executor_report import ExecutorReport, SlotCheck, build_report
 
 logger = logging.getLogger(__name__)
@@ -47,6 +50,9 @@ TickStatus = Literal[
     "busy",
     "rejected",
     "claim_lost",
+    "claim_token_invalid",
+    "run_failed",
+    "complete_refused",
     "ran",
 ]
 
@@ -188,17 +194,27 @@ class ExecutorTick:
             reason = f"project {req.project!r} is not served by executor {cfg.name}"
             self.port.reject(req.request_id, cfg.name, reason)
             return self._out("rejected", report, request_id=req.request_id, detail=reason)
-        if not self.port.claim(req.request_id, cfg.name):
+        grant = self.port.claim(req.request_id, cfg.name)
+        if grant is None:
             return self._out("claim_lost", report, request_id=req.request_id)
+        token = usable_claim_token(grant)
+        if token is None:
+            # Obj-33-3: without a usable token no legitimate complete can follow, so the turn is
+            # not started and nothing is sent; the row stays claimed for the Conductor (10).
+            self._alert(f"executor {cfg.name}: claim {req.request_id} carried no usable token")
+            return self._out("claim_token_invalid", report, request_id=req.request_id)
         try:
             result = self.runner.run(req, report)
-        except Exception as exc:
+        except Exception:
+            # Obj-29-1: a run that raised, at whatever stage, writes no complete; the row stays
+            # and only an individual investigation clears it. The exception text is not logged
+            # into the alert (it could carry server strings).
             logger.exception("executor turn %s raised", req.request_id)
-            result = TurnResult(
-                request_id=req.request_id, ok=False, body="", error=f"turn raised: {exc}"
-            )
-            self._alert(f"executor {cfg.name}: turn {req.request_id} raised: {exc}")
-        self.port.complete(result)
+            self._alert(f"executor {cfg.name}: turn {req.request_id} raised; no complete sent")
+            return self._out("run_failed", report, request_id=req.request_id)
+        if not self.port.complete(result, token):
+            self._alert(f"executor {cfg.name}: complete {req.request_id} refused; not re-sent")
+            return self._out("complete_refused", report, request_id=req.request_id)
         return self._out("ran", report, request_id=req.request_id)
 
     # -- helpers ---------------------------------------------------------------------------------

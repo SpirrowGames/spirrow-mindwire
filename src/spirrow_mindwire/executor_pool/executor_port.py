@@ -63,6 +63,33 @@ class TurnResult:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class ClaimGrant:
+    """What a successful claim hands the executor: the request id and the claim token Magickit
+    issued with it (ruling D, msg-12782; spirrow-magickit #199).
+
+    The token is a secret: it lives only in this object, in the memory of the one executor tick
+    process that claimed the request (condition 10, msg-13358), and is never persisted, logged or
+    put into a result. ``repr`` leaves it out
+    (``tests/test_executor_tick.py::test_claim_grant_repr_hides_the_token``). Whether the token
+    is usable is decided by :func:`usable_claim_token`, not here, so a malformed claim answer can
+    still be represented and refused.
+    """
+
+    request_id: str
+    claim_token: object = field(repr=False)
+
+
+def usable_claim_token(grant: ClaimGrant) -> str | None:
+    """The token if it is a non-empty ``str``; ``None`` for a missing, empty or non-``str`` one
+    (Obj-33-3: such a claim starts nothing and sends neither heartbeat nor complete; pinned by
+    ``tests/test_executor_tick.py::test_unusable_claim_token_starts_nothing``)."""
+    token = grant.claim_token
+    if isinstance(token, str) and token:
+        return token
+    return None
+
+
 class ExecutorPort(Protocol):
     def publish_report(self, report: ExecutorReport) -> None:
         """Replace this executor's whole dynamic report (§7 (a))."""
@@ -73,12 +100,13 @@ class ExecutorPort(Protocol):
     def next_request(self, executor: str) -> TurnRequest | None:
         """The oldest pending request addressed to ``executor``, or ``None``."""
 
-    def claim(self, request_id: str, executor: str) -> bool:
-        """Atomically take a pending request. ``False`` means it was withdrawn or taken."""
+    def claim(self, request_id: str, executor: str) -> ClaimGrant | None:
+        """Atomically take a pending request. ``None`` means it was withdrawn or taken."""
 
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         """Refuse a request *before* claiming it — a pre-claim failure (D5) the Conductor may
         route to another executor. The executor never parks a thread (§2.1 D11)."""
 
-    def complete(self, result: TurnResult) -> None:
-        """Return the result of a claimed request."""
+    def complete(self, result: TurnResult, claim_token: str) -> bool:
+        """Return the result of a claimed request, with the claim's token. ``False`` means Magickit
+        refused it (409 / 422); the tick never re-sends (msg-13354 §3)."""

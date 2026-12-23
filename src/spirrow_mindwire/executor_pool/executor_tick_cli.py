@@ -32,7 +32,7 @@ from pathlib import Path
 from ..clone_guard import CloneGuard, DirtyCloneError
 from ..clone_slot_lease import LeaseStore
 from ..config import load_settings
-from .executor_port import TurnRequest, TurnResult
+from .executor_port import ClaimGrant, TurnRequest, TurnResult
 from .executor_report import ExecutorReport
 from .executor_tick import ExecutorTick
 from .git_version_sync import GitVersionSync
@@ -74,13 +74,13 @@ class StdoutReportPort:
     def next_request(self, executor: str) -> TurnRequest | None:
         return None
 
-    def claim(self, request_id: str, executor: str) -> bool:
+    def claim(self, request_id: str, executor: str) -> ClaimGrant | None:
         raise RuntimeError("report-only port takes no request")
 
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         raise RuntimeError("report-only port takes no request")
 
-    def complete(self, result: TurnResult) -> None:
+    def complete(self, result: TurnResult, claim_token: str) -> bool:
         raise RuntimeError("report-only port takes no request")
 
 
