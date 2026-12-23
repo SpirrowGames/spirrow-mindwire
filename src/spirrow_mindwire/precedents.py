@@ -369,8 +369,12 @@ class MagickitPrecedentSource:
                 else:
                     future.set_result(result)
 
-            cls._inflight = future
+            # Published only once the worker has started: a failed start (thread exhaustion)
+            # leaves no orphan future to block every later fetch
+            # (tests/test_precedents_magickit_source.py::
+            # test_failed_worker_start_does_not_block_later_fetches).
             threading.Thread(target=_run, name="precedents-fetch", daemon=True).start()
+            cls._inflight = future
         try:
             payload = future.result(timeout=self._timeout_s + _WORKER_GRACE_S)
         except (TimeoutError, concurrent.futures.TimeoutError) as exc:

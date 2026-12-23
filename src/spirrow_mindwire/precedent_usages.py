@@ -15,7 +15,8 @@ What this module owns:
   precedent revised after the turn is still recorded as the version the role applied (Einstein
   round 11, advisory 2). A row with no ``project``, no version or no ``msg_id`` cannot carry
   B-7's key; it is skipped and counted, never sent.
-* **The cursor.** A byte offset into the log, saved after every line it moves past. It only
+* **The cursor.** A byte offset into the log, saved before and after every POST and when the
+  pass ends. It only
   says how far the log has been read; the record's identity is B-7's key. A stop between
   magickit's accept and the cursor save resends that record, which magickit answers ``replayed``.
 * **Failures.** A 2xx (``replayed`` included) is success. A 400 or 409 rejects that one record:
@@ -150,108 +151,148 @@ def send_pending(
 ) -> SendReport:
     """Send the citations written after the cursor, at most ``max_records`` POSTs per call.
 
-    ``deadline`` (a ``time.monotonic()`` value) and ``cancel`` are checked before every POST:
-    once either has passed, no further POST starts and the cursor stays where it is
-    (tests/test_precedent_usages.py::test_no_post_starts_after_cancel_or_deadline).
+    ``deadline`` (a ``time.monotonic()`` value) and ``cancel`` are checked before the log is
+    opened and at the start of every line, skipped lines included: once either has passed, no
+    further line is read and no POST starts, and the cursor records only the lines handled
+    before that (tests/test_precedent_usages.py::test_no_post_starts_after_cancel_or_deadline,
+    tests/test_precedent_usages.py::test_already_cancelled_backlog_reads_nothing). A POST
+    already accepted still moves the cursor past its record. The log is read one line at a
+    time from the cursor, so a long backlog is never held in memory at once.
     """
     report = SendReport()
-    offset = read_cursor(cursor_path)
+
+    def _stop() -> str | None:
+        if cancel is not None and cancel.is_set():
+            return "cancelled"
+        if deadline is not None and deadline - time.monotonic() < _MIN_POST_S:
+            return "deadline"
+        return None
+
+    stop = _stop()
+    if stop is not None:
+        report.stopped = stop
+        return report
+    saved = read_cursor(cursor_path)
+    offset = saved
+    posts = 0
     try:
         size = log_path.stat().st_size
         if offset > size:
             # The log is shorter than the cursor (replaced or truncated): start again from the
             # top; B-7's key makes the resends ``replayed``.
             offset = 0
-        # Only what lies past the cursor is read (PR #736 gate round 1, advisory 6).
-        with log_path.open("rb") as handle:
-            handle.seek(offset)
-            data = handle.read()
+        handle = log_path.open("rb")
     except FileNotFoundError:
         return report
-    base = offset
-    posts = 0
-    while offset - base < len(data):
-        end = data.find(b"\n", offset - base)
-        if end < 0:
-            break  # a line still being written
-        line = data[offset - base : end]
-        next_offset = base + end + 1
-        try:
-            row = json.loads(line)
-        except ValueError:
-            row = None
-        if not isinstance(row, Mapping) or not _is_citation_row(row):
-            offset = next_offset
+    try:
+        with handle:
+            handle.seek(offset)
+            while True:
+                stop = _stop()
+                if stop is not None:
+                    report.stopped = stop
+                    break
+                line = handle.readline()
+                if not line.endswith(b"\n"):
+                    break  # end of the log, or a line still being written
+                next_offset = offset + len(line)
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    row = None
+                if not isinstance(row, Mapping) or not _is_citation_row(row):
+                    offset = next_offset
+                    continue
+                body = usage_record(row)
+                if body is None:
+                    report.unsendable += 1
+                    offset = next_offset
+                    continue
+                if posts >= max_records:
+                    report.stopped = "batch limit"
+                    break
+                if offset != saved:
+                    # Skipped lines are saved once, before the POST, not one write per line.
+                    write_cursor(cursor_path, offset)
+                    saved = offset
+                posts += 1
+                try:
+                    status, answer = post(body)
+                except UsageTransportError as exc:
+                    report.stopped = f"transport: {exc}"
+                    break
+                if 200 <= status < 300:
+                    if isinstance(answer, Mapping) and answer.get("replayed") is True:
+                        report.replayed += 1
+                    else:
+                        report.sent += 1
+                elif status in _RECORD_REJECTED:
+                    report.rejected += 1
+                    report.rejections.append(
+                        f"{body['msg_id']} {body['precedent_id']}: HTTP {status}"
+                    )
+                    logger.warning(
+                        "precedent usage rejected (HTTP %s): %s %s@v%s",
+                        status,
+                        body["msg_id"],
+                        body["precedent_id"],
+                        body["version"],
+                    )
+                else:
+                    report.stopped = f"HTTP {status}"
+                    break
+                offset = next_offset
+                write_cursor(cursor_path, offset)
+                saved = offset
+    finally:
+        if offset != saved:
             write_cursor(cursor_path, offset)
-            continue
-        body = usage_record(row)
-        if body is None:
-            report.unsendable += 1
-            offset = next_offset
-            write_cursor(cursor_path, offset)
-            continue
-        if posts >= max_records:
-            report.stopped = "batch limit"
-            break
-        if cancel is not None and cancel.is_set():
-            report.stopped = "cancelled"
-            break
-        if deadline is not None and deadline - time.monotonic() < _MIN_POST_S:
-            report.stopped = "deadline"
-            break
-        posts += 1
-        try:
-            status, answer = post(body)
-        except UsageTransportError as exc:
-            report.stopped = f"transport: {exc}"
-            break
-        if 200 <= status < 300:
-            if isinstance(answer, Mapping) and answer.get("replayed") is True:
-                report.replayed += 1
-            else:
-                report.sent += 1
-        elif status in _RECORD_REJECTED:
-            report.rejected += 1
-            report.rejections.append(f"{body['msg_id']} {body['precedent_id']}: HTTP {status}")
-            logger.warning(
-                "precedent usage rejected (HTTP %s): %s %s@v%s",
-                status,
-                body["msg_id"],
-                body["precedent_id"],
-                body["version"],
-            )
-        else:
-            report.stopped = f"HTTP {status}"
-            break
-        offset = next_offset
-        write_cursor(cursor_path, offset)
     return report
 
 
-def http_poster(base_url: str, *, timeout: float = 20.0, deadline: float | None = None) -> Poster:
+def http_poster(
+    base_url: str,
+    *,
+    timeout: float = 20.0,
+    deadline: float | None = None,
+    transport: Any = None,
+) -> Poster:
     """POST to ``<base_url>/v1/precedents/usages``, direct to the tailnet host (no proxy).
 
-    With ``deadline``, each request's timeout is cut to the time left before it.
+    httpx's own timeout applies to each network operation, not to the request as a whole, so
+    the whole request — connect, send and the full response body — runs under one
+    ``asyncio.wait_for`` of ``timeout``, cut to the time left before ``deadline``. Past it the
+    request is cancelled, its connection closed, and the POST is a transport error
+    (tests/test_precedent_usages.py::test_http_poster_cuts_a_trickling_response_at_the_deadline).
+    ``transport`` is for tests only.
     """
+    import asyncio
+
     import httpx
 
     url = base_url.rstrip("/") + USAGES_PATH
+
+    async def _post(body: Mapping[str, Any], limit: float) -> tuple[int, bytes]:
+        # trust_env=False: never through HTTPS_PROXY / the notification proxy (as board.py).
+        async with httpx.AsyncClient(timeout=limit, trust_env=False, transport=transport) as client:
+            response = await asyncio.wait_for(client.post(url, json=dict(body)), limit)
+            return response.status_code, response.content
 
     def post(body: Mapping[str, Any]) -> tuple[int, Any]:
         limit = timeout
         if deadline is not None:
             limit = max(0.1, min(timeout, deadline - time.monotonic()))
         try:
-            # trust_env=False: never through HTTPS_PROXY / the notification proxy (as board.py).
-            with httpx.Client(timeout=limit, trust_env=False) as client:
-                response = client.post(url, json=dict(body))
+            status, content = asyncio.run(_post(body, limit))
         except httpx.HTTPError as exc:
             raise UsageTransportError(type(exc).__name__) from exc
+        except TimeoutError as exc:
+            raise UsageTransportError(f"timed out after {limit:.1f}s") from exc
         try:
-            answer: Any = response.json()
+            answer: Any = json.loads(content)
         except ValueError:
             answer = None
-        return response.status_code, answer
+        return status, answer
 
     return post
 

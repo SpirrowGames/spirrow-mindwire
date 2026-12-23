@@ -206,7 +206,7 @@ def test_switch_on_without_base_url_stops(tmp_path: Path) -> None:
     assert report is not None and report.stopped == f"{pu.ENV_BASE_URL} unset"
 
 
-def test_http_poster_posts_to_the_b7_path(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_http_poster_posts_to_the_b7_path() -> None:
     import httpx
 
     seen: list[httpx.Request] = []
@@ -215,33 +215,84 @@ def test_http_poster_posts_to_the_b7_path(monkeypatch: pytest.MonkeyPatch) -> No
         seen.append(request)
         return httpx.Response(200, json={"replayed": True})
 
-    real_client = httpx.Client
-
-    def fake_client(**kw: Any) -> httpx.Client:
-        assert kw.get("trust_env") is False
-        return real_client(transport=httpx.MockTransport(handler), timeout=kw.get("timeout"))
-
-    monkeypatch.setattr(httpx, "Client", fake_client)
-    status, answer = pu.http_poster("http://magickit.test/")({"msg_id": "m"})
+    post = pu.http_poster("http://magickit.test/", transport=httpx.MockTransport(handler))
+    status, answer = post({"msg_id": "m"})
     assert (status, answer) == (200, {"replayed": True})
     assert str(seen[0].url) == "http://magickit.test/v1/precedents/usages"
     assert seen[0].method == "POST" and json.loads(seen[0].content) == {"msg_id": "m"}
 
 
-def test_http_poster_transport_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_http_poster_never_uses_the_environment_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    seen: list[Any] = []
+    real = httpx.AsyncClient
+
+    def spy(**kw: Any) -> httpx.AsyncClient:
+        seen.append(kw.get("trust_env"))
+        return real(**kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy)
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={}))
+    pu.http_poster("http://magickit.test", transport=transport)({"msg_id": "m"})
+    assert seen == [False]
+
+
+def test_http_poster_transport_error() -> None:
     import httpx
 
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectTimeout("slow", request=request)
 
-    real_client = httpx.Client
-    monkeypatch.setattr(
-        httpx,
-        "Client",
-        lambda **kw: real_client(transport=httpx.MockTransport(handler)),
-    )
     with pytest.raises(pu.UsageTransportError):
-        pu.http_poster("http://magickit.test")({"msg_id": "m"})
+        pu.http_poster("http://magickit.test", transport=httpx.MockTransport(handler))(
+            {"msg_id": "m"}
+        )
+
+
+def test_http_poster_cuts_a_trickling_response_at_the_deadline() -> None:
+    # PR #736 gate round 2, Obj-2-1: a real server that sends a body chunk every 0.2 s for
+    # 10 s never trips httpx's per-operation timeout; the overall deadline must cut it.
+    import http.server
+    import threading
+    import time
+
+    stop = threading.Event()
+
+    class Trickle(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"replayed": false')
+            self.wfile.flush()
+            end = time.monotonic() + 10
+            try:
+                while time.monotonic() < end and not stop.is_set():
+                    time.sleep(0.2)
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+            except OSError:
+                pass  # the client closed the connection: what the deadline should do
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        post = pu.http_poster(url, timeout=20.0, deadline=time.monotonic() + 1.0)
+        started = time.monotonic()
+        with pytest.raises(pu.UsageTransportError):
+            post({"msg_id": "m"})
+        assert time.monotonic() - started < 3.0
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()
 
 
 def test_send_precedent_usages_never_raises(
@@ -328,11 +379,15 @@ def test_cancelled_pass_starts_no_further_post(tmp_path: Path) -> None:
         task = asyncio.create_task(send_precedent_usages(tmp_path, send=send))
         await asyncio.to_thread(in_post.wait, 5)
         task.cancel()
-        with __import__("contextlib").suppress(asyncio.CancelledError):
-            await task
+        try:
+            with __import__("contextlib").suppress(asyncio.CancelledError):
+                await task
+        finally:
+            # Released here, not after asyncio.run: asyncio.run waits for its executor's
+            # worker, which is blocked on this event (gate round 2, advisory 4).
+            release.set()
 
     asyncio.run(_run())
-    release.set()
     assert finished.wait(5)
     assert [c["msg_id"] for c in server.calls] == ["msg-1"]
 
@@ -372,3 +427,56 @@ def test_second_pass_skips_while_locked(tmp_path: Path) -> None:
         holder.release()
     report = pu.send_if_enabled(tmp_path, environ={pu.ENV_SWITCH: "on"}, poster=server.post)
     assert report is not None and report.sent == 1
+
+
+def test_already_cancelled_backlog_reads_nothing(paths: tuple[Path, Path]) -> None:
+    # PR #736 gate round 2, Obj-2-2: a historical backlog of unrelated and pre-PR-4 rows must
+    # not be walked (one cursor write per row) once the pass is cancelled or past its deadline.
+    import threading
+    import time
+
+    log, cursor = paths
+    backlog = [{"kind": "other", "n": i} for i in range(500)]
+    backlog += [_row(f"old-{i}", project=None) for i in range(500)]
+    _write(log, [*backlog, _row("msg-1")])
+    cancel = threading.Event()
+    cancel.set()
+    server = _Server()
+    report = pu.send_pending(log, cursor, server.post, cancel=cancel)
+    assert report.stopped == "cancelled" and report.unsendable == 0
+    assert not cursor.exists() and server.calls == []
+    report = pu.send_pending(log, cursor, server.post, deadline=time.monotonic())
+    assert report.stopped == "deadline" and not cursor.exists()
+
+
+def test_cancel_mid_backlog_saves_only_the_lines_handled(
+    paths: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    log, cursor = paths
+    _write(log, [{"kind": "other", "n": i} for i in range(10)] + [_row("msg-1")])
+    cancel = threading.Event()
+    writes: list[int] = []
+    real_write = pu.write_cursor
+
+    def recording_write(path: Path, offset: int) -> None:
+        writes.append(offset)
+        real_write(path, offset)
+
+    monkeypatch.setattr(pu, "write_cursor", recording_write)
+    real_loads = json.loads
+    seen = {"n": 0}
+
+    def counting_loads(line: Any) -> Any:
+        seen["n"] += 1
+        if seen["n"] == 3:
+            cancel.set()
+        return real_loads(line)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+    server = _Server()
+    report = pu.send_pending(log, cursor, server.post, cancel=cancel)
+    assert report.stopped == "cancelled" and server.calls == []
+    first_three = sum(len(line) for line in log.read_bytes().splitlines(keepends=True)[:3])
+    assert writes == [first_three]  # one write when the pass ends, not one per line

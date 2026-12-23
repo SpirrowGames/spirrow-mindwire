@@ -438,3 +438,28 @@ def test_production_mcp_client_reads_across_loops(
     assert [r.state for r in results] == [prec.FetchState.OK, prec.FetchState.OK]
     assert served == [PROJECT, PROJECT]
     assert all(r.notice is not None and "principle of a" in r.notice for r in results)
+
+
+def test_failed_worker_start_does_not_block_later_fetches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR #736 gate round 2, Obj-2-3: a Thread.start that fails (thread exhaustion) must not
+    # leave an orphan in-flight future that makes every later fetch unavailable.
+    import threading
+
+    real_start = threading.Thread.start
+    fails = {"n": 1}
+
+    def flaky_start(self: threading.Thread) -> None:
+        if self.name == "precedents-fetch" and fails["n"]:
+            fails["n"] -= 1
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    mcp = _FakeMcp(_payload([_mk("a")]))
+    first = _prepare(prec.MagickitPrecedentSource(mcp), tmp_path)
+    assert first.state is prec.FetchState.UNAVAILABLE
+    after = _prepare(prec.MagickitPrecedentSource(mcp), tmp_path)
+    assert after.state is prec.FetchState.OK
+    assert len(mcp.calls) == 1
