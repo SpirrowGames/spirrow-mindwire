@@ -30,9 +30,13 @@ thread. Its reader is magickit's B-7 aggregation; its own trail is the logger an
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import tempfile
+import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,42 +104,78 @@ def _is_citation_row(row: Mapping[str, Any]) -> bool:
     return row.get("author_role") in _USAGE_ROLES and "precedent_citation" in row
 
 
+#: The send pass's single-consumer lock (PR #736 gate round 1, Obj-1-3). Never deleted.
+LOCK_FILENAME = "precedent_usages.lock"
+
+#: A POST is not started with less than this left before the deadline.
+_MIN_POST_S = 1.0
+
+
 def read_cursor(path: Path) -> int:
+    """The saved offset; 0 (replay from the top) when absent or unreadable.
+
+    Replay is safe because B-7 answers a resend with ``replayed``
+    (tests/test_precedent_usages.py::test_unreadable_cursor_replays_from_the_top).
+    """
     try:
-        offset = json.loads(path.read_text(encoding="utf-8")).get("offset", 0)
-    except FileNotFoundError:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return 0
+    offset = loaded.get("offset", 0) if isinstance(loaded, Mapping) else 0
     return offset if isinstance(offset, int) and offset >= 0 else 0
 
 
 def write_cursor(path: Path, offset: int) -> None:
+    """Atomic replace through a private temporary file in the same directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps({"offset": offset}), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"offset": offset}))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def send_pending(
-    log_path: Path, cursor_path: Path, post: Poster, *, max_records: int = 200
+    log_path: Path,
+    cursor_path: Path,
+    post: Poster,
+    *,
+    max_records: int = 200,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> SendReport:
-    """Send the citations written after the cursor, at most ``max_records`` POSTs per call."""
+    """Send the citations written after the cursor, at most ``max_records`` POSTs per call.
+
+    ``deadline`` (a ``time.monotonic()`` value) and ``cancel`` are checked before every POST:
+    once either has passed, no further POST starts and the cursor stays where it is
+    (tests/test_precedent_usages.py::test_no_post_starts_after_cancel_or_deadline).
+    """
     report = SendReport()
     offset = read_cursor(cursor_path)
     try:
-        data = log_path.read_bytes()
+        size = log_path.stat().st_size
+        if offset > size:
+            # The log is shorter than the cursor (replaced or truncated): start again from the
+            # top; B-7's key makes the resends ``replayed``.
+            offset = 0
+        # Only what lies past the cursor is read (PR #736 gate round 1, advisory 6).
+        with log_path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
     except FileNotFoundError:
         return report
-    if offset > len(data):
-        # The log is shorter than the cursor (replaced or truncated): start again from the top;
-        # B-7's key makes the resends ``replayed``.
-        offset = 0
+    base = offset
     posts = 0
-    while offset < len(data):
-        end = data.find(b"\n", offset)
+    while offset - base < len(data):
+        end = data.find(b"\n", offset - base)
         if end < 0:
             break  # a line still being written
-        line = data[offset:end]
-        next_offset = end + 1
+        line = data[offset - base : end]
+        next_offset = base + end + 1
         try:
             row = json.loads(line)
         except ValueError:
@@ -152,6 +192,12 @@ def send_pending(
             continue
         if posts >= max_records:
             report.stopped = "batch limit"
+            break
+        if cancel is not None and cancel.is_set():
+            report.stopped = "cancelled"
+            break
+        if deadline is not None and deadline - time.monotonic() < _MIN_POST_S:
+            report.stopped = "deadline"
             break
         posts += 1
         try:
@@ -182,16 +228,22 @@ def send_pending(
     return report
 
 
-def http_poster(base_url: str, *, timeout: float = 20.0) -> Poster:
-    """POST to ``<base_url>/v1/precedents/usages``, direct to the tailnet host (no proxy)."""
+def http_poster(base_url: str, *, timeout: float = 20.0, deadline: float | None = None) -> Poster:
+    """POST to ``<base_url>/v1/precedents/usages``, direct to the tailnet host (no proxy).
+
+    With ``deadline``, each request's timeout is cut to the time left before it.
+    """
     import httpx
 
     url = base_url.rstrip("/") + USAGES_PATH
 
     def post(body: Mapping[str, Any]) -> tuple[int, Any]:
+        limit = timeout
+        if deadline is not None:
+            limit = max(0.1, min(timeout, deadline - time.monotonic()))
         try:
             # trust_env=False: never through HTTPS_PROXY / the notification proxy (as board.py).
-            with httpx.Client(timeout=timeout, trust_env=False) as client:
+            with httpx.Client(timeout=limit, trust_env=False) as client:
                 response = client.post(url, json=dict(body))
         except httpx.HTTPError as exc:
             raise UsageTransportError(type(exc).__name__) from exc
@@ -209,6 +261,8 @@ def send_if_enabled(
     *,
     environ: Mapping[str, str] | None = None,
     poster: Poster | None = None,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> SendReport | None:
     """One send pass when the switch is on; ``None`` (nothing read, nothing sent) when off.
 
@@ -222,7 +276,21 @@ def send_if_enabled(
         base_url = env.get(ENV_BASE_URL, "").strip()
         if not base_url:
             return SendReport(stopped=f"{ENV_BASE_URL} unset")
-        poster = http_poster(base_url)
-    return send_pending(
-        state_dir / "tier_c_decisions_log.jsonl", state_dir / CURSOR_FILENAME, poster
-    )
+        poster = http_poster(base_url, deadline=deadline)
+    # One consumer at a time across processes: the log and cursor are shared by every
+    # project's conductor (tests/test_precedent_usages.py::test_second_pass_skips_while_locked).
+    from .stall_ledger.lock import LedgerLock
+
+    lock = LedgerLock(state_dir / LOCK_FILENAME)
+    if not lock.acquire({"pid": os.getpid(), "started_at": time.time()}):
+        return SendReport(stopped="locked")
+    try:
+        return send_pending(
+            state_dir / "tier_c_decisions_log.jsonl",
+            state_dir / CURSOR_FILENAME,
+            poster,
+            deadline=deadline,
+            cancel=cancel,
+        )
+    finally:
+        lock.release({"released_at": time.time()})

@@ -71,6 +71,8 @@ import logging
 import os
 import socket
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -1294,17 +1296,27 @@ def _resolve_continue_cap(configured: int | None) -> int:
 
 
 async def send_precedent_usages(
-    state_dir: Path, *, send: Callable[[Path], precedent_usages.SendReport | None] | None = None
+    state_dir: Path,
+    *,
+    send: Callable[..., precedent_usages.SendReport | None] | None = None,
+    deadline: float | None = None,
 ) -> None:
     """PR-4 D4-3: one B-7 send pass after the run, off the event loop. Never raises.
 
-    Off unless MINDWIRE_PRECEDENT_USAGES_SEND=on (``precedent_usages.send_if_enabled``). Inside
-    the run's budget, so a slow magickit is cut with the run. Pinned by
-    ``tests/test_precedent_usages.py::test_send_precedent_usages_never_raises``.
+    Off unless MINDWIRE_PRECEDENT_USAGES_SEND=on (``precedent_usages.send_if_enabled``). The
+    worker gets the run's ``deadline`` and a cancel event: when this await is cancelled (the
+    run's budget ran out) the event is set, and the worker starts no further POST
+    (tests/test_precedent_usages.py::test_cancelled_pass_starts_no_further_post). A POST
+    already in flight is bounded by the time left before ``deadline``. Never raising is pinned
+    by ``tests/test_precedent_usages.py::test_send_precedent_usages_never_raises``.
     """
     fn = send if send is not None else precedent_usages.send_if_enabled
+    cancel = threading.Event()
     try:
-        report = await asyncio.to_thread(fn, state_dir)
+        report = await asyncio.to_thread(fn, state_dir, deadline=deadline, cancel=cancel)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
     except Exception:
         logger.warning("precedent usages: send pass failed", exc_info=True)
         return
@@ -1319,7 +1331,7 @@ async def send_precedent_usages(
         )
 
 
-#: PR-4 D4-4: the switch for the live precedents read. Only the exact value ``on`` turns it on.
+#: PR-4 D4-4: the switch for the live precedents read. ``on`` after trimming, case-insensitive.
 PRECEDENTS_FETCH_ENV = "MINDWIRE_PRECEDENTS_FETCH"
 
 
@@ -1776,6 +1788,8 @@ async def run_conductor(
     project = settings.loop.project
     thread_id = cond_cfg.task_thread_id
     chatroom = PostPhaseMcp(mcp, run_phase)
+    # The usage send pass's deadline is the run's own (PR #736 gate round 1, Obj-1-1).
+    run_started = time.monotonic()
 
     async def _body() -> ConductorOutcome:
         outcome = await _run_conductor_once(
@@ -1790,7 +1804,10 @@ async def run_conductor(
             summon_owner_project=summon_owner_project,
             resume_notice=resume_notice,
         )
-        await send_precedent_usages(settings.paths.data_dir / "state")
+        await send_precedent_usages(
+            settings.paths.data_dir / "state",
+            deadline=run_started + cond_cfg.run_budget_s,
+        )
         return outcome
 
     outcome, timed_out = await run_with_budget(

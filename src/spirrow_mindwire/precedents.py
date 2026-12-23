@@ -38,18 +38,20 @@ Observation, never gating: a failure here never stops a dispatch
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from .value_objects import Role
 
@@ -285,7 +287,14 @@ def adapt_magickit_payload(payload: Any, project: str) -> RawPrecedentSet:
             raise InvalidPrecedentSetError(
                 f"{row.get('precedent_id')!r}: missing {', '.join(missing)}"
             )
-    computed = magickit_precedents_hash(project, rows)
+        if not isinstance(row["precedent_id"], str):
+            raise InvalidPrecedentSetError(f"{row['precedent_id']!r}: precedent_id is not text")
+    try:
+        computed = magickit_precedents_hash(project, rows)
+    except (TypeError, ValueError) as exc:
+        # A malformed value B-5 cannot canonicalise is a shape fault, not an outage
+        # (tests/test_precedents_magickit_source.py::test_adapt_mixed_type_ids_are_invalid).
+        raise InvalidPrecedentSetError(f"rows cannot be canonicalised: {exc}") from exc
     if computed != claimed:
         raise PrecedentHashMismatchError(f"magickit sent {claimed}, mindwire computed {computed}")
     full = [
@@ -307,14 +316,28 @@ class MagickitPrecedentSource:
     with its own event loop. Any transport or tool failure is
     :class:`PrecedentSourceUnavailableError` (state ``unavailable``).
 
-    Lifetime (Einstein round 11, advisory 1): the worker cancels its own call at ``timeout_s``
-    (``asyncio.wait_for`` inside the worker's loop), so a timed-out read does not leave a worker
-    running; the caller waits ``timeout_s`` plus a short grace and then gives up on it either
-    way. Each fetch has its own future and nothing else reads it, so a late answer can never
-    reach a later turn (tests/test_precedents_magickit_source.py::
+    Lifetime (Einstein round 11, advisory 1; PR #736 gate round 1, Obj-1-2): the worker cancels
+    its own call at ``timeout_s`` (``asyncio.wait_for`` inside the worker's loop) and the caller
+    gives up after ``timeout_s`` plus a short grace either way. Cancellation is cooperative: a
+    tool call that swallows or delays its cancellation keeps its worker thread alive past that
+    bound. What is guaranteed instead is that at most ONE fetch worker per process is ever
+    outstanding: while an earlier worker is still running, a fetch starts no new worker and is
+    ``unavailable`` (tests/test_precedents_magickit_source.py::
+    test_a_worker_that_ignores_cancellation_blocks_new_workers_not_turns). Each fetch has its
+    own future and nothing else reads it, so a late answer can never reach a later turn
+    (tests/test_precedents_magickit_source.py::
     test_timed_out_worker_is_cancelled_and_never_reaches_the_next_turn). The conductor's loop
-    is blocked for at most that bound while a turn is being prepared.
+    is blocked for at most ``timeout_s`` plus the grace while a turn is being prepared.
+
+    The daemon's :class:`~spirrow_mindwire.magickit.client.StreamableHttpChatroomMcp` connects
+    per call, so it holds no state bound to the conductor's loop; its real session lifecycle on
+    the worker loop, after use on the conductor loop, is pinned by
+    tests/test_precedents_magickit_source.py::test_production_mcp_client_reads_across_loops.
     """
+
+    #: The one outstanding worker of this process (shared by every instance), or ``None``.
+    _inflight: ClassVar[concurrent.futures.Future[Any] | None] = None
+    _inflight_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __init__(self, mcp: AsyncToolCaller, *, timeout_s: float = MAGICKIT_FETCH_TIMEOUT_S):
         self._mcp = mcp
@@ -322,25 +345,40 @@ class MagickitPrecedentSource:
 
     def fetch(self, project: str) -> RawPrecedentSet | None:
         import asyncio
-        import concurrent.futures
 
         async def _call() -> Any:
             return await asyncio.wait_for(
                 self._mcp.call_tool(PRECEDENTS_TOOL, {"project": project}), self._timeout_s
             )
 
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        cls = MagickitPrecedentSource
+        with cls._inflight_lock:
+            previous = cls._inflight
+            if previous is not None and not previous.done():
+                raise PrecedentSourceUnavailableError(
+                    "an earlier precedents_active worker is still running"
+                )
+            future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+            def _run() -> None:
+                coro = _call()
+                try:
+                    result = asyncio.run(coro)
+                except BaseException as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+
+            cls._inflight = future
+            threading.Thread(target=_run, name="precedents-fetch", daemon=True).start()
         try:
-            future = pool.submit(asyncio.run, _call())
             payload = future.result(timeout=self._timeout_s + _WORKER_GRACE_S)
-        except TimeoutError as exc:
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
             raise PrecedentSourceUnavailableError(
                 f"precedents_active timed out after {self._timeout_s}s"
             ) from exc
         except Exception as exc:
             raise PrecedentSourceUnavailableError(f"{type(exc).__name__}: {exc}") from exc
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
         return adapt_magickit_payload(payload, project)
 
 

@@ -251,7 +251,7 @@ def test_send_precedent_usages_never_raises(
 
     from spirrow_mindwire.loop_runner import send_precedent_usages
 
-    def boom(state_dir: Path) -> pu.SendReport | None:
+    def boom(state_dir: Path, **_: Any) -> pu.SendReport | None:
         raise OSError("disk")
 
     asyncio.run(send_precedent_usages(tmp_path, send=boom))
@@ -259,9 +259,116 @@ def test_send_precedent_usages_never_raises(
 
     seen: list[Path] = []
 
-    def ok(state_dir: Path) -> pu.SendReport | None:
+    def ok(state_dir: Path, **_: Any) -> pu.SendReport | None:
         seen.append(state_dir)
         return pu.SendReport(sent=1)
 
     asyncio.run(send_precedent_usages(tmp_path, send=ok))
     assert seen == [tmp_path]
+
+
+# --------------------------------------------------------------------------- #
+# PR #736 gate round 1: lifetime (Obj-1-1) and the shared cursor (Obj-1-3)
+# --------------------------------------------------------------------------- #
+
+
+def test_no_post_starts_after_cancel_or_deadline(paths: tuple[Path, Path]) -> None:
+    import threading
+    import time
+
+    log, cursor = paths
+    _write(log, [_row("msg-1"), _row("msg-2")])
+    server = _Server()
+    cancel = threading.Event()
+
+    def post_then_cancel(body: Mapping[str, Any]) -> tuple[int, Any]:
+        cancel.set()  # the run's budget runs out while the first POST is in flight
+        return server.post(body)
+
+    report = pu.send_pending(log, cursor, post_then_cancel, cancel=cancel)
+    assert [c["msg_id"] for c in server.calls] == ["msg-1"]
+    assert report.stopped == "cancelled"
+    first = pu.read_cursor(cursor)
+    assert first > 0
+
+    report = pu.send_pending(log, cursor, server.post, deadline=time.monotonic() + 0.5)
+    assert report.stopped == "deadline"
+    assert [c["msg_id"] for c in server.calls] == ["msg-1"]
+    assert pu.read_cursor(cursor) == first
+
+
+def test_cancelled_pass_starts_no_further_post(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+
+    from spirrow_mindwire.loop_runner import send_precedent_usages
+
+    log = tmp_path / "tier_c_decisions_log.jsonl"
+    _write(log, [_row("msg-1"), _row("msg-2")])
+    server = _Server()
+    in_post = threading.Event()
+    release = threading.Event()
+
+    def slow_post(body: Mapping[str, Any]) -> tuple[int, Any]:
+        in_post.set()
+        release.wait(5)
+        return server.post(body)
+
+    finished = threading.Event()
+
+    def send(state_dir: Path, **kw: Any) -> pu.SendReport | None:
+        try:
+            return pu.send_if_enabled(
+                state_dir, environ={pu.ENV_SWITCH: "on"}, poster=slow_post, **kw
+            )
+        finally:
+            finished.set()
+
+    async def _run() -> None:
+        task = asyncio.create_task(send_precedent_usages(tmp_path, send=send))
+        await asyncio.to_thread(in_post.wait, 5)
+        task.cancel()
+        with __import__("contextlib").suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    release.set()
+    assert finished.wait(5)
+    assert [c["msg_id"] for c in server.calls] == ["msg-1"]
+
+
+def test_unreadable_cursor_replays_from_the_top(paths: tuple[Path, Path]) -> None:
+    log, cursor = paths
+    _write(log, [_row("msg-1")])
+    server = _Server()
+    pu.send_pending(log, cursor, server.post)
+    for garbage in ("{not json", "[]", '{"offset": "x"}', ""):
+        cursor.write_text(garbage, encoding="utf-8")
+        assert pu.read_cursor(cursor) == 0
+        report = pu.send_pending(log, cursor, server.post)
+        assert report.replayed == 1 and report.sent == 0
+
+
+def test_cursor_write_leaves_no_temporary_file(paths: tuple[Path, Path]) -> None:
+    _, cursor = paths
+    pu.write_cursor(cursor, 5)
+    pu.write_cursor(cursor, 9)
+    assert pu.read_cursor(cursor) == 9
+    assert sorted(p.name for p in cursor.parent.iterdir()) == [cursor.name]
+
+
+def test_second_pass_skips_while_locked(tmp_path: Path) -> None:
+    from spirrow_mindwire.stall_ledger.lock import LedgerLock
+
+    _write(tmp_path / "tier_c_decisions_log.jsonl", [_row("msg-1")])
+    server = _Server()
+    holder = LedgerLock(tmp_path / pu.LOCK_FILENAME)
+    assert holder.acquire({"pid": 0})
+    try:
+        report = pu.send_if_enabled(tmp_path, environ={pu.ENV_SWITCH: "on"}, poster=server.post)
+        assert report is not None and report.stopped == "locked"
+        assert server.calls == []
+    finally:
+        holder.release()
+    report = pu.send_if_enabled(tmp_path, environ={pu.ENV_SWITCH: "on"}, poster=server.post)
+    assert report is not None and report.sent == 1

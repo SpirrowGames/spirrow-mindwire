@@ -319,3 +319,122 @@ def test_timed_out_worker_is_cancelled_and_never_reaches_the_next_turn(tmp_path:
     second = _prepare(prec.MagickitPrecedentSource(fresh), tmp_path)
     assert second.notice is not None
     assert "principle of fresh" in second.notice and "principle of late" not in second.notice
+
+
+# --------------------------------------------------------------------------- #
+# PR #736 gate round 1: ID types (Obj-1-4), worker bound (Obj-1-2), real client (Obj-1-5)
+# --------------------------------------------------------------------------- #
+
+
+def test_adapt_mixed_type_ids_are_invalid(tmp_path: Path) -> None:
+    rows = [_mk("a"), _mk("b")]
+    rows[1]["precedent_id"] = None
+    payload = _payload([_mk("a")])
+    payload["precedents"] = rows
+    with pytest.raises(prec.InvalidPrecedentSetError):
+        prec.adapt_magickit_payload(payload, PROJECT)
+    prepared = _prepare(prec.MagickitPrecedentSource(_FakeMcp(payload)), tmp_path)
+    assert prepared.state is prec.FetchState.INVALID
+
+
+class _StubbornMcp:
+    """A tool call that swallows its cancellation and keeps its worker busy."""
+
+    def __init__(self, hold_s: float) -> None:
+        self.hold_s = hold_s
+        self.calls = 0
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        self.calls += 1
+        deadline = time.monotonic() + self.hold_s
+        while time.monotonic() < deadline:
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                continue
+        return None
+
+
+def test_a_worker_that_ignores_cancellation_blocks_new_workers_not_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    monkeypatch.setattr(prec, "_WORKER_GRACE_S", 0.1)
+    stubborn = _StubbornMcp(hold_s=1.5)
+    before = threading.active_count()
+    first = _prepare(prec.MagickitPrecedentSource(stubborn, timeout_s=0.1), tmp_path)
+    assert first.state is prec.FetchState.UNAVAILABLE
+    fresh = _FakeMcp(_payload([_mk("fresh")]))
+    for _ in range(3):
+        started = time.monotonic()
+        blocked = _prepare(prec.MagickitPrecedentSource(fresh), tmp_path)
+        assert time.monotonic() - started < 0.5
+        assert blocked.state is prec.FetchState.UNAVAILABLE
+    assert fresh.calls == []  # no replacement worker was started
+    assert threading.active_count() <= before + 1
+    deadline = time.monotonic() + 5
+    while prec.MagickitPrecedentSource._inflight is not None and not (
+        prec.MagickitPrecedentSource._inflight.done()
+    ):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    after = _prepare(prec.MagickitPrecedentSource(fresh), tmp_path)
+    assert after.state is prec.FetchState.OK
+    assert stubborn.calls == 1
+
+
+def test_production_mcp_client_reads_across_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The daemon's real client, with its normal per-call transport + ClientSession lifecycle,
+    # over an in-memory transport to a real MCP server: used once on the "conductor" loop,
+    # then by two live-source fetches on worker loops from inside that loop.
+    from contextlib import asynccontextmanager
+
+    import anyio
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_client_server_memory_streams
+
+    from spirrow_mindwire.magickit import client as mk
+
+    payload = _payload([_mk("a")])
+    server = FastMCP("magickit-stub")
+    served: list[str] = []
+
+    @server.tool(name=prec.PRECEDENTS_TOOL)
+    def precedents_active(project: str) -> dict[str, Any]:
+        served.append(project)
+        return payload
+
+    @server.tool(name="ping")
+    def ping() -> dict[str, Any]:
+        return {"ok": True}
+
+    @asynccontextmanager
+    async def memory_transport(url: str, *a: Any, **kw: Any) -> Any:
+        async with (
+            create_client_server_memory_streams() as (client_streams, server_streams),
+            anyio.create_task_group() as tg,
+        ):
+            low = server._mcp_server
+            tg.start_soon(
+                lambda: low.run(
+                    server_streams[0], server_streams[1], low.create_initialization_options()
+                )
+            )
+            yield client_streams[0], client_streams[1], None
+            tg.cancel_scope.cancel()
+
+    monkeypatch.setattr(mk, "streamablehttp_client", memory_transport)
+    mcp = mk.StreamableHttpChatroomMcp("http://magickit.invalid/mcp")
+
+    async def _conductor_loop() -> list[prec.PreparedPrecedents]:
+        assert await mcp.call_tool("ping", {}) == {"ok": True}
+        source = prec.MagickitPrecedentSource(mcp)
+        return [_prepare(source, tmp_path), _prepare(source, tmp_path)]
+
+    results = asyncio.run(_conductor_loop())
+    assert [r.state for r in results] == [prec.FetchState.OK, prec.FetchState.OK]
+    assert served == [PROJECT, PROJECT]
+    assert all(r.notice is not None and "principle of a" in r.notice for r in results)
