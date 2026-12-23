@@ -629,8 +629,10 @@ def test_send_pass_with_a_stuck_resolver_releases_the_lock_by_the_deadline(
 
     _write(tmp_path / "tier_c_decisions_log.jsonl", [_row("msg-1")])
     release = threading.Event()
+    entered = threading.Event()
 
     def stuck_getaddrinfo(*args: Any, **kw: Any) -> Any:
+        entered.set()
         release.wait(10)
         raise socket.gaierror("stuck resolver released")
 
@@ -643,6 +645,7 @@ def test_send_pass_with_a_stuck_resolver_releases_the_lock_by_the_deadline(
         assert report is not None and report.stopped is not None
         assert report.stopped.startswith("transport")
         assert returned <= deadline + 0.1  # lock released by the deadline, no grace past it
+        assert entered.is_set()  # the failure came from the stalled resolver, not an early one
         server = _Server()
         again = pu.send_if_enabled(tmp_path, environ=env, poster=server.post)
         assert again is not None and again.stopped != "locked"
