@@ -7,14 +7,18 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from spirrow_mindwire.secretary_shadow.turn_ledger import (
+    _LOCK_POLL_S,
     GAP_RANGES_MAX,
     LaunchOutcome,
+    LedgerLockTimeoutError,
     TurnLedger,
+    _acquire_within,
     lock_path_for,
     read_turn_ledger,
 )
@@ -230,6 +234,7 @@ from pathlib import Path
 from spirrow_mindwire.secretary_shadow.turn_ledger import TurnLedger
 path, epoch, n, go = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), Path(sys.argv[4])
 led = TurnLedger(path, epoch=epoch, lock_wait_s=30.0)
+Path(sys.argv[5]).write_text("ready")
 while not go.exists():
     time.sleep(0.005)
 for i in range(n):
@@ -242,6 +247,7 @@ def _assert_epochs_contiguous_in_file_order(rows: list[dict[str, object]], n: in
     by_epoch: dict[object, list[object]] = {}
     for r in rows:
         by_epoch.setdefault(r["epoch"], []).append(r["seq"])
+    assert by_epoch, "no row was stored"
     for seqs in by_epoch.values():
         assert seqs == list(range(n))
 
@@ -254,15 +260,39 @@ def test_concurrent_processes_lose_no_row(tmp_path: Path) -> None:
     n, procs = 150, 4
     src = str(Path(__file__).resolve().parents[1] / "src")
     env = {**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")}
-    children = [
-        subprocess.Popen(
-            [sys.executable, "-c", _CHILD, str(path), f"P{k}", str(n), str(go)], env=env
-        )
-        for k in range(procs)
-    ]
-    go.write_text("go")
-    for c in children:
-        assert c.wait(timeout=120) == 0
+    ready = [tmp_path / f"ready-{k}" for k in range(procs)]
+    children: list[subprocess.Popen[bytes]] = []
+    try:
+        for k in range(procs):
+            children.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        _CHILD,
+                        str(path),
+                        f"P{k}",
+                        str(n),
+                        str(go),
+                        str(ready[k]),
+                    ],
+                    env=env,
+                )
+            )
+        # Start only once every child has built its ledger and reached the barrier.
+        deadline = time.monotonic() + 120
+        while not all(r.exists() for r in ready):
+            assert all(c.poll() is None for c in children), "a child exited before the barrier"
+            assert time.monotonic() < deadline, "children did not reach the barrier"
+            time.sleep(0.01)
+        go.write_text("go")
+        for c in children:
+            assert c.wait(timeout=120) == 0
+    finally:
+        for c in children:
+            if c.poll() is None:
+                c.kill()
+            c.wait()
     rows, malformed = read_turn_ledger(path)
     assert malformed == 0
     assert len(rows) == n * procs
@@ -289,7 +319,9 @@ def test_concurrent_threads_store_seqs_in_order(tmp_path: Path) -> None:
         t.join()
     rows, malformed = read_turn_ledger(path)
     assert malformed == 0
-    _assert_epochs_contiguous_in_file_order(rows, per * workers)
+    assert len(rows) == per * workers
+    assert {r["epoch"] for r in rows} == {"E"}
+    assert [r["seq"] for r in rows] == list(range(per * workers))
 
 
 def test_lock_timeout_is_a_failed_write(tmp_path: Path) -> None:
@@ -321,3 +353,68 @@ def test_lock_file_is_a_side_file(tmp_path: Path) -> None:
     assert lock_path_for(path) == tmp_path / "state" / "turn_ledger.jsonl.lock"
     assert lock_path_for(path).exists()
     assert len(read_turn_ledger(path)[0]) == 1
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        self.sleeps.append(s)
+        self.now += s
+
+
+class _FakeLock:
+    """Held by someone else until ``free_at`` on the fake clock."""
+
+    def __init__(self, clock: _FakeClock, free_at: float) -> None:
+        self.clock = clock
+        self.free_at = free_at
+        self.attempts: list[float] = []
+
+    def acquire(self, payload: dict[str, object]) -> bool:
+        self.attempts.append(self.clock.now)
+        return self.clock.now >= self.free_at
+
+
+def test_no_lock_attempt_after_the_deadline() -> None:
+    """PR #742 round 1: with a 1 ms budget and the holder leaving at 5 ms, the old 10 ms poll
+    took the lock at 10 ms. Now the sleep is capped at the budget left and no attempt is made
+    at or after the deadline, so it times out."""
+    clock = _FakeClock()
+    lock = _FakeLock(clock, free_at=0.005)
+    with pytest.raises(LedgerLockTimeoutError):
+        _acquire_within(lock, 0.001, clock=clock, sleep=clock.sleep)
+    assert lock.attempts[0] == 0.0  # the first attempt is immediate
+    assert all(t < 0.001 for t in lock.attempts)
+    assert sum(clock.sleeps) <= 0.001 + 1e-12
+
+
+def test_lock_taken_within_the_budget() -> None:
+    clock = _FakeClock()
+    lock = _FakeLock(clock, free_at=0.025)
+    _acquire_within(lock, 1.0, clock=clock, sleep=clock.sleep)
+    assert all(s <= _LOCK_POLL_S for s in clock.sleeps)
+    assert lock.attempts[-1] >= 0.025 and lock.attempts[-1] < 1.0
+
+
+def test_zero_wait_is_one_immediate_attempt() -> None:
+    clock = _FakeClock()
+    lock = _FakeLock(clock, free_at=1.0)
+    with pytest.raises(LedgerLockTimeoutError):
+        _acquire_within(lock, 0.0, clock=clock, sleep=clock.sleep)
+    assert lock.attempts == [0.0] and clock.sleeps == []
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), -0.5, True, "1"])
+def test_lock_wait_must_be_finite_and_nonnegative(tmp_path: Path, bad: object) -> None:
+    """PR #742 round 1: NaN or infinity would make the wait unbounded; both constructor paths
+    refuse them."""
+    with pytest.raises(ValueError):
+        TurnLedger(tmp_path / "l.jsonl", lock_wait_s=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        TurnLedger(writer=FlakyWriter(), lock_wait_s=bad)  # type: ignore[arg-type]

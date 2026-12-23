@@ -37,8 +37,9 @@ default file writer therefore holds an OS lock on the side file ``turn_ledger.js
 the holder dies) around each open-append-close. Two processes appending at once keep every row
 and each epoch's seqs stay contiguous in file order
 (``tests/test_secretary_shadow_turn_ledger.py::test_concurrent_processes_lose_no_row``). The
-wait is bounded by ``lock_wait_s``; a lock not taken in time is a failed write like any other:
-the seq becomes a hole, a ``gap`` row follows, and the caller is not raised into
+wait is bounded by ``lock_wait_s`` (finite and >= 0; no retry once the clock reads past it); a
+lock not taken in time is a failed write like any other: the seq becomes a hole, a ``gap`` row
+follows, and the caller is not raised into
 (``tests/test_secretary_shadow_turn_ledger.py::test_lock_timeout_is_a_failed_write``).
 The lock covers the ledger write only; it does not order the conductor's own work.
 """
@@ -47,6 +48,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -55,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from ..stall_ledger.lock import LedgerLock
 
@@ -134,17 +136,59 @@ def lock_path_for(path: Path) -> Path:
     return path.with_name(path.name + ".lock")
 
 
+class _Lock(Protocol):
+    def acquire(self, payload: dict[str, Any]) -> bool: ...
+
+
+def _check_lock_wait_s(lock_wait_s: float) -> float:
+    """``lock_wait_s`` must be a finite number >= 0: NaN or infinity would make the wait unbounded
+    (``tests/test_secretary_shadow_turn_ledger.py::test_lock_wait_must_be_finite_and_nonnegative``).
+    """
+    if isinstance(lock_wait_s, bool) or not isinstance(lock_wait_s, int | float):
+        raise ValueError(f"lock_wait_s must be a number, not {lock_wait_s!r}")
+    if not math.isfinite(lock_wait_s) or lock_wait_s < 0:
+        raise ValueError(f"lock_wait_s must be finite and >= 0, not {lock_wait_s!r}")
+    return float(lock_wait_s)
+
+
+def _acquire_within(
+    lock: _Lock,
+    lock_wait_s: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Take ``lock`` or raise :class:`LedgerLockTimeoutError` once ``lock_wait_s`` has passed.
+
+    The first attempt is immediate. Each later attempt sleeps at most the budget left and is
+    made only if the clock, read after that sleep, is still before the deadline; so no attempt
+    starts at or after the deadline
+    (``tests/test_secretary_shadow_turn_ledger.py::test_no_lock_attempt_after_the_deadline``).
+    """
+    payload = {"pid": os.getpid()}
+    deadline = clock() + lock_wait_s
+    if lock.acquire(payload):
+        return
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(_LOCK_POLL_S, remaining))
+        if clock() >= deadline:
+            break
+        if lock.acquire(payload):
+            return
+    raise LedgerLockTimeoutError(f"append lock not taken within {lock_wait_s:g}s")
+
+
 def _file_writer(path: Path, lock_wait_s: float) -> Writer:
+    lock_wait_s = _check_lock_wait_s(lock_wait_s)
     lock_path = lock_path_for(path)
 
     def write(line: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         lock = LedgerLock(lock_path)
-        deadline = time.monotonic() + lock_wait_s
-        while not lock.acquire({"pid": os.getpid()}):
-            if time.monotonic() >= deadline:
-                raise LedgerLockTimeoutError(f"{lock_path} held for more than {lock_wait_s:g}s")
-            time.sleep(_LOCK_POLL_S)
+        _acquire_within(lock, lock_wait_s)
         try:
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
@@ -169,6 +213,7 @@ class TurnLedger:
         epoch: str | None = None,
         lock_wait_s: float = LOCK_WAIT_S,
     ) -> None:
+        lock_wait_s = _check_lock_wait_s(lock_wait_s)
         if writer is None:
             if path is None:
                 raise ValueError("TurnLedger needs a path or a writer")
