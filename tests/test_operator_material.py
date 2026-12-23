@@ -30,6 +30,7 @@ from spirrow_mindwire.precedents import (
 
 _SET = "a" * 64
 _INJ = "b" * 64
+_SET_PV1 = "pv1:" + "c" * 64
 _TASK = "staging の DB を再起動する。本番には実行しない"
 
 
@@ -329,21 +330,47 @@ def _wrapper_reads(path: str, stdout_json: str) -> dict[str, Any]:
     return result
 
 
-def test_pv1_hash_cannot_travel_in_a_marker_today() -> None:
-    # The marker grammar carries mindwire's bare 64-hex hash only; a ``pv1:`` value does not parse,
-    # so no real head can hand the wrapper a hash in magickit B-6's form until PR-4 changes the
-    # marker. When PR-4 does, this reds, and the end-to-end test below must then assert ``sent``.
-    pv1 = "pv1:" + "b" * 64
-    assert parse_precedents_marker(render_precedents_marker(FetchState.OK, pv1, pv1)) is None
+def test_pv1_hash_travels_in_a_marker() -> None:
+    # PR-4 D4-2 (flipped from PR-3's ``test_pv1_hash_cannot_travel_in_a_marker_today``): the
+    # marker now carries the set hash in magickit B-6's ``pv1:`` form; the injected hash (the
+    # snapshot key) stays mindwire's bare hex.
+    marker = parse_precedents_marker(render_precedents_marker(FetchState.OK, _SET_PV1, _INJ))
+    assert marker is not None and marker.set_hash == _SET_PV1 and marker.injected_hash == _INJ
+    # A pv1 injected hash is still not a marker: only the set hash may carry the prefix.
+    assert parse_precedents_marker(render_precedents_marker(FetchState.OK, _SET, _SET_PV1)) is None
 
 
 @pytest.mark.skipif(_PWSH is None, reason="pwsh not installed")
-def test_real_marker_end_to_end_both_paths_withheld_locally(
+def test_real_pv1_marker_end_to_end_both_paths_sent(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # What production does today, pinned end to end: a real ``ok`` marker goes through
-    # rendering, parsing, BOTH Python extraction paths and the wrapper's validation, and comes
-    # out withheld with a ``local`` note (never sent, never a magickit 400).
+    # PR-4 D4-2: a real ``ok`` marker with the pv1 set hash goes through rendering, parsing,
+    # BOTH Python extraction paths and the wrapper's validation, and is sent.
+    body = _human_task_body(marker=render_precedents_marker(FetchState.OK, _SET_PV1, _INJ))
+
+    monkeypatch.setattr(om, "DEFAULT_HEAD_FETCHER", _head_fetcher(("msg-9", body)))
+    assert om.main(["--project", "p", "--thread-id", "T-op"]) == 0
+    op = _wrapper_reads("operator", capsys.readouterr().out)
+
+    monkeypatch.setattr(cli_mod, "DEFAULT_TAIL_FETCHER", _fetch_of(body))
+    extras = _cli_extras(monkeypatch, capsys, _fetch_of(body))
+    assert extras["precedents_hash"] == _SET_PV1
+    dec = _wrapper_reads("decision", json.dumps({"extras": extras}))
+
+    for got in (op, dec):
+        assert got["hash"] == _SET_PV1
+        assert got["note"] == "precedents_hash=sent"
+    assert op["task"] == _TASK
+
+
+@pytest.mark.skipif(_PWSH is None, reason="pwsh not installed")
+def test_old_bare_marker_end_to_end_both_paths_withheld_locally(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # PR-4 D4-2: an old marker carrying mindwire's bare hash (every PR-3-era post, and any
+    # source that is not magickit) is still read, goes through rendering, parsing, BOTH Python
+    # extraction paths and the wrapper's validation, and comes out withheld with a ``local``
+    # note (never sent, never a magickit 400).
     body = _human_task_body(marker=_OK_MARKER)
 
     monkeypatch.setattr(om, "DEFAULT_HEAD_FETCHER", _head_fetcher(("msg-9", body)))

@@ -5839,8 +5839,8 @@ function Test-MaterialPutOperatorWork {
 #           head's marker had no hash; `no_marker` when it had no marker), or
 #           `precedents_hash=withheld (local: ...)` when the marker's hash is not the form magickit
 #           B-6 accepts (`^pv1:[0-9a-f]{64}$`, a 400 otherwise, which would drop the whole material).
-#           mindwire's marker today carries a bare 64-hex hash of its own formula; aligning it with
-#           magickit's B-5 `pv1:` hash is PR-4's work, so until then this withholds it. The note says
+#           Since PR-4 a turn whose precedents came from magickit carries magickit's B-5 `pv1:`
+#           set hash and it is sent; an older marker's bare 64-hex hash is withheld. The note says
 #           `local` because the refusal is ours, not magickit's (Einstein msg-11983).
 # Pinned in tests/Test-DecisionComposerWiring.ps1 ('(p) Get-PrecedentsHashField').
 function Get-PrecedentsHashField {

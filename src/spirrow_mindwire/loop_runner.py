@@ -71,11 +71,14 @@ import logging
 import os
 import socket
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import precedent_usages
 from .adapters._sdk_result import emit_sdk_error_marker, find_sdk_error_signal
 from .adapters.claude_code_sdk import ClaudeCodeSdkAdapter, _PathScopeGuard
 from .adapters.decider_lexora import build_decider
@@ -183,7 +186,12 @@ from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
-from .precedents import NoPrecedentSource, PrecedentsInjector
+from .precedents import (
+    MagickitPrecedentSource,
+    NoPrecedentSource,
+    PrecedentsInjector,
+    PrecedentSource,
+)
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -1287,6 +1295,60 @@ def _resolve_continue_cap(configured: int | None) -> int:
     return DEFAULT_CONTINUE_CAP if configured is None else configured
 
 
+async def send_precedent_usages(
+    state_dir: Path,
+    *,
+    send: Callable[..., precedent_usages.SendReport | None] | None = None,
+    deadline: float | None = None,
+) -> None:
+    """PR-4 D4-3: one B-7 send pass after the run, off the event loop. Never raises.
+
+    Off unless MINDWIRE_PRECEDENT_USAGES_SEND=on (``precedent_usages.send_if_enabled``). The
+    worker gets the run's ``deadline`` and a cancel event: when this await is cancelled (the
+    run's budget ran out) the event is set, and the worker starts no further POST
+    (tests/test_precedent_usages.py::test_cancelled_pass_starts_no_further_post). A POST
+    already in flight is bounded by the time left before ``deadline``. Never raising is pinned
+    by ``tests/test_precedent_usages.py::test_send_precedent_usages_never_raises``.
+    """
+    fn = send if send is not None else precedent_usages.send_if_enabled
+    cancel = threading.Event()
+    try:
+        report = await asyncio.to_thread(fn, state_dir, deadline=deadline, cancel=cancel)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+    except Exception:
+        logger.warning("precedent usages: send pass failed", exc_info=True)
+        return
+    if report is not None:
+        logger.info(
+            "precedent usages: sent=%d replayed=%d rejected=%d unsendable=%d stopped=%s",
+            report.sent,
+            report.replayed,
+            report.rejected,
+            report.unsendable,
+            report.stopped,
+        )
+
+
+#: PR-4 D4-4: the switch for the live precedents read. ``on`` after trimming, case-insensitive.
+PRECEDENTS_FETCH_ENV = "MINDWIRE_PRECEDENTS_FETCH"
+
+
+def precedents_source(
+    mcp: McpToolCaller, environ: Mapping[str, str] | None = None
+) -> PrecedentSource:
+    """The source the injector reads from: magickit when the switch is ``on``, else none.
+
+    Off by default (T-discretion-precedents-inject-into-role-turns PR-4 D4-4), pinned by
+    ``tests/test_precedents_magickit_source.py::test_precedents_source_switch``.
+    """
+    env = os.environ if environ is None else environ
+    if env.get(PRECEDENTS_FETCH_ENV, "").strip().casefold() == "on":
+        return MagickitPrecedentSource(mcp)
+    return NoPrecedentSource()
+
+
 def build_conductor(
     settings: MindwireSettings,
     *,
@@ -1455,11 +1517,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
-            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
-            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
-            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. PR-4
+            # D4-1/D4-4: magickit's ``precedents_active`` over the daemon's own client only when
+            # MINDWIRE_PRECEDENTS_FETCH=on; otherwise NoPrecedentSource (a ``no_source`` log row
+            # and marker on every turn, so the absence is recorded).
             precedents_injector=PrecedentsInjector(
-                NoPrecedentSource(), settings.paths.data_dir / "state"
+                precedents_source(mcp), settings.paths.data_dir / "state"
             ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
@@ -1725,9 +1788,11 @@ async def run_conductor(
     project = settings.loop.project
     thread_id = cond_cfg.task_thread_id
     chatroom = PostPhaseMcp(mcp, run_phase)
+    # The usage send pass's deadline is the run's own (PR #736 gate round 1, Obj-1-1).
+    run_started = time.monotonic()
 
     async def _body() -> ConductorOutcome:
-        return await _run_conductor_once(
+        outcome = await _run_conductor_once(
             settings,
             mcp=chatroom,
             stop_slot=stop_slot,
@@ -1739,6 +1804,11 @@ async def run_conductor(
             summon_owner_project=summon_owner_project,
             resume_notice=resume_notice,
         )
+        await send_precedent_usages(
+            settings.paths.data_dir / "state",
+            deadline=run_started + cond_cfg.run_budget_s,
+        )
+        return outcome
 
     outcome, timed_out = await run_with_budget(
         _body,

@@ -345,6 +345,20 @@ async def test_conductor_resolves_a_citation_through_the_injected_snapshot(tmp_p
     assert cited["precedents_state"] == "ok"
     assert "precedent_id" not in plain
     assert plain["precedents_state"] == "ok"
+    # PR-4 D4-3: a real conductor row carries the project and builds magickit B-7's record,
+    # with the version the citation itself named.
+    from spirrow_mindwire.precedent_usages import usage_record
+
+    assert isinstance(cited.get("project"), str) and cited["project"]
+    record = usage_record(cited)
+    assert record is not None
+    assert (record["project"], record["msg_id"], record["precedent_id"], record["version"]) == (
+        cited["project"],
+        cited["msg_id"],
+        "P-2",
+        3,
+    )
+    assert record["precedents_hash"] == cited["precedents_hash"]
 
 
 @pytest.mark.anyio
