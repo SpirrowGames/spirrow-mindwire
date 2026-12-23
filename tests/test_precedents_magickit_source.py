@@ -266,3 +266,56 @@ def test_precedents_source_switch(value: str | None, live: bool) -> None:
     source = precedents_source(_FakeMcp(), env)
     assert isinstance(source, prec.MagickitPrecedentSource) is live
     assert isinstance(source, prec.NoPrecedentSource) is not live
+
+
+def test_marker_carries_the_whole_set_pv1_hash_when_only_part_is_injected(tmp_path: Path) -> None:
+    # Obj-10-3: a set too large for the cap, so only part of it is injected. The marker's and
+    # the log's set hash must be magickit's pv1 hash of the WHOLE set, never the subset's.
+    rows = [_mk(f"p-{i:02d}", principle="長い原則の文。" * 40) for i in range(12)]
+    payload = _payload(rows)
+    prepared = _prepare(prec.MagickitPrecedentSource(_FakeMcp(payload)), tmp_path)
+    assert prepared.state is prec.FetchState.OK
+    assert prepared.omitted_count > 0
+    assert prepared.set_hash == payload["precedents_hash"]
+    assert prepared.injected_hash is not None and prepared.set_hash is not None
+    assert prepared.injected_hash != prepared.set_hash.removeprefix("pv1:")
+    marker = prec.parse_precedents_marker(prepared.marker or "")
+    assert marker is not None and marker.set_hash == payload["precedents_hash"]
+    assert prec.marker_fields(marker)["precedents_hash"] == payload["precedents_hash"]
+    (row,) = _log_rows(tmp_path)
+    assert row["set_hash"] == payload["precedents_hash"]
+    # The injected subset's snapshot still rebuilds the block the role was given.
+    assert prec.rebuild_notice(tmp_path, row) == prepared.notice
+
+
+class _SlowMcp:
+    """Answers after ``delay`` seconds and records whether its call was cancelled."""
+
+    def __init__(self, payload: Any, delay: float) -> None:
+        self.payload = payload
+        self.delay = delay
+        self.cancelled = 0
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        try:
+            await asyncio.sleep(self.delay)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        return self.payload
+
+
+def test_timed_out_worker_is_cancelled_and_never_reaches_the_next_turn(tmp_path: Path) -> None:
+    # Einstein round 11, advisory 1: the worker cancels its own call at the timeout (it does not
+    # keep running), and a later turn reads its own answer, never the late one.
+    late = _payload([_mk("late")])
+    slow = _SlowMcp(late, delay=5.0)
+    started = time.monotonic()
+    first = _prepare(prec.MagickitPrecedentSource(slow, timeout_s=0.2), tmp_path)
+    assert time.monotonic() - started < 2.0
+    assert first.state is prec.FetchState.UNAVAILABLE
+    assert slow.cancelled == 1
+    fresh = _FakeMcp(_payload([_mk("fresh")]))
+    second = _prepare(prec.MagickitPrecedentSource(fresh), tmp_path)
+    assert second.notice is not None
+    assert "principle of fresh" in second.notice and "principle of late" not in second.notice

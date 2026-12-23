@@ -244,6 +244,8 @@ def is_pv1_hash(value: object) -> bool:
 PRECEDENTS_TOOL = "precedents_active"
 #: How long one turn waits for the read before the set is ``unavailable``.
 MAGICKIT_FETCH_TIMEOUT_S = 15.0
+#: How much longer than ``timeout_s`` the caller waits for the worker to finish cancelling.
+_WORKER_GRACE_S = 2.0
 
 
 class AsyncToolCaller(Protocol):
@@ -302,8 +304,16 @@ class MagickitPrecedentSource:
 
     The daemon's client, never a role's MCP (ADR-26: no new tools for roles). :meth:`fetch` is
     synchronous because :meth:`PrecedentsInjector.prepare` is; the call runs on a worker thread
-    with its own event loop and is bounded by ``timeout_s``. Any transport or tool failure is
+    with its own event loop. Any transport or tool failure is
     :class:`PrecedentSourceUnavailableError` (state ``unavailable``).
+
+    Lifetime (Einstein round 11, advisory 1): the worker cancels its own call at ``timeout_s``
+    (``asyncio.wait_for`` inside the worker's loop), so a timed-out read does not leave a worker
+    running; the caller waits ``timeout_s`` plus a short grace and then gives up on it either
+    way. Each fetch has its own future and nothing else reads it, so a late answer can never
+    reach a later turn (tests/test_precedents_magickit_source.py::
+    test_timed_out_worker_is_cancelled_and_never_reaches_the_next_turn). The conductor's loop
+    is blocked for at most that bound while a turn is being prepared.
     """
 
     def __init__(self, mcp: AsyncToolCaller, *, timeout_s: float = MAGICKIT_FETCH_TIMEOUT_S):
@@ -315,13 +325,15 @@ class MagickitPrecedentSource:
         import concurrent.futures
 
         async def _call() -> Any:
-            return await self._mcp.call_tool(PRECEDENTS_TOOL, {"project": project})
+            return await asyncio.wait_for(
+                self._mcp.call_tool(PRECEDENTS_TOOL, {"project": project}), self._timeout_s
+            )
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
             future = pool.submit(asyncio.run, _call())
-            payload = future.result(timeout=self._timeout_s)
-        except concurrent.futures.TimeoutError as exc:
+            payload = future.result(timeout=self._timeout_s + _WORKER_GRACE_S)
+        except TimeoutError as exc:
             raise PrecedentSourceUnavailableError(
                 f"precedents_active timed out after {self._timeout_s}s"
             ) from exc
@@ -519,14 +531,14 @@ PRECEDENTS_MARKER_PREFIX = "<!-- precedents:"
 PRECEDENTS_MARKER_SUFFIX = "-->"
 _MARKER_RE = re.compile(
     r"\A<!-- precedents: state=(?P<state>[a-z_]+)"
-    r"(?: · set=(?P<set>[0-9a-f]{64}) · injected=(?P<injected>[0-9a-f]{64}))? -->\Z"
+    r"(?: · set=(?P<set>(?:pv1:)?[0-9a-f]{64}) · injected=(?P<injected>[0-9a-f]{64}))? -->\Z"
 )
 
 
 def render_precedents_marker(
     state: FetchState, set_hash: str | None, injected_hash: str | None
 ) -> str:
-    """``<!-- precedents: state=<s>[ · set=<64> · injected=<64>] -->`` (rev.2 D-3).
+    """``<!-- precedents: state=<s>[ · set=[pv1:]<64> · injected=<64>] -->`` (rev.2 D-3, PR-4).
 
     A line of its own, not a field of ``<!-- source: … -->``: that line only re-states the
     options the SDK session was built with (``source_marker`` D1), and the fetch state is not one.
@@ -832,7 +844,12 @@ class PrecedentsInjector:
         if selected is None:
             return _empty(FetchState.OVER_CAP_ASK, "the ask precedents alone exceed the cap"), []
         injected, omitted = selected
-        set_hash = precedents_hash(rows)
+        # PR-4 D4-2 (Obj-10-3): the set hash is magickit's B-5 ``pv1:`` hash of the WHOLE fetched
+        # set whenever the source is magickit, never the injected subset's; it is what the marker
+        # carries and the material PUT forwards (tests/test_precedents_magickit_source.py::
+        # test_marker_carries_the_whole_set_pv1_hash_when_only_part_is_injected). A source that
+        # is not magickit keeps mindwire's own bare hash, which the wrapper never forwards.
+        set_hash = raw.magickit_hash or precedents_hash(rows)
         injected_hash = precedents_hash(injected)
         notice = render_precedents_notice(injected, set_hash, omitted, role, PREAMBLE_VERSION)
         prepared = PreparedPrecedents(
