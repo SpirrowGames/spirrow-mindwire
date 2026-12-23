@@ -1945,14 +1945,15 @@ async def test_merge_route_dispatches_the_implementer_and_is_not_a_merge_wait() 
 @pytest.mark.anyio
 async def test_pr_gate_sentinel_without_orchestrator_routes_to_human() -> None:
     # Fail-safe: a pr-review sentinel with no orchestrator wired (PR-gate disabled) routes to the
-    # human rather than silently stranding — nothing is fired or relayed.
+    # human rather than silently stranding — nothing is fired or relayed. The one post is the
+    # conductor-relay pr_gate_unrouted notice (msg-13200 / msg-13209), not a gate relay.
     mcp = _FakeChatroomMcp()
     mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
     disp = _ScriptedDispatcher(mcp, {})
     outcome = await _conductor(mcp, disp).run()  # orchestrator=None
     assert outcome.stop_reason is StopReason.HUMAN
     assert disp.dispatches == []
-    assert mcp.posts == []
+    assert [p["author"] for p in mcp.posts] == ["conductor-relay"]
 
 
 @pytest.mark.anyio
@@ -3140,4 +3141,45 @@ async def test_pr_review_without_orchestrator_stops_with_pr_gate_unrouted(
     with caplog.at_level(logging.INFO):
         outcome = await _conductor(mcp, disp).run()
     assert outcome.stop_reason is StopReason.HUMAN
+    assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()
+
+
+@pytest.mark.anyio
+async def test_pr_review_without_orchestrator_posts_unrouted_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # msg-13209: a pr_gate_unrouted site posts exactly one conductor-relay notice that names why
+    # it stopped and ends in ``NEXT: human``; the stop's last msg is that notice.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert len(mcp.posts) == 1
+    post = mcp.posts[0]
+    assert post["author"] == "conductor-relay"
+    assert "orchestrator が無い" in post["content"]
+    assert post["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=pr_gate_unrouted" in line
+    assert "last_msg=m2" in line
+
+
+@pytest.mark.anyio
+async def test_pr_review_with_unparseable_ref_posts_unrouted_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review not-a-pr-ref")
+    disp = _ScriptedDispatcher(mcp, {})
+    orch = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, orchestrator=orch).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert len(mcp.posts) == 1
+    post = mcp.posts[0]
+    assert post["author"] == "conductor-relay"
+    assert "PR ref を解釈できない" in post["content"]
+    assert post["content"].rstrip().splitlines()[-1] == "NEXT: human"
     assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()

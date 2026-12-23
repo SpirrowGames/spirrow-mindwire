@@ -1470,10 +1470,16 @@ class Conductor:
                 # (Tier B PR #103 round 4/5).
                 parsed_ref = parse_pr_ref(handoff.token) if handoff.token else None
                 if self._orchestrator is None or parsed_ref is None:
+                    notice_id = await self._post_pr_gate_unrouted_notice(
+                        handoff.token,
+                        "orchestrator が無い"
+                        if self._orchestrator is None
+                        else "PR ref を解釈できない",
+                    )
                     return self._stop(
                         round_index,
                         StopReason.HUMAN,
-                        latest_msg_id,
+                        notice_id or latest_msg_id,
                         forced,
                         forced_saveable,
                         detail="pr_gate_unrouted",
@@ -4183,6 +4189,40 @@ class Conductor:
             "author": author,
             "content": body,
         }
+
+    async def _post_pr_gate_unrouted_notice(self, pr_token: str | None, why: str) -> str:
+        """Post the NEW_NOTICE for a PR-gate stop that posted nothing this tick (msg-13200).
+
+        The ``pr_gate_unrouted`` detail (msg-13200 / msg-13209): without this post the head stays
+        the implementer's ``NEXT: pr-review ...`` and the stop is visible only as a
+        ``conductor.stop_record`` event. Pinned by
+        ``tests/test_conductor_core.py::test_pr_review_without_orchestrator_posts_unrouted_notice``
+        and ``::test_pr_review_with_unparseable_ref_posts_unrouted_notice``.
+
+        Returns the posted notice's msg_id, or ``""`` when the post came back without one.
+
+        Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE):
+
+        - Intended reader: the human who owns the thread — the PR gate was not fired, so the PR
+          still needs its review started — and head_skip on the next tick, which SKIPs the final
+          ``NEXT: human``.
+        - Fallback when the thread is gone: :meth:`_post_as_conductor_relay` turns a
+          :class:`ThreadResolvedError` into an empty msg_id; the stop then keeps the previous
+          head as its last msg and the stop line plus ``conductor.stop_record`` carry
+          ``detail=pr_gate_unrouted`` into the run log the wrapper keeps (disposition (1)).
+        """
+        ref = f"`{pr_token}`" if pr_token else "(PR ref なし)"
+        body = (
+            "Conductor stop — PR-gate unrouted\n\n"
+            f"`NEXT: pr-review` を受けましたが、{why}ため PR-gate を起動できませんでした。"
+            f"対象: {ref}。gate は走っておらず、この PR のレビューはまだ始まっていません。\n\n"
+            "NEXT: human"
+        )
+        result = await self._post_as_conductor_relay(body)
+        msg_id = _msg_id(result)
+        if not msg_id:
+            logger.error("pr_gate_unrouted notice did not land (no msg_id); stop keeps prior head")
+        return msg_id
 
     async def _post_as_conductor_relay(self, body: str) -> dict[str, Any]:
         """Post ``body`` into the design thread under :data:`CONDUCTOR_RELAY_AUTHOR`.

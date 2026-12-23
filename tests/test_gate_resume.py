@@ -251,7 +251,12 @@ async def test_verified_rc_relay_dispatches_the_implementer_not_the_naysayer() -
     # ``NEXT: pr-review``, which this test has no gate for, so the run stops at the human.
     assert disp.dispatches[0] == (Role.IMPLEMENTER, "m2")
     assert Role.NAYSAYER not in [role for role, _ in disp.dispatches]
-    assert all(post["author"] == "Heisenberg" for post in mcp.posts)
+    # The one conductor-relay post is the pr_gate_unrouted notice for that un-gated head
+    # (msg-13209), not a guard-(i) write-back; every other post is the implementer's.
+    *rest, last = mcp.posts
+    assert all(post["author"] == "Heisenberg" for post in rest)
+    assert last["author"] == "conductor-relay"
+    assert last["content"].startswith("Conductor stop — PR-gate unrouted")
     assert outcome.stop_reason is StopReason.HUMAN
 
 
