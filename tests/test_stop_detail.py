@@ -3,7 +3,12 @@ msg-13117 A1/A2, msg-13119)."""
 
 from __future__ import annotations
 
-from spirrow_mindwire.conductor.core import StopReason
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from spirrow_mindwire.conductor.core import Conductor, StopReason
 from spirrow_mindwire.conductor.head_skip import TERMINAL_STOP_REASONS
 from spirrow_mindwire.conductor.stop_detail import (
     DETAIL_TOKEN_RE,
@@ -45,8 +50,8 @@ def test_amended_rows() -> None:
     assert "spawn_claim_refused" not in {d.value for d in StopDetail}
     # msg-13034 §2 (4b).
     assert DETAILS_BY_REASON[StopReason.NO_HANDOFF] == {StopDetail.MISSING, StopDetail.MALFORMED}
-    # msg-11626 D1: six human details.
-    assert len(DETAILS_BY_REASON[StopReason.HUMAN]) == 6
+    # msg-11626 D1: six human details, plus the two PR-gate details of msg-13200.
+    assert len(DETAILS_BY_REASON[StopReason.HUMAN]) == 8
 
 
 def test_default_detail_only_for_single_detail_reasons() -> None:
@@ -74,3 +79,43 @@ def test_go_gate_detail_and_policy() -> None:
     assert default_detail(StopReason.GO_GATE) is StopDetail.GO_GATE_TO_HUMAN
     assert DETAILS_BY_REASON[StopReason.GO_GATE] == {StopDetail.GO_GATE_TO_HUMAN}
     assert NOTICE_POLICY[StopDetail.GO_GATE_TO_HUMAN] is NoticePolicy.EXISTING_POST
+
+
+def test_pr_gate_details_and_policy() -> None:
+    # msg-13200 / msg-13209: posted-then-stopped is HEAD_EXPLAINS, silent is NEW_NOTICE.
+    human = DETAILS_BY_REASON[StopReason.HUMAN]
+    assert StopDetail.PR_GATE_ESCALATED in human
+    assert StopDetail.PR_GATE_UNROUTED in human
+    assert NOTICE_POLICY[StopDetail.PR_GATE_ESCALATED] is NoticePolicy.HEAD_EXPLAINS
+    assert NOTICE_POLICY[StopDetail.PR_GATE_UNROUTED] is NoticePolicy.NEW_NOTICE
+
+
+def _stop_line(caplog: pytest.LogCaptureFixture, reason: StopReason, **kw: object) -> str:
+    stub = SimpleNamespace(_resume_notice_delivered=False)
+    with caplog.at_level(logging.INFO):
+        Conductor._stop(stub, 1, reason, "m-1", 0, 0, **kw)  # type: ignore[arg-type]
+    (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    return line
+
+
+def test_stop_writes_default_detail(caplog: pytest.LogCaptureFixture) -> None:
+    line = _stop_line(caplog, StopReason.ROUND_CAP)
+    assert "detail=round_cap" in line.split()
+
+
+def test_stop_writes_explicit_detail(caplog: pytest.LogCaptureFixture) -> None:
+    line = _stop_line(caplog, StopReason.HUMAN, detail="spawn_gave_up")
+    assert "detail=spawn_gave_up" in line.split()
+
+
+def test_stop_without_detail_on_multi_detail_reason_writes_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    line = _stop_line(caplog, StopReason.HUMAN)
+    assert not any(f.startswith("detail=") for f in line.split())
+
+
+def test_stop_rejects_detail_of_another_reason() -> None:
+    stub = SimpleNamespace(_resume_notice_delivered=False)
+    with pytest.raises(ValueError):
+        Conductor._stop(stub, 1, StopReason.HUMAN, "m-1", 0, 0, detail="round_cap")  # type: ignore[arg-type]

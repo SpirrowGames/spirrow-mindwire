@@ -5761,7 +5761,23 @@ class Conductor:
         blocked_target: str | None = None,
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
+        detail: str | None = None,
     ) -> ConductorOutcome:
+        # ``detail=`` (T-naysayer-go-to-implementer-stalls-without-stop-record, PR-A2): the
+        # stop_detail token for ``reason``. Omitted by the caller, it is the reason's only detail
+        # (``default_detail``); a reason with several details and no explicit one writes no
+        # ``detail=`` yet. A detail outside ``DETAILS_BY_REASON[reason]`` raises ValueError
+        # (pinned by tests/test_stop_detail.py::test_stop_rejects_detail_of_another_reason).
+        # It goes after ``claim_holder=`` and before ``stop_class=``, so the existing adjacency pins
+        # (``last_msg=`` then ``blocked_target=`` / ``claim_verdict=``; ``endswith`` on the trailing
+        # fields) are unchanged.
+        from .stop_detail import DETAILS_BY_REASON, default_detail
+
+        if detail is None:
+            resolved = default_detail(reason)
+            detail = resolved.value if resolved is not None else None
+        elif detail not in {d.value for d in DETAILS_BY_REASON[reason]}:
+            raise ValueError(f"detail {detail!r} is not a detail of reason {reason.value!r}")
         # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
         # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
@@ -5774,7 +5790,7 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
@@ -5783,6 +5799,7 @@ class Conductor:
             f" blocked_target={blocked_target}" if blocked_target else "",
             f" claim_verdict={claim_verdict}" if claim_verdict else "",
             f" claim_holder={claim_holder}" if claim_holder else "",
+            f" detail={detail}" if detail else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",

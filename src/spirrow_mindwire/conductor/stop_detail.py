@@ -29,6 +29,10 @@ class StopDetail(StrEnum):
     RUN_TIMEOUT = "run_timeout"
     LAUNCH_STAND_DOWN = "launch_stand_down"
     DISPATCH_PARKED = "dispatch_parked"
+    # PR-gate stops (msg-13200 / msg-13209, Einstein go Round 17): split on whether this tick
+    # already posted the reason as the stop's last msg.
+    PR_GATE_ESCALATED = "pr_gate_escalated"
+    PR_GATE_UNROUTED = "pr_gate_unrouted"
     # no_handoff_to_human (msg-13034 §2 (4b))
     MISSING = "missing"
     MALFORMED = "malformed"
@@ -76,6 +80,8 @@ DETAILS_BY_REASON: dict[StopReason, frozenset[StopDetail]] = {
             _SD.RUN_TIMEOUT,
             _SD.LAUNCH_STAND_DOWN,
             _SD.DISPATCH_PARKED,
+            _SD.PR_GATE_ESCALATED,
+            _SD.PR_GATE_UNROUTED,
         }
     ),
     StopReason.NO_HANDOFF: frozenset({_SD.MISSING, _SD.MALFORMED}),
@@ -120,6 +126,8 @@ NOTICE_POLICY: dict[StopDetail, NoticePolicy] = {
     # NEW_NOTICE (built in PR-B); spawn_claim_refused removed by msg-13117 A4.
     _SD.DISPATCHED_SILENT: _NP.NEW_NOTICE,
     _SD.ROUND_CAP: _NP.NEW_NOTICE,
+    # msg-13200: a PR-gate stop that posted nothing this tick gets its own notice.
+    _SD.PR_GATE_UNROUTED: _NP.NEW_NOTICE,
     # RETRY_EVENT_ONLY; claim_refused added by msg-13117 A2 (its record is the stop line,
     # msg-13119).
     _SD.HOLD: _NP.RETRY_EVENT_ONLY,
@@ -153,6 +161,8 @@ NOTICE_POLICY: dict[StopDetail, NoticePolicy] = {
     _SD.MALFORMED: _NP.HEAD_EXPLAINS,
     _SD.EMPTY_THREAD: _NP.HEAD_EXPLAINS,
     _SD.DISPATCH_PARKED: _NP.HEAD_EXPLAINS,
+    # msg-13200: the admission escalation / already-reviewed note is the stop's last msg.
+    _SD.PR_GATE_ESCALATED: _NP.HEAD_EXPLAINS,
 }
 
 
