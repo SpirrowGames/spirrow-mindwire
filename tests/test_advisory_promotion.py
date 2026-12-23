@@ -22,6 +22,7 @@ from test_conductor_core import (
     _ROSTER,
     _conductor,
     _FakeChatroomMcp,
+    _NoMsgIdForAuthorsMcp,
     _rollup,
     _ScriptedDispatcher,
     _ScriptedPrGate,
@@ -547,3 +548,25 @@ async def test_the_r6_note_to_the_human_after_a_promotion_is_already_reviewed() 
     result = classify_human_stop(note["author"], note["content"])
     assert result.kind is HumanStop.ALREADY_REVIEWED
     assert result.pr_ref == _PR
+
+
+@pytest.mark.anyio
+async def test_merge_note_that_did_not_land_posts_the_unrouted_notice() -> None:
+    # msg-13237 Obj-18-2. The R6 MERGE route is chosen only when there is an implementer
+    # (``_post_already_reviewed_note``: ``relay_route is RelayRoute.MERGE and implementer``), so
+    # on that route the reachable pr_gate_unrouted stop is the note coming back without a msg_id.
+    # The note's post still stands in the thread; ONE new conductor notice follows it, is the
+    # stop's last msg, and says the note did not land.
+    mcp = _NoMsgIdForAuthorsMcp(RELAY_AUTHOR)
+    _seed_triaged(mcp)
+    gate = _BaseReadingGate(mcp, "develop")
+    outcome, disp = await _run(mcp, gate)
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert disp.dispatches == []
+    note, notice = mcp.posts
+    assert note["author"] == RELAY_AUTHOR
+    assert render_merge_self_line(_PR, _HEAD) in note["content"]
+    assert notice["author"] == "conductor-relay"
+    assert "既にレビュー済みの注記を投稿できなかった" in notice["content"]
+    assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]

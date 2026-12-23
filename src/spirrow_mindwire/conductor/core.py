@@ -1470,19 +1470,21 @@ class Conductor:
                 # (Tier B PR #103 round 4/5).
                 parsed_ref = parse_pr_ref(handoff.token) if handoff.token else None
                 if self._orchestrator is None or parsed_ref is None:
-                    notice_id = await self._post_pr_gate_unrouted_notice(
-                        handoff.token,
-                        "orchestrator が無い"
-                        if self._orchestrator is None
-                        else "PR ref を解釈できない",
-                    )
-                    return self._stop(
+                    return await self._pr_gate_stop(
                         round_index,
                         StopReason.HUMAN,
-                        notice_id or latest_msg_id,
+                        latest_msg_id,
                         forced,
                         forced_saveable,
                         detail="pr_gate_unrouted",
+                        pr_token=handoff.token,
+                        why=(
+                            "orchestrator が無い"
+                            if self._orchestrator is None
+                            else "PR ref を解釈できない"
+                        )
+                        + "ため PR-gate を起動できませんでした。gate は走っておらず、"
+                        "この PR のレビューはまだ始まっていません",
                     )
                 # Settled PR (msg-7560 v0.4 (b)). Before admission, and so before R0-OVERRIDE: a
                 # merged / closed PR is never re-gated (§F.1.1), whoever wrote the nomination.
@@ -1550,28 +1552,34 @@ class Conductor:
                                 if note_route is _R6Route.MERGE_WAIT
                                 else StopReason.HUMAN
                             )
-                            return self._stop(
+                            return await self._pr_gate_stop(
                                 round_index,
                                 note_reason,
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
-                                detail=_human_detail(
-                                    note_reason,
-                                    "pr_gate_escalated" if note_id else "pr_gate_unrouted",
-                                ),
+                                detail="pr_gate_escalated" if note_id else "pr_gate_unrouted",
+                                pr_token=parsed_ref.slug,
+                                why="既にレビュー済みであることの注記を投稿できませんでした",
                             )
                         # MERGE: the same two fail-safes and the same dispatch as the verdict
                         # relay's MERGE route below.
                         if not note_id or not implementer_identity:
                             failsafe_reason = self._gate_stop_reason(StopReason.HUMAN)
-                            return self._stop(
+                            return await self._pr_gate_stop(
                                 round_index,
                                 failsafe_reason,
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
-                                detail=_human_detail(failsafe_reason, "pr_gate_unrouted"),
+                                detail="pr_gate_unrouted",
+                                pr_token=parsed_ref.slug,
+                                why=(
+                                    "既にレビュー済みの注記を投稿できなかった"
+                                    if not note_id
+                                    else "implementer が居ない"
+                                )
+                                + "ため、merge を implementer に渡せませんでした",
                             )
                         if self._slices_before_implementer(note):
                             return self._stop(
@@ -1601,15 +1609,20 @@ class Conductor:
                             parsed_ref.slug, decision
                         )
                         escalation_reason = self._gate_stop_reason(StopReason.HUMAN)
-                        return self._stop(
+                        return await self._pr_gate_stop(
                             round_index,
                             escalation_reason,
                             _msg_id(escalation) or latest_msg_id,
                             forced,
                             forced_saveable,
-                            detail=_human_detail(
-                                escalation_reason,
-                                "pr_gate_escalated" if _msg_id(escalation) else "pr_gate_unrouted",
+                            detail=(
+                                "pr_gate_escalated" if _msg_id(escalation) else "pr_gate_unrouted"
+                            ),
+                            pr_token=parsed_ref.slug,
+                            why=(
+                                "PR-gate が人に渡すと判断しましたが、"
+                                "その理由の投稿ができませんでした: "
+                                f"{decision.reason}"
                             ),
                         )
                     if decision.admission is GateAdmission.ROUTE_IMPLEMENTER:
@@ -1626,13 +1639,20 @@ class Conductor:
                             # the no-progress guard cannot track the continue path, and without
                             # exactly one implementer persona there is nobody to dispatch.
                             route_reason = self._gate_stop_reason(StopReason.HUMAN)
-                            return self._stop(
+                            return await self._pr_gate_stop(
                                 round_index,
                                 route_reason,
                                 route_msg_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
-                                detail=_human_detail(route_reason, "pr_gate_unrouted"),
+                                detail="pr_gate_unrouted",
+                                pr_token=parsed_ref.slug,
+                                why=(
+                                    "CI の差し戻しを投稿できなかった"
+                                    if not route_msg_id
+                                    else "implementer が居ない"
+                                )
+                                + "ため、CI の修正を implementer に渡せませんでした",
                             )
                         # Gate-only slice (msg-6313 §1'): the ci-route post is written (its marker
                         # keys the next R5) and stays the head; the implementer is resumed from it
@@ -1705,15 +1725,22 @@ class Conductor:
                     relay_explains = (
                         bool(relay_msg_id) and relay_route not in _IMPLEMENTER_DISPATCH_ROUTES
                     )
-                    return self._stop(
+                    return await self._pr_gate_stop(
                         round_index,
                         reason,
                         last,
                         forced,
                         forced_saveable,
-                        detail=_human_detail(
-                            reason, "pr_gate_escalated" if relay_explains else "pr_gate_unrouted"
-                        ),
+                        detail="pr_gate_escalated" if relay_explains else "pr_gate_unrouted",
+                        pr_token=parsed_ref.slug,
+                        why=(
+                            "PR-gate の結果を投稿できなかった"
+                            if not relay_msg_id
+                            else "implementer が居ない"
+                            if not implementer_identity
+                            else "PR-gate の結果の route を dispatch できない"
+                        )
+                        + "ため、PR-gate の後を誰にも渡せませんでした",
                     )
                 # Gate-only slice (msg-6313 §1'): the relay is posted and stays the head; the
                 # implementer is resumed from it on a later tick, in the role lane. An advisory
@@ -4190,6 +4217,51 @@ class Conductor:
             "content": body,
         }
 
+    async def _pr_gate_stop(
+        self,
+        rounds: int,
+        reason: StopReason,
+        last_msg_id: str | None,
+        forced: int,
+        forced_saveable: int,
+        *,
+        detail: str,
+        pr_token: str | None,
+        why: str,
+    ) -> ConductorOutcome:
+        """The one exit of every PR-gate stop that may end on the human (msg-13237 Obj-18-1 cut).
+
+        ``detail`` is the human detail the site would carry. When the final reason is not
+        :attr:`StopReason.HUMAN` (``SETTLED`` in a receiving thread, ``MERGE_WAIT``) it is dropped
+        and nothing is posted. When the stop is HUMAN with ``pr_gate_unrouted`` — nothing this
+        tick explains the stop — the NEW_NOTICE is posted here, once, and becomes the last msg.
+        A notice that comes back without a msg_id writes the stop line with
+        ``relay_post_failed=1`` and raises :class:`RelayPostFailedError` (non-zero exit, the
+        StandDownError precedent of msg-11624 D3). Pinned by ``tests/test_conductor_core.py::
+        test_failed_admission_escalation_posts_one_unrouted_notice``,
+        ``::test_failed_escalation_and_failed_notice_exit_nonzero_with_relay_post_failed``,
+        ``::test_merge_wait_gate_stop_posts_no_unrouted_notice`` and
+        ``tests/test_gate_request_receiving.py::test_receiving_thread_verdict_dispatches_nobody_and_settles``.
+        """
+        human_detail = _human_detail(reason, detail)
+        if human_detail != "pr_gate_unrouted":
+            return self._stop(
+                rounds, reason, last_msg_id, forced, forced_saveable, detail=human_detail
+            )
+        notice_id = await self._post_pr_gate_unrouted_notice(pr_token, why)
+        if not notice_id:
+            self._stop(
+                rounds,
+                reason,
+                last_msg_id,
+                forced,
+                forced_saveable,
+                detail=human_detail,
+                relay_post_failed=True,
+            )
+            raise RelayPostFailedError(detail=human_detail)
+        return self._stop(rounds, reason, notice_id, forced, forced_saveable, detail=human_detail)
+
     async def _post_pr_gate_unrouted_notice(self, pr_token: str | None, why: str) -> str:
         """Post the NEW_NOTICE for a PR-gate stop that posted nothing this tick (msg-13200).
 
@@ -4207,15 +4279,16 @@ class Conductor:
           still needs its review started — and head_skip on the next tick, which SKIPs the final
           ``NEXT: human``.
         - Fallback when the thread is gone: :meth:`_post_as_conductor_relay` turns a
-          :class:`ThreadResolvedError` into an empty msg_id; the stop then keeps the previous
-          head as its last msg and the stop line plus ``conductor.stop_record`` carry
-          ``detail=pr_gate_unrouted`` into the run log the wrapper keeps (disposition (1)).
+          :class:`ThreadResolvedError` into an empty msg_id, and :meth:`_pr_gate_stop` then writes
+          the stop line with ``relay_post_failed=1`` and raises :class:`RelayPostFailedError`
+          (disposition (3), fail loudly; pinned by ``tests/test_conductor_core.py::
+          test_w3_pr_gate_relay_thread_resolved_does_not_crash_and_routes_to_human`` and
+          ``::test_failed_escalation_and_failed_notice_exit_nonzero_with_relay_post_failed``).
         """
         ref = f"`{pr_token}`" if pr_token else "(PR ref なし)"
         body = (
             "Conductor stop — PR-gate unrouted\n\n"
-            f"`NEXT: pr-review` を受けましたが、{why}ため PR-gate を起動できませんでした。"
-            f"対象: {ref}。gate は走っておらず、この PR のレビューはまだ始まっていません。\n\n"
+            f"`NEXT: pr-review` を受けましたが、{why}。対象: {ref}。\n\n"
             "NEXT: human"
         )
         result = await self._post_as_conductor_relay(body)
@@ -5874,6 +5947,7 @@ class Conductor:
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
         detail: str | None = None,
+        relay_post_failed: bool = False,
     ) -> ConductorOutcome:
         # ``detail=`` (T-naysayer-go-to-implementer-stalls-without-stop-record, PR-A2): the
         # stop_detail token for ``reason``. Omitted by the caller, it is the reason's only detail
@@ -5883,7 +5957,7 @@ class Conductor:
         # It goes after ``claim_holder=`` and before ``stop_class=``, so the existing adjacency pins
         # (``last_msg=`` then ``blocked_target=`` / ``claim_verdict=``; ``endswith`` on the trailing
         # fields) are unchanged.
-        from .stop_detail import DETAILS_BY_REASON, default_detail
+        from .stop_detail import DETAILS_BY_REASON, RELAY_POST_FAILED, default_detail
 
         if detail is None:
             resolved = default_detail(reason)
@@ -5902,7 +5976,7 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
@@ -5912,6 +5986,7 @@ class Conductor:
             f" claim_verdict={claim_verdict}" if claim_verdict else "",
             f" claim_holder={claim_holder}" if claim_holder else "",
             f" detail={detail}" if detail else "",
+            f" {RELAY_POST_FAILED}=1" if relay_post_failed else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",
@@ -5923,6 +5998,21 @@ class Conductor:
             forced_naysayer_turns=forced,
             forced_naysayer_turns_saveable=forced_saveable,
         )
+
+
+class RelayPostFailedError(SystemExit):
+    """Exit :data:`~.stop_detail.RELAY_POST_FAILED_EXIT_CODE`: a NEW_NOTICE did not land.
+
+    The stop line (with ``relay_post_failed=1``) is already written when this is raised. A
+    ``SystemExit`` subclass like ``StandDownError``, so ``loop_runner.main`` re-raises it without
+    a traceback and the wrapper takes its non-zero exit path (msg-11624 D3).
+    """
+
+    def __init__(self, *, detail: str) -> None:
+        from .stop_detail import RELAY_POST_FAILED_EXIT_CODE
+
+        super().__init__(RELAY_POST_FAILED_EXIT_CODE)
+        self.detail = detail
 
 
 class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an error

@@ -66,6 +66,10 @@ class StopDetail(StrEnum):
 #: Not a ``StopDetail``: it is added beside the detail, not instead of it.
 RELAY_POST_FAILED = "relay_post_failed"
 
+#: The exit code of a run whose NEW_NOTICE came back without a msg_id (msg-11624 D3). Free in
+#: both ``loop_runner`` and the wrapper, so it takes the wrapper's generic non-zero path.
+RELAY_POST_FAILED_EXIT_CODE = 16
+
 #: What the wrapper copies from ``detail=`` (msg-11624 D1); anything else is not copied.
 DETAIL_TOKEN_RE = re.compile(r"^[a-z_]{1,40}$")
 
@@ -179,6 +183,7 @@ __all__ = [
     "DETAIL_TOKEN_RE",
     "NOTICE_POLICY",
     "RELAY_POST_FAILED",
+    "RELAY_POST_FAILED_EXIT_CODE",
     "NoticePolicy",
     "StopDetail",
     "default_detail",

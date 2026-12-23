@@ -36,6 +36,7 @@ from spirrow_mindwire.conductor.gate_records import (
 )
 from spirrow_mindwire.conductor.handoff import parse_next_token
 from spirrow_mindwire.conductor.human_stop import HumanStop, classify_human_stop
+from spirrow_mindwire.conductor.stop_detail import RELAY_POST_FAILED_EXIT_CODE
 from spirrow_mindwire.decider.result import DecisionOutcome, DecisionResult
 from spirrow_mindwire.decider.verdict import TierCV2Verdict, TierCVerdictKind
 from spirrow_mindwire.dispatcher.core import Dispatcher
@@ -1879,8 +1880,10 @@ async def test_pr_gate_relay_without_msg_id_fails_safe_to_human() -> None:
     mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
     gate = _ScriptedPrGate(mcp, ReviewEvent.REQUEST_CHANGES)
     disp = _ScriptedDispatcher(mcp, {})
-    outcome = await _conductor(mcp, disp, orchestrator=gate).run()
-    assert outcome.stop_reason is StopReason.HUMAN
+    # Every post here lacks a msg_id, so the pr_gate_unrouted notice cannot land either: the
+    # stop exits non-zero (msg-13237), still without an implementer dispatch.
+    with pytest.raises(conductor_core.RelayPostFailedError):
+        await _conductor(mcp, disp, orchestrator=gate).run()
     assert disp.dispatches == []
 
 
@@ -1895,8 +1898,9 @@ async def test_u3_7_relay_post_failure_stops_at_human_even_on_implementer_route(
     mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
     gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE, route_override=RelayRoute.IMPLEMENTER)
     disp = _ScriptedDispatcher(mcp, {})
-    outcome = await _conductor(mcp, disp, orchestrator=gate).run()
-    assert outcome.stop_reason is StopReason.HUMAN
+    # The unrouted notice cannot land either (no msg_ids at all): non-zero exit (msg-13237).
+    with pytest.raises(conductor_core.RelayPostFailedError):
+        await _conductor(mcp, disp, orchestrator=gate).run()
     assert disp.dispatches == []
 
 
@@ -2387,12 +2391,14 @@ async def test_w3_pr_gate_relay_thread_resolved_does_not_crash_and_routes_to_hum
     mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
     gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
     disp = _ScriptedDispatcher(mcp, {})
-    outcome = await _conductor(mcp, disp, orchestrator=gate).run()
+    # The relay post raised ThreadResolvedError and the conductor caught it (no crash). The
+    # pr_gate_unrouted notice meets the same resolved thread, so the stop fails loudly with the
+    # controlled non-zero exit (msg-13237; OBL-CHATROOM-PRODUCER-READER-SURFACE disposition 3),
+    # not an unhandled exception.
+    with pytest.raises(conductor_core.RelayPostFailedError):
+        await _conductor(mcp, disp, orchestrator=gate).run()
     # The gate DID fire (it precedes the relay).
     assert gate.fired == ["acme/widgets#7"]
-    # The relay post raised ThreadResolvedError; the conductor caught it and
-    # routed to the human via the empty-msg_id fail-safe branch.
-    assert outcome.stop_reason is StopReason.HUMAN
     assert disp.dispatches == []
 
 
@@ -2740,7 +2746,11 @@ async def test_r4_without_an_implementer_persona_routes_to_the_human() -> None:
     assert gate.fired == []
     assert disp.dispatches == []
     assert outcome.stop_reason is StopReason.HUMAN
-    assert ci_route_heads([mcp.posts[-1]["content"]]) == frozenset({_HEAD})
+    # The ci-route post stands as the record; the shared unrouted notice follows it (msg-13237).
+    assert ci_route_heads([mcp.posts[-2]["content"]]) == frozenset({_HEAD})
+    (notice,) = [p for p in mcp.posts if p["author"] == "conductor-relay"]
+    assert "implementer が居ない" in notice["content"]
+    assert mcp.posts[-1] is notice
 
 
 @pytest.mark.anyio
@@ -3183,3 +3193,105 @@ async def test_pr_review_with_unparseable_ref_posts_unrouted_notice(
     assert "PR ref を解釈できない" in post["content"]
     assert post["content"].rstrip().splitlines()[-1] == "NEXT: human"
     assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()
+
+
+class _NoMsgIdForAuthorsMcp(_FakeChatroomMcp):
+    """Post results omit the msg_id only for posts by ``authors`` (one writer failing)."""
+
+    def __init__(self, *authors: str) -> None:
+        super().__init__()
+        self._failing = frozenset(authors)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        result = await super().call_tool(name, arguments)
+        if name == "chatroom_post_message" and arguments["author"] in self._failing:
+            return {"msg": {}}
+        return result
+
+
+def _conductor_relay_posts(mcp: _FakeChatroomMcp) -> list[dict[str, Any]]:
+    return [p for p in mcp.posts if p["author"] == "conductor-relay"]
+
+
+def _stuck_rollup_source() -> _ScriptedRollupSource:
+    return _ScriptedRollupSource(
+        _rollup(
+            _check("CI", "queued", started_ago=timedelta(hours=9)),
+            committed_ago=timedelta(hours=9),
+            pushed_ago=timedelta(hours=9),
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_failed_admission_escalation_posts_one_unrouted_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # msg-13237 (Obj-18-1 cut): the R3 escalation post came back without a msg_id, so nothing
+    # this tick explains the stop — the shared exit posts the NEW_NOTICE, once.
+    mcp = _NoMsgIdForAuthorsMcp("pr-gate-relay")
+    mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(
+            mcp, disp, orchestrator=gate, rollup_source=_stuck_rollup_source()
+        ).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    (notice,) = _conductor_relay_posts(mcp)
+    assert "理由の投稿ができませんでした" in notice["content"]
+    assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=pr_gate_unrouted" in line
+    assert f"last_msg={outcome.last_msg_id}" in line
+    assert mcp._messages[-1]["msg_id"] == outcome.last_msg_id
+    assert "relay_post_failed=1" not in line
+
+
+@pytest.mark.anyio
+async def test_failed_escalation_and_failed_notice_exit_nonzero_with_relay_post_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mcp = _NoMsgIdForAuthorsMcp("pr-gate-relay", "conductor-relay")
+    mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO), pytest.raises(conductor_core.RelayPostFailedError) as exc:
+        await _conductor(mcp, disp, orchestrator=gate, rollup_source=_stuck_rollup_source()).run()
+    assert exc.value.code == RELAY_POST_FAILED_EXIT_CODE != 0
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=pr_gate_unrouted" in line
+    assert "relay_post_failed=1" in line
+
+
+@pytest.mark.anyio
+async def test_ci_route_without_msg_id_goes_through_the_shared_unrouted_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mcp = _NoMsgIdForAuthorsMcp("pr-gate-relay")
+    mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(
+            mcp, disp, orchestrator=gate, rollup_source=_ScriptedRollupSource(_rollup(*_RED))
+        ).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert disp.dispatches == []
+    (notice,) = _conductor_relay_posts(mcp)
+    assert "CI の差し戻しを投稿できなかった" in notice["content"]
+    assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()
+    assert mcp._messages[-1]["msg_id"] == outcome.last_msg_id
+
+
+@pytest.mark.anyio
+async def test_merge_wait_gate_stop_posts_no_unrouted_notice() -> None:
+    # Obj-19-1: MERGE_WAIT is excluded from the shared notice.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
+    disp = _ScriptedDispatcher(mcp, {})
+    outcome = await _conductor(mcp, disp, orchestrator=gate).run()
+    assert outcome.stop_reason is StopReason.MERGE_WAIT
+    assert _conductor_relay_posts(mcp) == []
