@@ -259,8 +259,13 @@ def send_pending(
     return report
 
 
-#: How long past ``deadline`` the sending worker waits for its request thread to finish.
-_POST_GRACE_S = 0.25
+def _outer_wait(end: float) -> float:
+    """How long the sending worker waits for its request thread: what is left before ``end``.
+
+    No grace is added, so the wait never runs past the run's deadline
+    (tests/test_precedent_usages.py::test_outer_wait_never_passes_the_deadline).
+    """
+    return max(0.0, end - time.monotonic())
 
 
 class _RequestThread:
@@ -280,7 +285,7 @@ def http_poster(
     """POST to ``<base_url>/v1/precedents/usages``, direct to the tailnet host (no proxy).
 
     The request runs on its own daemon thread with its own event loop, and the sending worker
-    waits for it only until ``deadline`` (plus a short grace), so neither a slow client setup
+    waits for it only until ``deadline`` and never past it, so neither a slow client setup
     nor a resolver stuck in ``getaddrinfo`` keeps the sender — and the shared lock — past the
     run's budget (tests/test_precedent_usages.py::test_http_poster_stuck_resolver_is_left_behind,
     tests/test_precedent_usages.py::test_http_poster_budget_counts_client_setup). Inside that
@@ -342,9 +347,7 @@ def http_poster(
                 raise UsageTransportError(f"cannot start the request thread: {exc}") from exc
             _RequestThread.inflight = future
         try:
-            status, content = future.result(
-                timeout=max(0.0, end - time.monotonic()) + _POST_GRACE_S
-            )
+            status, content = future.result(timeout=_outer_wait(end))
         except (TimeoutError, concurrent.futures.TimeoutError) as exc:
             raise UsageTransportError(f"no answer within the budget: {exc}") from exc
         except httpx.HTTPError as exc:

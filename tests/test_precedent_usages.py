@@ -540,35 +540,116 @@ def test_http_poster_exhausted_budget_sends_nothing() -> None:
     assert seen == []
 
 
-def test_http_poster_budget_counts_client_setup(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncio
+def _slow_setup_client(monkeypatch: pytest.MonkeyPatch, setup_s: float) -> None:
     import time
 
     import httpx
-
-    async def hang(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(10)
-        return httpx.Response(200, json={})
 
     real = httpx.AsyncClient
 
     class SlowSetup(real):  # type: ignore[misc, valid-type]
         def __init__(self, **kw: Any) -> None:
-            time.sleep(0.6)  # client setup takes most of the budget
+            time.sleep(setup_s)  # client setup takes part of the budget, or all of it
             super().__init__(**kw)
 
     monkeypatch.setattr(httpx, "AsyncClient", SlowSetup)
+
+
+def test_http_poster_budget_counts_client_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Observed inside the request thread, not through the outer wait: the hanging request is
+    # cancelled at the absolute deadline, not 1.0 s after a 0.6 s setup (gate round 4, adv. 2).
+    import asyncio
+    import time
+
+    import httpx
+
+    cancelled_at: list[float] = []
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled_at.append(time.monotonic())
+            raise
+        return httpx.Response(200, json={})
+
+    _slow_setup_client(monkeypatch, 0.6)
+    deadline = time.monotonic() + 1.0
     post = pu.http_poster(
-        "http://magickit.test",
-        deadline=time.monotonic() + 1.0,
-        transport=httpx.MockTransport(hang),
+        "http://magickit.test", deadline=deadline, transport=httpx.MockTransport(hang)
     )
-    started = time.monotonic()
     with pytest.raises(pu.UsageTransportError):
         post({"msg_id": "m"})
-    # Setup is inside the budget: 1.0 s plus the grace, not 0.6 s of setup plus 1.0 s more.
-    assert time.monotonic() - started < 1.45
     _wait_for_request_thread()
+    assert len(cancelled_at) == 1
+    assert cancelled_at[0] < deadline + 0.15  # the old relative limit would cancel at ~1.6 s
+
+
+def test_http_poster_setup_past_the_budget_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import httpx
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    _slow_setup_client(monkeypatch, 0.5)
+    post = pu.http_poster(
+        "http://magickit.test",
+        deadline=time.monotonic() + 0.3,
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(pu.UsageTransportError):
+        post({"msg_id": "m"})
+    _wait_for_request_thread()
+    assert seen == []  # the post-setup exhaustion branch: nothing dispatched
+
+
+def test_outer_wait_never_passes_the_deadline() -> None:
+    import time
+
+    now = time.monotonic()
+    assert pu._outer_wait(now - 5) == 0.0
+    wait = pu._outer_wait(now + 2.0)
+    assert 0.0 < wait <= 2.0  # what is left, with no grace added
+
+
+def test_send_pass_with_a_stuck_resolver_releases_the_lock_by_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Through the lock-owning sender (send_if_enabled), not the poster alone (round 4, Obj-1).
+    import socket
+    import threading
+    import time
+
+    _write(tmp_path / "tier_c_decisions_log.jsonl", [_row("msg-1")])
+    release = threading.Event()
+
+    def stuck_getaddrinfo(*args: Any, **kw: Any) -> Any:
+        release.wait(10)
+        raise socket.gaierror("stuck resolver released")
+
+    monkeypatch.setattr(socket, "getaddrinfo", stuck_getaddrinfo)
+    env = {pu.ENV_SWITCH: "on", pu.ENV_BASE_URL: "http://magickit.invalid:1"}
+    try:
+        deadline = time.monotonic() + 1.5
+        report = pu.send_if_enabled(tmp_path, environ=env, deadline=deadline)
+        returned = time.monotonic()
+        assert report is not None and report.stopped is not None
+        assert report.stopped.startswith("transport")
+        assert returned <= deadline + 0.1  # lock released by the deadline, no grace past it
+        server = _Server()
+        again = pu.send_if_enabled(tmp_path, environ=env, poster=server.post)
+        assert again is not None and again.stopped != "locked"
+        assert [c["msg_id"] for c in server.calls] == ["msg-1"]
+    finally:
+        release.set()
+        _wait_for_request_thread()
 
 
 def _wait_for_request_thread() -> None:
@@ -598,7 +679,7 @@ def test_http_poster_stuck_resolver_is_left_behind(monkeypatch: pytest.MonkeyPat
         started = time.monotonic()
         with pytest.raises(pu.UsageTransportError):
             post({"msg_id": "m"})
-        assert time.monotonic() - started < 1.6  # the sender is back within the budget
+        assert time.monotonic() - started < 1.1  # back by the deadline, no grace past it
         started = time.monotonic()
         with pytest.raises(pu.UsageTransportError, match="still running"):
             pu.http_poster("http://magickit.invalid:1")({"msg_id": "m"})
