@@ -257,8 +257,12 @@ def stage1_skips(head_body: str, *, posted_at: datetime | None = None) -> bool:
 # ``malformed_handoff`` joined with T-done-disposition-auto-close (design v2.4 msg-8185, boundary
 # 2): a refused terminal form is decided by the head alone, exactly like ``no_handoff_to_human``,
 # so running the same head again refuses it again. Its notice moves the head when it lands.
+# ``go_gate_to_human`` joined with T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr
+# msg-11624 D1 / msg-13034 §3): the go waits on a person's approval, which the same head cannot
+# produce by running again.
 TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
     {
+        "go_gate_to_human",
         "malformed_handoff",
         "no_handoff_to_human",
         "no_progress_to_human",
@@ -266,6 +270,14 @@ TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
         "stalled_to_human",
     }
 )
+
+
+#: The terminal reasons a person resolves (an approval), not a machine cause. The stall ledger's
+#: ``MACHINE_PARKS`` and the sweep's ``Test-MachineParkReason`` are :data:`TERMINAL_STOP_REASONS`
+#: minus this set, so such a park keeps the decision notification (pinned by
+#: tests/test_unified_stop_watchdog_pr2b.py::
+#: test_the_machine_parks_are_head_skips_terminal_reasons_and_the_wrappers).
+PERSON_TERMINAL_STOP_REASONS: frozenset[str] = frozenset({"go_gate_to_human"})
 
 
 # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741): a run

@@ -237,9 +237,11 @@ from .handoff import (
     build_roster_notice,
     declares_no_tier_c,
     malformed_notice,
+    next_participant_of,
     parse_next_token,
     posted_at_of,
     resolve_handoff,
+    resolve_head_handoff,
     scope_fermi_handoff,
 )
 from .head_skip import stage1_skips
@@ -557,6 +559,13 @@ class StopReason(StrEnum):
     SETTLED = "none"  # NEXT: none — thread settled
     NO_HANDOFF = "no_handoff_to_human"  # Obj3: missing / unparseable NEXT → human fallback
     NO_PROGRESS = "no_progress_to_human"  # dispatched role posted nothing new → human fallback
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr msg-11624 D1, msg-13034 §3,
+    # go from Einstein): guard (i)'s Decider evaluated a design go and sends it to a person for
+    # approval. Distinct from ``HUMAN`` so the material can carry it and magickit can route it as
+    # ``go_gate_to_human`` ("承認待ち"). A stop at G1 keeps its G1 reason. Added on the receiving
+    # side first (PR-A); nothing returns it until PR-B. Terminal in head_skip (pinned by
+    # tests/test_stop_detail.py::test_go_gate_is_terminal_and_claim_refused_is_not).
+    GO_GATE = "go_gate_to_human"
     # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741 and
     # approved by Einstein's review of v3): the session board claim did not clear (duplicate, stale
     # read or a board fault), so no role was spawned. Until then these stops were NO_PROGRESS, which
@@ -1391,20 +1400,18 @@ class Conductor:
             # never changes the routing below.
             self._record_decision_lines(messages)
 
-            handoff = resolve_handoff(
-                _content(latest),
-                self._roster,
-                # Layer 3 (Bohr msg-179 §3): the structured envelope field wins over the body's
-                # ``NEXT:`` line, and the body is used only as a lint against it (§3-2 — same
-                # resolver, no second parser). msg-1438's silent 2-day stall was exactly the case
-                # a judgement-page decide carried this field but no ``NEXT:`` line; without this
-                # read the conductor stopped on NO_HANDOFF. Absent field ⇒ backward-compatible
-                # body-only routing (rows 1-2 of §3-1's truth table).
-                next_participant=_next_participant(latest),
-                # Boundary 5: a legacy ``NEXT: none`` posted after the cutoff is MALFORMED (and,
-                # once its cutoff is set, a ``NEXT: operator``).
-                posted_at=posted_at_of(latest),
-            )
+            # One shared head resolution (T-conductor-passes-thread-to-session-tools, Obj-3-3):
+            # ``mindwire turn-eligible`` calls the same function, so the manual lane cannot
+            # disagree with this routing. It forwards both inputs beyond the body:
+            # Layer 3 (Bohr msg-179 §3): the structured envelope field wins over the body's
+            # ``NEXT:`` line, and the body is used only as a lint against it (§3-2 — same
+            # resolver, no second parser). msg-1438's silent 2-day stall was exactly the case
+            # a judgement-page decide carried this field but no ``NEXT:`` line; without this
+            # read the conductor stopped on NO_HANDOFF. Absent field ⇒ backward-compatible
+            # body-only routing (rows 1-2 of §3-1's truth table).
+            # Boundary 5: a legacy ``NEXT: none`` posted after the cutoff is MALFORMED (and,
+            # once its cutoff is set, a ``NEXT: operator``) -- decided by the posting time.
+            handoff = resolve_head_handoff(latest, self._roster)
             # D2 (msg-8871 / msg-8874): ``NEXT: Fermi`` only on a thread Fermi owns. Applied to
             # the handoff every branch below reads, so the refusal reaches ``_route`` as a
             # malformed head -- stopped, with its notice, ahead of the spawnability check that
@@ -5861,23 +5868,8 @@ def _content(msg: dict[str, Any]) -> str:
 
 
 def _next_participant(msg: dict[str, Any]) -> str | None:
-    """The structured ``next_participant`` envelope field on ``msg``, or ``None``.
-
-    Layer 3 (Bohr msg-179 §3): ``next_participant`` is a top-level field on the message shipped
-    by ``chatroom_get_thread`` in the second segment of the roll-out. Reads that carry it are
-    routed by the FIELD (with the body's ``NEXT:`` line kept only as a lint); reads that do not
-    fall through to body-only resolution — the pre-Layer-3 behaviour.
-
-    An explicitly-null field is treated the same as an absent one (a magickit that ships the key
-    with a null value has stated the same fact as omitting it: the sender did not name a target).
-    Non-string values are ignored defensively: the JSON contract says "string or null", but a bad
-    downstream must never crash the read — the field is dropped and the body's ``NEXT:`` line
-    stays authoritative (which is what the field's absence already meant).
-    """
-    value = msg.get("next_participant")
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
+    """Forwards to :func:`~spirrow_mindwire.conductor.handoff.next_participant_of` (rules there)."""
+    return next_participant_of(msg)
 
 
 def roster_role(roster: Mapping[str, Role], author: str) -> Role | None:

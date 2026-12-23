@@ -15,6 +15,11 @@ indistinguishable from a bug in the sweep itself.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .v4_answer import ReferBack
+
 
 class DecisionComposerError(Exception):
     """Root of the composer exception hierarchy.
@@ -43,8 +48,29 @@ class DecisionComposerEmptyError(DecisionComposerError):
     """
 
 
+class DecisionComposerReferredBackError(DecisionComposerError):
+    """A prompt-v4 composer answered with a valid refer-back instead of a card.
+
+    Not a failure of the model: the question as asked is not one for the human
+    (design rev.2 §1, thread T-decision-composer-prompt-v4-question-etiquette). It is
+    raised rather than returned so the port's return type (a card) stays unchanged.
+    It subclasses :class:`DecisionComposerError` deliberately: a caller that does not
+    know this class files it as an error, which shows no card — the safe side.
+    :func:`.cli.compose_once` catches it first and maps it to
+    :attr:`~spirrow_mindwire.decision_request.value_objects.ComposerStatus.REFERRED`
+    (pinned by ``tests/test_v4_composer.py::test_refer_back_answer_becomes_referred_envelope``).
+    """
+
+    def __init__(self, refer_back: ReferBack) -> None:
+        from .v4_answer import refer_back_diagnostic
+
+        super().__init__(refer_back_diagnostic(refer_back.kind))
+        self.refer_back = refer_back
+
+
 __all__ = [
     "DecisionComposerEmptyError",
     "DecisionComposerError",
+    "DecisionComposerReferredBackError",
     "DecisionComposerTimeoutError",
 ]
