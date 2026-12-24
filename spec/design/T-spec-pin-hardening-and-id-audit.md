@@ -203,6 +203,10 @@ receipt（§4-2）はこの code をそのまま書く。§3 に新しい reason
     value other than `resolved` or `bootstrap` is also MISSING_FIELD:
     those two are the whole set, and inferring which of them the
     dispatcher meant is the class of guess this obligation forbids. A
+    pin with no `mode` field at all is a resolved pin: the specification
+    makes `resolved` the default, so reading it that way is not a guess,
+    and you check it exactly as you would a pin whose `mode` is
+    `resolved`. A
     pin whose `mode` field is `bootstrap` is BOOTSTRAP: the dispatcher
     has explicitly declared that no specification is in force for this
     turn, and this is the only code under which you may proceed on the
@@ -296,6 +300,8 @@ receipt（§4-2）はこの code をそのまま書く。§3 に新しい reason
 r5 → r6 の body 差分は 1 sentence の純増のみ（"A pin whose `mode` field carries any value other than `resolved` or `bootstrap` is also MISSING_FIELD: ..." を 2 段落目の MISSING_FIELD generic 節と BOOTSTRAP 節の間に挿入）— 既存 sentence は 1 byte も動かさない。この挿入により、未知 `mode` 値（§3-B 枝 3）に対する halt code (MISSING_FIELD) が body-side で明示され、body だけを読む実装者が §3-A で optional と定義された `mode` の未知値についても一意に MISSING_FIELD を導ける ∴ A-32 が 13 code すべてについて body だけで成立する。
 
 r6 → r7 の body 差分は **無い**（§4-1 と §4-2 の逐語 body は 1 byte も動かさない）。r7 の変更範囲は §2.1 D-37 の id pattern 記述と §5-D 実装規則の pattern 記述に localize されており、pin schema shape も obligation semantics も変わらない（V-14 の抽出 pattern を `[A-Z]+-\d+` から `[A-Z]{1,2}-\d{1,3}` に bound する ＋ §9 rejected-alternatives に bound 選択の理由を追記 ＋ A-42 で bound の回帰防止 test を宣言 — pr-gate ADVISORY r6 の資産）。既存 id はいずれも bound 内にあり本 spec 自身の V-14 通過（A-38）は保存される。
+
+r7 → r8 の body 差分は 1 sentence の純増のみ（"A pin with no `mode` field at all is a resolved pin: the specification makes `resolved` the default, so reading it that way is not a guess, and you check it exactly as you would a pin whose `mode` is `resolved`." を 2 段落目の未知 `mode` 値 sentence と BOOTSTRAP 節の間に挿入）— 既存 sentence の語は 1 語も動かさず、挿入箇所の改行のみが変わる。理由: §3-A（`mode` 省略時 default = `resolved`）と §3-B 枝 2 が既に定める扱いが body に書かれておらず、`mode` を省いた正当な resolved pin が body だけでは一意に判定できなかった（A-32 違反。spirrow-lexora/T-syntax-units-api msg-1497 で役が halt、spirrow-mindwire/T-resolved-spec-pin-without-mode-is-rejected で修正）。pin schema・検査手順・13 の reason code はいずれも変わらない。`mode: ""` のように field が存在して値が未知の場合は従来どおり MISSING_FIELD である。
 
 ### §4-2 `OBL-SPEC-RECEIPT`（新 body — 全文、逐語）
 
