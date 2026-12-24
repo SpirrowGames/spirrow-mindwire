@@ -836,11 +836,26 @@ class TurnIsolationConfig(_StrictModel):
     user: str | None = Field(default=None, min_length=1)
 
 
+class TurnRelayConfig(_StrictModel):
+    """``[turn.relay]`` — design W's relay report tool (T-role-sessions-relay-w).
+
+    ``enabled = false`` (the default) means the tool is not built and no relay credential is read
+    (``tests/test_relay_server.py::test_relay_flag_defaults_off``). Turning it on is a human task
+    that comes after the isolation test, the credential issuance, X's deploy and the three
+    registrations (msg-13501 condition 4, msg-13658, msg-13659). ``personas`` is the closed set of
+    personas the tool is offered to; widening it is a human decision (msg-13559 DECIDED).
+    """
+
+    enabled: bool = False
+    personas: tuple[str, ...] = ("Bohr",)
+
+
 class TurnConfig(_StrictModel):
-    """``[turn]`` — per-turn hooks: ``[turn.git]`` and ``[turn.isolation]``."""
+    """``[turn]`` — per-turn hooks: ``[turn.git]``, ``[turn.isolation]`` and ``[turn.relay]``."""
 
     git: TurnGitConfig = Field(default_factory=TurnGitConfig)
     isolation: TurnIsolationConfig = Field(default_factory=TurnIsolationConfig)
+    relay: TurnRelayConfig = Field(default_factory=TurnRelayConfig)
 
 
 EXECUTOR_CAPABILITY_WILDCARD = "*"
