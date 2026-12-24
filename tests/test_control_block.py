@@ -29,8 +29,12 @@ from spirrow_mindwire.conductor.control_block import (
 )
 from spirrow_mindwire.conductor.handoff import declares_tier_c
 from spirrow_mindwire.magickit.client import MagickitMcpError
-from spirrow_mindwire.magickit.gateway import MagickitChatroomGateway
-from spirrow_mindwire.value_objects import ThreadRef
+from spirrow_mindwire.magickit.gateway import (
+    DISPOSITION_UNAVAILABLE_ERROR,
+    DISPOSITION_VALUE_ERRORS,
+    MagickitChatroomGateway,
+)
+from spirrow_mindwire.value_objects import Role, ThreadRef
 
 _LS = chr(0x2028)  # LINE SEPARATOR, a splitlines() boundary
 _TR = ThreadRef(project_id="spirrow-mindwire", thread_id="T-x", chatroom_uri="mc://t")
@@ -102,6 +106,25 @@ def test_no_block_means_no_field() -> None:
 def test_checked_none() -> None:
     parsed = parse_tier_c("done\nTIER-C-CHECK: none\nNEXT: Heisenberg\n")
     assert parsed.field == {"v": 1, "labels": [], "ask": None, "security_basis": None}
+
+
+def test_check_none_beside_a_label_is_declared() -> None:
+    """msg-12094 §B: ``TIER-C:`` and ``TIER-C-CHECK: none`` together are the declared state."""
+    parsed = parse_tier_c("x\nTIER-C-CHECK: none\nTIER-C: cost\nNEXT: human\n")
+    assert parsed.field == {"v": 1, "labels": ["cost"], "ask": None, "security_basis": None}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "x\nTIER-C-CHECK: maybe\nTIER-C: cost\nNEXT: human\n",
+        "x\nTIER-C: cost\nTIER-C-CHECK: maybe\nNEXT: human\n",
+        "x\nTIER-C-CHECK: maybe\nNEXT: Bohr\n",
+    ],
+)
+def test_invalid_check_value_skips_the_block_whole(body: str) -> None:
+    """PR #729 gate round 1 obj 2: an invalid check value is never dropped beside a label."""
+    assert parse_tier_c(body) == tcf.TierCParse(skip_reason="tier_c_check_value")
 
 
 def test_security_field_shape() -> None:
@@ -309,6 +332,8 @@ async def test_refusal_or_unknown_result_is_one_call_no_retry(
         (_security_body("SECURITY-BASIS: widen"), "security_basis_grammar"),
         # A2 type, not to the grammar: an adjacent example line the field cannot represent.
         ("Example:\nTIER-C: budget\nTIER-C: cost\nNEXT: human\n", "tier_c_line_grammar"),
+        # An invalid check value beside a label (PR #729 gate round 1 obj 2).
+        ("x\nTIER-C-CHECK: maybe\nTIER-C: cost\nNEXT: human\n", "tier_c_check_value"),
     ],
 )
 async def test_unrepresentable_block_is_skipped_once(
@@ -345,6 +370,75 @@ async def test_a2_example_to_the_grammar_is_sent(tmp_path: Path) -> None:
     gw = MagickitChatroomGateway(caller, send_tier_c=True, tier_c_send_log=tmp_path / "s.jsonl")
     await _post(gw, "Example of a reply:\nTIER-C: irreversible\nNEXT: Bohr\n")
     assert caller.calls[0]["tier_c"]["labels"] == ["irreversible"]
+
+
+# ---- gateway with a roster: disposition and tier_c together (PR #729 gate round 1 obj 3) ----- #
+
+_ROSTER = {"Bohr": Role.PROPOSER, "Heisenberg": Role.IMPLEMENTER, "Einstein": Role.NAYSAYER}
+_BLOCKED = "x\n\nTIER-C-CHECK: none\nBLOCKED-ON: thread T-1\nNEXT: Einstein\n"
+
+
+class _DispositionCaller(_Caller):
+    """Refuses the first call with ``error_type`` when it carries a disposition."""
+
+    def __init__(self, error_type: str) -> None:
+        super().__init__()
+        self.error_type = error_type
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        self.calls.append(arguments)
+        if len(self.calls) == 1 and "disposition" in arguments:
+            raise MagickitMcpError("refused", error_type=self.error_type)
+        return {"msg": {"msg_id": f"msg-{len(self.calls)}"}}
+
+
+@pytest.mark.anyio
+async def test_roster_combined_success_sends_both_and_records_once(tmp_path: Path) -> None:
+    log = tmp_path / "send.jsonl"
+    caller = _Caller()
+    gw = MagickitChatroomGateway(caller, roster=_ROSTER, send_tier_c=True, tier_c_send_log=log)
+    assert await _post(gw, _BLOCKED) == "msg-1"
+    (call,) = caller.calls
+    assert call["disposition"] is not None
+    assert call["tier_c"] == {"v": 1, "labels": [], "ask": None, "security_basis": None}
+    assert [(r["msg_id"], r["verdict"]) for r in _records(log)] == [("msg-1", "sent")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error_type", [DISPOSITION_UNAVAILABLE_ERROR, *DISPOSITION_VALUE_ERRORS])
+async def test_roster_disposition_fallback_keeps_tier_c(tmp_path: Path, error_type: str) -> None:
+    """The disposition-only re-post keeps ``tier_c`` and writes one record, for its msg_id."""
+    log = tmp_path / "send.jsonl"
+    caller = _DispositionCaller(error_type)
+    gw = MagickitChatroomGateway(caller, roster=_ROSTER, send_tier_c=True, tier_c_send_log=log)
+    assert await _post(gw, _BLOCKED) == "msg-2"
+    first, second = caller.calls
+    assert "disposition" in first and "disposition" not in second
+    assert (
+        first["tier_c"]
+        == second["tier_c"]
+        == {
+            "v": 1,
+            "labels": [],
+            "ask": None,
+            "security_basis": None,
+        }
+    )
+    assert second["content"] == _BLOCKED
+    assert [(r["msg_id"], r["verdict"]) for r in _records(log)] == [("msg-2", "sent")]
+
+
+@pytest.mark.anyio
+async def test_roster_tier_c_refusal_is_not_retried(tmp_path: Path) -> None:
+    """A Tier-C refusal on the combined request propagates: one call, no record."""
+    log = tmp_path / "send.jsonl"
+    caller = _DispositionCaller("TierCInvalidError")
+    gw = MagickitChatroomGateway(caller, roster=_ROSTER, send_tier_c=True, tier_c_send_log=log)
+    with pytest.raises(MagickitMcpError):
+        await _post(gw, _BLOCKED)
+    assert len(caller.calls) == 1
+    assert "tier_c" in caller.calls[0] and "disposition" in caller.calls[0]
+    assert _records(log) == []
 
 
 @pytest.mark.anyio
@@ -432,6 +526,20 @@ def test_line_classes() -> None:
         LineClass.IN_FIELD,
         LineClass.LABEL_MISMATCH,
     ]
+
+
+def test_lost_checked_none_field_is_sent_lost() -> None:
+    """PR #729 gate round 1 obj 1: a sent checked-none field has no ``TIER-C:`` line, and its
+    loss is still an error."""
+    obs = observe("TIER-C-CHECK: none\nNEXT: Bohr\n", None, "sent")
+    assert obs.lines == ()
+    assert obs.errors == ("sent_lost",)
+
+
+def test_lost_multi_label_field_is_one_error() -> None:
+    obs = observe("x\nTIER-C: cost\nTIER-C: security\nNEXT: human\n", None, "sent")
+    assert [o.absent_reason for o in obs.lines] == [AbsentReason.SENT_LOST] * 2
+    assert obs.errors == ("sent_lost",)
 
 
 def test_field_only_is_an_error() -> None:

@@ -1372,8 +1372,16 @@ def _tier_c_label_above_last_next(body: str) -> str | None:
     match = _TIER_C_LABEL_RE.match(prev_line)
     if match is None:
         return None
-    label = match.group("label")
-    # `other:<reason>` — preserve reason case, trim inner leading whitespace after the colon.
+    return normalise_tier_c_label(match.group("label"))
+
+
+def normalise_tier_c_label(label: str) -> str:
+    """The one normalisation of a ``TIER-C:`` label, shared by :func:`tier_c_label` and the
+    structured ``tier_c`` field (``conductor.control_block``), so the two cannot drift.
+
+    Lower-cased; for ``other:<reason>`` the reason keeps its case and loses the leading
+    whitespace after the colon.
+    """
     lowered = label.lower()
     if lowered.startswith("other:"):
         return "other:" + label[len("other:") :].lstrip()
@@ -2619,6 +2627,7 @@ __all__ = [
     "malformed_notice",
     "next_participant_of",
     "none_refused_after_cutoff",
+    "normalise_tier_c_label",
     "operator_refused_after_cutoff",
     "parse_next_token",
     "posted_at_of",

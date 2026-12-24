@@ -39,6 +39,7 @@ from .handoff import (
     _is_control_candidate,
     _is_stop_done,
     _last_meaningful_line,
+    normalise_tier_c_label,
 )
 
 TIER_C_FIELD_VERSION = 1
@@ -81,18 +82,10 @@ class TierCInclusionViolation(RuntimeError):  # noqa: N818 - the design names it
     """
 
 
-def _normalise_label(raw: str) -> str:
-    """``tier_c_label``'s normalisation (``handoff._tier_c_label_above_last_next``)."""
-    lowered = raw.lower()
-    if lowered.startswith("other:"):
-        return "other:" + raw[len("other:") :].lstrip()
-    return lowered
-
-
 def _g1_label(line: str) -> str | None:
     """The normalised label when ``line`` satisfies the G1 predicate, else ``None``."""
     match = _TIER_C_LABEL_RE.match(line)
-    return _normalise_label(match.group("label")) if match is not None else None
+    return normalise_tier_c_label(match.group("label")) if match is not None else None
 
 
 def body_tier_c_labels(body: str) -> list[str]:
@@ -192,6 +185,12 @@ def parse_tier_c(body: str) -> TierCParse:
             bases.append(line)
     if not labels and not checks:
         return TierCParse()
+    # A ``TIER-C-CHECK:`` value other than ``none`` is not representable, with or without labels:
+    # dropping it while sending the labels would hide part of the block (PR #729 gate round 1).
+    # ``TIER-C-CHECK: none`` beside a ``TIER-C:`` line is the declared state (msg-12094 §B: "制御
+    # ブロックに `TIER-C:` と `TIER-C-CHECK: none` の両方があるときは、宣言ありにします").
+    if any(c.casefold() != TIER_C_CHECK_NONE for c in checks):
+        return TierCParse(skip_reason="tier_c_check_value")
     if len(asks) > 1:
         return TierCParse(skip_reason="ask_multiple")
     if asks and not asks[0]:
@@ -205,14 +204,10 @@ def parse_tier_c(body: str) -> TierCParse:
             return TierCParse(skip_reason="security_basis_grammar")
         text = bases[0].split(":", 1)[1].strip()[len(checked.kind) :].strip()
         basis = {"mode": checked.kind, "text": text}
-    if not labels:
-        # Only TIER-C-CHECK lines. ``none`` alone is the checked-none state; any other value, or
-        # attachments on a checked-none, is not representable (msg-12094 §B: labels == [] ⇒ ask
-        # and security_basis null).
-        if any(c.casefold() != TIER_C_CHECK_NONE for c in checks):
-            return TierCParse(skip_reason="tier_c_check_value")
-        if asks or basis is not None:
-            return TierCParse(skip_reason="checked_none_with_attachments")
+    # Only ``TIER-C-CHECK: none`` lines: the checked-none state. Attachments on a checked-none are
+    # not representable (msg-12094 §B: labels == [] ⇒ ask and security_basis null).
+    if not labels and (asks or basis is not None):
+        return TierCParse(skip_reason="checked_none_with_attachments")
     candidate: dict[str, Any] = {
         "v": TIER_C_FIELD_VERSION,
         "labels": labels,
@@ -235,7 +230,9 @@ def validate_tier_c_field(value: object) -> str | None:
         return "not_object"
     if set(value) != {"v", "labels", "ask", "security_basis"}:
         return "keys"
-    if value["v"] != TIER_C_FIELD_VERSION or isinstance(value["v"], bool):
+    # Integer only: JSON ``true`` and ``1.0`` both compare equal to 1 in Python, and neither is
+    # the version (fixture cases ``bool_version`` / ``float_version``).
+    if type(value["v"]) is not int or value["v"] != TIER_C_FIELD_VERSION:
         return "version"
     labels = value["labels"]
     if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
@@ -394,12 +391,14 @@ def observe(body: str, stored: object, send_verdict: str | None) -> TierCObserva
         elif state is FieldState.ABSENT:
             reason = absent_reason(send_verdict)
             observations.append(LineObservation(idx, label, LineClass.FIELD_ABSENT, reason))
-            if reason is AbsentReason.SENT_LOST:
-                errors.append("sent_lost")
         elif label in labels:
             observations.append(LineObservation(idx, label, LineClass.IN_FIELD))
         else:
             observations.append(LineObservation(idx, label, LineClass.LABEL_MISMATCH))
+    # Loss is a property of the post, not of a line: a sent checked-none field has no ``TIER-C:``
+    # line to visit, and a field with two labels is still one lost field (PR #729 gate round 1).
+    if state is FieldState.ABSENT and absent_reason(send_verdict) is AbsentReason.SENT_LOST:
+        errors.append("sent_lost")
     body_labels = set(body_tier_c_labels(body))
     field_only = tuple(lbl for lbl in labels if lbl not in body_labels)
     if field_only:

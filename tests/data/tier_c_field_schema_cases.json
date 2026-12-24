@@ -201,6 +201,18 @@
    "valid": false
   },
   {
+   "name": "float_version",
+   "value": {
+    "v": 1.0,
+    "labels": [
+     "cost"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
    "name": "bool_version",
    "value": {
     "v": true,
