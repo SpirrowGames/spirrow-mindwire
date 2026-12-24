@@ -71,6 +71,7 @@ structurally out of the loop.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -300,7 +301,7 @@ from .tierc_gate import (
 
 if TYPE_CHECKING:
     from ..naysayer.pr_review import PrReviewOutcome
-    from ..secretary_shadow.stop_ledger import G3Result
+    from ..secretary_shadow.stop_ledger import G3Result, StopLedger
     from ..secretary_shadow.turn_ledger import TurnLedger
 
 logger = logging.getLogger(__name__)
@@ -849,6 +850,7 @@ class Conductor:
         decisions_log_path: Path | None = None,
         run_phase: RunPhase | None = None,
         turn_ledger: TurnLedger | None = None,
+        stop_ledger: StopLedger | None = None,
         gate_only: bool = False,
         summon_owner_project: str | None = None,
         summon_owner_control: SummonOwnerSource | None = None,
@@ -1069,6 +1071,13 @@ class Conductor:
         # Stage S turn ledger (T-secretary-guard-carveout round 17-18): when wired, a role turn is
         # dispatched only after its ``launch_attempt`` row was saved. ``None`` = not wired.
         self._turn_ledger = turn_ledger
+        # Stage S stop ledger (msg-13483 / msg-13522): one R-stop row per ``_stop``. Observation
+        # only — a failed row never changes the stop. ``None`` = not wired.
+        self._stop_ledger = stop_ledger
+        # ``(msg_id, sha256 of content)`` of the head fetched in this run's latest round
+        # (msg-13483 §2). Saved once per round; ``_stop`` uses it only when its id is the stop's
+        # ``last_msg_id``.
+        self._stop_origin: tuple[str, str] | None = None
         # Per-project loop control (Part C). ``None`` means no control plane was wired — NOT that
         # one was consulted and answered; the conductor then holds the pre-inversion
         # ``supervised`` baseline, so a bare Conductor never self-authorises code. The state is
@@ -1133,6 +1142,10 @@ class Conductor:
         # result with another head's close reason (PR #744 gate, Obj 1); cleared with
         # ``_proceed_veto`` at every prefetch and with ``_g3_close_reason`` at every ``_route``.
         self._g3_close_head: str | None = None
+        # ``True`` once ``_prefetch_proceed_veto`` ran in the current round; cleared at every round
+        # start, so a stop before this round's prefetch never reads an earlier round's G3 state
+        # (Obj-21-1).
+        self._g3_prefetched_this_round = False
         # Every OFFLINE condition that closed carve-out ③ on the last guard-(i) REDIRECT, plus the
         # G1 scan behind it (Bohr msg-7202 §2 (b) / msg-7204 B1); ``None`` when ``_route`` did not
         # redirect. Read by the redirect notice so it names what closed instead of "あるいは".
@@ -1382,6 +1395,7 @@ class Conductor:
         for round_index in range(self._max_rounds):
             if self._run_phase is not None:
                 self._run_phase.rounds_started = round_index + 1
+            self._g3_prefetched_this_round = False
             # Control first: a `hold` then costs one MCP read and no thread fetch, and reading it
             # per round rather than per run is what bounds an operator's HOLD to one round of
             # latency. Unreadable ⇒ `hold` (control.FAILSAFE_CONTROL_STATE) — never fail open.
@@ -1413,6 +1427,10 @@ class Conductor:
                 )
             latest = messages[-1]
             latest_msg_id = _msg_id(latest)
+            self._stop_origin = (
+                latest_msg_id,
+                hashlib.sha256(_content(latest).encode("utf-8")).hexdigest(),
+            )
             # No-progress guard: the role dispatched last round posted nothing new (empty reply /
             # self-filtered / handed to itself). Do not spin — flag a human (Obj3 spirit).
             if processed_msg_id is not None and latest_msg_id == processed_msg_id:
@@ -3821,6 +3839,8 @@ class Conductor:
         """
         from ..secretary_shadow.stop_ledger import G3Result
 
+        if not self._g3_prefetched_this_round:
+            return False, None
         on_path = bool(origin_msg_id) and self._g3_on_path_head == origin_msg_id
         cached = self._proceed_veto
         if cached is None:
@@ -3871,6 +3891,7 @@ class Conductor:
         self._proceed_veto = None
         self._g3_on_path_head = None
         self._g3_close_head = None
+        self._g3_prefetched_this_round = True
         if not messages or handoff.kind is not HandoffKind.ROLE:
             return
         if handoff.role is not self._implementer_role:
@@ -6154,6 +6175,7 @@ class Conductor:
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",
         )
+        self._record_stop_row(reason, last_msg_id)
         return ConductorOutcome(
             rounds=rounds,
             stop_reason=reason,
@@ -6161,6 +6183,55 @@ class Conductor:
             forced_naysayer_turns=forced,
             forced_naysayer_turns_saveable=forced_saveable,
         )
+
+    def _record_stop_row(self, reason: StopReason, last_msg_id: str | None) -> None:
+        """Append the R-stop row for this stop (msg-13483 §2-3); observation, never gating.
+
+        The origin hash is written only when the head saved this round is ``last_msg_id``, else
+        ``None`` with ``origin_unavailable``. ``s2_applied`` / ``common_exclusion_hit`` /
+        ``inspected`` are ``None``: the conductor does not compute them (msg-13483 §3). A failure
+        here is logged and swallowed. Pinned by
+        tests/test_conductor_stop_row.py::test_stop_writes_row_with_origin_hash /
+        ::test_stop_on_unsaved_head_is_origin_unavailable /
+        ::test_failing_stop_ledger_does_not_change_the_stop.
+        """
+        ledger = self._stop_ledger
+        if ledger is None:
+            return
+        try:
+            from ..secretary_shadow.stop_ledger import (
+                ORIGIN_UNAVAILABLE,
+                build_stop_row,
+                g3_reference,
+            )
+
+            saved = self._stop_origin
+            origin_sha: str | None
+            missing: str | None
+            if last_msg_id and saved is not None and saved[0] == last_msg_id:
+                origin_sha, missing = saved[1], None
+            else:
+                origin_sha, missing = None, ORIGIN_UNAVAILABLE
+            on_path, result = self._g3_stop_inputs(last_msg_id)
+            row = build_stop_row(
+                project=self._thread_ref.project_id,
+                thread=self._thread_ref.thread_id,
+                origin_msg_id=last_msg_id,
+                origin_sha256=origin_sha,
+                origin_missing_reason=missing,
+                stop_msg_id=None,
+                observed_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                stop_reason=reason.value,
+                boundary=ledger.boundary(),
+                control=self._control_state.value,
+                s2_applied=None,
+                common_exclusion_hit=None,
+                inspected=None,
+                g3=g3_reference(g3_on_path=on_path, origin_msg_id=last_msg_id or "", result=result),
+            )
+            ledger.append(row)
+        except Exception as exc:  # observation never gates (msg-13471 §2.3)
+            logger.warning("stop ledger: row not built: %s", exc)
 
 
 class RelayPostFailedError(SystemExit):
