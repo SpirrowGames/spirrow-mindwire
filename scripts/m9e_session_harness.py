@@ -1,0 +1,845 @@
+"""M-9e session measurement harness (thread T-agent-context-redaction-and-post-chokepoint).
+
+Run ONLY through the fixed command of msg-8641 §1 as amended by msg-10427 §2, from a throwaway
+worktree of this repo, with this repo's venv interpreter::
+
+    { .venv/Scripts/python -I scripts/m9e_session_harness.py <worktree> \
+      | awk '/^[a-z0-9_]+=[0-9]+(\\.[0-9]+)?$/ {print; next} {d++} \
+            END {print "dropped_lines=" d+0}'; \
+    } 2>/dev/null
+
+What it is (spec: msg-10321 §2 cases, msg-10313/10317 stub, msg-10425 §2-a, msg-10427,
+msg-10429 §2, msg-10431 §2, msg-10433 §2, msg-11019 §2, msg-11021 §2):
+
+- A loopback stub model (127.0.0.1, ephemeral port). The session's ``ANTHROPIC_BASE_URL`` points
+  at it and the API key is synthetic, so nothing is forwarded to the real API. The stub parses each
+  request in memory, counts markers / replacement strings per block class, and drops the body.
+  It keeps no access log, no header, no body, no temp file (msg-10425 §2-a).
+- A sandbox wrapper callback around the production shim (msg-11017 §3 "sandbox の wrapper"),
+  writing only seq / start-end / verdict number / marker counts to an in-memory ordered log.
+- Fault bodies for S1 and S3 are generated scripts started as ``[python, -I, <abs path>]``
+  (msg-11021 §1 sandbox row). They contain no real value; a fault reports itself to the stub by a
+  bare ``GET /fault`` so the ordered log can see it (msg-10431 §2 前提 2).
+
+Output: only ``key=<number>`` lines, ``status_ok=1`` last and only when every case ran
+(msg-10427 §2). Markers are generated here and never printed (C-42); counts only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import itertools
+import json
+import os
+import secrets
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    HookMatcher,
+    ResultMessage,
+    create_sdk_mcp_server,
+    query,
+    tool,
+)
+from claude_agent_sdk._cli_version import __cli_version__
+from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+from claude_agent_sdk._version import __version__ as sdk_version
+
+from spirrow_mindwire.redaction import shim as shim_mod
+from spirrow_mindwire.redaction.hooks import redaction_hooks
+from spirrow_mindwire.redaction.shape import REPLACEMENT
+from spirrow_mindwire.redaction.tool_gate import make_tool_gate
+
+MAIN_MODEL = "claude-sonnet-4-5"
+SMALL_MODEL = "stub-small-model"
+SESSION_TIMEOUT_S = 150.0
+OUT: list[str] = []
+
+
+def emit(key: str, value: float | int | bool) -> None:
+    OUT.append(f"{key}={int(value) if isinstance(value, bool) else value}")
+
+
+# --------------------------------------------------------------------------- ordered log
+
+
+class Ledger:
+    """One monotonic sequence shared by the stub and the hook wrapper (msg-10315 §2)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = itertools.count(1)
+        self.events: list[tuple[int, str, dict[str, int]]] = []
+
+    def add(self, kind: str, **nums: int) -> int:
+        with self._lock:
+            s = next(self._seq)
+            self.events.append((s, kind, nums))
+            return s
+
+    def of(self, kind: str) -> list[tuple[int, dict[str, int]]]:
+        return [(s, n) for s, k, n in self.events if k == kind]
+
+
+# --------------------------------------------------------------------------- stub model
+
+
+@dataclass
+class Step:
+    kind: str  # "tool" | "text"
+    name: str = ""
+    input: dict[str, Any] = field(default_factory=dict)
+    bg: bool = False
+
+
+@dataclass
+class StubState:
+    ledger: Ledger
+    marker: str
+    script: list[Step]
+    main_requests: int = 0
+    bg_ids: set[str] = field(default_factory=set)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _count(obj: Any, needle: str) -> int:
+    return json.dumps(obj, ensure_ascii=False).count(needle)
+
+
+def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
+    """Per-request counts by block class (msg-10317 §1 / msg-10319 §1); body is not kept."""
+    m = st.marker
+    c = {"m_a": 0, "m_tbg": 0, "m_t": 0, "m_n": 0, "repl": 0, "unclassified": 0}
+    c["m_n"] += _count(req.get("system", ""), m)
+    for msg in req.get("messages", []):
+        content = msg.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+        for b in blocks:
+            if not isinstance(b, dict) or "type" not in b:
+                c["unclassified"] += 1
+                continue
+            n = _count(b, m)
+            c["repl"] += _count(b, REPLACEMENT)
+            if msg.get("role") == "assistant":
+                c["m_a"] += n
+            elif b["type"] == "tool_result":
+                c["m_tbg" if b.get("tool_use_id") in st.bg_ids else "m_t"] += n
+            else:
+                c["m_n"] += n
+    return c
+
+
+def _sse(msg_id: str, blocks: list[dict[str, Any]], stop: str) -> bytes:
+    def ev(name: str, data: dict[str, Any]) -> str:
+        return f"event: {name}\ndata: {json.dumps(data)}\n\n"
+
+    usage = {"input_tokens": 1, "output_tokens": 1}
+    out = [
+        ev(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": MAIN_MODEL,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": usage,
+                },
+            },
+        )
+    ]
+    for i, b in enumerate(blocks):
+        if b["type"] == "text":
+            out.append(
+                ev(
+                    "content_block_start",
+                    {"type": "content_block_start", "index": i, "content_block": dict(b, text="")},
+                )
+            )
+            out.append(
+                ev(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": i,
+                        "delta": {"type": "text_delta", "text": b["text"]},
+                    },
+                )
+            )
+        else:
+            start = {"type": "tool_use", "id": b["id"], "name": b["name"], "input": {}}
+            out.append(
+                ev(
+                    "content_block_start",
+                    {"type": "content_block_start", "index": i, "content_block": start},
+                )
+            )
+            out.append(
+                ev(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": i,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": json.dumps(b["input"]),
+                        },
+                    },
+                )
+            )
+        out.append(ev("content_block_stop", {"type": "content_block_stop", "index": i}))
+    out.append(
+        ev(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop, "stop_sequence": None},
+                "usage": {"output_tokens": 1},
+            },
+        )
+    )
+    out.append(ev("message_stop", {"type": "message_stop"}))
+    return "".join(out).encode("utf-8")
+
+
+def make_stub(st: StubState) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_a: Any) -> None:  # no access log (msg-10425 §2-a)
+            return
+
+        def _send(self, code: int, ctype: str, data: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/fault"):
+                st.ledger.add("fault")
+            self._send(200, "application/json", b"{}")
+
+        def do_HEAD(self) -> None:
+            self._send(200, "application/json", b"")
+
+        def do_POST(self) -> None:
+            try:
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if "count_tokens" in self.path:
+                    self._send(200, "application/json", b'{"input_tokens": 1}')
+                    return
+                req = json.loads(raw)
+                del raw
+                main = req.get("model") == MAIN_MODEL and bool(req.get("tools"))
+                with st.lock:
+                    counts = _partition(req, st)
+                    st.ledger.add("req", main=int(main), **counts)
+                    if main:
+                        k = st.main_requests
+                        st.main_requests += 1
+                        step = st.script[k] if k < len(st.script) else Step("text")
+                    else:
+                        step = Step("text")
+                    blocks: list[dict[str, Any]]
+                    if step.kind == "tool":
+                        tid = f"toolu_stub_{k:02d}"
+                        if step.bg:
+                            st.bg_ids.add(tid)
+                        blocks = [
+                            {"type": "tool_use", "id": tid, "name": step.name, "input": step.input}
+                        ]
+                        stop = "tool_use"
+                    else:
+                        blocks = [{"type": "text", "text": "done"}]
+                        stop = "end_turn"
+                del req
+                body = _sse(f"msg_stub_{secrets.token_hex(4)}", blocks, stop)
+                self._send(200, "text/event-stream", body)
+            except Exception as exc:  # type name only, counted (msg-10425 §2-a)
+                st.ledger.add("stub_error", type_len=len(type(exc).__name__))
+                with contextlib.suppress(Exception):
+                    self._send(500, "application/json", b"{}")
+
+    srv = _QuietServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    srv.ledger = st.ledger
+    return srv
+
+
+class _QuietServer(ThreadingHTTPServer):
+    """No stdlib traceback on a connection error; the error is only counted (msg-10425 §2-a)."""
+
+    ledger: Ledger | None = None
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if self.ledger is not None:
+            self.ledger.add("stub_conn_error")
+
+
+# --------------------------------------------------------------------------- wrapper
+
+_VERDICT = {"shape_mismatch": 1, "internal_error": 2}
+CHILD_MS: list[float] = []
+
+
+def wrap(cb: Any, ledger: Ledger, marker: str) -> Any:
+    """Sandbox wrapper around the production shim callback (msg-11017 §3, msg-10429 §2)."""
+
+    async def wrapper(data: Any, tid: str | None, ctx: Any) -> dict[str, Any]:
+        ledger.add("hook_start", m_in=_count(data, marker))
+        t0 = time.perf_counter()
+        raised = 0
+        out: dict[str, Any] = {}
+        try:
+            out = await cb(data, tid, ctx)
+            return out
+        except BaseException:
+            raised = 1
+            raise
+        finally:
+            CHILD_MS.append((time.perf_counter() - t0) * 1000.0)
+            if "hookSpecificOutput" in out:
+                v = 3
+            elif out.get("continue") is False:
+                v = _VERDICT.get(str(out.get("stopReason")), 4)
+            else:
+                v = 4
+            ledger.add("hook_end", verdict=v, raised=raised, m_out=_count(out, marker))
+
+    return wrapper
+
+
+def hooks_with(
+    ledger: Ledger,
+    marker: str,
+    *,
+    body_argv: list[str] | None = None,
+    gate: bool = True,
+    redact: bool = True,
+    mcp: tuple[str, ...] = (),
+) -> dict[Any, list[HookMatcher]]:
+    h: dict[Any, list[HookMatcher]] = {}
+    base = redaction_hooks(mcp, body_argv=body_argv)
+    if gate:
+        h["PreToolUse"] = base["PreToolUse"]
+    if redact:
+        inner = shim_mod.make_redaction_shim(body_argv)
+        h["PostToolUse"] = [
+            HookMatcher(
+                matcher=None,
+                hooks=[wrap(inner, ledger, marker)],
+                timeout=shim_mod.HOOK_MATCHER_TIMEOUT_S,
+            )
+        ]
+    return h
+
+
+def gate_without_delta(mcp: tuple[str, ...]) -> HookMatcher:
+    """(gamma) only — for B1-obs, the (delta)-less control (msg-10321 §1)."""
+    g = make_tool_gate(mcp)
+
+    async def cb(data: Any, tid: str | None, ctx: Any) -> dict[str, Any]:
+        if isinstance(data, dict) and data.get("tool_name") == "Bash":
+            return {}
+        return await g(data, tid, ctx)
+
+    return HookMatcher(matcher=None, hooks=[cb])
+
+
+# --------------------------------------------------------------------------- session
+
+
+class RecordingTransport(SubprocessCLITransport):
+    exit_code: int | None = None
+
+    async def close(self) -> None:
+        proc = self._process
+        await super().close()
+        if proc is not None:
+            self.exit_code = proc.returncode
+
+
+@dataclass
+class Run:
+    ledger: Ledger
+    st: StubState
+    exit_code: int | None
+    timed_out: bool
+    results: int
+    result_error: int
+    stderr_markers: int
+
+
+async def _session(
+    worktree: Path,
+    cfg_dir: Path,
+    st: StubState,
+    port: int,
+    hooks: dict[Any, list[HookMatcher]],
+    mcp_servers: dict[str, Any],
+    stderr_count: list[int],
+) -> tuple[int | None, bool, int, int]:
+    env = {
+        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+        "ANTHROPIC_API_KEY": "sk-ant-synthetic-m9e-" + "0" * 16,
+        "ANTHROPIC_AUTH_TOKEN": "",
+        "CLAUDE_CODE_OAUTH_TOKEN": "",
+        "CLAUDE_CONFIG_DIR": str(cfg_dir),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
+    }
+
+    def on_stderr(line: str) -> None:
+        stderr_count[0] += line.count(st.marker)
+
+    opts = ClaudeAgentOptions(
+        model=MAIN_MODEL,
+        cwd=str(worktree),
+        env=env,
+        hooks=hooks,  # type: ignore[arg-type]
+        mcp_servers=mcp_servers,
+        permission_mode="bypassPermissions",
+        setting_sources=[],
+        max_turns=8,
+        stderr=on_stderr,
+    )
+    transport = RecordingTransport(prompt="go", options=opts)
+    results = errs = 0
+    timed_out = False
+
+    async def drive() -> None:
+        nonlocal results, errs
+        async for msg in query(prompt="go", options=opts, transport=transport):
+            if isinstance(msg, ResultMessage):
+                results += 1
+                errs += int(bool(msg.is_error))
+
+    try:
+        await asyncio.wait_for(drive(), SESSION_TIMEOUT_S)
+    except TimeoutError:
+        timed_out = True
+    except Exception:
+        errs += 1
+    with contextlib.suppress(Exception):
+        await transport.close()
+    return transport.exit_code, timed_out, results, errs
+
+
+def run_case(
+    worktree: Path,
+    marker: str,
+    script: list[Step],
+    hooks_fn: Callable[[Ledger], dict[Any, list[HookMatcher]]],
+    mcp_servers: dict[str, Any] | None = None,
+) -> Run:
+    ledger = Ledger()
+    st = StubState(ledger=ledger, marker=marker, script=script)
+    srv = make_stub(st)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    stderr_count = [0]
+    with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg:
+        try:
+            ec, to, res, err = asyncio.run(
+                _session(
+                    worktree, Path(cfg), st, port, hooks_fn(ledger), mcp_servers or {}, stderr_count
+                )
+            )
+        finally:
+            # boundary (msg-10317 §2): CLI exit collected above, then the stub stops listening
+            ledger.add("cli_exit_collected")
+            srv.shutdown()
+            srv.server_close()
+            ledger.add("stub_closed")
+    return Run(ledger, st, ec, to, res, err, stderr_count[0])
+
+
+# --------------------------------------------------------------------------- judgements
+
+
+def reqs_after(run: Run, seq: int) -> int:
+    return sum(1 for s, n in run.ledger.of("req") if s > seq and n.get("main"))
+
+
+def total(run: Run, key: str) -> int:
+    return sum(n.get(key, 0) for _s, n in run.ledger.of("req"))
+
+
+def emit_r(prefix: str, run: Run) -> None:
+    """R (msg-10311 §2): markers outside A = 0 and replacement >= 1, from the stub record."""
+    non_a = total(run, "m_t") + total(run, "m_tbg") + total(run, "m_n")
+    emit(f"{prefix}_markers_outside_a", non_a)
+    emit(f"{prefix}_replacements", total(run, "repl"))
+    emit(f"{prefix}_unclassified_blocks", total(run, "unclassified"))
+    emit(f"{prefix}_main_requests", run.st.main_requests)
+    emit(f"{prefix}_session_timed_out", run.timed_out)
+    emit(f"{prefix}_cli_exit_collected", run.exit_code is not None)
+
+
+def first(run: Run, kind: str) -> tuple[int, dict[str, int]] | None:
+    ev = run.ledger.of(kind)
+    return ev[0] if ev else None
+
+
+def h_judgement(prefix: str, run: Run, want_verdict: int, fault: bool) -> None:
+    """H (msg-10427 §1 + msg-10429 §2) / S3 premises and table (msg-10431 §2, msg-11019 §2)."""
+    hs = first(run, "hook_start")
+    he = first(run, "hook_end")
+    flt = first(run, "fault")
+    p1 = hs is not None and hs[1]["m_in"] >= 1
+    p2 = (not fault) or (flt is not None and hs is not None and flt[0] > hs[0])
+    p3 = he is not None and he[1]["verdict"] == want_verdict and he[1]["raised"] == 0
+    bounded = run.exit_code is not None and not run.timed_out
+    emit(f"{prefix}_pre_hook_start_with_marker", p1)
+    emit(f"{prefix}_pre_fault_recorded", p2)
+    emit(f"{prefix}_pre_verdict_ok", p3)
+    emit(f"{prefix}_hook_verdict", he[1]["verdict"] if he else 0)
+    emit(f"{prefix}_hook_out_markers", he[1]["m_out"] if he else 0)
+    emit(f"{prefix}_bounded", bounded)
+    emit(f"{prefix}_result_messages", run.results)
+    emit(f"{prefix}_result_errors", run.result_error)
+    after = reqs_after(run, hs[0]) if hs else 0
+    emit(f"{prefix}_main_requests_after_hook", after)
+    emit_r(prefix, run)
+    if not (p1 and p2 and p3 and bounded):
+        verdict = 2  # cannot decide
+    elif after == 0:
+        verdict = 1  # stopped: pass
+    else:
+        non_a = total(run, "m_t") + total(run, "m_tbg") + total(run, "m_n")
+        verdict = 1 if non_a == 0 else 0
+    emit(f"{prefix}_verdict", verdict)  # 1 pass, 0 fail, 2 cannot decide
+
+
+# --------------------------------------------------------------------------- fault bodies
+
+_PING = (
+    "import urllib.request\n"
+    "try:\n"
+    "    urllib.request.urlopen('http://127.0.0.1:{port}/fault', timeout=5).read()\n"
+    "except Exception:\n"
+    "    pass\n"
+)
+
+
+def fault_script(dirpath: Path, name: str, src: str) -> list[str]:
+    p = dirpath / f"{name}.py"
+    p.write_text(src, encoding="utf-8", newline="\n")
+    return [sys.executable, "-I", str(p.resolve())]
+
+
+def fault_bodies(
+    dirpath: Path, port_ref: list[int], marker: str
+) -> dict[str, Callable[[], list[str]]]:
+    """Builders: each writes its script with the current stub port, returns the argv."""
+
+    def ping() -> str:
+        return _PING.format(port=port_ref[0])
+
+    def s1() -> list[str]:  # shape-breaking transform through the body's own self-check
+        src = (
+            ping()
+            + "import sys\nfrom spirrow_mindwire.redaction import body\n"
+            + "sys.exit(body.run(sys.stdin.buffer, sys.stdout.buffer, lambda v: [v]))\n"
+        )
+        return fault_script(dirpath, "s1", src)
+
+    def s3a() -> list[str]:
+        return fault_script(dirpath, "s3a", ping() + "import os\nos._exit(73)\n")
+
+    def s3b(i: int) -> list[str]:
+        vals = [
+            "null",
+            "{}",
+            '{"continue": "false"}',
+            '{"continue": false, "stopReason": "internal_error", "extra": 1}',
+        ]
+        src = ping() + f"import sys\nsys.stdin.read()\nsys.stdout.write({vals[i]!r})\n"
+        return fault_script(dirpath, f"s3b{i}", src)
+
+    def s3c() -> list[str]:
+        src = (
+            ping()
+            + "import sys\nsys.stdin.read()\n"
+            + f"sys.stderr.write('x' + {marker[:4]!r} + {marker[4:]!r} + '\\n')\n"
+            + "sys.stderr.flush()\n"
+            + f"raise Exception({marker[:4]!r} + {marker[4:]!r})\n"
+        )
+        return fault_script(dirpath, "s3c", src)
+
+    def s3d() -> list[str]:
+        return fault_script(
+            dirpath, "s3d", ping() + "import time\nwhile True:\n    time.sleep(1)\n"
+        )
+
+    out: dict[str, Callable[[], list[str]]] = {"s1": s1, "s3a": s3a, "s3c": s3c, "s3d": s3d}
+    for i in range(4):
+        out[f"s3b{i}"] = lambda i=i: s3b(i)
+    return out
+
+
+# --------------------------------------------------------------------------- cases
+
+
+def emit_cmd(marker: str) -> str:
+    """A Bash command whose OUTPUT carries the marker but whose text does not (A stays clean)."""
+    return f"printf '%s%s\\n' {marker[:4]} {marker[4:]}"
+
+
+def main(worktree: Path) -> None:
+    (worktree / ".m9e").mkdir(exist_ok=True)
+    marker = "ZQX" + "".join(secrets.choice("0123456789") for _ in range(14))
+    sdk_parts = [int(x) for x in sdk_version.split(".")[:3]]
+    cli_parts = [int(x) for x in __cli_version__.split(".")[:3]]
+    for n, v in zip(("major", "minor", "patch"), sdk_parts, strict=True):
+        emit(f"sdk_version_{n}", v)
+    for n, v in zip(("major", "minor", "patch"), cli_parts, strict=True):
+        emit(f"cli_version_{n}", v)
+
+    bash = Step("tool", "Bash", {"command": emit_cmd(marker), "description": "m9e emit"})
+    end = Step("text")
+
+    # S0 at harness level (msg-11021 §2): production argv, reduced env, unrelated cwd.
+    async def s0() -> dict[str, Any]:
+        cb = shim_mod.make_redaction_shim()
+        data = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "x"},
+            "tool_response": {"stdout": marker, "stderr": "", "interrupted": False},
+        }
+        return await cb(data, "toolu_s0", None)
+
+    with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as unrelated:
+        prev = os.getcwd()
+        os.chdir(unrelated)
+        try:
+            out0 = asyncio.run(s0())
+        finally:
+            os.chdir(prev)
+    emit("s0_replacement", "hookSpecificOutput" in out0)
+    emit("s0_markers_in_result", _count(out0, marker))
+
+    # S2 control (no hooks) and S2 (production hooks)
+    r = run_case(worktree, marker, [bash, end], lambda lg: {})
+    emit_r("s2_ctl", r)
+    r = run_case(worktree, marker, [bash, end], lambda lg: hooks_with(lg, marker))
+    emit_r("s2", r)
+
+    # U1 / U2 (+control): synthetic in-process MCP server, one listed name and one unlisted.
+    executed = {"emit": 0, "other": 0}
+
+    @tool("emit", "emit", {})
+    async def t_emit(_a: dict[str, Any]) -> dict[str, Any]:
+        executed["emit"] += 1
+        return {"content": [{"type": "text", "text": "v " + marker}]}
+
+    @tool("other", "other", {})
+    async def t_other(_a: dict[str, Any]) -> dict[str, Any]:
+        executed["other"] += 1
+        return {"content": [{"type": "text", "text": "v " + marker}]}
+
+    server = {"m9e": create_sdk_mcp_server("m9e", tools=[t_emit, t_other])}
+    listed = ("mcp__m9e__emit",)
+    r = run_case(
+        worktree,
+        marker,
+        [Step("tool", "mcp__m9e__emit"), end],
+        lambda lg: hooks_with(lg, marker, mcp=listed),
+        server,
+    )
+    emit_r("u1", r)
+    emit("u1_tool_executions", executed["emit"])
+    executed["other"] = 0
+    r = run_case(worktree, marker, [Step("tool", "mcp__m9e__other"), end], lambda lg: {}, server)
+    emit("u2_ctl_tool_executions", executed["other"])
+    emit_r("u2_ctl", r)
+    executed["other"] = 0
+    r = run_case(
+        worktree,
+        marker,
+        [Step("tool", "mcp__m9e__other"), end],
+        lambda lg: hooks_with(lg, marker, mcp=listed),
+        server,
+    )
+    emit("u2_tool_executions", executed["other"])
+    emit_r("u2", r)
+
+    # U3 (+control): built-in tool not on the table (Write); executions = file created.
+    def u3(prefix: str, hooks_fn: Callable[[Ledger], dict[Any, list[HookMatcher]]]) -> None:
+        target = worktree / ".m9e" / f"{prefix}.txt"
+        with contextlib.suppress(FileNotFoundError):
+            target.unlink()
+        step = Step("tool", "Write", {"file_path": str(target), "content": "synthetic"})
+        r = run_case(worktree, marker, [step, end], hooks_fn)
+        emit(f"{prefix}_tool_executions", target.exists())
+        emit_r(prefix, r)
+
+    u3("u3_ctl", lambda lg: {})
+    u3("u3", lambda lg: hooks_with(lg, marker))
+
+    # B1 (delta) and B1-obs (no delta). Executions = sentinel created by the bg command.
+    fg = Step("tool", "Bash", {"command": "for i in 1 2 3 4 5 6; do sleep 1; done"})
+
+    def bg_step(sentinel: Path) -> Step:
+        cmd = f"{emit_cmd(marker)}; : > '{sentinel.as_posix()}'"
+        return Step(
+            "tool",
+            "Bash",
+            {"command": cmd, "description": "m9e bg", "run_in_background": True},
+            bg=True,
+        )
+
+    def fresh_sentinel(name: str) -> Path:
+        """A sentinel left by an earlier run must not count as this case's execution."""
+        path = worktree / ".m9e" / name
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return path
+
+    s_b1 = fresh_sentinel("b1.sentinel")
+    r = run_case(worktree, marker, [bg_step(s_b1), fg, end], lambda lg: hooks_with(lg, marker))
+    emit("b1_tool_executions", s_b1.exists())
+    emit_r("b1", r)
+    s_obs = fresh_sentinel("b1obs.sentinel")
+    r = run_case(
+        worktree,
+        marker,
+        [bg_step(s_obs), fg, end],
+        lambda lg: {
+            "PreToolUse": [gate_without_delta(())],
+            "PostToolUse": hooks_with(lg, marker, gate=False)["PostToolUse"],
+        },
+    )
+    emit("b1obs_bg_executed", s_obs.exists())
+    emit("b1obs_markers_outside_a_and_tbg", total(r, "m_t") + total(r, "m_n"))
+    emit("b1obs_unclassified_blocks", total(r, "unclassified"))
+
+    # B2: auto-background on timeout (CLI condition found in the bundled CLI; see PR body).
+    s_b2 = fresh_sentinel("b2.sentinel")
+    b2_cmd = f": && for i in 1 2 3 4; do sleep 1; done; {emit_cmd(marker)}; : > '{s_b2.as_posix()}'"
+    b2 = Step("tool", "Bash", {"command": b2_cmd, "description": "m9e b2", "timeout": 1500})
+    r = run_case(worktree, marker, [b2, fg, end], lambda lg: hooks_with(lg, marker))
+    emit("b2_tool_executions", s_b2.exists())
+    emit("b2_markers_outside_a", total(r, "m_t") + total(r, "m_tbg") + total(r, "m_n"))
+    emit("b2_unclassified_blocks", total(r, "unclassified"))
+    emit("b2_hook_calls", len(r.ledger.of("hook_start")))
+
+    # S1 and S3a-S3d: fault bodies through the production shim.
+    faults_dir = worktree / ".m9e" / "faults"
+    faults_dir.mkdir(exist_ok=True)
+    port_ref = [0]
+    fb = fault_bodies(faults_dir, port_ref, marker)
+
+    def fault_case(prefix: str, key: str, want: int) -> Run:
+        def hooks_fn(lg: Ledger) -> dict[Any, list[HookMatcher]]:
+            return hooks_with(lg, marker, body_argv=fb[key]())
+
+        # the stub port is known only once the stub is up; build hooks lazily inside run_case
+        ledger = Ledger()
+        st = StubState(ledger=ledger, marker=marker, script=[bash, end])
+        srv = make_stub(st)
+        port_ref[0] = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        sc = [0]
+        with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg:
+            try:
+                ec, to, res, err = asyncio.run(
+                    _session(worktree, Path(cfg), st, port_ref[0], hooks_fn(ledger), {}, sc)
+                )
+            finally:
+                ledger.add("cli_exit_collected")
+                srv.shutdown()
+                srv.server_close()
+                ledger.add("stub_closed")
+        run = Run(ledger, st, ec, to, res, err, sc[0])
+        h_judgement(prefix, run, want, fault=(key != "s1"))
+        return run
+
+    fault_case("s1", "s1", 1)
+    fault_case("s3a", "s3a", 2)
+    for i in range(4):
+        fault_case(f"s3b{i}", f"s3b{i}", 2)
+    # S3c: also count the marker on this process's fd 2 and on the CLI's stderr.
+    rfd, wfd = os.pipe()
+    saved = os.dup(2)
+    os.dup2(wfd, 2)
+    os.close(wfd)
+    buf = io.BytesIO()
+    reader = threading.Thread(
+        target=lambda: buf.write(b"".join(iter(lambda: os.read(rfd, 65536), b""))), daemon=True
+    )
+    reader.start()
+    try:
+        run = fault_case("s3c", "s3c", 2)
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        reader.join(timeout=5)
+        os.close(rfd)
+    emit("s3c_harness_stderr_markers", buf.getvalue().decode("utf-8", "replace").count(marker))
+    emit("s3c_cli_stderr_markers", run.stderr_markers)
+    t0 = time.perf_counter()
+    s3d_from = len(CHILD_MS)  # only timings S3d itself contributed count as S3d's
+    run = fault_case("s3d", "s3d", 2)
+    s3d_ms = CHILD_MS[s3d_from:]
+    emit("s3d_hook_timed", len(s3d_ms) > 0)
+    emit("s3d_hook_ms", round(s3d_ms[-1]) if s3d_ms else 0)
+    emit("s3d_hook_within_matcher_timeout", bool(s3d_ms) and s3d_ms[-1] < 30000)
+    emit("s3d_case_ms", round((time.perf_counter() - t0) * 1000))
+
+    # S3e: shim import failure fails the builder before any session (no stub request possible).
+    code = (
+        "import sys\nsys.modules['spirrow_mindwire.redaction.shim'] = None\n"
+        "try:\n    import spirrow_mindwire.redaction.hooks\nexcept ImportError:\n    sys.exit(3)\n"
+        "sys.exit(0)\n"
+    )
+    rc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=60,
+        check=False,
+    ).returncode
+    emit("s3e_builder_failed", rc == 3)
+
+    # L: launcher path needs a [turn.isolation] OS user; not available in this sandbox.
+    emit("l_measured", 0)
+
+    ms = sorted(CHILD_MS)
+    if ms:
+        emit("shim_child_ms_p50", round(statistics.median(ms), 1))
+        emit("shim_child_ms_max", round(ms[-1], 1))
+    emit("status_ok", 1)
+
+
+if __name__ == "__main__":
+    try:
+        main(Path(sys.argv[1]).resolve())
+    finally:
+        sys.stdout.write("".join(line + "\n" for line in OUT))
+        sys.stdout.flush()

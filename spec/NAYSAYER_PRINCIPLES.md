@@ -1,8 +1,7 @@
 ---
-version: 2
+version: 3
 status: canonical
 sot_adr: ADR-2026-06-03-17
-independent_model: gemini-3.1-pro-preview
 independent_model_tier: naysayer
 objection_classes:
   correctness:
@@ -93,7 +92,7 @@ premature future-proofing, independence that is only apparent, and optimistic
 operational assumptions. Apply principle 3 (no empty opposition) and principle 4
 (endorse what is sound) so the verdict is calibrated, not reflexively negative.
 
-## Objection classes (v2)
+## Objection classes
 
 Every objection carries exactly one **class**, taken from the
 `objection_classes` map in the frontmatter above. That map is the only list of
@@ -130,30 +129,37 @@ ADVISORY, whatever its size.
    to produce? A flaw on a path the change ships is in scope; a flaw in a remark
    about a path nothing runs is not.
 
+### Designs and procedures
+
+Those two tests are for code. A design or a procedure is a means to an end, so
+there an objection is BLOCKING only if the text, **followed as written**:
+
+- cannot achieve its goal, or breaks a constraint a human decided;
+- creates a security risk; or
+- does damage that cannot be undone.
+
+For the first, show the failure from the record (a msg-id, a command's output) or
+from the text itself. "It would fail if X" does not block unless the record shows
+X: for a rare state, an implementer who stops and reports is enough. For the
+other two, a path nobody has observed yet still counts.
+
+Everything else is a suggestion for improvement: give it `speculative` or the
+closest advisory class, never a blocking one. If one read-only check would settle
+the question, name the command and ask the proposer to run it.
+
 ### Worked examples
 
-All three are **retrospective readings**. Each verdict was produced under v1,
-which had no classes; the class shown was applied afterwards, in v2 vocabulary,
-by a reader of the record — it is **not** the reviewing model's own self-report
-(example C's class is an operator's after-the-fact reading). They calibrate the
-boundary; they are not evidence about how a model labels its own objections.
+Retrospective readings of the record; they calibrate the boundary and are not the
+reviewing model's own labels.
 
-**A — three consecutive spaces inside a comment** (spirrow-mindwire #186,
-round 6): class `legibility`, advisory. It degrades reading and misleads nobody;
-the shipped artefact is unaffected. The round ended in approval — correct.
+**A — a parser accepting a form its own prompt forbids** (spirrow-mindwire #186,
+round 7): `correctness`, blocking. A caller reading the prompt is told one thing
+while the parser does another, on the shipped path.
 
-**B — a parser accepting a form its own prompt forbids** (spirrow-mindwire #186,
-round 7): class `correctness`, blocking. Both tests fire: a caller reading the
-prompt is told one thing while the parser does another, and the defect sits on
-the shipped path. The round ended in requested changes — also correct. A and B
-were adjacent rounds of one PR and both objections ran to a comparable two lines
-of prose: size is not the discriminator.
+**B — a search that always matches `origin/main`** (msg-12915, objection 1):
+`correctness`, blocking. Followed as written, the procedure stops on every run,
+so it cannot achieve its goal.
 
-**C — a version string maintained in two files** (spirrow-verimend #3, round 3):
-class `structure`, advisory. The two values agreed, so no input produces a wrong
-result and the `correctness` evidence line cannot be written at all. That
-inability is the answer: the drift risk is real and worth recording, and it does
-not block. This round ended in requested changes, and cost the loop a round.
-
-A and C land on the same side by **different mechanisms** — A by the two tests,
-C because the evidence obligation cannot be met. Hence two advisory examples.
+**C — an unreported branch that might already exist** (msg-12913, objection 2):
+raised as `edge-case`, blocking; under v3 it is `speculative`, advisory. Nothing
+in the record showed one. The search added to fix it is the one in B.

@@ -18,8 +18,11 @@ Order inside one tick:
    A request whose tag is not this process's running version, or whose project
    this executor does not serve, is rejected *before* it is claimed (a pre-claim failure, D5).
    Otherwise it is claimed; a lost claim (withdrawn or taken) does nothing. A claimed request
-   is run and its result returned — a runner that raises still returns a failed result, so a
-   claimed request never ends without one.
+   is run and its result returned with the claim token. A claim without a usable token starts
+   nothing and sends nothing; a runner that raises sends no complete, and a refused complete is
+   not re-sent (4c-3, Obj-33-3 / Obj-29-1; pinned by
+   ``tests/test_executor_tick.py::test_unusable_claim_token_starts_nothing``,
+   ``::test_runner_that_raises_sends_no_complete`` and ``::test_refused_complete_is_sent_once``).
 
 Every step is injected, so the tests run it against fakes (``tests/test_executor_tick.py``).
 """
@@ -27,13 +30,14 @@ Every step is injected, so the tests run it against fakes (``tests/test_executor
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
 from ..config import ExecutorLocalConfig
-from .executor_port import ExecutorPort, TurnRequest, TurnResult
+from .executor_port import ExecutorPort, TurnRequest, TurnResult, usable_claim_token
 from .executor_report import ExecutorReport, SlotCheck, build_report
 
 logger = logging.getLogger(__name__)
@@ -47,6 +51,9 @@ TickStatus = Literal[
     "busy",
     "rejected",
     "claim_lost",
+    "claim_token_invalid",
+    "run_failed",
+    "complete_refused",
     "ran",
 ]
 
@@ -92,6 +99,48 @@ def version_mismatch_reason(running: str | None, requested: str) -> str:
     return f"実行機バージョン不一致: 手元 {running or '(none)'} / 依頼 {requested}"
 
 
+#: Seconds between heartbeats while a claimed turn runs (sent from this process, condition 10).
+HEARTBEAT_INTERVAL_S = 60.0
+
+
+class _Heartbeat:
+    """Sends ``port.heartbeat`` every ``interval`` seconds from a daemon thread of the tick
+    process that holds the claim token, until :meth:`stop`. A refused heartbeat (``False``)
+    ends the beating and is not re-sent; a raising one is logged without its text and the next
+    beat is tried. Pinned by ``tests/test_executor_tick.py::test_heartbeat_runs_during_the_turn``
+    and ``tests/test_executor_tick.py::test_refused_heartbeat_is_not_resent``; the raising case by
+    ``tests/test_executor_tick.py::test_raising_heartbeat_is_logged_without_text_and_retried``."""
+
+    def __init__(
+        self, port: ExecutorPort, request_id: str, executor: str, token: str, interval: float
+    ) -> None:
+        self._port = port
+        self._request_id = request_id
+        self._executor = executor
+        self._token = token
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="executor-heartbeat", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                ok = self._port.heartbeat(self._request_id, self._executor, self._token)
+            except Exception as exc:
+                logger.error("heartbeat %s failed: %s", self._request_id, type(exc).__name__)
+                continue
+            if not ok:
+                logger.error("heartbeat %s refused; no further heartbeat", self._request_id)
+                return
+
+
 @dataclass
 class ExecutorTick:
     config: ExecutorLocalConfig | None
@@ -104,6 +153,7 @@ class ExecutorTick:
     leased: Callable[[], Mapping[str, Collection[str]]]
     clock: Callable[[], float]
     accept_requests: bool = True
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
     _alerts: list[str] = field(default_factory=list)
 
     def run(self) -> TickOutcome:
@@ -188,17 +238,34 @@ class ExecutorTick:
             reason = f"project {req.project!r} is not served by executor {cfg.name}"
             self.port.reject(req.request_id, cfg.name, reason)
             return self._out("rejected", report, request_id=req.request_id, detail=reason)
-        if not self.port.claim(req.request_id, cfg.name):
+        grant = self.port.claim(req.request_id, cfg.name)
+        if grant is None:
             return self._out("claim_lost", report, request_id=req.request_id)
+        token = usable_claim_token(grant)
+        if token is None:
+            # Obj-33-3: without a usable token no legitimate complete can follow, so the turn is
+            # not started and nothing is sent; the row stays claimed for the Conductor (10).
+            self._alert(f"executor {cfg.name}: claim {req.request_id} carried no usable token")
+            return self._out("claim_token_invalid", report, request_id=req.request_id)
+        beat = _Heartbeat(self.port, req.request_id, cfg.name, token, self.heartbeat_interval_s)
+        beat.start()
         try:
-            result = self.runner.run(req, report)
-        except Exception as exc:
+            try:
+                result = self.runner.run(req, report)
+            finally:
+                # Obj-r1-4: also on BaseException. Pinned by tests/test_executor_tick.py::
+                # test_heartbeat_stops_when_runner_raises_base_exception.
+                beat.stop()
+        except Exception:
+            # Obj-29-1: a run that raised, at whatever stage, writes no complete; the row stays
+            # and only an individual investigation clears it. The exception text is not logged
+            # into the alert (it could carry server strings).
             logger.exception("executor turn %s raised", req.request_id)
-            result = TurnResult(
-                request_id=req.request_id, ok=False, body="", error=f"turn raised: {exc}"
-            )
-            self._alert(f"executor {cfg.name}: turn {req.request_id} raised: {exc}")
-        self.port.complete(result)
+            self._alert(f"executor {cfg.name}: turn {req.request_id} raised; no complete sent")
+            return self._out("run_failed", report, request_id=req.request_id)
+        if not self.port.complete(result, token, executor=cfg.name):
+            self._alert(f"executor {cfg.name}: complete {req.request_id} refused; not re-sent")
+            return self._out("complete_refused", report, request_id=req.request_id)
         return self._out("ran", report, request_id=req.request_id)
 
     # -- helpers ---------------------------------------------------------------------------------

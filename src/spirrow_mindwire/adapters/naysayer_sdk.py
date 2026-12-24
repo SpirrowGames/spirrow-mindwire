@@ -133,6 +133,7 @@ from ..naysayer.review_rounds import (
 )
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
+from ..question_etiquette import QuestionEtiquette, join_prompt
 from ..thread_context import build_turn_prompt
 from ..ulid_util import new_ulid
 from ..value_objects import (
@@ -541,6 +542,7 @@ class NaysayerSdkAdapter:
         turn_rows: TurnRowReader | None = None,
         shutdown_grace: timedelta = timedelta(seconds=5),
         connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        etiquette: QuestionEtiquette | None = None,
     ) -> None:
         if extra_env and CUSTOM_HEADERS_ENV in extra_env:
             # The per-turn trace header is written into exactly this variable
@@ -613,6 +615,10 @@ class NaysayerSdkAdapter:
             if system_prompt is not None
             else build_naysayer_system_prompt(obligations=obligations)
         )
+        # T-question-etiquette-obligations-and-jev PR-1: the QUESTION ETIQUETTE block, read again
+        # for every delivered turn (:meth:`deliver_event`) and appended to that turn's system
+        # prompt only. ``None`` appends nothing.
+        self._etiquette = etiquette
         self._allowed_tools = list(allowed_tools) if allowed_tools is not None else []
         self._mcp_servers = mcp_servers or {}
         self._extra_env = dict(extra_env or {})
@@ -630,7 +636,9 @@ class NaysayerSdkAdapter:
         self._turn_rows = turn_rows
         self._sessions: dict[SessionHandle, _Session] = {}
 
-    async def _turn_tier(self, event: ChatroomEvent, prompt: str) -> TierDecision | None:
+    async def _turn_tier(
+        self, event: ChatroomEvent, prompt: str, *, system_prompt: str | None = None
+    ) -> TierDecision | None:
         """This turn's tier from :func:`route_tier`; ``None`` when the caller pinned one.
 
         Inputs (design-time branch of msg-6579): the thread's tags (``None`` = not read →
@@ -639,12 +647,17 @@ class NaysayerSdkAdapter:
         default branch (trusted) and the root's ``N3_CONFIG_PATH`` (working); the size of
         the prompt this turn would send. Globs are loaded only when the marker was read and
         is absent — a marked or unread request goes to Gemini whatever they say.
+
+        ``system_prompt`` is the system prompt this turn is spawned with (the adapter's own plus
+        this turn's QUESTION ETIQUETTE block); ``None`` means the adapter's own. pin:
+        ``tests/test_question_etiquette.py::test_naysayer_routes_on_the_complete_turn_prompt``.
         """
         if not self._routed:
             return None
         tags = event.thread_tags
         marker = None if tags is None else has_marker(tags)
-        prompt_chars = len(self._system_prompt) + len(prompt)
+        turn_system_prompt = self._system_prompt if system_prompt is None else system_prompt
+        prompt_chars = len(turn_system_prompt) + len(prompt)
         globs = GlobLoad(None, "not loaded: marker set or unread")
         paths: tuple[str, ...] = ()
         problem: str | None = None
@@ -972,9 +985,20 @@ class NaysayerSdkAdapter:
         session.attestation = None
         prompt = _build_prompt(event, session.own_role)
         try:
+            # QUESTION ETIQUETTE block for this turn (PR-1): read for every turn, from the latest
+            # revision the docs clone has fetched. The complete system prompt is what the routing
+            # size below measures.
+            etiquette_block = (
+                "" if self._etiquette is None else await asyncio.to_thread(self._etiquette.render)
+            )
+            turn_system_prompt = join_prompt(self._system_prompt, etiquette_block)
+            if etiquette_block:
+                session.options = replace(
+                    session.options, system_prompt=system_prompt_file(turn_system_prompt)
+                )
             # ADR-14 §7.3 / §7.6: decide this turn's tier first; the preflight, the session's
             # options (and so the source: line) and the turn attestation all follow it.
-            decision = await self._turn_tier(event, prompt)
+            decision = await self._turn_tier(event, prompt, system_prompt=turn_system_prompt)
             if decision is not None:
                 session.options = replace(session.options, model=decision.tier)
             probe_record = await self._run_preflight(

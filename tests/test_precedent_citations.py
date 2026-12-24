@@ -216,6 +216,52 @@ def test_every_unmatched_citation_is_kept_with_its_cause(
     assert "precedent_citation" in row
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"precedent_id": "P-1", "version": 1.9},
+        {"precedent_id": "P-1", "version": True},
+        {"precedent_id": "P-1", "version": "1"},
+        {"precedent_id": 1, "version": 1},
+        {"precedent_id": "", "version": 1},
+    ],
+)
+def test_malformed_snapshot_row_is_unreadable_never_a_match(bad: dict[str, Any]) -> None:
+    """PR #717 gate: a row needing coercion (1.9 / true -> 1) must not resolve ``P-1@v1``."""
+    body = f"DECIDED: a — b PRECEDENT: P-1@v1\n\nNEXT: Einstein\n\n{_OK_MARKER}"
+    (row,) = _entries(body, load=_loader([bad]))
+    assert row["precedent_status"] == "snapshot_unreadable"
+    assert row["precedent_unresolved"] is True
+
+
+def test_resolution_reads_the_injected_hash_not_the_full_set_hash() -> None:
+    """PR #717 gate: P-2 is in the full set but was withheld from the turn; only P-1 was shown.
+
+    The loader answers each hash with different rows, so a resolver that looked the citation up
+    under ``precedents_hash`` (the full set) would resolve P-2 and fail this test.
+    """
+    full_hash, injected_hash = "a" * 64, "b" * 64
+    marker = prec.render_precedents_marker(prec.FetchState.OK, full_hash, injected_hash)
+    snapshots = {full_hash: [_row("P-1"), _row("P-2")], injected_hash: [_row("P-1")]}
+    seen: list[str] = []
+
+    def _load(h: str) -> Sequence[Mapping[str, Any]]:
+        seen.append(h)
+        return snapshots[h]
+
+    body = (
+        "DECIDED: a — b PRECEDENT: P-1@v1\nDECIDED: c — d PRECEDENT: P-2@v1\n\n"
+        f"NEXT: Einstein\n\n{marker}"
+    )
+    injected, withheld = _entries(body, load=_load)
+    assert (injected["precedent_status"], injected["precedent_unresolved"]) == ("resolved", False)
+    assert (withheld["precedent_status"], withheld["precedent_unresolved"]) == (
+        "not_in_snapshot",
+        True,
+    )
+    assert set(seen) == {injected_hash}
+
+
 def test_marker_columns_are_copied_and_absent_without_a_marker() -> None:
     (ok,) = _entries(f"DECIDED: a — b\n\n{_OK_MARKER}")
     assert ok["precedents_state"] == "ok"
@@ -299,6 +345,20 @@ async def test_conductor_resolves_a_citation_through_the_injected_snapshot(tmp_p
     assert cited["precedents_state"] == "ok"
     assert "precedent_id" not in plain
     assert plain["precedents_state"] == "ok"
+    # PR-4 D4-3: a real conductor row carries the project and builds magickit B-7's record,
+    # with the version the citation itself named.
+    from spirrow_mindwire.precedent_usages import usage_record
+
+    assert isinstance(cited.get("project"), str) and cited["project"]
+    record = usage_record(cited)
+    assert record is not None
+    assert (record["project"], record["msg_id"], record["precedent_id"], record["version"]) == (
+        cited["project"],
+        cited["msg_id"],
+        "P-2",
+        3,
+    )
+    assert record["precedents_hash"] == cited["precedents_hash"]
 
 
 @pytest.mark.anyio

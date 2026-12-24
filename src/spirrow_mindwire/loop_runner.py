@@ -71,11 +71,14 @@ import logging
 import os
 import socket
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import precedent_usages
 from .adapters._sdk_result import emit_sdk_error_marker, find_sdk_error_signal
 from .adapters.claude_code_sdk import ClaudeCodeSdkAdapter, _PathScopeGuard
 from .adapters.decider_lexora import build_decider
@@ -115,7 +118,7 @@ from .conductor.run_budget import (
     run_with_budget,
     validate_budgets,
 )
-from .conductor.session_board import HolderNotice, SessionBoard
+from .conductor.session_board import HolderNotice, RowOpenNotice, SessionBoard
 from .conductor.session_claim_store import ENV_SLOT_TURN_ID, ClaimStore
 from .conductor.spawn_refused import (
     SPAWN_REFUSED_BEFORE_START_EXIT_CODE,
@@ -126,6 +129,7 @@ from .conductor.stand_down import post_stand_down_notice, resolve_launch
 from .conductor.summon import ResumeNotice, parse_resume_notice
 from .conductor.tierc_gate import TierCGate
 from .config import (
+    TIERC_RULES_FILENAME,
     MindwireSettings,
     NaysayerGatingConfig,
     Stage3LoopConfig,
@@ -135,11 +139,12 @@ from .config import (
     resolve_thread_references_index_path,
     resolve_tier_c_decisions_log_path,
     resolve_tierc_annotations_path,
-    resolve_tierc_rules_path,
+    resolve_tierc_docs_clone,
     resolve_tierc_rules_snapshot_dir,
     resolve_turn_ref_snapshot_dir,
 )
 from .decider.annotation import ANNOTATING_TIERC_MODES
+from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
 from .design_conditions import DesignConditionsPolicy
 from .design_conditions import build_policy as build_design_conditions_policy
@@ -188,7 +193,12 @@ from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
-from .precedents import NoPrecedentSource, PrecedentsInjector
+from .precedents import (
+    MagickitPrecedentSource,
+    NoPrecedentSource,
+    PrecedentsInjector,
+    PrecedentSource,
+)
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -197,10 +207,12 @@ from .preflight import (
     emit_preflight_deferred_payload,
     emit_preflight_ok,
     emit_preflight_refused_payload,
+    preflight_develop_flow,
     preflight_gate,
-    tierc_rules_drift,
 )
+from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
 from .repo_projects import load_repo_project_map
+from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
 from .slot_continuation import (
     SLOT_CONTINUE_REFUSED_EXIT_CODE,
     SlotContinuationRefused,
@@ -444,6 +456,8 @@ def build_proposer(
     cli_path: Path | None = None,
     readonly_mcp: McpToolCaller | None = None,
     deploy_facts: DeployFactsSources | None = None,
+    obligations: ObligationsManifest | None = None,
+    etiquette: QuestionEtiquette | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -474,6 +488,10 @@ def build_proposer(
     read-only tools go into ``allowed_tools`` and the guard's exact-name set from this one
     argument. Only the proposer gets it; the implementer and the naysayer builders take no such
     argument. ``None`` attaches nothing.
+
+    ``obligations`` / ``etiquette`` (T-question-etiquette-obligations-and-jev PR-1): the proposer's
+    loop-readable obligations and the QUESTION ETIQUETTE block provider, the same two inputs the
+    implementer and the design-time naysayer get. ``None`` leaves the prompt as it was.
     """
     mcp_tools: frozenset[str] = frozenset()
     if readonly_mcp is not None:
@@ -493,6 +511,8 @@ def build_proposer(
         can_use_tool=_PathScopeGuard(root=repo_dir, mcp_tools=mcp_tools),
         readonly_mcp=readonly_mcp,
         deploy_facts=deploy_facts,
+        obligations=obligations,
+        etiquette=etiquette,
     )
 
 
@@ -506,6 +526,7 @@ def build_implementer(
     ledger_journal_dir: Path | None = None,
     turn_launch_factory: TurnLaunchFactory | None = None,
     readonly_mcp: McpToolCaller | None = None,
+    etiquette: QuestionEtiquette | None = None,
 ) -> ImplementerSdkAdapter:
     """The implementer adapter; inference base URL from env/defaults.
 
@@ -559,10 +580,19 @@ def build_implementer(
         ledger_journal=None if ledger_journal_dir is None else LedgerJournal(ledger_journal_dir),
         turn_launch_factory=turn_launch_factory,
         readonly_mcp=readonly_mcp,
+        etiquette=etiquette,
+        # T-implementer-long-job-outlives-turn-budget v6 §2: a halt whose Job exit cannot be
+        # confirmed ends the run with exit 7 so slot-finish does not run over a live writer.
+        exit_on_unconfirmed_job=True,
     )
 
 
-def build_naysayer(repo_dir: Path, *, obligations: ObligationsManifest) -> NaysayerSdkAdapter:
+def build_naysayer(
+    repo_dir: Path,
+    *,
+    obligations: ObligationsManifest,
+    etiquette: QuestionEtiquette | None = None,
+) -> NaysayerSdkAdapter:
     """The single registry naysayer = the design-time agent (ADR-19 D-1 / driver-化 unify).
 
     The PR-review gate is no longer a registry RoleAdapter (it is the driver built by
@@ -574,7 +604,26 @@ def build_naysayer(repo_dir: Path, *, obligations: ObligationsManifest) -> Naysa
     ``obligations`` is the loop-readable obligations manifest loaded at the
     composition root and passed in by injection.
     """
-    return NaysayerSdkAdapter(cwd=repo_dir, obligations=obligations)
+    return NaysayerSdkAdapter(cwd=repo_dir, obligations=obligations, etiquette=etiquette)
+
+
+def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
+    """The QUESTION ETIQUETTE block provider the three roles share (T-question-etiquette PR-1).
+
+    It reads ``docs/platform/question-etiquette.md`` from the same read-only spirrow-docs clone as
+    the six articles (:func:`resolve_tierc_docs_clone`, ``origin/main``) with the same fetch
+    interval. No Magickit route: Magickit serves only the six articles (``get_tierc_rules``), so
+    the clone is the one route until a Magickit tool for this document exists. A missing clone or
+    file is not a startup error: the block reads UNAVAILABLE and the obligation tells the role what
+    to do then (``OBL-QUESTION-ETIQUETTE``).
+    """
+    return QuestionEtiquette(
+        CanonicalDocSource(
+            clone=resolve_tierc_docs_clone(settings),
+            docs_path=ETIQUETTE_DOCS_PATH,
+            fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
+        )
+    )
 
 
 def _resolve_role_cli_path_or_exit(configured: Path | None) -> Path | None:
@@ -837,6 +886,7 @@ def _build_dispatcher(
         # would be exactly the "correct-but-invisible fail-open" that
         # spec/process/README.md warns against.
         obligations = _load_obligations_or_exit()
+        etiquette = build_question_etiquette(settings)
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(
@@ -847,6 +897,8 @@ def _build_dispatcher(
                 deploy_facts=DeployFactsSources(
                     logs_dir=settings.paths.logs_dir, checkout_dir=daemon_checkout_dir()
                 ),
+                obligations=obligations,
+                etiquette=etiquette,
             )
         if implementer is None:
             implementer = build_implementer(
@@ -858,12 +910,13 @@ def _build_dispatcher(
                 ledger_journal_dir=settings.paths.logs_dir / JOURNAL_DIR_NAME,
                 turn_launch_factory=resolve_implementer_turn_launch(settings, repo_dir),
                 readonly_mcp=mcp,
+                etiquette=etiquette,
             )
         if naysayer is None:
             # No model / cli_path here, by design: the naysayer's independence is
             # its Lexora tier, and a newer CLI breaks that route (422). See
             # ``adapters/_cli_selection``.
-            naysayer = build_naysayer(repo_dir, obligations=obligations)
+            naysayer = build_naysayer(repo_dir, obligations=obligations, etiquette=etiquette)
 
     registry = build_registry(proposer=proposer, implementer=implementer, naysayer=naysayer)
     gateway = MagickitChatroomGateway(mcp, roster=roster)
@@ -1250,6 +1303,60 @@ def _resolve_continue_cap(configured: int | None) -> int:
     return DEFAULT_CONTINUE_CAP if configured is None else configured
 
 
+async def send_precedent_usages(
+    state_dir: Path,
+    *,
+    send: Callable[..., precedent_usages.SendReport | None] | None = None,
+    deadline: float | None = None,
+) -> None:
+    """PR-4 D4-3: one B-7 send pass after the run, off the event loop. Never raises.
+
+    Off unless MINDWIRE_PRECEDENT_USAGES_SEND=on (``precedent_usages.send_if_enabled``). The
+    worker gets the run's ``deadline`` and a cancel event: when this await is cancelled (the
+    run's budget ran out) the event is set, and the worker starts no further POST
+    (tests/test_precedent_usages.py::test_cancelled_pass_starts_no_further_post). A POST
+    already in flight is bounded by the time left before ``deadline``. Never raising is pinned
+    by ``tests/test_precedent_usages.py::test_send_precedent_usages_never_raises``.
+    """
+    fn = send if send is not None else precedent_usages.send_if_enabled
+    cancel = threading.Event()
+    try:
+        report = await asyncio.to_thread(fn, state_dir, deadline=deadline, cancel=cancel)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+    except Exception:
+        logger.warning("precedent usages: send pass failed", exc_info=True)
+        return
+    if report is not None:
+        logger.info(
+            "precedent usages: sent=%d replayed=%d rejected=%d unsendable=%d stopped=%s",
+            report.sent,
+            report.replayed,
+            report.rejected,
+            report.unsendable,
+            report.stopped,
+        )
+
+
+#: PR-4 D4-4: the switch for the live precedents read. ``on`` after trimming, case-insensitive.
+PRECEDENTS_FETCH_ENV = "MINDWIRE_PRECEDENTS_FETCH"
+
+
+def precedents_source(
+    mcp: McpToolCaller, environ: Mapping[str, str] | None = None
+) -> PrecedentSource:
+    """The source the injector reads from: magickit when the switch is ``on``, else none.
+
+    Off by default (T-discretion-precedents-inject-into-role-turns PR-4 D4-4), pinned by
+    ``tests/test_precedents_magickit_source.py::test_precedents_source_switch``.
+    """
+    env = os.environ if environ is None else environ
+    if env.get(PRECEDENTS_FETCH_ENV, "").strip().casefold() == "on":
+        return MagickitPrecedentSource(mcp)
+    return NoPrecedentSource()
+
+
 def build_conductor(
     settings: MindwireSettings,
     *,
@@ -1335,10 +1442,17 @@ def build_conductor(
                 genuine_max=dec_cfg.thresholds.tierc_genuine_max,
                 spurious_min=dec_cfg.thresholds.tierc_spurious_min,
             ),
-            # tierc-v2 (msg-4380 / 4382 / 4384): the rules file is read here, once; a missing or
-            # malformed file refuses startup through the ValueError below.
+            # tierc-v2: the six articles come from spirrow-docs main (Magickit → clone →
+            # clone-stale, T-tierc-rules-source-in-spirrow-docs msg-11809 §3) and are re-read for
+            # every judgement. A missing clone or no valid version refuses startup through the
+            # ValueError below (§3-4).
             questions=dec_cfg.tierc.questions,
-            rules_path=resolve_tierc_rules_path(settings),
+            rules_source=TierCRulesSource(
+                clone=resolve_tierc_docs_clone(settings),
+                docs_path=dec_cfg.tierc.source.docs_path,
+                fetch_min_interval_s=dec_cfg.tierc.source.fetch_min_interval_s,
+                magickit=magickit_mcp_fetcher(),
+            ),
             # msg-4631 / 4633 / 5130: the loaded bytes are saved by sha256; never refuses startup.
             snapshot_dir=resolve_tierc_rules_snapshot_dir(settings),
             v2_thresholds=TierCV2Thresholds(
@@ -1348,15 +1462,13 @@ def build_conductor(
         )
     except ValueError as exc:
         raise SystemExit(f"decider misconfigured ([decider] in mindwire.toml): {exc}") from exc
-    if decider is not None and dec_cfg.tierc.questions == "tierc-v2":
-        # msg-9912 A: the runtime rules file Jev just loaded vs the packaged template. A warning,
-        # never a refusal (Einstein msg-9913): the runtime file may differ on purpose.
-        try:
-            drift = tierc_rules_drift(resolve_tierc_rules_path(settings))
-        except ValueError as exc:  # TierCRulesError; build_decider read it a moment ago
-            drift = f"tierc rules file could not be compared with the template: {exc}"
-        if drift is not None:
-            logger.warning("decider: %s", drift)
+    # §5 (msg-11809): the local rules file is retired. Say once that it is not read, so nobody
+    # edits it believing it is live.
+    retired = settings.paths.config_dir / TIERC_RULES_FILENAME
+    if retired.exists():
+        logger.info(
+            "decider: %s is not read (the six articles come from spirrow-docs main)", retired
+        )
     # One INFO line each, on every start, whatever the value (DECIDED 2e-1b, the msg-4748
     # recurrence fix): the Decider sat at backend=off for days with nothing in the log to say so.
     # ``built`` is whether a Decider object exists — the only fact the hook acts on.
@@ -1413,11 +1525,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
-            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
-            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
-            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. PR-4
+            # D4-1/D4-4: magickit's ``precedents_active`` over the daemon's own client only when
+            # MINDWIRE_PRECEDENTS_FETCH=on; otherwise NoPrecedentSource (a ``no_source`` log row
+            # and marker on every turn, so the absence is recorded).
             precedents_injector=PrecedentsInjector(
-                NoPrecedentSource(), settings.paths.data_dir / "state"
+                precedents_source(mcp), settings.paths.data_dir / "state"
             ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
@@ -1491,6 +1604,10 @@ def build_conductor(
             decisions_log_path=resolve_tier_c_decisions_log_path(settings),
             # Wall-clock budget (msg-5498 W-1): the phase the run_timeout event reports.
             run_phase=run_phase,
+            # Stage S turn ledger (T-secretary-guard-carveout msg-13432 §1 / msg-13435 §1): one
+            # epoch per conductor process; a role turn whose launch_attempt is not saved stops
+            # the run on ``ledger_yield``. No off switch (msg-13432 Obj-16-1).
+            turn_ledger=TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME),
             # Gate-only slice (T-sweep-starves-deep-candidates PR-B, msg-6313 §1'): ``--gate-only``
             # from the sweep's gate-lane launch. ``False`` for a hand run and a role-lane launch.
             gate_only=gate_only,
@@ -1525,6 +1642,20 @@ def print_holder_notice(notice: HolderNotice) -> None:
     print(SESSION_BOARD_HOLDER_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
 
 
+#: The stdout prefix of one claimed row a run could not end (T-session-board-rows-leak-without-
+#: host-crash D-2). The sweep turns each line into an operator notification whatever the exit
+#: code of the run (deploy/run-conductor-scheduled.ps1, Get-SessionBoardRowOpenNotices).
+SESSION_BOARD_ROW_OPEN_PREFIX = "MINDWIRE_SESSION_BOARD_ROW_OPEN "
+
+
+def print_row_open_notice(notice: RowOpenNotice) -> None:
+    """Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE): nothing here posts to a
+    chatroom thread. The reader is the operator; the surface is the sweep's Discord notice built
+    from this stdout line (fallback surface (1), the tick's own output). No token is in it
+    (tests/test_conductor_session_board_wiring.py::test_row_open_notice_has_no_token)."""
+    print(SESSION_BOARD_ROW_OPEN_PREFIX + json.dumps(notice.to_json(), sort_keys=True), flush=True)
+
+
 def build_session_board(
     settings: MindwireSettings,
     mcp: McpToolCaller,
@@ -1543,15 +1674,24 @@ def build_session_board(
     ``tests/test_session_board_loop_wiring.py::test_store_only_when_isolation_checked``.
     """
     env = os.environ if environ is None else environ
-    store = ClaimStore(settings.paths.data_dir / "state") if isolation_checked else None
+    state_root = settings.paths.data_dir / "state"
+    # Best effort, so the claim line's strict resolver finds the run's own state dir on the
+    # first claim of a fresh data_dir with no store (ruling msg-12198 (ii)). On failure the
+    # line says ``state_root=-`` and recovery fails ``no_lease`` closed; the board is unchanged.
+    with suppress(OSError):
+        state_root.mkdir(parents=True, exist_ok=True)
+    store = ClaimStore(state_root) if isolation_checked else None
     repo_dir = settings.loop.repo_dir
     return SessionBoard(
         mcp,
         project=project,
         claim_store=store,
+        # Logged on every claim line, store or not (v3 Obj-2-2): the run's own lease store.
+        state_root=str(state_root),
         turn_id=(env.get(ENV_SLOT_TURN_ID) or "").strip() or None,
         repo_dir=str(repo_dir) if repo_dir is not None else None,
         holder_sink=print_holder_notice,
+        row_open_sink=print_row_open_notice,
     )
 
 
@@ -1660,9 +1800,11 @@ async def run_conductor(
     project = settings.loop.project
     thread_id = cond_cfg.task_thread_id
     chatroom = PostPhaseMcp(mcp, run_phase)
+    # The usage send pass's deadline is the run's own (PR #736 gate round 1, Obj-1-1).
+    run_started = time.monotonic()
 
     async def _body() -> ConductorOutcome:
-        return await _run_conductor_once(
+        outcome = await _run_conductor_once(
             settings,
             mcp=chatroom,
             stop_slot=stop_slot,
@@ -1674,6 +1816,11 @@ async def run_conductor(
             summon_owner_project=summon_owner_project,
             resume_notice=resume_notice,
         )
+        await send_precedent_usages(
+            settings.paths.data_dir / "state",
+            deadline=run_started + cond_cfg.run_budget_s,
+        )
+        return outcome
 
     outcome, timed_out = await run_with_budget(
         _body,
@@ -1865,6 +2012,10 @@ def _preflight(cfg: Stage3LoopConfig) -> None:
         return
     try:
         repos = preflight_gate(Path(cfg.repo_dir))
+        # P4 (T-enforce-develop-branch-flow-all-repos D2): develop exists on the remote (an
+        # ls-remote probe, then an explicit tracking fetch), the default branch is main, and no
+        # ruleset names develop. Same exits as P0-P3.
+        preflight_develop_flow(Path(cfg.repo_dir))
     except (PreflightError, PreflightDeferredError):
         # PreflightDeferredError: transiently unconfirmed, not a failure of the thread —
         # ``main`` maps it to exit PREFLIGHT_DEFERRED_EXIT_CODE (the role is still not started).

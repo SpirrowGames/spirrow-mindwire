@@ -63,13 +63,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
+import re
+import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from claude_agent_sdk import (
     ClaudeAgentOptions,
@@ -85,7 +89,13 @@ from ..claude_code.tools.readonly_server import (
     READONLY_SERVER_NAME,
     build_readonly_mcp_server,
 )
-from ..conductor.handoff import build_handoff_protocol_block
+from ..conductor.handoff import (
+    StopLine,
+    build_handoff_protocol_block,
+    parse_next_token,
+    terminal_form_roster_free,
+)
+from ..conductor.run_budget import RUN_KILL_UNCONFIRMED_EXIT_CODE
 from ..dispatcher.event_log import spawn_ready_event
 from ..exceptions import (
     AdapterDeliveryError,
@@ -106,6 +116,7 @@ from ..magickit.ledger_notes import (
 from ..naysayer.adr_index import load_adr_entries
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
+from ..question_etiquette import QuestionEtiquette, join_prompt
 from ..thread_context import build_turn_prompt
 from ..turn_isolation.errors import TURN_LAUNCH_ROUTE_FAILED, TurnIsolationStop
 from ..ulid_util import new_ulid
@@ -131,6 +142,7 @@ from ._sdk_job_hook import (
     JobState,
 )
 from ._session_isolation import session_isolation_kwargs
+from ._stall_observer import StallObserver, job_activity_fields, spawn_env_has_api_key
 from ._turn_telemetry import (
     TurnTelemetryState,
     log_context_usage,
@@ -158,6 +170,277 @@ from .claude_code_sdk import (
 _DEFAULT_SPAWN_TIMEOUT_SECONDS = DEFAULT_CONNECT_TIMEOUT_SECONDS
 _DEFAULT_TURN_TIMEOUT_SECONDS = 30 * 60.0  # 30 minutes — a long turn is fine,
 # a session that eats hours is what we exist to break.
+
+
+#: T-implementer-long-job-outlives-turn-budget v6 §2 — how long the turn drain may take to
+#: honour its cancel once the turn budget has fired. Past it the drain is "unconfirmed" and the
+#: process leaves through :func:`_exit_shutdown_unconfirmed` instead of the asyncio runner.
+_DRAIN_CANCEL_CONFIRM_S = 10.0
+
+#: v6 §2 — how long ``halt`` waits for the Job's ``ActiveProcesses`` to read 0 after terminating it.
+_JOB_EXIT_CONFIRM_S = 15.0
+
+#: The error code on the stop line of the shutdown-unconfirmed exit.
+SHUTDOWN_UNCONFIRMED_CODE = "adapter.shutdown_unconfirmed"
+
+#: Called with ``(what, job_state)`` when a shutdown step cannot be confirmed; never returns.
+ShutdownUnconfirmedHook = Callable[[str, "JobState | None"], NoReturn]
+
+
+def _exit_shutdown_unconfirmed(what: str, job_state: JobState | None) -> NoReturn:
+    """Leave the process with exit 7 without running the asyncio runner's teardown (v6 §2).
+
+    Reached only when a shutdown step could not be confirmed (``what`` names it: ``drain`` or
+    ``job``).
+    The runner's teardown would cancel and then await every task still alive — including the
+    one that just ignored its cancel — so it could wait forever; ``os._exit`` skips the runner,
+    ``finally`` blocks and ``atexit``. Order: terminate the Job once whatever the result, then
+    flush one stop line, then exit with :data:`RUN_KILL_UNCONFIRMED_EXIT_CODE`, on which the
+    sweep wrapper skips slot-finish and keeps the lease. Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_drain_ignoring_cancel_exits_7_under_real_runner.
+    """
+    if job_state is not None:
+        with contextlib.suppress(Exception):
+            _sdk_job_hook.terminate_and_confirm_exit(job_state)
+    with contextlib.suppress(Exception):
+        # The stall summary was logged at the cutoff; make sure it reaches the sink first.
+        for h in logging.getLogger().handlers + logger.handlers:
+            h.flush()
+    with contextlib.suppress(Exception):
+        sys.stdout.write(
+            f"conductor stopped: reason=adapter_error error_code={SHUTDOWN_UNCONFIRMED_CODE} "
+            f"unconfirmed={what}\n"
+        )
+        sys.stdout.flush()
+    os._exit(RUN_KILL_UNCONFIRMED_EXIT_CODE)
+
+
+async def _confirm_cancelled(
+    task: asyncio.Future[Any], on_unconfirmed: Callable[[], NoReturn]
+) -> None:
+    """Cancel ``task`` and wait at most :data:`_DRAIN_CANCEL_CONFIRM_S` for it to end.
+
+    The wait is shielded: a further cancel of the caller does not cut the confirmation short
+    (Obj-1-1 of PR #713). When ``task`` has not ended inside the window, ``on_unconfirmed`` is
+    called (it does not return) — it takes priority over a caller cancel. A caller cancel that
+    arrived during the wait is remembered and re-raised once the confirmation succeeded
+    (PR #713 Obj-2-1). Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_external_cancel_of_stubborn_drain_calls_unconfirmed
+    and ::test_cancel_during_timeout_confirmation_propagates.
+    """
+    task.cancel()
+    waiter = asyncio.ensure_future(asyncio.wait({task}, timeout=_DRAIN_CANCEL_CONFIRM_S))
+    caller_cancelled = False
+    while not waiter.done():
+        try:
+            await asyncio.shield(waiter)
+        except asyncio.CancelledError:
+            caller_cancelled = True
+    if not task.done():
+        on_unconfirmed()
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+    if caller_cancelled:
+        raise asyncio.CancelledError
+
+
+def _call_expired(on_expired: Callable[[], None]) -> None:
+    """Run the cutoff callback; an ``Exception`` from it is logged, never propagated.
+
+    The callback is observation (PR #713 Obj-2-3): its failure must not keep the task from
+    being cancelled and confirmed. Pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_raising_on_expired_still_cancels_and_confirms.
+    """
+    try:
+        on_expired()
+    except Exception:
+        with contextlib.suppress(Exception):
+            logger.warning("implementer.on_expired failed; cancelling anyway", exc_info=True)
+
+
+class _NotStartedBeforeDeadlineError(Exception):
+    """Raised inside :func:`_run_bounded`'s task when its first run comes after the deadline."""
+
+
+class _FinishedAfterDeadline:
+    """Returned (not raised) by :func:`_run_bounded`'s task when its work returned at or after the
+    deadline. A return, so a task orphaned by an unconfirmed cancel that later finishes leaves no
+    never-retrieved exception behind."""
+
+
+async def _run_bounded(
+    make: Callable[[], Awaitable[Any]],
+    *,
+    deadline: float,
+    on_unconfirmed: Callable[[], NoReturn],
+    on_expired: Callable[[], None] = lambda: None,
+    what: str = "SDK turn",
+) -> Any:
+    """Run ``make()`` as its own task, bounded by the absolute ``deadline`` (v6 §2, v12 B-1).
+
+    ``deadline`` is a ``time.monotonic()`` value, taken unchanged from the caller (the turn's one
+    deadline): the helper never rebuilds it from a relative allowance, so a delay before the call
+    cannot extend it (PR #713 Obj-4-1, pinned by tests/test_implementer_shutdown_unconfirmed.py::
+    test_clock_past_deadline_before_call_never_starts_work).
+    Returns the task's result, or re-raises what it raised. A deadline already passed never
+    calls ``make``, and neither does a task whose first run comes after the deadline: no SDK
+    work starts after the deadline (PR #713 Obj-2-2 / Obj-3-1, pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_exhausted_allowance_never_starts_work
+    and ::test_delayed_first_run_past_deadline_never_starts_work).
+    A result is accepted only if the work returned before the deadline, judged by the clock read
+    inside the task right after the work returned — not by when the caller resumes — so work that
+    held the loop past the deadline is a timeout, and an in-time result is kept even if the
+    caller resumes late (PR #713 Obj-5-1, pinned by
+    tests/test_implementer_shutdown_unconfirmed.py::test_work_finishing_after_deadline_is_a_timeout
+    and ::test_in_time_result_kept_when_caller_resumes_late).
+    When the budget fires, ``on_expired`` runs first (it freezes the stall observation at the
+    cutoff; its failure is isolated by :func:`_call_expired`), then the task is cancelled and
+    confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
+    :class:`SdkTurnTimeoutError`. A cancel of the caller also goes through the same
+    confirmation before it propagates. Pinned by tests/test_implementer_shutdown_unconfirmed.py.
+    """
+    if time.monotonic() >= deadline:
+        _call_expired(on_expired)
+        raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
+
+    async def _start_if_in_time() -> Any:
+        # The task's first run can come after the deadline (the loop was busy with other
+        # callbacks): check the absolute deadline here, right before ``make`` (PR #713 Obj-3-1,
+        # pinned by tests/test_implementer_shutdown_unconfirmed.py::
+        # test_delayed_first_run_past_deadline_never_starts_work).
+        if time.monotonic() >= deadline:
+            raise _NotStartedBeforeDeadlineError
+        result = await make()
+        # Completion is judged here, inside the task (PR #713 Obj-5-1): work that returns
+        # without yielding can finish after the deadline before the loop services the timeout.
+        if time.monotonic() >= deadline:
+            return _FinishedAfterDeadline()
+        return result
+
+    task = asyncio.ensure_future(_start_if_in_time())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=max(deadline - time.monotonic(), 0.0))
+    except BaseException:
+        try:
+            _call_expired(on_expired)
+        finally:
+            await _confirm_cancelled(task, on_unconfirmed)
+        raise
+    if task in done:
+        if not task.cancelled():
+            exc = task.exception()
+            if isinstance(exc, _NotStartedBeforeDeadlineError):
+                _call_expired(on_expired)
+                raise SdkTurnTimeoutError(f"{what} not started: the turn deadline has passed")
+            if exc is None and isinstance(task.result(), _FinishedAfterDeadline):
+                _call_expired(on_expired)
+                raise SdkTurnTimeoutError(f"{what} finished after the turn deadline")
+        return task.result()
+    try:
+        _call_expired(on_expired)
+    finally:
+        await _confirm_cancelled(task, on_unconfirmed)
+    raise SdkTurnTimeoutError(f"{what} did not finish before the turn deadline")
+
+
+async def _drain_reply_bounded(
+    client: _SdkClient,
+    *,
+    deadline: float,
+    on_init: Callable[[str], None],
+    on_unconfirmed: Callable[[], NoReturn],
+    on_expired: Callable[[], None] = lambda: None,
+) -> str:
+    """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``."""
+    result: str = await _run_bounded(
+        lambda: _drain_reply(client, on_init=on_init),
+        deadline=deadline,
+        on_unconfirmed=on_unconfirmed,
+        on_expired=on_expired,
+    )
+    return result
+
+
+logger = logging.getLogger(__name__)
+
+
+class _ObservedClient:
+    """The session client as the turn drain sees it: every streamed message also goes to the
+    stall watch (observation only — the message itself is passed on unchanged)."""
+
+    def __init__(self, inner: _SdkClient, observer: StallObserver) -> None:
+        self._inner = inner
+        self._observer = observer
+
+    async def receive_response(self) -> Any:
+        async for msg in self._inner.receive_response():
+            self._observer.observe(msg)
+            yield msg
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def turn_deadline_block(deadline: datetime) -> str:
+    """D3 (v3 §3 / v6): the turn's ceiling as an absolute UTC time, and the rules that follow."""
+    stamp = deadline.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (
+        f"TURN DEADLINE: this turn is cut off at {stamp} (UTC); nothing unpushed survives the "
+        "cut. Check the clock (`date -u`) before anything long.\n"
+        "- Before a long gate or build, commit and push what you have to your feature branch, "
+        "so a cut-off turn still leaves it on the remote.\n"
+        "- Do not start a step that cannot finish before the deadline; stop at a clean point and "
+        "use CONTINUE instead.\n"
+        "- Do not end the turn relying on a background job's result: nothing reads it after the "
+        "turn ends. Wait for it in the turn, or do not start it.\n"
+        "- A job that needs hours does not fit one turn: hand it back to the proposer to re-cut "
+        "the scope instead of starting it."
+    )
+
+
+def has_control_line(body: str) -> bool:
+    """Does ``body`` end in a control line the conductor reads (a ``NEXT:`` or ``STOP: done``)?"""
+    if parse_next_token(body) is not None:
+        return True
+    return isinstance(terminal_form_roster_free(body), StopLine)
+
+
+#: The one line a D4 repair answer may be (PR #713 Obj-2-4, fix_cut): a bare ``NEXT:`` to a
+#: participant or a PR-gate ref, or ``STOP: done``. Forms that need companion lines (``NEXT:
+#: human``, ``BLOCKED-ON:``, ``CONTINUE:``) are not accepted until companion validation exists.
+_REPAIR_LINE_RE = re.compile(
+    r"^(?:NEXT: (?:pr-review [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|[A-Za-z][A-Za-z0-9_-]*)"
+    r"|STOP: done)$"
+)
+
+#: Reserved words a lone repaired ``NEXT:`` may not name: each needs companion lines or is retired.
+_REPAIR_REFUSED_NAMES = frozenset({"human", "none", "operator"})
+
+
+def is_control_line_only(addition: str) -> bool:
+    """Is ``addition`` exactly one routable control line, and nothing else?
+
+    The D4 acceptance check (PR #713 Obj-1-6, Obj-2-4): after stripping surrounding whitespace,
+    the addition is a single line matching :data:`_REPAIR_LINE_RE` — ``NEXT: <participant>``,
+    ``NEXT: pr-review <owner/repo#n>`` or ``STOP: done`` — that :func:`has_control_line` reads.
+    Pinned by tests/test_implementer_stall_observer.py::test_is_control_line_only.
+    """
+    text = addition.strip()
+    if "\n" in text or "\r" in text or not _REPAIR_LINE_RE.match(text):
+        return False
+    if text.startswith("NEXT: ") and text[len("NEXT: ") :].lower() in _REPAIR_REFUSED_NAMES:
+        return False
+    return has_control_line(text)
+
+
+#: D4's dedicated prompt (v2): asks only for the missing control line, not a new reply.
+CONTROL_LINE_REPAIR_PROMPT = (
+    "Your reply above did not end with a control line, so the conductor cannot route it. "
+    "Reply with ONLY the one control line it should have ended with: `NEXT: <participant name>` "
+    "or `STOP: done`. Nothing else: no other line, no repeat or change of the reply, and do not "
+    "run any tool."
+)
 
 
 def _read_float_env(name: str, default: float) -> float:
@@ -548,6 +831,9 @@ class ImplementerSdkAdapter:
         client_factory: Any = None,
         spawn_timeout_seconds: float | None = None,
         turn_timeout_seconds: float | None = None,
+        on_shutdown_unconfirmed: ShutdownUnconfirmedHook | None = None,
+        exit_on_unconfirmed_job: bool = False,
+        control_line_repair: bool = False,
         sdk_executable_path: str | None = None,
         job_module: Any = None,
         ledger_mcp: McpToolCaller | None = None,
@@ -555,6 +841,7 @@ class ImplementerSdkAdapter:
         ledger_journal: LedgerJournal | None = None,
         turn_launch_factory: Any = None,
         readonly_mcp: McpToolCaller | None = None,
+        etiquette: QuestionEtiquette | None = None,
     ) -> None:
         self._cwd = Path(cwd)
         # ADR-2026-12-06-26: when a Magickit client is given, each session also gets the
@@ -607,6 +894,12 @@ class ImplementerSdkAdapter:
             f"{obligations.render_role_obligations(Role.IMPLEMENTER)}\n\n"
             f"{_adr_index_block()}"
         )
+        # T-question-etiquette-obligations-and-jev PR-1: the QUESTION ETIQUETTE block is read at
+        # every spawn (= every turn), from the latest revision the docs clone has fetched, and
+        # appended to ``_system_prompt`` for that session only, so a revised canonical text
+        # reaches the loop without a restart once the clone has fetched it. ``None`` appends
+        # nothing.
+        self._etiquette = etiquette
         self._extra_env = dict(extra_env or {})
         self._client_factory = client_factory or _default_client_factory
         self._sessions: dict[SessionHandle, _Session] = {}
@@ -621,6 +914,15 @@ class ImplementerSdkAdapter:
                 _DEFAULT_SPAWN_TIMEOUT_SECONDS,
             )
         )
+        self._on_shutdown_unconfirmed: ShutdownUnconfirmedHook = (
+            on_shutdown_unconfirmed or _exit_shutdown_unconfirmed
+        )
+        # v6 §2 second entry: opt-in, set by the production wiring (loop_runner.build_implementer)
+        # so a test's fake job module that cannot confirm an exit never ends the test process.
+        self._exit_on_unconfirmed_job = exit_on_unconfirmed_job
+        # D4 (v6 §5): off until the auth route is confirmed as subscription (v4 §5). Nothing in the
+        # loop's composition root turns it on.
+        self._control_line_repair = control_line_repair
         self._turn_timeout_seconds = (
             turn_timeout_seconds
             if turn_timeout_seconds is not None
@@ -682,6 +984,7 @@ class ImplementerSdkAdapter:
         readonly_server: Any = None,
         telemetry: TurnTelemetryState | None = None,
         cc_session_uuid: str | None = None,
+        etiquette_block: str = "",
     ) -> ClaudeAgentOptions:
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
@@ -715,7 +1018,7 @@ class ImplementerSdkAdapter:
             "cwd": self._cwd,
             # Through a file, not ``--system-prompt``: this prompt carries the ADR index and
             # outgrew the Windows command-line limit on 2026-10-24 (see ``_command_line``).
-            "system_prompt": system_prompt_file(self._system_prompt),
+            "system_prompt": system_prompt_file(join_prompt(self._system_prompt, etiquette_block)),
             # Expose the implementer's built-in toolset. ``tools=[]`` DISABLES all
             # built-ins (SDK 0.1.77 → ``--tools ""``), so this list is what the
             # session can call — and, with no per-call guard, the only limit on it.
@@ -731,6 +1034,11 @@ class ImplementerSdkAdapter:
             # agent now — see the module docstring.
             "permission_mode": "bypassPermissions",
             "env": env,
+            # v5 §2 (observation only): partial stream events let the stall watch count a block
+            # that keeps growing as activity. The reply body is still built from complete
+            # ``AssistantMessage``s only (``_drain_reply`` ignores ``StreamEvent``), pinned by
+            # tests/test_implementer_stall_observer.py::test_partial_events_keep_reply_body.
+            "include_partial_messages": True,
             # Model / CLI binary, omitted entirely when neither was chosen
             # (see ``_cli_selection``).
             **cli_selection_kwargs(model=self._model, cli_path=self._cli_path),
@@ -745,6 +1053,13 @@ class ImplementerSdkAdapter:
             # D-1' Point-4: observe auto-compaction of this reused session (primary path only).
             hooks.update(precompact_hooks(telemetry))
         kwargs["hooks"] = hooks
+        # v4 §5: the auth route check — log whether the spawn env carries an API key (never the
+        # value). ``apiKeySource`` from the CLI's init message is logged by the stall watch.
+        logger.info(
+            "implementer.auth spawn_env_anthropic_api_key=%s base_url_set=%s",
+            "present" if spawn_env_has_api_key({**os.environ, **env}) else "absent",
+            "true" if env.get("ANTHROPIC_BASE_URL") else "false",
+        )
         if cc_session_uuid is not None:
             # Design v6 (T-duplicate-dispatch-onto-one-thread-has-no-detector): the CLI starts on
             # the caller's UUID (``--session-id``), so the value declared before spawn is the
@@ -799,11 +1114,15 @@ class ImplementerSdkAdapter:
                     f"cc_session_uuid {chosen_uuid!r} is not a UUID (role {role.value} on "
                     f"thread {thread_ref.thread_id})"
                 ) from exc
+        etiquette_block = (
+            "" if self._etiquette is None else await asyncio.to_thread(self._etiquette.render)
+        )
         options = self._make_options(
             ledger_server=None if ledger is None else ledger[1],
             readonly_server=self._readonly_for(role, ctx),
             telemetry=telemetry,
             cc_session_uuid=chosen_uuid,
+            etiquette_block=etiquette_block,
         )
         try:
             check_command_line(options)
@@ -995,14 +1314,70 @@ class ImplementerSdkAdapter:
         # ``adapter.turn_timeout``.
         observed_uuid: list[str] = []
         try:
-            prompt = _build_prompt(event, session.own_role)
+            # One monotonic deadline for the whole turn (PR #713 Obj-1-2): the absolute cutoff
+            # the prompt advertises, the query and the drain are all measured from ``started``.
+            started = time.monotonic()
+            deadline_mono = started + self._turn_timeout_seconds
+            deadline = datetime.now(UTC) + timedelta(seconds=self._turn_timeout_seconds)
+            prompt = _build_prompt(event, session.own_role) + "\n\n" + turn_deadline_block(deadline)
             log_prompt(event, prompt, session.telemetry)
-            await session.client.query(prompt)
-            body = await _drain_reply(
-                session.client,
-                turn_timeout_seconds=self._turn_timeout_seconds,
-                on_init=observed_uuid.append,
+            job_state = session.job_state
+            observer = StallObserver(session=handle.session_id)
+
+            def _finalize(completed: bool) -> None:
+                # Once only (``observer.closed`` is the one guard, PR #713 Obj-2 advisory 6), at
+                # the cutoff or at the end of the drain — before any shutdown-unconfirmed exit
+                # can skip ``finally`` (PR #713 Obj-1-3/1-4). Observation only: a failure here
+                # is logged and swallowed, never raised into the cancel path (Obj-2-3).
+                if observer.closed:
+                    return
+                try:
+                    observer.close(completed=completed)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        logger.warning("implementer.stall_watch close failed", exc_info=True)
+                try:
+                    activity = job_activity_fields(getattr(job_state, "handle", None))
+                    if activity is not None:
+                        # Reference only (v4 §1): never a progress signal.
+                        logger.info(
+                            "implementer.job_activity session=%s %s",
+                            handle.session_id,
+                            " ".join(f"{k}={v}" for k, v in activity.items()),
+                        )
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        logger.warning("implementer.job_activity failed", exc_info=True)
+
+            def _unconfirmed_query() -> NoReturn:
+                self._on_shutdown_unconfirmed("query", job_state)
+
+            def _unconfirmed() -> NoReturn:
+                self._on_shutdown_unconfirmed("drain", job_state)
+
+            await _run_bounded(
+                lambda: session.client.query(prompt),
+                deadline=deadline_mono,
+                on_unconfirmed=_unconfirmed_query,
+                what="SDK query",
             )
+            observer.start()
+            try:
+                body = await _drain_reply_bounded(
+                    _ObservedClient(session.client, observer),
+                    deadline=deadline_mono,
+                    on_init=observed_uuid.append,
+                    on_unconfirmed=_unconfirmed,
+                    on_expired=lambda: _finalize(False),
+                )
+            except BaseException:
+                _finalize(False)
+                raise
+            _finalize(True)
+            if self._control_line_repair and not has_control_line(body):
+                body = await self._repair_control_line(
+                    session, body, deadline_mono, _unconfirmed_query, _unconfirmed
+                )
             await log_context_usage(session.client, session.telemetry)
             await session.ctx.on_reply(
                 ReplyDraft(
@@ -1038,6 +1413,52 @@ class ImplementerSdkAdapter:
 
         session.last_active_at = datetime.now(UTC)
         session.state = SessionState.IDLE
+
+    async def _repair_control_line(
+        self,
+        session: _Session,
+        body: str,
+        deadline_mono: float,
+        on_unconfirmed_query: Callable[[], NoReturn],
+        on_unconfirmed_drain: Callable[[], NoReturn],
+    ) -> str:
+        """D4: one short follow-up query on a live session whose reply had no control line.
+
+        Runs after a normal ``ResultMessage`` and before the session is halted (Einstein msg-11887:
+        D4 before shutdown), inside the turn's one deadline: the query and the drain are each
+        bounded by that same absolute deadline (PR #713 Obj-1-2, Obj-4-1, pinned by
+        tests/test_implementer_shutdown_unconfirmed.py::
+        test_repair_with_crossed_turn_deadline_never_queries). One attempt only. The answer is
+        appended only when it is nothing but control lines (:func:`is_control_line_only`);
+        anything else, a failure, or a confirmed timeout returns the original body unchanged
+        (tests/test_implementer_stall_observer.py::test_control_line_repair_rejects_prose,
+        ::test_control_line_repair_timeout_keeps_original_body). An unconfirmed cancel still
+        takes the exit-7 path. Off by default (``control_line_repair``), pinned by
+        tests/test_implementer_stall_observer.py::test_control_line_repair_off_by_default.
+        """
+        try:
+            await _run_bounded(
+                lambda: session.client.query(CONTROL_LINE_REPAIR_PROMPT),
+                deadline=deadline_mono,
+                on_unconfirmed=on_unconfirmed_query,
+                what="control-line repair query",
+            )
+            addition = await _drain_reply_bounded(
+                session.client,
+                deadline=deadline_mono,
+                on_init=lambda _uuid: None,
+                on_unconfirmed=on_unconfirmed_drain,
+            )
+        except SdkTurnTimeoutError:
+            logger.warning("implementer.control_line_repair timed out; original reply kept")
+            return body
+        except Exception:
+            logger.warning("implementer.control_line_repair failed", exc_info=True)
+            return body
+        if not is_control_line_only(addition):
+            logger.warning("implementer.control_line_repair rejected: not control lines only")
+            return body
+        return f"{body.rstrip()}\n\n{addition.strip()}"
 
     async def halt(
         self,
@@ -1080,12 +1501,22 @@ class ImplementerSdkAdapter:
                 # halt error, and the close below runs whatever it did.
                 with contextlib.suppress(Exception):
                     session.exit_confirmed = (
-                        self._job_module.terminate_and_confirm_exit(session.job_state) is True
+                        self._job_module.terminate_and_confirm_exit(
+                            session.job_state, timeout_s=_JOB_EXIT_CONFIRM_S
+                        )
+                        is True
                     )
                 # Cleanup diagnostic only — do not override the halt
                 # error with a close diagnostic.
                 with contextlib.suppress(Exception):
                     self._job_module.close_handle(session.job_state)
+                if self._exit_on_unconfirmed_job and not session.exit_confirmed:
+                    # v6 §2: the Job was terminated once above; its process count did not read
+                    # 0, so a writer may still be touching the clone. Exit 7 keeps the sweep
+                    # wrapper from running slot-finish (SlotSaver) over it. Pinned by
+                    # tests/test_implementer_shutdown_unconfirmed.py::
+                    #     test_halt_with_unconfirmed_job_calls_unconfirmed_hook
+                    self._on_shutdown_unconfirmed("job", None)
         if halt_error is not None:
             session.state = SessionState.FAILED
             session.error = ErrorInfo(

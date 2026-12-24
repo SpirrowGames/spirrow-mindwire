@@ -76,6 +76,10 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     # when it does not clear, the stall watchdog's STALLED notice is the stop.
     StopReason.BUDGET_YIELD: None,
     StopReason.BUDGET_CUT: None,
+    # Not in §6.3 (T-secretary-guard-carveout msg-13435 §1). The turn ledger could not save the
+    # role turn's launch_attempt: like BUDGET_YIELD, the head is unchanged and the next tick
+    # re-runs it; when it does not clear, the stall watchdog's STALLED notice is the stop.
+    StopReason.LEDGER_YIELD: None,
     # Not in §6.3. A merge waiting on the PR list, not a stall; 1b resumes it.
     StopReason.MERGE_WAIT: None,
     # Not in §6.3 (T-merged-pr-fact-never-reaches-design-thread). The PR was already merged or
@@ -83,6 +87,9 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     StopReason.PR_SETTLED: None,
     # Not in §6.3. Its notice ends ``NEXT: human``, so it is read as a human stop like HUMAN.
     StopReason.SELF_HANDOFF: None,
+    # Not in §6.3 (T-naysayer-go-to-implementer-stalls-without-stop-record). A design go sent to
+    # a person for approval: read as a human stop ("承認待ち"), not a stall.
+    StopReason.GO_GATE: None,
     # Not in §6.3 (T-next-operator-is-silent). A valid ``NEXT: operator`` park, not a stall: the
     # head ends on the reserved token, so the board reads it as operator work via ``parked_lane``.
     StopReason.OPERATOR_WORK: None,
@@ -100,6 +107,10 @@ STOP_KIND_BY_STOP_REASON: dict[StopReason, StopKind | None] = {
     # the run exits 13 before any role is spawned, the sweep reverts the launch and retries the
     # same head next tick. Not a stall of the thread (counting it as one was the bug).
     StopReason.PREFLIGHT_REFUSED: None,
+    # Not in §6.3 (T-session-board-recover-without-claim-store D-1). The session board claim did
+    # not clear, so no role was spawned; the board decides when it clears, not the head, and the
+    # sweep retries on the ordinary backoff. Not a stall of the thread.
+    StopReason.CLAIM_REFUSED: None,
     StopReason.EMPTY: StopKind.EMPTY_THREAD,
     # These three reach ``stalled`` only when J-STALL sends them there; when it sends them to
     # ``ready_for_human`` the value is unused.

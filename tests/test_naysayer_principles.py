@@ -98,7 +98,7 @@ def test_load_principles_is_verbatim_with_all_five() -> None:
 
 
 def test_principles_version_parsed() -> None:
-    assert principles_version() == EXPECTED_PRINCIPLES_VERSION == 2
+    assert principles_version() == EXPECTED_PRINCIPLES_VERSION == 3
 
 
 def test_objection_classes_are_read_from_the_sot() -> None:

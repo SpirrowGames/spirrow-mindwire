@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from spirrow_mindwire import cli
@@ -49,6 +50,22 @@ def test_unconfigured_host_is_a_no_op(
 def test_request_mode_is_refused_without_a_magickit_adapter(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    cfg = _config(tmp_path, executor=True)
+    code = _main(["executor-tick", "--config", str(cfg), "--state-dir", str(tmp_path / "s")])
+    assert code == executor_tick_cli.EXIT_REFUSED
+    assert "--report-only" in capsys.readouterr().err
+
+
+def test_request_mode_refusal_sends_no_http_with_the_request_port_present(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 37 advisory 2: with ``HttpRequestPort`` in the build, request mode is still refused
+    before any HTTP client is made, so no claim is sent (until 4c-3c lifts the refusal)."""
+
+    def _no_http(*args: object, **kwargs: object) -> None:
+        raise AssertionError("no HTTP client expected")
+
+    monkeypatch.setattr(httpx, "Client", _no_http)
     cfg = _config(tmp_path, executor=True)
     code = _main(["executor-tick", "--config", str(cfg), "--state-dir", str(tmp_path / "s")])
     assert code == executor_tick_cli.EXIT_REFUSED

@@ -548,7 +548,6 @@ async def test_visibility_is_close_only(tmp_path: Path) -> None:
         tmp_path,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: mcp,
         visibility=vis,
     )
@@ -1595,6 +1594,18 @@ def _declared_repo(tmp_path: Path) -> Path:
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     (repo_dir / ".mindwire-gate").write_text("#!/usr/bin/env bash\nexit 0\n")
+    # A committed HEAD gives the verdict a full sha; without it the tick
+    # records ``close_skipped`` and never reaches the close path
+    # (T-sweeper-cannot-close-its-own-system-alerts msg-11937 §2).
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "tests@spirrow-mindwire.invalid"],
+        ["config", "user.name", "gate-bootstrap tests"],
+        ["config", "commit.gpgsign", "false"],
+        ["add", ".mindwire-gate"],
+        ["commit", "-q", "-m", "declare gate"],
+    ):
+        subprocess.run(["git", "-C", str(repo_dir), *args], check=True, capture_output=True)
     return repo_dir
 
 
@@ -1628,7 +1639,6 @@ async def test_precheck_absent_thread_is_a_no_op_not_a_failure(tmp_path: Path) -
         repo_dir,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: mcp,
         visibility=vis,
     )
@@ -1677,7 +1687,6 @@ async def test_precheck_read_fault_reports_through_the_unified_surface(tmp_path:
         repo_dir,
         owner=DEFAULT_SWEEPER_OWNER,
         mcp_url=None,
-        merge_commit_sha=None,
         mcp_factory=lambda _url: mcp,
         visibility=vis,
     )

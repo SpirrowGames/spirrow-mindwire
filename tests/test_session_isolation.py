@@ -44,6 +44,7 @@ _ADAPTERS_DIR = Path(__file__).resolve().parents[1] / "src" / "spirrow_mindwire"
 _NOT_SDK_BACKED: dict[str, str] = {
     "__init__.py": "package marker; defines no adapter",
     "_sdk_result.py": "parses an SDK result object; spawns nothing",
+    "_stall_observer.py": "observes a turn's SDK message stream; spawns nothing",
     "_session_isolation.py": "this module IS the policy",
     "_env_scrub.py": (
         "builds the env-override dict an adapter splats into its options.env; constructs no "
