@@ -138,6 +138,7 @@ from .config import (
     resolve_continuation_ledger_path,
     resolve_thread_references_index_path,
     resolve_tier_c_decisions_log_path,
+    resolve_tier_c_send_log_path,
     resolve_tierc_annotations_path,
     resolve_tierc_docs_clone,
     resolve_tierc_rules_snapshot_dir,
@@ -920,7 +921,12 @@ def _build_dispatcher(
             naysayer = build_naysayer(repo_dir, obligations=obligations, etiquette=etiquette)
 
     registry = build_registry(proposer=proposer, implementer=implementer, naysayer=naysayer)
-    gateway = MagickitChatroomGateway(mcp, roster=roster)
+    gateway = MagickitChatroomGateway(
+        mcp,
+        roster=roster,
+        send_tier_c=settings.tierc_gate.send_tier_c,
+        tier_c_send_log=resolve_tier_c_send_log_path(settings),
+    )
     # SPEC-2026-09-20-pin-hardening-and-id-audit §2.1 D-32 / D-39: the
     # dispatcher writes `.mindwire/pin` before every implementer / naysayer
     # dispatch. The pin lives at ``<repo_root>/.mindwire/pin``, so the writer
