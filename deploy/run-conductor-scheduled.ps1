@@ -9666,17 +9666,23 @@ try {
         # Only when the revert FAILED does the run keep the generic exit-1 path below.
         if ($code -eq $NaysayerBackendHeldExitCode) {
             $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
-            if ($revert.ok) {
+            # The state transition itself lives in Invoke-NaysayerHeldTransition (deploy/lib/
+            # NaysayerHold.ps1), exercised by tests/Test-NaysayerHold.ps1; only the sweep-owned side
+            # effects (counters, quarantine record, notices, logs) stay here.
+            $nhNow = (Get-Date).ToUniversalTime()
+            $nhT = Invoke-NaysayerHeldTransition -RevertOk ([bool]$revert.ok) -HoldState $naysayerHoldState `
+                -PendingRetries $retryState.pending -Key $cand.key -Project $cand.project -ThreadId $cand.thread_id `
+                -Payload (Get-NaysayerHeldPayload -Output $output) -NowUtc $nhNow
+            if ($nhT.handled) {
                 $dispositions[$cand.key] = 'naysayer-held'
-                if ($retryState.pending.ContainsKey($cand.key)) {
+                if ($nhT.retry_kept) {
                     $retryLaunched--
                     Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — retry-pending kept, retry not consumed"
                 }
-                $nhNow = (Get-Date).ToUniversalTime()
-                $nhRec = Update-NaysayerHoldEpisode -State $naysayerHoldState -Key $cand.key -Project $cand.project `
-                    -ThreadId $cand.thread_id -Payload (Get-NaysayerHeldPayload -Output $output) -NowUtc $nhNow
-                if (Test-NaysayerHoldCapReached -Record $nhRec -NowUtc $nhNow) {
-                    # The hold that used up the cap: quarantine now (D-4), the episode ends with it.
+                $nhRec = $nhT.record
+                if ($nhT.cap) {
+                    # The hold that used up the cap: quarantine now (D-4); the helper already ended
+                    # the episode and dropped the pending retry.
                     $dispositions[$cand.key] = 'naysayer-hold-cap'
                     $nhNowIso = $nhNow.ToString('o')
                     $quarantineState[$cand.key] = New-QuarantineRecord `
@@ -9686,21 +9692,17 @@ try {
                         -FailureClass (Get-NaysayerHoldFailureClass -Record $nhRec) `
                         -LastFailureAt $nhNowIso -ConsecutiveFailures ([int]$nhRec.attempts)
                     $newlyQuarantined++
-                    [void]$naysayerHoldState.Remove($cand.key)
-                    [void]$retryState.pending.Remove($cand.key)
                     $nhQuarantineKey = '__quarantine__/' + $cand.key
                     Send-StopNotificationIfChanged -State $notifyState -Key $nhQuarantineKey `
                         -Signature "${nhNowIso}:${code}:naysayer_backend_held" `
                         -Message (Get-NaysayerHoldCapMessage -Key $cand.key -Record $nhRec -NowUtc $nhNow)
+                    Save-JsonState -Path $notifyStatePath -State $notifyState
                     Write-Log "naysayer-hold-cap→quarantined $($cand.key): exit=$code lexora_reason=$($nhRec.last_reason) attempts=$($nhRec.attempts) first_at=$($nhRec.first_at)"
                 }
                 else {
                     Write-Log "naysayer-held $($cand.key): exit=$code role=$($nhRec.role) lexora_reason=$($nhRec.last_reason) — LAUNCH reverted (not counted), no quarantine, retry-pending untouched; hold $($nhRec.attempts) since $($nhRec.first_at), next attempt at $($nhRec.next_at), deadline $($nhRec.deadline); sweep CONTINUES"
                 }
                 Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
-                # D-4: the host-wide one-hour notice. The wrapper's own notice (not left to the
-                # stall-ledger, which this design does not change).
-                Save-JsonState -Path $notifyStatePath -State $notifyState
                 continue
             }
             Write-Log "WARN naysayer-held $($cand.key): LAUNCH commit NOT reverted — $($revert.error); the run WAS counted, so it takes the generic exit-1 path (retry, then quarantine)"

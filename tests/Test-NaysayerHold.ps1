@@ -144,6 +144,39 @@ Check 'notice: after the set emptied, a new episode starts a new signature' (Iso
 $rt = ConvertTo-NaysayerHoldState -State (($st7 | ConvertTo-Json -Depth 5) | ConvertFrom-Json)
 Check 'round-trip keeps set_id' (Iso $t0.AddHours(3)) $rt['p/c'].set_id
 
+# --- the exit-16 transition (Invoke-NaysayerHeldTransition; PR-gate r1 #5) ------------------------------
+# Failed revert: nothing changes, the generic exit-1 path takes it.
+$tsH = @{}; $tsP = @{ 'p/t' = @{ attempt = 1 } }
+$tr = Invoke-NaysayerHeldTransition -RevertOk $false -HoldState $tsH -PendingRetries $tsP -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $quota -NowUtc $t0
+Check 'transition: a failed revert is not handled' $false $tr.handled
+Check 'transition: a failed revert records no episode' 0 $tsH.Count
+Check 'transition: a failed revert leaves the pending retry' $true $tsP.ContainsKey('p/t')
+Check 'transition: a failed revert is not a cap' $false $tr.cap
+# Reverted, with a pending retry: retry kept (un-counted), episode recorded, no cap.
+$tr = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH -PendingRetries $tsP -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $quota -NowUtc $t0
+Check 'transition: a reverted hold is handled' $true $tr.handled
+Check 'transition: a pending retry is reported kept' $true $tr.retry_kept
+Check 'transition: the pending retry stays in place' $true $tsP.ContainsKey('p/t')
+Check 'transition: the hold is recorded' 1 $tsH['p/t'].attempts
+Check 'transition: the record is returned' 'quota_hold' $tr.record.last_reason
+Check 'transition: one hold is not a cap' $false $tr.cap
+# Reverted, no pending retry: nothing to un-count.
+$tsH2 = @{}
+$tr = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH2 -PendingRetries @{} -Key 'p/u' -Project 'p' -ThreadId 'u' -Payload $fail -NowUtc $t0
+Check 'transition: no pending retry -> retry_kept false' $false $tr.retry_kept
+Check 'transition: no pending retry -> still recorded' 1 $tsH2['p/u'].attempts
+# The hold that reaches the deadline: cap, episode ended, pending retry dropped.
+$tr = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH -PendingRetries $tsP -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $fail -NowUtc $t0.AddHours(6)
+Check 'transition: the hold at the deadline is a cap' $true $tr.cap
+Check 'transition: the cap ends the episode' $false $tsH.ContainsKey('p/t')
+Check 'transition: the cap drops the pending retry' $false $tsP.ContainsKey('p/t')
+Check 'transition: the cap record carries the last reason' 'lexora_failure_hold' (Get-NaysayerHoldFailureClass -Record $tr.record)
+# The 30th hold: cap by count.
+$tsH3 = @{}; $t30 = $null
+for ($n = 1; $n -le 30; $n++) { $t30 = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH3 -PendingRetries @{} -Key 'p/v' -Project 'p' -ThreadId 'v' -Payload $quota -NowUtc $t0.AddMinutes($n) }
+Check 'transition: the 30th hold is a cap' $true $t30.cap
+Check 'transition: the 30th hold record counts 30' 30 $t30.record.attempts
+
 # --- the state round-trips through the JSON file (Get-JsonState turns ISO strings into [datetime]) ------
 $json = $st6 | ConvertTo-Json -Depth 5
 $back = ConvertTo-NaysayerHoldState -State ($json | ConvertFrom-Json)
@@ -164,15 +197,20 @@ Check 'exit-16 branch exists' $true ($branch -ge 0)
 Check 'D-3a: exit-16 branch is above the generic non-zero branch' $true ($branch -ge 0 -and $generic -gt $branch)
 $branchText = $sweepText.Substring($branch, $generic - $branch)
 Check 'D-3a: the exit-16 branch reverts the LAUNCH' $true ($branchText -like '*Invoke-HeadSkipRevertLaunch*')
-Check 'D-3a: the exit-16 branch leaves retry-pending (retry not consumed)' $true ($branchText -like '*retry not consumed*')
-Check 'D-3a: the exit-16 branch records the episode' $true ($branchText -like '*Update-NaysayerHoldEpisode*')
-Check 'D-4: the exit-16 branch checks the cap' $true ($branchText -like '*Test-NaysayerHoldCapReached*')
 Check 'D-4: the cap quarantines with the lexora failure class' $true ($branchText -like '*Get-NaysayerHoldFailureClass*')
-Check 'D-3a: a failed revert falls to the generic path' $true ($branchText -like '*takes the generic exit-1 path*')
 Check 'D-3a: the exit-16 branch never registers a retry failure' $false ($branchText -like '*Register-CandidateFailure*')
+# PR-gate r1 #5: minimal wiring of the helper; the behaviour is tested on the helper below.
+Check 'D-3a: the branch hands the revert result to the transition' $true $branchText.Contains('Invoke-NaysayerHeldTransition -RevertOk ([bool]$revert.ok)')
+Check 'D-3a: the branch passes the live retry-pending table' $true ($branchText -like '*-PendingRetries $retryState.pending*')
+Check 'D-3a: a kept retry is un-counted' $true ($branchText -match 'if \(\$nhT\.retry_kept\) \{\s*\$retryLaunched--')
+Check 'D-4: a cap transition writes a quarantine record' $true ($branchText -match 'if \(\$nhT\.cap\) \{[\s\S]*?\$quarantineState\[\$cand\.key\] = New-QuarantineRecord')
+$handledEnd = $branchText.IndexOf('Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState')
+$warnAt = $branchText.IndexOf('WARN naysayer-held')
+Check 'D-3a: the handled path continues before the failed-revert WARN' $true ($handledEnd -ge 0 -and $warnAt -gt $handledEnd -and ($branchText.Substring($handledEnd, $warnAt - $handledEnd) -match '\bcontinue\b'))
+Check 'D-3a: nothing between the failed-revert WARN and the generic branch skips it' $false ($warnAt -ge 0 -and ($branchText.Substring($warnAt) -match '\b(continue|break|return)\b'))
 $preLaunch = Index-Of 'Get-NaysayerHoldDisposition -State $naysayerHoldState'
 $commitLaunch = Index-Of 'Invoke-HeadSkipCommitLaunch -'
-Check 'Obj-1-1: the deadline is judged before the launch on every tick' $true ($preLaunch -ge 0 -and ($commitLaunch -lt 0 -or $preLaunch -lt $sweepText.LastIndexOf('Invoke-HeadSkipCommitLaunch')))
+Check 'Obj-1-1: the deadline is judged before the launch commit' $true ($preLaunch -ge 0 -and $commitLaunch -gt $preLaunch)
 Check 'D-3b: exit 0 / 2 end the episode in the sweep' $true ((Index-Of 'Test-NaysayerHoldEpisodeOver -ExitCode $code') -ge 0)
 Check 'D-3b: a quarantined thread has no episode' $true ((Index-Of '-not $quarantineState.ContainsKey($_.key)') -ge 0)
 

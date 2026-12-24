@@ -250,3 +250,26 @@ function Remove-NaysayerHoldNotCandidates {
     }
     return ,$removed
 }
+
+# The exit-16 state transition of one candidate (D-3a / D-4), apart from the sweep's own side effects.
+#   * RevertOk false: nothing changes; handled=$false and the run takes the generic exit-1 path
+#     (the LAUNCH was counted, so it must be accounted as an ordinary failure).
+#   * RevertOk true: handled=$true; retry_kept says a pending retry exists and is left in place (the
+#     caller un-counts the retry launch); the hold is recorded in the episode; cap=$true when that
+#     hold used up the 6 h / 30 holds, in which case the episode is ended and the pending retry
+#     dropped here (the caller writes the quarantine record).
+# Pinned by tests/Test-NaysayerHold.ps1 'transition: ...'.
+function Invoke-NaysayerHeldTransition {
+    param([bool]$RevertOk, [hashtable]$HoldState, [hashtable]$PendingRetries, [string]$Key,
+          [string]$Project, [string]$ThreadId, [hashtable]$Payload, [datetime]$NowUtc)
+    if (-not $RevertOk) { return @{ handled = $false; retry_kept = $false; cap = $false; record = $null } }
+    $retryKept = ($null -ne $PendingRetries -and $PendingRetries.ContainsKey($Key))
+    $rec = Update-NaysayerHoldEpisode -State $HoldState -Key $Key -Project $Project -ThreadId $ThreadId `
+        -Payload $Payload -NowUtc $NowUtc
+    $cap = Test-NaysayerHoldCapReached -Record $rec -NowUtc $NowUtc
+    if ($cap) {
+        [void]$HoldState.Remove($Key)
+        if ($null -ne $PendingRetries) { [void]$PendingRetries.Remove($Key) }
+    }
+    return @{ handled = $true; retry_kept = $retryKept; cap = $cap; record = $rec }
+}
