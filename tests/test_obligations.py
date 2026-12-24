@@ -635,6 +635,31 @@ def test_obl_spec_pin_body_matches_landed_spec_section_4_1() -> None:
     )
 
 
+def test_obl_spec_pin_body_states_omitted_mode_is_resolved() -> None:
+    """OBL-SPEC-PIN says, in its own text, that a pin with no `mode` is resolved.
+
+    SPEC-2026-09-20 §3-A makes `mode` optional with default `resolved`, but
+    the r7 body named only an unknown value (MISSING_FIELD) and `bootstrap`,
+    so a valid resolved pin with no `mode` could not be decided from the
+    body alone (A-32) and an agent halted on one (spirrow-lexora
+    T-syntax-units-api msg-1497; spirrow-mindwire
+    T-resolved-spec-pin-without-mode-is-rejected, r8). Whitespace is
+    normalised so a permitted re-wrap of the body does not break this check
+    (Einstein advisory on that thread); the byte-exact §4-1 match and the
+    body_sha256 pin stay the strict checks.
+    """
+    manifest = load_manifest()
+    entries = [o for o in manifest.obligations if o.id == "OBL-SPEC-PIN"]
+    assert len(entries) == 1, "OBL-SPEC-PIN must appear exactly once"
+    normalised = " ".join(entries[0].body.split())
+    assert "A pin with no `mode` field at all is a resolved pin" in normalised
+    # The unknown-value rule is kept: an absent field is the only default.
+    assert (
+        "A pin whose `mode` field carries any value other than `resolved` or "
+        "`bootstrap` is also MISSING_FIELD"
+    ) in normalised
+
+
 def test_extract_yaml_block_stops_at_h1_boundary() -> None:
     """The extractor must stop at an H1 heading, not silently cross it.
 

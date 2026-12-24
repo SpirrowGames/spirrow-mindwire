@@ -13,6 +13,7 @@ Test numbers follow the design (Bohr msg-11438 / msg-11440 v0.2).
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from test_conductor_core import (
     _ROSTER,
     _conductor,
     _FakeChatroomMcp,
+    _NoMsgIdForAuthorsMcp,
     _rollup,
     _ScriptedDispatcher,
     _ScriptedPrGate,
@@ -233,6 +235,28 @@ async def test_4a_renomination_after_a_merge_promotion_goes_to_the_human_once() 
     assert MERGE_SELF_MARK not in body and MERGE_WAIT_MARK not in body
     assert body.rstrip().endswith("NEXT: human")
     assert outcome.stop_reason is StopReason.HUMAN
+
+
+@pytest.mark.anyio
+async def test_landed_already_reviewed_note_posts_no_extra_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # msg-13235 round 2 (pr_gate_escalated): the already-reviewed note landed on the non-merge
+    # route, so it explains the stop — no conductor notice is added and the note is the last msg.
+    mcp = _FakeChatroomMcp()
+    _seed_triaged(mcp)
+    gate = _BaseReadingGate(mcp, "develop")
+    await _run(mcp, gate)
+    mcp.seed(author="Heisenberg", content=f"merge failed?\n\nNEXT: pr-review {_PR}")
+    before = len(mcp.posts)
+    with caplog.at_level(logging.INFO):
+        outcome, _ = await _run(mcp, gate)
+    assert outcome.stop_reason is StopReason.HUMAN
+    (note,) = mcp.posts[before:]
+    assert note["author"] == RELAY_AUTHOR
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
+    (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    assert "detail=pr_gate_escalated" in line.split()
 
 
 @pytest.mark.anyio
@@ -547,3 +571,27 @@ async def test_the_r6_note_to_the_human_after_a_promotion_is_already_reviewed() 
     result = classify_human_stop(note["author"], note["content"])
     assert result.kind is HumanStop.ALREADY_REVIEWED
     assert result.pr_ref == _PR
+
+
+@pytest.mark.anyio
+async def test_merge_note_that_did_not_land_posts_the_unrouted_notice() -> None:
+    # msg-13237 Obj-18-2. The R6 MERGE route is chosen only when there is an implementer
+    # (``_post_already_reviewed_note``: ``relay_route is RelayRoute.MERGE and implementer``), so
+    # on that route the reachable pr_gate_unrouted stop is the note coming back without a msg_id.
+    # The note's post still stands in the thread; ONE new conductor notice follows it, is the
+    # stop's last msg, and says the note's posting could not be confirmed (no msg_id).
+    mcp = _NoMsgIdForAuthorsMcp(RELAY_AUTHOR)
+    _seed_triaged(mcp)
+    gate = _BaseReadingGate(mcp, "develop")
+    outcome, disp = await _run(mcp, gate)
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert disp.dispatches == []
+    note, notice = mcp.posts
+    assert note["author"] == RELAY_AUTHOR
+    assert render_merge_self_line(_PR, _HEAD) in note["content"]
+    assert notice["author"] == "conductor-relay"
+    assert (
+        "既にレビュー済みの注記の msg_id を取得できず、投稿を確認できなかった" in notice["content"]
+    )
+    assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]

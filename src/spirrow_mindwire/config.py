@@ -750,6 +750,15 @@ class NaysayerGatingConfig(_StrictModel):
     loop) — instead of spending another Gemini review. Bounds the long re-review tail. Env:
     ``MINDWIRE_NAYSAYER_GATING__MAX_REVIEW_ROUNDS=4``."""
 
+    final_check: bool = True
+    """The post-cap final check (T-pr-gate-cap-final-closure-check, Takahito msg-12644 D-1..D-4).
+    When the cap is reached and the author pushed a new head, the naysayer judges once whether
+    the open blocking objections are fixed as their fix_min / fix_cut proposed: APPROVE, or a
+    COMMENT that hands the PR to the human (Tier-C dispute). Acts only when
+    ``max_review_rounds > 0``, ``shadow`` is false and the review outbox is wired; otherwise, and
+    when false, the cap escalation is exactly as before. Env:
+    ``MINDWIRE_NAYSAYER_GATING__FINAL_CHECK=false``."""
+
     review_max_tokens: int | None = Field(default=None, ge=1)
     """Output-token budget for the pass-1 review call (critique + VERDICT). ``None`` (the default)
     keeps the driver's built-in default. A reasoning-model reviewer spends part of this budget on
