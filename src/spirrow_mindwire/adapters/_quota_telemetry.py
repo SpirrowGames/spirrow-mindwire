@@ -58,7 +58,6 @@ discarded — pinned by
 The deadline starts when the flush is called and covers formatting, which runs on the writer
 thread one observation at a time, with the deadline checked before formatting each line and
 again before writing it — pinned by
-``tests/test_quota_telemetry.py::test_a_slow_formatter_stays_inside_the_budget`` and
 ``tests/test_quota_telemetry.py::test_an_expired_slow_batch_frees_the_writer_for_the_next``.
 A write or a formatting step already started when its deadline passes is not interrupted:
 that one line may still be written late, and the writer thread waits on it.

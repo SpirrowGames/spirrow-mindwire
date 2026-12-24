@@ -564,7 +564,17 @@ def test_a_readerless_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
     )
     t.start()
     t.join(timeout=2)
-    assert not t.is_alive(), "opening a readerless FIFO blocked"
+    blocked = t.is_alive()
+    if blocked:
+        # Regression path: the worker is stuck in os.open holding _sink_lock. Give the FIFO a
+        # reader so that open returns, let the worker finish (it then refuses the FIFO), and
+        # only then fail, so the autouse fixture's teardown can take the lock (Obj-4-1).
+        reader = os.open(fifo, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            t.join(timeout=5)
+        finally:
+            os.close(reader)
+    assert not blocked, "opening a readerless FIFO blocked"
     assert result == [None]
     assert qt._sink_fd is None
 
