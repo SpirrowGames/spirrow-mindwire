@@ -9672,12 +9672,18 @@ try {
             $nhNow = (Get-Date).ToUniversalTime()
             $nhT = Invoke-NaysayerHeldTransition -RevertOk ([bool]$revert.ok) -HoldState $naysayerHoldState `
                 -PendingRetries $retryState.pending -Key $cand.key -Project $cand.project -ThreadId $cand.thread_id `
-                -Payload (Get-NaysayerHeldPayload -Output $output) -NowUtc $nhNow
+                -Payload (Get-NaysayerHeldPayload -Output $output) -NowUtc $nhNow `
+                -EndedKeys @($quarantineState.Keys)
             if ($nhT.handled) {
                 $dispositions[$cand.key] = 'naysayer-held'
-                if ($nhT.retry_kept) {
+                if ($nhT.retry_was_pending) {
                     $retryLaunched--
-                    Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — retry-pending kept, retry not consumed"
+                    if ($nhT.retry_kept) {
+                        Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — retry-pending kept, retry not consumed"
+                    }
+                    else {
+                        Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — launch not counted; retry-pending dropped by the hold cap"
+                    }
                 }
                 $nhRec = $nhT.record
                 if ($nhT.cap) {

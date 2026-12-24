@@ -156,6 +156,7 @@ Check 'transition: a failed revert is not a cap' $false $tr.cap
 $tr = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH -PendingRetries $tsP -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $quota -NowUtc $t0
 Check 'transition: a reverted hold is handled' $true $tr.handled
 Check 'transition: a pending retry is reported kept' $true $tr.retry_kept
+Check 'transition: a pending retry is reported pending' $true $tr.retry_was_pending
 Check 'transition: the pending retry stays in place' $true $tsP.ContainsKey('p/t')
 Check 'transition: the hold is recorded' 1 $tsH['p/t'].attempts
 Check 'transition: the record is returned' 'quota_hold' $tr.record.last_reason
@@ -164,12 +165,24 @@ Check 'transition: one hold is not a cap' $false $tr.cap
 $tsH2 = @{}
 $tr = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH2 -PendingRetries @{} -Key 'p/u' -Project 'p' -ThreadId 'u' -Payload $fail -NowUtc $t0
 Check 'transition: no pending retry -> retry_kept false' $false $tr.retry_kept
+Check 'transition: no pending retry -> retry_was_pending false' $false $tr.retry_was_pending
 Check 'transition: no pending retry -> still recorded' 1 $tsH2['p/u'].attempts
 # The hold that reaches the deadline: cap, episode ended, pending retry dropped.
 $tr = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsH -PendingRetries $tsP -Key 'p/t' -Project 'p' -ThreadId 't' -Payload $fail -NowUtc $t0.AddHours(6)
 Check 'transition: the hold at the deadline is a cap' $true $tr.cap
 Check 'transition: the cap ends the episode' $false $tsH.ContainsKey('p/t')
 Check 'transition: the cap drops the pending retry' $false $tsP.ContainsKey('p/t')
+Check 'transition: the cap still un-counts the reverted retry launch' $true $tr.retry_was_pending
+Check 'transition: the cap does not report the retry as kept (r2 #2)' $false $tr.retry_kept
+# PR-gate r2 #1: A (notified, then quarantined this sweep, not yet removed) is not a set member.
+$tsA = @{}; $tsAP = @{}
+[void](Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsA -PendingRetries $tsAP -Key 'p/a' -Project 'p' -ThreadId 'a' -Payload $quota -NowUtc $t0)
+$trB = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsA -PendingRetries $tsAP -Key 'p/b' -Project 'p' -ThreadId 'b' -Payload $quota -NowUtc $t0.AddHours(2) -EndedKeys @('p/a')
+Check 'set: an ended (quarantined) episode is not inherited' (Iso $t0.AddHours(2)) $trB.record.set_id
+[void]$tsA.Remove('p/a')
+Check 'set: the later notice has a new signature' (Iso $t0.AddHours(2)) (Get-NaysayerHoldNotice -State $tsA -NowUtc $t0.AddHours(3)).signature
+$trC = Invoke-NaysayerHeldTransition -RevertOk $true -HoldState $tsA -PendingRetries $tsAP -Key 'p/c' -Project 'p' -ThreadId 'c' -Payload $quota -NowUtc $t0.AddHours(2.5)
+Check 'set: a live member is still inherited' (Iso $t0.AddHours(2)) $trC.record.set_id
 Check 'transition: the cap record carries the last reason' 'lexora_failure_hold' (Get-NaysayerHoldFailureClass -Record $tr.record)
 # The 30th hold: cap by count.
 $tsH3 = @{}; $t30 = $null
@@ -202,7 +215,8 @@ Check 'D-3a: the exit-16 branch never registers a retry failure' $false ($branch
 # PR-gate r1 #5: minimal wiring of the helper; the behaviour is tested on the helper below.
 Check 'D-3a: the branch hands the revert result to the transition' $true $branchText.Contains('Invoke-NaysayerHeldTransition -RevertOk ([bool]$revert.ok)')
 Check 'D-3a: the branch passes the live retry-pending table' $true ($branchText -like '*-PendingRetries $retryState.pending*')
-Check 'D-3a: a kept retry is un-counted' $true ($branchText -match 'if \(\$nhT\.retry_kept\) \{\s*\$retryLaunched--')
+Check 'D-3a: a reverted retry launch is un-counted' $true ($branchText -match 'if \(\$nhT\.retry_was_pending\) \{\s*\$retryLaunched--')
+Check 'r2 #1: the branch passes the quarantined keys as ended' $true $branchText.Contains('-EndedKeys @($quarantineState.Keys)')
 Check 'D-4: a cap transition writes a quarantine record' $true ($branchText -match 'if \(\$nhT\.cap\) \{[\s\S]*?\$quarantineState\[\$cand\.key\] = New-QuarantineRecord')
 $handledEnd = $branchText.IndexOf('Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState')
 $warnAt = $branchText.IndexOf('WARN naysayer-held')

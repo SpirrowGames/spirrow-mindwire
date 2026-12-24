@@ -2,14 +2,17 @@
 # (Bohr msg-11757 v1 / msg-11759 v2 / msg-11761 v2.1, go Einstein msg-11762).
 #
 # When mindwire-loop exits $NaysayerBackendHeldExitCode (16), the run was ended by the naysayer's
-# Lexora backend answering 502 with a transient hold (quota_hold / failure_hold) before anything was
-# posted. The sweep does not quarantine it: it reverts the LAUNCH, leaves retry-pending alone and
+# Lexora backend answering 502 with a transient hold (quota_hold / failure_hold) before the held
+# naysayer call posted anything (posts by other roles earlier in the same run are not covered). The sweep does not quarantine it: it reverts the LAUNCH, leaves retry-pending alone and
 # waits, keeping ONE episode per thread in state\naysayer-hold.json (D-3a). This file holds the pure
 # part of that: the state shape, the schedule, the cap, the end-of-episode rule and the notice. The
 # sweep (deploy/run-conductor-scheduled.ps1) does the I/O. tests/Test-NaysayerHold.ps1 pins it.
 #
 # Episode record, one per candidate key:
-#   @{ first_at; deadline; last_at; next_at; attempts; last_reason; role; hold_until; project; thread_id }
+#   @{ set_id; first_at; deadline; last_at; next_at; attempts; last_reason; role; hold_until; project;
+#      thread_id }
+# * set_id names the run of overlapping episodes the record belongs to; the host-wide notice's
+#   signature (Get-NaysayerHoldSetId / Get-NaysayerHoldNotice).
 # * first_at / deadline / attempts are kept when the reason changes (quota_hold -> failure_hold):
 #   the episode belongs to the thread, not to the reason (Obj-1-2).
 # * deadline = first_at + $NaysayerHoldMaxWait, persisted, and evaluated on EVERY tick the
@@ -108,7 +111,7 @@ function ConvertTo-NaysayerHoldState {
 # next_at = min(max(now + backoff, hold_until), deadline) (Obj-1-1). Pure apart from mutating $State.
 function Update-NaysayerHoldEpisode {
     param([hashtable]$State, [string]$Key, [string]$Project, [string]$ThreadId, [hashtable]$Payload,
-          [datetime]$NowUtc)
+          [datetime]$NowUtc, [string[]]$EndedKeys = @())
     $now = $NowUtc.ToUniversalTime()
     $prev = $State[$Key]
     $attempts = if ($null -ne $prev) { [int]$prev.attempts + 1 } else { 1 }
@@ -125,7 +128,7 @@ function Update-NaysayerHoldEpisode {
     # set_id names the run of overlapping episodes this one belongs to (PR-gate r1 #1): an open
     # episode keeps its own; a new one joins the set already open (inherits the earliest set_id
     # still held), or starts a new set at its own first_at when no episode is open.
-    $setId = if ($null -ne $prev -and $prev.set_id) { "$($prev.set_id)" } else { Get-NaysayerHoldSetId -State $State -Exclude $Key }
+    $setId = if ($null -ne $prev -and $prev.set_id) { "$($prev.set_id)" } else { Get-NaysayerHoldSetId -State $State -Exclude $Key -EndedKeys $EndedKeys }
     if (-not $setId) { $setId = $first.ToString('o') }
     $rec = @{
         set_id      = $setId
@@ -198,12 +201,15 @@ function Get-NaysayerHoldCapMessage {
 
 # The set_id an episode opening now joins: the earliest set_id among the open episodes other than
 # $Exclude ('' when none is open). A record from before set_id existed counts with its first_at.
+# $EndedKeys are episodes that have already ended this sweep but are not yet removed (a quarantine
+# record exists: PR-gate r2 #1); they are not members, so a new episode never inherits their set_id.
+# Pinned by tests/Test-NaysayerHold.ps1 'set: an ended (quarantined) episode is not inherited'.
 function Get-NaysayerHoldSetId {
-    param([hashtable]$State, [string]$Exclude = '')
+    param([hashtable]$State, [string]$Exclude = '', [string[]]$EndedKeys = @())
     if ($null -eq $State) { return '' }
     $ids = @()
     foreach ($k in @($State.Keys)) {
-        if ($k -eq $Exclude) { continue }
+        if ($k -eq $Exclude -or @($EndedKeys) -contains $k) { continue }
         $id = if ($State[$k].set_id) { "$($State[$k].set_id)" } else { "$($State[$k].first_at)" }
         $t = ConvertFrom-NaysayerHoldIso $id
         if ($null -ne $t) { $ids += $t }
@@ -254,22 +260,27 @@ function Remove-NaysayerHoldNotCandidates {
 # The exit-16 state transition of one candidate (D-3a / D-4), apart from the sweep's own side effects.
 #   * RevertOk false: nothing changes; handled=$false and the run takes the generic exit-1 path
 #     (the LAUNCH was counted, so it must be accounted as an ordinary failure).
-#   * RevertOk true: handled=$true; retry_kept says a pending retry exists and is left in place (the
-#     caller un-counts the retry launch); the hold is recorded in the episode; cap=$true when that
+#   * RevertOk true: handled=$true; retry_was_pending says a pending retry existed, so the caller
+#     un-counts the retry launch (the launch was reverted); retry_kept says that entry is still in
+#     place afterwards (false on a cap); the hold is recorded in the episode; cap=$true when that
 #     hold used up the 6 h / 30 holds, in which case the episode is ended and the pending retry
 #     dropped here (the caller writes the quarantine record).
 # Pinned by tests/Test-NaysayerHold.ps1 'transition: ...'.
 function Invoke-NaysayerHeldTransition {
     param([bool]$RevertOk, [hashtable]$HoldState, [hashtable]$PendingRetries, [string]$Key,
-          [string]$Project, [string]$ThreadId, [hashtable]$Payload, [datetime]$NowUtc)
-    if (-not $RevertOk) { return @{ handled = $false; retry_kept = $false; cap = $false; record = $null } }
-    $retryKept = ($null -ne $PendingRetries -and $PendingRetries.ContainsKey($Key))
+          [string]$Project, [string]$ThreadId, [hashtable]$Payload, [datetime]$NowUtc,
+          [string[]]$EndedKeys = @())
+    if (-not $RevertOk) {
+        return @{ handled = $false; retry_was_pending = $false; retry_kept = $false; cap = $false; record = $null }
+    }
+    $wasPending = ($null -ne $PendingRetries -and $PendingRetries.ContainsKey($Key))
     $rec = Update-NaysayerHoldEpisode -State $HoldState -Key $Key -Project $Project -ThreadId $ThreadId `
-        -Payload $Payload -NowUtc $NowUtc
+        -Payload $Payload -NowUtc $NowUtc -EndedKeys $EndedKeys
     $cap = Test-NaysayerHoldCapReached -Record $rec -NowUtc $NowUtc
     if ($cap) {
         [void]$HoldState.Remove($Key)
         if ($null -ne $PendingRetries) { [void]$PendingRetries.Remove($Key) }
     }
-    return @{ handled = $true; retry_kept = $retryKept; cap = $cap; record = $rec }
+    return @{ handled = $true; retry_was_pending = $wasPending; retry_kept = ($wasPending -and -not $cap)
+              cap = $cap; record = $rec }
 }
