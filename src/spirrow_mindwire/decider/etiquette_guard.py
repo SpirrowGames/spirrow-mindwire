@@ -60,26 +60,39 @@ class EtiquetteHalt:
 
     def flag_present(self) -> bool:
         # stat(), not exists(): exists() reports False for some errors (e.g. a regular file where
-        # the ``state`` directory should be), which would fail open. Only genuine absence
-        # (ENOENT) counts as "no flag"; any other error is halted. Pinned by
-        # tests/test_etiquette_guard.py::test_fresh_instance_with_regular_file_blocker_is_halted
-        # and ::test_flag_stat_error_is_halted.
+        # the ``state`` directory should be), which would fail open. Only genuine absence counts
+        # as "no flag": no entry at the flag path (lstat, so a dangling link is not absence) and
+        # the nearest existing ancestor entry is, or resolves to, a directory. Any other error is
+        # halted. Pinned by tests/test_etiquette_guard.py::
+        # test_fresh_instance_with_regular_file_blocker_is_halted, ::test_flag_stat_error_is_halted,
+        # ::test_dangling_state_symlink_is_halted and ::test_dangling_flag_symlink_is_halted.
         try:
             self.flag_path.stat()
         except FileNotFoundError:
-            # Windows reports a regular-file ancestor as "not found" too, so absence counts only
-            # when the nearest existing ancestor is a directory.
-            return not self._nearest_ancestor_is_dir()
+            try:
+                self.flag_path.lstat()
+            except FileNotFoundError:
+                return not self._nearest_ancestor_is_dir()
+            except OSError:
+                return True
+            return True  # an entry exists but does not resolve: a dangling link
         except OSError:
             return True
         return True
 
     def _nearest_ancestor_is_dir(self) -> bool:
+        # Windows reports a regular-file ancestor as "not found" too, hence the walk. lstat finds
+        # the nearest existing entry even when it is a dangling link; that entry must then
+        # resolve (stat) to a directory.
         for ancestor in self.flag_path.parents:
             try:
-                st = ancestor.stat()
+                ancestor.lstat()
             except FileNotFoundError:
                 continue
+            except OSError:
+                return False
+            try:
+                st = ancestor.stat()
             except OSError:
                 return False
             return stat.S_ISDIR(st.st_mode)

@@ -196,3 +196,19 @@ def test_publish_refused_when_flag_appears_during_write(
     assert not cal.publish_record(tmp_path, halt, {"tier": "light"})
     assert not (tmp_path / cal.CALIBRATION_RECORD_FILENAME).exists()
     assert not (tmp_path / "etiquette_calibration.json.tmp").exists()
+
+
+def test_revoke_destination_inspection_error_refuses_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = tmp_path / cal.CALIBRATION_RECORD_FILENAME
+    record.write_text("{}", encoding="utf-8")
+
+    def eio(self: Path, *a: object, **k: object) -> object:
+        raise OSError(errno.EIO, "i/o error")
+
+    monkeypatch.setattr(Path, "lstat", eio)
+    with pytest.raises(cal.CalibrationNotStartedError) as info:
+        cal.revoke_previous_record(tmp_path)
+    assert info.value.refusal is cal.CalibrationRefusal.REVOKE_FAILED
+    assert record.read_text(encoding="utf-8") == "{}"

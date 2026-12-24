@@ -84,16 +84,23 @@ def revoke_previous_record(data_dir: Path, *, now: datetime | None = None) -> Pa
     """Step 2: rename an existing record aside; absent is a normal start."""
     record = data_dir / CALIBRATION_RECORD_FILENAME
     stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
-    if not record.exists():
-        return None
     # An earlier revoked record with the same second-resolution stamp must not be overwritten
-    # (os.rename replaces on POSIX), so pick the first unused suffix. Runs under the calibration
-    # lock. Pinned by
-    # tests/test_etiquette_calibration.py::test_revoke_twice_same_stamp_keeps_both_records.
+    # (os.rename replaces on POSIX), so pick the first unused suffix. A name is unused only when
+    # lstat reports it missing; any other inspection error refuses to start. Runs under the
+    # calibration lock. Pinned by tests/test_etiquette_calibration.py::
+    # test_revoke_twice_same_stamp_keeps_both_records and
+    # ::test_revoke_destination_inspection_error_refuses_to_start. An absent record is handled
+    # by the rename below (FileNotFoundError), not by a separate probe.
     base = f"{record.name}.revoked-{stamp}"
     target = record.with_name(base)
     n = 1
-    while target.exists() or target.is_symlink():
+    while True:
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise CalibrationNotStartedError(CalibrationRefusal.REVOKE_FAILED, str(exc)) from exc
         target = record.with_name(f"{base}-{n}")
         n += 1
     try:

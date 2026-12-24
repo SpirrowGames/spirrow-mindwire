@@ -127,3 +127,33 @@ def test_tier_vocabulary_matches_the_backend_table() -> None:
 
     annotation = DeciderTierCConfig.model_fields["etiquette_tier"].annotation
     assert set(typing.get_args(annotation)) - {""} == set(TIER_BACKENDS)
+
+
+def _symlink_or_skip(link: Path, target: Path, *, is_dir: bool) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=is_dir)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable here: {exc}")
+
+
+def test_dangling_state_symlink_is_halted(tmp_path: Path) -> None:
+    _symlink_or_skip(tmp_path / "state", tmp_path / "missing-dir", is_dir=True)
+    fresh = EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json")
+    assert fresh.flag_present()
+    assert _check(fresh) is SendRefusal.HALT_FLAG_PRESENT
+
+
+def test_dangling_flag_symlink_is_halted(tmp_path: Path) -> None:
+    (tmp_path / "state").mkdir()
+    flag = tmp_path / "state" / "etiquette_halt.json"
+    _symlink_or_skip(flag, tmp_path / "missing-file", is_dir=False)
+    assert EtiquetteHalt(flag).flag_present()
+
+
+def test_resolvable_state_symlink_is_supported(tmp_path: Path) -> None:
+    (tmp_path / "real-state").mkdir()
+    _symlink_or_skip(tmp_path / "state", tmp_path / "real-state", is_dir=True)
+    fresh = EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json")
+    assert not fresh.flag_present()
+    assert fresh.trip("mismatch") is True
+    assert EtiquetteHalt(fresh.flag_path).flag_present()
