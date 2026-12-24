@@ -198,25 +198,53 @@ kinds:
     verified: false
 
 s0_checks:
+  # Turn B (2026-12-24) findings. `status` is one of: open (not investigated), partial
+  # (investigated, not concluded), absent_confirmed (looked and the structured input is not
+  # there: carries basis + request_thread), present.
   - id: SC-1
     question: Final design verdicts readable in structured form? (msg-12141 §1, msg-12143 §1)
-    status: open
-    preliminary: >-
-      grep at this commit, 2026-12-24: in src/spirrow_mindwire/naysayer/ the word "unresolved"
-      occurs only in adr_reverse_check.py, so no structured go_with_unresolved field was found.
-      A design post carries the objections JSON (possibly `[]`) and the attest footer; whether
-      `[]` alone distinguishes go from the other three verdicts is not yet checked.
+    status: absent_confirmed
+    basis: >-
+      The objections block is structured: naysayer/review_rounds.py L47 OBJECTIONS_SENTINEL and
+      L198 read_objection_block (parses the JSON array to an ObjectionBlock). For the PR gate,
+      conductor/gate_records.py L872-878 tells an APPROVE with advisory from EMPTY / MISSING.
+      But no structured field carries the final design verdict itself (go / go-with-unresolved /
+      hold / ...): "unresolved" occurs in src/spirrow_mindwire/naysayer/ only in
+      adr_reverse_check.py, and an empty `[]` cannot tell go from go-with-unresolved. So `[]`
+      alone does not distinguish the four verdicts of msg-12143 §1.
+    request_thread: null  # to be opened (msg-12137 §8; msg-13653 says a separate thread)
+  - id: SC-1b
+    question: Is there a structured record of an advisory disposition (address / waive)? (#683)
+    status: absent_confirmed
+    basis: >-
+      grep over src/spirrow_mindwire for advisory_disposition / AdvisoryDisposition / waive /
+      "advisory.*declin": no hit. gate_records.py L881 prior_advisory_approvals only counts
+      advisory APPROVEs; the #683 waive (msg-11838) exists as free text only.
+    request_thread: null  # to be opened (msg-12137 §8)
   - id: SC-2
     question: Do both the conductor and the sweep pass the same exclusion? (msg-12141 §3)
-    status: open
+    status: partial
+    basis: >-
+      The sweep takes its own locks on its state_dir: pr_review_sweep/scheduled_cli.py L107
+      StateLock (used L226) and L115 LedgerLock(state_dir / LOCK_FILE). No use of either was
+      found under conductor/. The shared primitive is stall_ledger/lock.py L108 LedgerLock, also
+      used per slot by clone_slot_lease.py L254 and naysayer/final_check_store.py L24. Not yet
+      shown: whether conductor and sweep ever serialise on one common lock for the same thread
+      / PR. Preliminary reading: they do not.
   - id: SC-3
     question: >-
       Is there a restart-durable record that can hold merge-attempt facts? (msg-12141 §4,
       msg-12143 §3). If not: open the tracking thread and hold S2 (msg-12145).
-    status: open
+    status: absent_confirmed
+    basis: >-
+      grep over src/spirrow_mindwire for merge_attempt / MergeAttempt: no hit. The only merge
+      trace is the MERGE-SELF relay line in a message body (conductor/gate_records.py L713
+      render_merge_self_line, L728 merge_self_fields, L745 is_merge_self_relay), which is body
+      text, not a structured durable record. S2 is held until the tracking thread lands.
+    request_thread: null  # to be opened; S2 held (msg-12145)
   - id: SC-4
     question: >-
       Does the #690 failure (msg-11992 TLS) count as not_sent from the record of the time?
       (msg-12143 §2, msg-12145). Affects only the replay classification, not the S1
       regression test's expectation.
-    status: open
+    status: open  # msg-11992 not read this turn

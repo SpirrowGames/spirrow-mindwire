@@ -148,7 +148,21 @@ entries:
       - "#690: R6 refused a re-nomination of an already-APPROVEd head fb7ded43 after a transient
         merge failure; only the human-identity R0-OVERRIDE could pass it (msg-12135 §0)."
     maps_to: null
-    inventory_status: partial  # each R-row to be split into its own entry
+    inventory_status: complete  # R-rows split below (turn B, 2026-12-24)
+    r_rows:  # source: gate_admission.py module docstring L52-150 and decide body L640-721
+      - {row: R0-OVERRIDE, condition: "nomination_is_self is False (human re-nomination)", outcome: INVOKE, needs_human: "no (is a human act)"}
+      - {row: R1a, condition: "rollup empty, now - head_pushed_at <= CAP_EMPTY_RACE", outcome: DEFER, needs_human: "no"}
+      - {row: R1b, condition: "rollup empty, past CAP_EMPTY_RACE", outcome: INVOKE, needs_human: "no"}
+      - {row: R1c, condition: "mergeable == CONFLICTING, head not routed to implementer", outcome: ROUTE_IMPLEMENTER, needs_human: "no"}
+      - {row: R1d, condition: "mergeable == CONFLICTING, head already routed", outcome: ROUTE_HUMAN, needs_human: "yes"}
+      - {row: R2, condition: "CI incomplete, within cap (CAP_CHECK / CAP_NOCLOCK)", outcome: DEFER, needs_human: "no"}
+      - {row: R3, condition: "CI incomplete, cap exceeded", outcome: ROUTE_HUMAN, needs_human: "yes"}
+      - {row: R4, condition: "CI red, head not yet routed to implementer", outcome: ROUTE_IMPLEMENTER, needs_human: "no"}
+      - {row: R5, condition: "CI red, head already routed to implementer", outcome: ROUTE_HUMAN, needs_human: "yes"}
+      - {row: R6, condition: "CI green, a gate verdict already on this head (verdict_heads)", outcome: ALREADY_REVIEWED, needs_human: "no (but #690)"}
+      - {row: R7, condition: "CI green (default)", outcome: INVOKE, needs_human: "no"}
+      - {row: R1e, condition: "applied last over INVOKE: mergeability UNKNOWN, within CAP_MERGE_UNKNOWN", outcome: DEFER, needs_human: "no"}
+      - {row: R1f, condition: "applied last over INVOKE: mergeability UNKNOWN, past CAP_MERGE_UNKNOWN", outcome: ROUTE_HUMAN, needs_human: "yes"}
 
   - id: OLD-R6-ROUTE
     source: >-
@@ -333,6 +347,11 @@ entries:
     needs_human: "yes (parked)"
     incidents: []
     maps_to: null
+    stages:  # head_skip.py::decide, stage markers at L577 / L598 / L617 / L675
+      - {stage: "0", reads: "thread status string only", outcome: "SKIP on a finished thread; fail-open on unknown"}
+      - {stage: "1", reads: "head stop token only (NEXT: none / human ...)", outcome: "SKIP on a stop token"}
+      - {stage: "1b", reads: "recorded terminal outcome (TERMINAL_STOP_REASONS)", outcome: "SKIP until the head moves (this entry)"}
+      - {stage: "2", reads: "the head record (time)", outcome: "LAUNCH or DEFER only (backoff, _backoff_delay L528)"}
 
   - id: OLD-NO-PROGRESS
     source: >-
@@ -363,6 +382,13 @@ entries:
       only with unpushed work
     incidents: []
     maps_to: null
+    weekly_cap: >-
+      checked 2026-12-24 (turn B): no weekly CAP enforced in code was found. "weekly" occurs in
+      conductor/continuation_ledger.py (L5, L30, L348: summarize / `mindwire continue-report`) and
+      cli.py L54/L149, all as a report view; nothing reads it to refuse a continuation. The
+      msg-12137 §3 "週間上限" therefore has no current code location; recorded as a report only.
+    round_cap: >-
+      conductor/core.py L603 StopReason.ROUND_CAP — runaway backstop, distinct from this cap.
 
   # ---- non-terminal waits: nothing posted, the head is retried by the next tick ---------------
   - id: OLD-NONTERMINAL-RETRY
@@ -520,8 +546,8 @@ entries:
     incidents: []
     maps_to: null
 
-  # ---- still to inventory (next turn) ---------------------------------------------------------
-  # TODO(S0): split OLD-ADMISSION into one entry per R-row; split OLD-NONTERMINAL-RETRY per reason;
-  # head_skip.py stages other than TERMINAL_STOP_REASONS; gate_records.py R6 records; the weekly
-  # cap (msg-12137 §3 "週間上限": locate its code); round_cap; operator-board §5.2 R-* rows (as
-  # reference only: §F freezes it, and board_events does not exist — msg-12137 §6).
+  # ---- inventory TODO closed in turn B (2026-12-24) -------------------------------------------
+  # OLD-ADMISSION per R-row: r_rows above. head_skip stages: OLD-TERMINAL-STOPS.stages. Weekly
+  # cap: OLD-CONTINUE-CAP.weekly_cap (report only, no enforcing code). Not split this turn, by
+  # choice: OLD-NONTERMINAL-RETRY per reason (its entry already lists the reasons) and the
+  # operator-board §5.2 R-* rows (reference only, §F freezes the board — msg-12137 §6).
