@@ -56,6 +56,10 @@ class Interdiff:
     text: str | None
     reason: str = ""
     files: int = 0
+    #: Every path whose L and H versions the text compares (the union of both PR diffs' paths).
+    #: Empty when the text could not be built. The final check requires every file changed in
+    #: ``L...H`` to be in here (T-pr-gate-cap-final-closure-check v5 §5).
+    examined: frozenset[str] = frozenset()
 
 
 def _lines(text: str | None) -> list[str]:
@@ -201,7 +205,7 @@ async def build_interdiff(
             carried = now_base_text
         head_text = await read_at(path, now_head) if path in in_now else now_base_text
         sections.append(unified_file_diff(path, carried, head_text))
-    return Interdiff("".join(sections), files=len(union))
+    return Interdiff("".join(sections), files=len(union), examined=frozenset(union))
 
 
 __all__ = [

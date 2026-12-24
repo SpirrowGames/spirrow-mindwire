@@ -312,7 +312,7 @@ obligations:
     # `tests/test_obligations.py` reads §4-1 from the landed
     # `spec/design/T-spec-pin-hardening-and-id-audit.md` and asserts byte-exact
     # match against `body:` below (Bohr msg-3991 objection 2: no hardcoded copy).
-    body_sha256: b99d0ac6c4e1f8fbb3cef4e79c739e881e5187e115541ff1e101d1a919c3edba
+    body_sha256: 4b081f32bf3b00faaffa86f80d8f4fbe00689b4058f7dbc37e84341f767c376f
     body: |
       Before you do anything else on a turn, look for `.mindwire/pin` at the
       repository root and resolve it exactly as the spec delivery manifest
@@ -335,6 +335,10 @@ obligations:
       value other than `resolved` or `bootstrap` is also MISSING_FIELD:
       those two are the whole set, and inferring which of them the
       dispatcher meant is the class of guess this obligation forbids. A
+      pin with no `mode` field at all is a resolved pin: the specification
+      makes `resolved` the default, so reading it that way is not a guess,
+      and you check it exactly as you would a pin whose `mode` is
+      `resolved`. A
       pin whose `mode` field is `bootstrap` is BOOTSTRAP: the dispatcher
       has explicitly declared that no specification is in force for this
       turn, and this is the only code under which you may proceed on the
