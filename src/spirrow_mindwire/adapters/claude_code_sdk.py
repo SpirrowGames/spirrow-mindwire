@@ -667,7 +667,7 @@ class ClaudeCodeSdkAdapter:
             # reply without asking the agent to declare it (D3 / msg-805).
             options=options,
             telemetry=telemetry,
-            quota=quota_telemetry_from_env(),
+            quota=quota_telemetry_from_env(cli_path=self._cli_path),
         )
         # T43: connect() has returned, so this handle is usable now.
         await _emit_observational(

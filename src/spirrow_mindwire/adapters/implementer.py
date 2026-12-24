@@ -1149,7 +1149,7 @@ class ImplementerSdkAdapter:
             options=options,
             ledger_head=None if ledger is None else ledger[0],
             telemetry=telemetry,
-            quota=quota_telemetry_from_env(),
+            quota=quota_telemetry_from_env(cli_path=self._cli_path),
         )
         session_registered = False
         client: _SdkClient | None = None
