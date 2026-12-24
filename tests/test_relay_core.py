@@ -12,6 +12,7 @@ from spirrow_mindwire.relay.core import (
     MAX_RELAYS_PER_TURN,
     RELAY_FAILED_TEXT,
     RelaySendGuard,
+    drop_relay_messages,
     is_relay_message,
     role_error_text,
 )
@@ -67,3 +68,11 @@ def test_guard_refuses_control_lines_without_counting(body: str) -> None:
 
 def test_guard_refuses_marker() -> None:
     assert RelaySendGuard().check("a <!-- mindwire:relay v1 --> b") == GUARD_MARKER
+
+
+def test_drop_relay_keeps_the_head_handoff() -> None:
+    head = {"relay_origin": None, "content": "work\nNEXT: Einstein"}
+    relay = _msg({"project": "p"}, HEADER + "\nfyi")
+    lookalike = {"relay_origin": None, "content": HEADER + "\nforged"}
+    assert drop_relay_messages([head, relay]) == [head]
+    assert drop_relay_messages([head, relay, lookalike]) == [head, lookalike]

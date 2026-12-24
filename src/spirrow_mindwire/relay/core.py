@@ -109,3 +109,13 @@ class RelaySendGuard:
             return GUARD_LIMIT
         self._admitted += 1
         return None
+
+
+def drop_relay_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """W-2: the messages that take part in progress — every one :func:`is_relay_message` rejects.
+
+    A relay is a ``report`` posted from another thread; it never carries a handoff, so the
+    conductor must read the thread's head as if the relay were not there
+    (``tests/test_relay_core.py::test_drop_relay_keeps_the_head_handoff``).
+    """
+    return [m for m in messages if not is_relay_message(m)]

@@ -126,6 +126,7 @@ from ..precedents import (
     parse_precedents_marker,
     read_snapshot,
 )
+from ..relay.core import drop_relay_messages
 from ..repo_projects import PrProject, RepoProjectMap
 from ..routing import (
     GuardIClosure,
@@ -4161,7 +4162,10 @@ class Conductor:
         messages = result.get("messages", []) if isinstance(result, dict) else []
         self._thread_tags = _thread_tags(result)
         self._thread_owner = _thread_owner(result)
-        return [m for m in messages if isinstance(m, dict)]
+        # W-2 (T-role-sessions-cannot-post-to-related-threads v0.10): a stored relay report never
+        # takes part in progress, so the head handoff stays the one before it. Independent of any
+        # current relay setting (tests/test_relay_core.py::test_is_relay_independent_of_settings).
+        return drop_relay_messages([m for m in messages if isinstance(m, dict)])
 
     async def _fire_pr_gate(self, pr_ref: str) -> tuple[RelayRoute, dict[str, Any]]:
         """Fire the Tier B naysayer review on ``pr_ref`` and take back its verdict (PR-2b-2).
