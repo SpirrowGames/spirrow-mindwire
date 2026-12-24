@@ -29,6 +29,10 @@ class StopDetail(StrEnum):
     RUN_TIMEOUT = "run_timeout"
     LAUNCH_STAND_DOWN = "launch_stand_down"
     DISPATCH_PARKED = "dispatch_parked"
+    # PR-gate stops (msg-13200 / msg-13209, Einstein go Round 17): split on whether this tick
+    # already posted the reason as the stop's last msg.
+    PR_GATE_ESCALATED = "pr_gate_escalated"
+    PR_GATE_UNROUTED = "pr_gate_unrouted"
     # no_handoff_to_human (msg-13034 §2 (4b))
     MISSING = "missing"
     MALFORMED = "malformed"
@@ -63,6 +67,10 @@ class StopDetail(StrEnum):
 #: Not a ``StopDetail``: it is added beside the detail, not instead of it.
 RELAY_POST_FAILED = "relay_post_failed"
 
+#: The exit code of a run whose NEW_NOTICE came back without a msg_id (msg-11624 D3). Free in
+#: both ``loop_runner`` and the wrapper, so it takes the wrapper's generic non-zero path.
+RELAY_POST_FAILED_EXIT_CODE = 16
+
 #: What the wrapper copies from ``detail=`` (msg-11624 D1); anything else is not copied.
 DETAIL_TOKEN_RE = re.compile(r"^[a-z_]{1,40}$")
 
@@ -77,6 +85,8 @@ DETAILS_BY_REASON: dict[StopReason, frozenset[StopDetail]] = {
             _SD.RUN_TIMEOUT,
             _SD.LAUNCH_STAND_DOWN,
             _SD.DISPATCH_PARKED,
+            _SD.PR_GATE_ESCALATED,
+            _SD.PR_GATE_UNROUTED,
         }
     ),
     StopReason.NO_HANDOFF: frozenset({_SD.MISSING, _SD.MALFORMED}),
@@ -119,9 +129,12 @@ class NoticePolicy(StrEnum):
 _NP = NoticePolicy
 
 NOTICE_POLICY: dict[StopDetail, NoticePolicy] = {
-    # NEW_NOTICE (built in PR-B); spawn_claim_refused removed by msg-13117 A4.
+    # NEW_NOTICE; spawn_claim_refused removed by msg-13117 A4. PR_GATE_UNROUTED's notice is
+    # posted by ConductorCore._pr_gate_stop, which reads this table.
     _SD.DISPATCHED_SILENT: _NP.NEW_NOTICE,
     _SD.ROUND_CAP: _NP.NEW_NOTICE,
+    # msg-13200: a PR-gate stop with no confirmed explanation this tick gets its own notice.
+    _SD.PR_GATE_UNROUTED: _NP.NEW_NOTICE,
     # RETRY_EVENT_ONLY; claim_refused added by msg-13117 A2 (its record is the stop line,
     # msg-13119).
     _SD.HOLD: _NP.RETRY_EVENT_ONLY,
@@ -156,6 +169,8 @@ NOTICE_POLICY: dict[StopDetail, NoticePolicy] = {
     _SD.MALFORMED: _NP.HEAD_EXPLAINS,
     _SD.EMPTY_THREAD: _NP.HEAD_EXPLAINS,
     _SD.DISPATCH_PARKED: _NP.HEAD_EXPLAINS,
+    # msg-13200: the admission escalation / already-reviewed note is the stop's last msg.
+    _SD.PR_GATE_ESCALATED: _NP.HEAD_EXPLAINS,
 }
 
 
@@ -172,6 +187,7 @@ __all__ = [
     "DETAIL_TOKEN_RE",
     "NOTICE_POLICY",
     "RELAY_POST_FAILED",
+    "RELAY_POST_FAILED_EXIT_CODE",
     "NoticePolicy",
     "StopDetail",
     "default_detail",

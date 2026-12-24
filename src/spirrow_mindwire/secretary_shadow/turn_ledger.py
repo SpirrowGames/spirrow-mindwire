@@ -198,7 +198,7 @@ def _acquire_within(
     raise LedgerLockTimeoutError(f"append lock not taken within {lock_wait_s:g}s")
 
 
-def _file_writer(path: Path, lock_wait_s: float) -> Writer:
+def file_writer(path: Path, lock_wait_s: float) -> Writer:
     lock_wait_s = _check_lock_wait_s(lock_wait_s)
     lock_path = lock_path_for(path)
 
@@ -234,7 +234,7 @@ class TurnLedger:
         if writer is None:
             if path is None:
                 raise ValueError("TurnLedger needs a path or a writer")
-            writer = _file_writer(path, lock_wait_s)
+            writer = file_writer(path, lock_wait_s)
         self._write = writer
         self.epoch = epoch or uuid.uuid4().hex
         self._lock = threading.Lock()
@@ -340,6 +340,26 @@ class TurnLedger:
         """``True`` only when this ``launch_attempt`` row was written and closed (msg-13432 §2)."""
         return self.launch_attempt_checked(
             project=project, thread=thread, turn_id=turn_id, role=role
+        )[1]
+
+    def stop_write_failed(self, *, project: str, thread: str, stop_reason: str) -> bool:
+        """A diagnostic ``gap`` row saying an R-stop row was not written (msg-13471 §2.3).
+
+        ``lost_seq_ranges`` is empty: the lost row is in the stop ledger, not in R-turn. The row is
+        auxiliary — a stop without its R-stop row is undeterminable whether or not this row lands
+        (Obj-19-1). Returns whether it was written; never raises
+        (``tests/test_secretary_shadow_stop_ledger.py::test_both_writes_failing_never_raises``).
+        """
+        return self._append_checked(
+            RowKind.GAP,
+            {
+                "lost_seq_ranges": [],
+                "omitted_ranges": 0,
+                "reason": "stop_write_failed",
+                "project": project,
+                "thread": thread,
+                "stop_reason": stop_reason,
+            },
         )[1]
 
     def launch_result(
