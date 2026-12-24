@@ -72,9 +72,10 @@ import logging
 import os
 import queue
 import re
+import stat
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata
@@ -129,23 +130,43 @@ _sink_lock = threading.Lock()
 
 
 def _open_sink(path: str) -> bool:
-    """Open (once per path) the descriptor quota lines are appended to. Never raises."""
+    """Open the descriptor quota lines are appended to. Never raises, never blocks on a
+    special file.
+
+    The destination is fixed for the process: the first path that opens successfully is
+    kept, a later call with the same path reuses it, and a call with a different path is
+    refused (``False``, so that collector stays off) — so a collector never writes to a file
+    other than the one it was configured with, and the descriptor is never closed or
+    replaced while the writer may hold it (Obj-3-2). Pinned by
+    ``tests/test_quota_telemetry.py::test_a_second_destination_is_refused_and_the_first_kept``.
+
+    The open uses ``O_NONBLOCK`` where the platform has it, and the opened descriptor must be
+    a regular file; anything else (a FIFO, a character device, a directory) is closed and
+    refused (Obj-3-1). Pinned by
+    ``tests/test_quota_telemetry.py::test_a_readerless_fifo_is_refused_without_blocking``,
+    ``tests/test_quota_telemetry.py::test_a_special_file_destination_is_refused`` and
+    ``tests/test_quota_telemetry.py::test_no_isolated_destination_turns_c1_off``.
+    """
     global _sink_fd, _sink_path
     try:
         with _sink_lock:
-            if _sink_fd is not None and _sink_path == path:
-                return True
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            old, _sink_fd, _sink_path = _sink_fd, fd, path
-        if old is not None:
-            with contextlib.suppress(OSError):
-                os.close(old)
+            if _sink_fd is not None:
+                return _sink_path == path
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("quota-telemetry destination is not a regular file")
+            except Exception:
+                os.close(fd)
+                raise
+            _sink_fd, _sink_path = fd, path
         return True
     except Exception:
         return False
 
 
-_Batch = tuple[float, "Callable[[], list[Callable[[], str]]]", "Callable[[], None]"]
+_Batch = tuple[float, "Callable[[], Iterable[Callable[[], str]]]", "Callable[[], None]"]
 _queue: queue.Queue[_Batch] = queue.Queue(maxsize=MAX_QUEUED_BATCHES)
 _writer_lock = threading.Lock()
 _writer: threading.Thread | None = None
@@ -257,7 +278,9 @@ def quota_telemetry_from_env(
     not a logical name (lowercase letters, digits and ``-``, at most 63 characters): a value
     that does not look like a logical name may be a hostname or an address, which must not
     reach a log line, so it is refused with a warning that does not echo it. Off as well when
-    ``MINDWIRE_QUOTA_TELEMETRY_LOG`` is unset or cannot be opened for append.
+    ``MINDWIRE_QUOTA_TELEMETRY_LOG`` is unset, is not a regular file that opens for append
+    without blocking, or differs from the destination this process already uses (see
+    :func:`_open_sink`).
 
     The unit evidence is for the CLI bundled with the confirmed SDK version, so an adapter
     that overrides the executable (``cli_path`` set) gets ``unit_confirmed=False`` and its
@@ -430,8 +453,9 @@ class QuotaTelemetry:
 
     def _format(
         self, pending: list[QuotaObservation], events: int, dropped: int
-    ) -> list[Callable[[], str]]:
-        """One thunk per line, so the writer formats lazily and checks its deadline between."""
+    ) -> Iterator[Callable[[], str]]:
+        """One thunk per line, yielded lazily, so the writer formats one at a time and checks
+        its deadline between them."""
         host = self.host
 
         def event_line(o: QuotaObservation) -> Callable[[], str]:
@@ -446,7 +470,8 @@ class QuotaTelemetry:
                 f"kept={len(pending)} dropped={dropped}"
             )
 
-        return [*(event_line(o) for o in pending), turn_line]
+        yield from (event_line(o) for o in pending)
+        yield turn_line
 
     async def flush_after_turn(self, *, budget_s: float = POST_TURN_BUDGET_S) -> None:
         """Hand this turn's lines to the writer thread and wait at most ``budget_s``.
@@ -469,7 +494,7 @@ class QuotaTelemetry:
                 with contextlib.suppress(RuntimeError):  # loop already closed
                     loop.call_soon_threadsafe(_settle_on_loop)
 
-            def _build() -> list[Callable[[], str]]:
+            def _build() -> Iterable[Callable[[], str]]:
                 return self._format(pending, events, dropped)
 
             if not _submit((deadline, _build, _settle)):

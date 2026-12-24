@@ -514,44 +514,81 @@ async def test_repeated_timeouts_keep_the_queue_bounded(monkeypatch: pytest.Monk
 
 
 @pytest.mark.anyio
-async def test_a_slow_formatter_stays_inside_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    real = qt.QuotaObservation.log_fields
-
-    def slow(self: Any, host: str) -> Any:
-        time.sleep(0.5)
-        return real(self, host)
-
-    monkeypatch.setattr(qt.QuotaObservation, "log_fields", slow)
-    q = QuotaTelemetry(host="loop-1", unit_confirmed=True)
-    for _ in range(5):
-        q.on_rate_limit(_rle("five_hour"))
-    started = time.monotonic()
-    await q.flush_after_turn(budget_s=0.2)
-    assert time.monotonic() - started < 0.45
-
-
-@pytest.mark.anyio
 async def test_an_expired_slow_batch_frees_the_writer_for_the_next(
     monkeypatch: pytest.MonkeyPatch, recorder: _Recorder
 ) -> None:
+    """One synchronized scenario (Obj-3-3): the caller of a slow batch returns within its
+    budget, the one formatting step already started finishes, the other four are skipped,
+    and the next healthy batch is written."""
+    # the shared writer must be idle first: a batch from an earlier test may still be in it
+    await _flush_until_settled(QuotaTelemetry(host="loop-z", unit_confirmed=True), 5.0)
     real = qt.QuotaObservation.log_fields
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
 
-    def slow_for_a(self: Any, host: str) -> Any:
+    def gated_for_a(self: Any, host: str) -> Any:
         if host == "loop-a":
-            time.sleep(0.5)
+            calls.append(host)
+            entered.set()
+            release.wait(timeout=5)
         return real(self, host)
 
-    monkeypatch.setattr(qt.QuotaObservation, "log_fields", slow_for_a)
+    monkeypatch.setattr(qt.QuotaObservation, "log_fields", gated_for_a)
     a = QuotaTelemetry(host="loop-a", unit_confirmed=True)
     for _ in range(5):
         a.on_rate_limit(_rle("five_hour"))
+    started = time.monotonic()
     await a.flush_after_turn(budget_s=0.2)
+    assert time.monotonic() - started < 0.45  # the caller is bounded by its budget
+    assert entered.wait(timeout=2)  # the writer is inside A's first formatting step
+    release.set()
     b = QuotaTelemetry(host="loop-b", unit_confirmed=True)
     b.on_rate_limit(_rle("five_hour"))
     await _flush_until_settled(b, 2.0)
-    # A stopped after its one slow step (~0.5 s), not after all five (~2.5 s): B got through
+    assert calls == ["loop-a"], calls  # exactly one A step ran; the other four were skipped
     assert not any("host=loop-a" in line for line in recorder.lines)
     assert any(line.startswith("quota-telemetry turn host=loop-b ") for line in recorder.lines)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_a_readerless_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "quota.fifo"
+    os.mkfifo(fifo)  # type: ignore[attr-defined,unused-ignore]
+    result: list[object] = []
+    t = threading.Thread(
+        target=lambda: result.append(
+            quota_telemetry_from_env({ENV_HOST: "loop-1", ENV_LOG: str(fifo)})
+        ),
+        daemon=True,
+    )
+    t.start()
+    t.join(timeout=2)
+    assert not t.is_alive(), "opening a readerless FIFO blocked"
+    assert result == [None]
+    assert qt._sink_fd is None
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/null"), reason="needs /dev/null")
+def test_a_special_file_destination_is_refused() -> None:
+    # a character device opens for append, but is not a regular file
+    assert quota_telemetry_from_env({ENV_HOST: "loop-1", ENV_LOG: "/dev/null"}) is None
+    assert qt._sink_fd is None
+
+
+@pytest.mark.anyio
+async def test_a_second_destination_is_refused_and_the_first_kept(tmp_path: Path) -> None:
+    first, second = tmp_path / "a.log", tmp_path / "b.log"
+    a = quota_telemetry_from_env({ENV_HOST: "loop-a", ENV_LOG: str(first)})
+    assert a is not None
+    fd = qt._sink_fd
+    assert quota_telemetry_from_env({ENV_HOST: "loop-b", ENV_LOG: str(second)}) is None
+    assert qt._sink_fd == fd and qt._sink_path == str(first)  # not replaced, not closed
+    again = quota_telemetry_from_env({ENV_HOST: "loop-c", ENV_LOG: str(first)})
+    assert again is not None
+    await _flush_until_settled(a, 2.0)
+    assert "quota-telemetry turn host=loop-a " in first.read_text(encoding="utf-8")
+    assert not second.exists()
 
 
 def test_the_default_budget_is_two_seconds() -> None:
