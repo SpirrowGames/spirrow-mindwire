@@ -87,6 +87,7 @@ function ConvertTo-NaysayerHoldState {
         $deadline = ConvertTo-NaysayerHoldIso (& $get 'deadline')
         if (-not $deadline) { $deadline = (ConvertFrom-NaysayerHoldIso $first).Add($NaysayerHoldMaxWait).ToString('o') }
         $out[$pair.k] = @{
+            set_id      = ConvertTo-NaysayerHoldIso (& $get 'set_id')
             first_at    = $first
             deadline    = $deadline
             last_at     = ConvertTo-NaysayerHoldIso (& $get 'last_at')
@@ -121,7 +122,13 @@ function Update-NaysayerHoldEpisode {
     $holdUntil = ConvertFrom-NaysayerHoldIso "$($Payload.hold_until)"
     if ($null -ne $holdUntil -and $holdUntil -gt $next) { $next = $holdUntil }
     if ($next -gt $deadline) { $next = $deadline }
+    # set_id names the run of overlapping episodes this one belongs to (PR-gate r1 #1): an open
+    # episode keeps its own; a new one joins the set already open (inherits the earliest set_id
+    # still held), or starts a new set at its own first_at when no episode is open.
+    $setId = if ($null -ne $prev -and $prev.set_id) { "$($prev.set_id)" } else { Get-NaysayerHoldSetId -State $State -Exclude $Key }
+    if (-not $setId) { $setId = $first.ToString('o') }
     $rec = @{
+        set_id      = $setId
         first_at    = $first.ToString('o')
         deadline    = $deadline.ToString('o')
         last_at     = $now.ToString('o')
@@ -189,9 +196,28 @@ function Get-NaysayerHoldCapMessage {
            "``pwsh deploy/Clear-Quarantine.ps1 -Thread '$Key' -Reason '...'``。"
 }
 
+# The set_id an episode opening now joins: the earliest set_id among the open episodes other than
+# $Exclude ('' when none is open). A record from before set_id existed counts with its first_at.
+function Get-NaysayerHoldSetId {
+    param([hashtable]$State, [string]$Exclude = '')
+    if ($null -eq $State) { return '' }
+    $ids = @()
+    foreach ($k in @($State.Keys)) {
+        if ($k -eq $Exclude) { continue }
+        $id = if ($State[$k].set_id) { "$($State[$k].set_id)" } else { "$($State[$k].first_at)" }
+        $t = ConvertFrom-NaysayerHoldIso $id
+        if ($null -ne $t) { $ids += $t }
+    }
+    if ($ids.Count -eq 0) { return '' }
+    return ($ids | Sort-Object | Select-Object -First 1).ToString('o')
+}
+
 # The host-wide one-hour notice (D-4): $null while no open episode is an hour old. Its signature is
-# the earliest first_at among the open episodes, so it is sent once per run of overlapping
-# episodes, and again only after they have all ended and a new one has lasted an hour.
+# the set_id of the open episodes (Get-NaysayerHoldSetId), which stays the same while any member of
+# the overlapping run is still open — the oldest member ending does not change it (PR-gate r1 #1,
+# pinned by tests/Test-NaysayerHold.ps1 'notice: removing the oldest member keeps the signature').
+# So it is sent once per run of overlapping episodes, and again only after they have all ended and a
+# new one has lasted an hour.
 function Get-NaysayerHoldNotice {
     param([hashtable]$State, [datetime]$NowUtc)
     if ($null -eq $State -or $State.Count -eq 0) { return $null }
@@ -210,7 +236,9 @@ function Get-NaysayerHoldNotice {
     foreach ($r in ($rows | Sort-Object first)) {
         $lines += "- $($r.key): lexora_reason=$($r.rec.last_reason), hold $($r.rec.attempts) 回, 最初 $($r.rec.first_at), 期限 $($r.rec.deadline)"
     }
-    return @{ key = $NaysayerHoldNoticeKey; signature = $earliest.ToString('o'); message = ($lines -join "`n") }
+    $signature = Get-NaysayerHoldSetId -State $State
+    if (-not $signature) { $signature = $earliest.ToString('o') }
+    return @{ key = $NaysayerHoldNoticeKey; signature = $signature; message = ($lines -join "`n") }
 }
 
 # Drop episodes whose thread left the sweep (closed, unregistered). Returns the removed keys.

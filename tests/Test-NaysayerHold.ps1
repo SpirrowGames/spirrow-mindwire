@@ -126,6 +126,23 @@ Check 'notice names the reasons' $true (($n1.message -like '*quota_hold*') -and 
 $n2 = Get-NaysayerHoldNotice -State $st6 -NowUtc $t0.AddHours(2)
 Check 'same episodes -> same signature (sent once)' $n1.signature $n2.signature
 Check 'no episodes -> no notice' $null (Get-NaysayerHoldNotice -State @{} -NowUtc $t0)
+# PR-gate r1 #1: the oldest member ending does not start a new notice; only an empty set does.
+$st7 = @{}
+[void](Update-NaysayerHoldEpisode -State $st7 -Key 'p/a' -Project 'p' -ThreadId 'a' -Payload $quota -NowUtc $t0)
+[void](Update-NaysayerHoldEpisode -State $st7 -Key 'p/b' -Project 'p' -ThreadId 'b' -Payload $quota -NowUtc $t0.AddMinutes(20))
+Check 'a joining episode inherits the open set_id' (Iso $t0) $st7['p/b'].set_id
+$m1 = Get-NaysayerHoldNotice -State $st7 -NowUtc $t0.AddHours(1)
+[void]$st7.Remove('p/a')
+$m2 = Get-NaysayerHoldNotice -State $st7 -NowUtc $t0.AddMinutes(80)
+Check 'notice: removing the oldest member keeps the signature' $m1.signature $m2.signature
+[void](Update-NaysayerHoldEpisode -State $st7 -Key 'p/b' -Project 'p' -ThreadId 'b' -Payload $quota -NowUtc $t0.AddMinutes(90))
+Check 'notice: a later hold of an open member keeps its set_id' (Iso $t0) $st7['p/b'].set_id
+[void]$st7.Remove('p/b')
+[void](Update-NaysayerHoldEpisode -State $st7 -Key 'p/c' -Project 'p' -ThreadId 'c' -Payload $quota -NowUtc $t0.AddHours(3))
+$m3 = Get-NaysayerHoldNotice -State $st7 -NowUtc $t0.AddHours(4)
+Check 'notice: after the set emptied, a new episode starts a new signature' (Iso $t0.AddHours(3)) $m3.signature
+$rt = ConvertTo-NaysayerHoldState -State (($st7 | ConvertTo-Json -Depth 5) | ConvertFrom-Json)
+Check 'round-trip keeps set_id' (Iso $t0.AddHours(3)) $rt['p/c'].set_id
 
 # --- the state round-trips through the JSON file (Get-JsonState turns ISO strings into [datetime]) ------
 $json = $st6 | ConvertTo-Json -Depth 5
@@ -158,6 +175,21 @@ $commitLaunch = Index-Of 'Invoke-HeadSkipCommitLaunch -'
 Check 'Obj-1-1: the deadline is judged before the launch on every tick' $true ($preLaunch -ge 0 -and ($commitLaunch -lt 0 -or $preLaunch -lt $sweepText.LastIndexOf('Invoke-HeadSkipCommitLaunch')))
 Check 'D-3b: exit 0 / 2 end the episode in the sweep' $true ((Index-Of 'Test-NaysayerHoldEpisodeOver -ExitCode $code') -ge 0)
 Check 'D-3b: a quarantined thread has no episode' $true ((Index-Of '-not $quarantineState.ContainsKey($_.key)') -ge 0)
+
+# PR-gate r1 #2: the cap is judged before every other candidate-level wait.
+$capSite = Index-Of "if (`$nhDisposition -eq 'cap') {"
+foreach ($w in @("`$dispositions[`$cand.key] = 'dirty-clone-skip'", "`$dispositions[`$cand.key] = 'dirty-clone-parked'",
+                 "`$dispositions[`$cand.key] = 'preflight-deferred-skipped'", "`$dispositions[`$cand.key] = 'spawn-refused-wait'")) {
+    $wi = Index-Of $w
+    Check "r1 #2: the cap is judged before $w" $true ($capSite -ge 0 -and $wi -gt $capSite)
+}
+# PR-gate r1 #3/#4: one sweep-level notice and quarantine cleanup, after the loop, before the flush.
+$sweepNh = Index-Of '$nhQuarantined = @($naysayerHoldState.Keys | Where-Object { $quarantineState.ContainsKey($_) })'
+$flush = Index-Of '$mergedQuarantine = Merge-StateForWrite -Memory $quarantineState'
+Check 'r1 #4: every quarantine ends its episode before quarantine.json is flushed' $true ($sweepNh -ge 0 -and $flush -gt $sweepNh)
+$noticeCalls = ([regex]::Matches($sweepText, 'Get-NaysayerHoldNotice -State')).Count
+Check 'r1 #3: the notice is evaluated at one sweep-level site only' 1 $noticeCalls
+Check 'r1 #3: that site follows the episode cleanup' $true ((Index-Of 'Get-NaysayerHoldNotice -State') -gt $sweepNh)
 
 if ($script:failures -gt 0) { Write-Host "$($script:failures) failure(s)"; exit 1 }
 Write-Host "all passed"

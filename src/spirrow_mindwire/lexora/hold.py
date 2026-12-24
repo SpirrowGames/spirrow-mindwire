@@ -41,7 +41,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Literal, get_args
 
 from .client import LexoraHTTPError, LexoraTimeoutError
 
@@ -49,7 +49,12 @@ LexoraReason = Literal["quota_hold", "failure_hold", "codex_failed"]
 
 #: Every reason this module recognises. ``codex_failed`` is recognised (so it is shown, D-5)
 #: but is NOT transient: it cannot be told apart from an expired login or a bad input (D-1).
-KNOWN_REASONS: frozenset[str] = frozenset({"quota_hold", "failure_hold", "codex_failed"})
+KNOWN_REASONS: frozenset[str] = frozenset(get_args(LexoraReason))
+
+#: The one place a matched token becomes a typed reason; derived from :data:`LexoraReason`, so the
+#: vocabulary is written once (PR-gate r1 #6). The stall ledger derives its signatures from
+#: :data:`KNOWN_REASONS` as well.
+_REASON_BY_TOKEN: dict[str, LexoraReason] = {r: r for r in get_args(LexoraReason)}
 
 #: The reasons that wait instead of quarantining (D-1). Lexora turns a run of ``codex_failed``
 #: into ``failure_hold`` by itself, so a lasting outage reaches this set on a retry.
@@ -102,14 +107,10 @@ def classify_lexora_failure(exc: BaseException) -> LexoraFailure | None:
     match = _DETAIL_GRAMMAR.fullmatch(detail)
     if match is None:
         return None
-    reason = match.group("reason")
-    if reason == "quota_hold":
-        return LexoraFailure(status=502, reason="quota_hold")
-    if reason == "failure_hold":
-        return LexoraFailure(status=502, reason="failure_hold")
-    if reason == "codex_failed":
-        return LexoraFailure(status=502, reason="codex_failed")
-    return None
+    reason = _REASON_BY_TOKEN.get(match.group("reason"))
+    if reason is None:
+        return None
+    return LexoraFailure(status=502, reason=reason)
 
 
 def is_transient_hold(failure: LexoraFailure | None) -> bool:
@@ -118,7 +119,9 @@ def is_transient_hold(failure: LexoraFailure | None) -> bool:
 
 
 class NaysayerBackendHeld(Exception):  # noqa: N818 — name fixed by design v2.1 D-2
-    """The naysayer's Lexora backend is in a transient hold; nothing was posted (D-2).
+    """The Lexora backend is in a transient hold; the held naysayer call posted nothing (D-2).
+
+    Earlier posts of the same run by other roles (a proposer post, say) are not covered by this.
 
     Raised at a naysayer call boundary, before any post, in place of the error that boundary
     would otherwise raise, and chained ``from`` the original :class:`LexoraHTTPError`. Only
@@ -133,7 +136,7 @@ class NaysayerBackendHeld(Exception):  # noqa: N818 — name fixed by design v2.
         self.role = role
         super().__init__(
             f"naysayer backend held by Lexora (reason={failure.reason}) for role {role}; "
-            "nothing was posted"
+            "the held naysayer call posted nothing"
         )
 
 

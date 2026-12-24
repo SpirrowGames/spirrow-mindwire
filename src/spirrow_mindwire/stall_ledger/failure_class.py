@@ -28,6 +28,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from spirrow_mindwire.lexora.hold import KNOWN_REASONS as KNOWN_LEXORA_REASONS
+
 
 @dataclass(frozen=True)
 class FailureSignature:
@@ -94,7 +96,7 @@ _SIGNATURES: tuple[FailureSignature, ...] = (
             ),
             description=f"Lexora naysayer backend returned 502 (reason={_reason})",
         )
-        for _reason in ("quota_hold", "failure_hold", "codex_failed")
+        for _reason in sorted(KNOWN_LEXORA_REASONS)
     ),
     FailureSignature(
         label="sdk-error-during-execution",
