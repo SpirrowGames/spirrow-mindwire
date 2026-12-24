@@ -681,7 +681,8 @@ def test_stale_read_stops_claim_refused_with_its_verdict_and_no_holder(
     assert outcome.stop_reason is StopReason.CLAIM_REFUSED
     assert disp.spawns == [] and chat.posts == []
     (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
-    assert line.endswith(" claim_verdict=stale_read")
+    assert " claim_verdict=stale_read" in line.split(" last_msg=m1")[1]
+    assert line.endswith(" detail=claim_refused")  # PR-A2: the stop_detail token follows
     assert "claim_holder=" not in line
 
 
