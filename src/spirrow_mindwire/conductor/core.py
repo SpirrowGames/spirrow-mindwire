@@ -73,6 +73,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -237,9 +238,11 @@ from .handoff import (
     build_roster_notice,
     declares_no_tier_c,
     malformed_notice,
+    next_participant_of,
     parse_next_token,
     posted_at_of,
     resolve_handoff,
+    resolve_head_handoff,
     scope_fermi_handoff,
 )
 from .head_skip import stage1_skips
@@ -297,6 +300,7 @@ from .tierc_gate import (
 
 if TYPE_CHECKING:
     from ..naysayer.pr_review import PrReviewOutcome
+    from ..secretary_shadow.turn_ledger import TurnLedger
 
 logger = logging.getLogger(__name__)
 
@@ -557,6 +561,13 @@ class StopReason(StrEnum):
     SETTLED = "none"  # NEXT: none — thread settled
     NO_HANDOFF = "no_handoff_to_human"  # Obj3: missing / unparseable NEXT → human fallback
     NO_PROGRESS = "no_progress_to_human"  # dispatched role posted nothing new → human fallback
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr msg-11624 D1, msg-13034 §3,
+    # go from Einstein): guard (i)'s Decider evaluated a design go and sends it to a person for
+    # approval. Distinct from ``HUMAN`` so the material can carry it and magickit can route it as
+    # ``go_gate_to_human`` ("承認待ち"). A stop at G1 keeps its G1 reason. Added on the receiving
+    # side first (PR-A); nothing returns it until PR-B. Terminal in head_skip (pinned by
+    # tests/test_stop_detail.py::test_go_gate_is_terminal_and_claim_refused_is_not).
+    GO_GATE = "go_gate_to_human"
     # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741 and
     # approved by Einstein's review of v3): the session board claim did not clear (duplicate, stale
     # read or a board fault), so no role was spawned. Until then these stops were NO_PROGRESS, which
@@ -618,6 +629,11 @@ class StopReason(StrEnum):
     # the head and the next tick starts it with a full budget. Like ``slice_end``: not terminal,
     # notifies nobody; a head that keeps yielding is bounded by the stall watchdog.
     BUDGET_YIELD = "budget_yield"
+    # T-secretary-guard-carveout round 18 (Bohr msg-13435 §1, endorsed by Einstein msg-13436): the
+    # turn ledger could not save the role turn's ``launch_attempt`` row, so the turn was not
+    # started. Like ``budget_yield``: nothing is dispatched or posted, the head is unchanged and
+    # the next tick re-runs it; a head that keeps yielding is bounded by the stall watchdog.
+    LEDGER_YIELD = "ledger_yield"
     # Same thread (msg-9837 D3''): the budget expired while the run was in a phase that wrote
     # nothing outside and had no post in flight (``run_budget.AUTO_RESUME_PHASES``). Returned by
     # ``loop_runner.run_conductor``, never by :meth:`Conductor.run`. No notice; the head is
@@ -831,6 +847,7 @@ class Conductor:
         retry_of: RetryOf | None = None,
         decisions_log_path: Path | None = None,
         run_phase: RunPhase | None = None,
+        turn_ledger: TurnLedger | None = None,
         gate_only: bool = False,
         summon_owner_project: str | None = None,
         summon_owner_control: SummonOwnerSource | None = None,
@@ -1048,6 +1065,9 @@ class Conductor:
         # Wall-clock budget (msg-5498 W-1): where the run is, for the ``phase`` field of
         # ``conductor.run_timeout``. ``None`` = nobody reads it (tests, library callers).
         self._run_phase = run_phase
+        # Stage S turn ledger (T-secretary-guard-carveout round 17-18): when wired, a role turn is
+        # dispatched only after its ``launch_attempt`` row was saved. ``None`` = not wired.
+        self._turn_ledger = turn_ledger
         # Per-project loop control (Part C). ``None`` means no control plane was wired — NOT that
         # one was consulted and answered; the conductor then holds the pre-inversion
         # ``supervised`` baseline, so a bare Conductor never self-authorises code. The state is
@@ -1163,6 +1183,10 @@ class Conductor:
             except _BudgetYield as y:
                 outcome = self._stop(
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
+                )
+            except _LedgerYield as y:
+                outcome = self._stop(
+                    y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
             try:
@@ -1391,20 +1415,18 @@ class Conductor:
             # never changes the routing below.
             self._record_decision_lines(messages)
 
-            handoff = resolve_handoff(
-                _content(latest),
-                self._roster,
-                # Layer 3 (Bohr msg-179 §3): the structured envelope field wins over the body's
-                # ``NEXT:`` line, and the body is used only as a lint against it (§3-2 — same
-                # resolver, no second parser). msg-1438's silent 2-day stall was exactly the case
-                # a judgement-page decide carried this field but no ``NEXT:`` line; without this
-                # read the conductor stopped on NO_HANDOFF. Absent field ⇒ backward-compatible
-                # body-only routing (rows 1-2 of §3-1's truth table).
-                next_participant=_next_participant(latest),
-                # Boundary 5: a legacy ``NEXT: none`` posted after the cutoff is MALFORMED (and,
-                # once its cutoff is set, a ``NEXT: operator``).
-                posted_at=posted_at_of(latest),
-            )
+            # One shared head resolution (T-conductor-passes-thread-to-session-tools, Obj-3-3):
+            # ``mindwire turn-eligible`` calls the same function, so the manual lane cannot
+            # disagree with this routing. It forwards both inputs beyond the body:
+            # Layer 3 (Bohr msg-179 §3): the structured envelope field wins over the body's
+            # ``NEXT:`` line, and the body is used only as a lint against it (§3-2 — same
+            # resolver, no second parser). msg-1438's silent 2-day stall was exactly the case
+            # a judgement-page decide carried this field but no ``NEXT:`` line; without this
+            # read the conductor stopped on NO_HANDOFF. Absent field ⇒ backward-compatible
+            # body-only routing (rows 1-2 of §3-1's truth table).
+            # Boundary 5: a legacy ``NEXT: none`` posted after the cutoff is MALFORMED (and,
+            # once its cutoff is set, a ``NEXT: operator``) -- decided by the posting time.
+            handoff = resolve_head_handoff(latest, self._roster)
             # D2 (msg-8871 / msg-8874): ``NEXT: Fermi`` only on a thread Fermi owns. Applied to
             # the handoff every branch below reads, so the refusal reaches ``_route`` as a
             # malformed head -- stopped, with its notice, ahead of the spawnability check that
@@ -2342,7 +2364,13 @@ class Conductor:
                 )
             missing = missing_decision_entries(entries, msg_id=msg_id, logged=logged)
             try:
-                append_log_entries(log_path, missing, thread=thread, msg_id=msg_id)
+                append_log_entries(
+                    log_path,
+                    missing,
+                    thread=thread,
+                    msg_id=msg_id,
+                    project=self._thread_ref.project_id,
+                )
             except Exception:
                 # Kept pending: the next round re-reads the log and writes only what is missing.
                 logger.warning(
@@ -5369,6 +5397,16 @@ class Conductor:
             forced=forced,
             forced_saveable=forced_saveable,
         )
+        # Budget first, then the ledger (Einstein msg-13436 Obj-18-1): a budget stop writes no
+        # ``launch_attempt``. Pinned by
+        # tests/test_conductor_ledger_yield.py::test_budget_yield_writes_no_launch_attempt.
+        ledger_turn_id = self._check_ledger(
+            role.value,
+            rounds=rounds,
+            last_msg_id=_msg_id(msg) or None,
+            forced=forced,
+            forced_saveable=forced_saveable,
+        )
         notice = retry_notice_for(self._retry_of, role.value, rounds=rounds)
         retreat = self._pending_clone_retreat(role)
         if role is Role.IMPLEMENTER:
@@ -5450,6 +5488,8 @@ class Conductor:
                     resume_notice_delivered=self._resume_notice_delivered,
                 )
             raise
+        if ledger_turn_id is not None:
+            self._record_launch_ok(role.value, ledger_turn_id)
         if turn is not None and self._run_phase is not None:
             self._run_phase.end_turn(turn)
         if first_resume_dispatch:
@@ -5713,6 +5753,73 @@ class Conductor:
             forced_saveable=forced_saveable,
         )
 
+    def _check_ledger(
+        self,
+        role: str,
+        *,
+        rounds: int,
+        last_msg_id: str | None,
+        forced: int,
+        forced_saveable: int,
+    ) -> str | None:
+        """Raise :class:`_LedgerYield` unless the turn's ``launch_attempt`` row was saved.
+
+        Returns the saved row's ``turn_id`` (``None`` when no ledger is wired), so the dispatch
+        can close the attempt with a ``launch_result`` once its outcome is known.
+
+        Only role turns pass here; the PR gate is not a role turn and writes no row (Bohr
+        msg-13435 §2). No ledger wired = always passes. A save that did not finish (lock,
+        write or close failed) dispatches nothing: pinned by
+        tests/test_conductor_ledger_yield.py::test_unsaved_launch_attempt_dispatches_nothing.
+        """
+        ledger = self._turn_ledger
+        if ledger is None:
+            return None
+        turn_id = uuid.uuid4().hex
+        if ledger.launch_attempt_saved(
+            project=self._thread_ref.project_id,
+            thread=self._thread_ref.thread_id,
+            turn_id=turn_id,
+            role=role,
+        ):
+            return turn_id
+        logger.warning(
+            "conductor.ledger_yield thread=%s role=%s rounds=%d: launch_attempt not saved, "
+            "turn not started",
+            self._thread_ref.thread_id,
+            role,
+            rounds,
+        )
+        raise _LedgerYield(
+            rounds=rounds,
+            last_msg_id=last_msg_id,
+            forced=forced,
+            forced_saveable=forced_saveable,
+        )
+
+    def _record_launch_ok(self, role: str, turn_id: str) -> None:
+        """Close a saved ``launch_attempt`` after its dispatch returned (PR #743 review Obj-2).
+
+        Only a dispatch that returned records ``ok``; a dispatch that raised or was cancelled
+        leaves the attempt open, since its outcome is not established, and the evaluator then
+        reads it as unresolved. A failed result write is likewise an open attempt (the ledger
+        records the lost seq as a gap). Pinned by
+        tests/test_conductor_ledger_yield.py::test_dispatched_turn_records_launch_result_ok and
+        ::test_failed_dispatch_leaves_attempt_open.
+        """
+        ledger = self._turn_ledger
+        if ledger is None:
+            return
+        from ..secretary_shadow.turn_ledger import LaunchOutcome
+
+        ledger.launch_result(
+            project=self._thread_ref.project_id,
+            thread=self._thread_ref.thread_id,
+            turn_id=turn_id,
+            role=role,
+            outcome=LaunchOutcome.OK,
+        )
+
     def _claim_refused_stop(
         self,
         rounds: int,
@@ -5806,6 +5913,23 @@ class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an e
         self.forced_saveable = forced_saveable
 
 
+class _LedgerYield(Exception):  # noqa: N818 — a control-flow signal, not an error
+    """A role turn was not started because its ``launch_attempt`` row was not saved.
+
+    Raised by :meth:`Conductor._check_ledger` and caught only in :meth:`Conductor.run`, which
+    turns it into the :attr:`StopReason.LEDGER_YIELD` stop against ``last_msg_id``.
+    """
+
+    def __init__(
+        self, *, rounds: int, last_msg_id: str | None, forced: int, forced_saveable: int
+    ) -> None:
+        super().__init__("ledger_yield")
+        self.rounds = rounds
+        self.last_msg_id = last_msg_id
+        self.forced = forced
+        self.forced_saveable = forced_saveable
+
+
 def _bounced_msg_ids(messages: list[dict[str, Any]]) -> frozenset[str]:
     """msg_ids the admission gate bounced (2e-1b), read from the ``conductor-relay`` notices.
 
@@ -5855,23 +5979,8 @@ def _content(msg: dict[str, Any]) -> str:
 
 
 def _next_participant(msg: dict[str, Any]) -> str | None:
-    """The structured ``next_participant`` envelope field on ``msg``, or ``None``.
-
-    Layer 3 (Bohr msg-179 §3): ``next_participant`` is a top-level field on the message shipped
-    by ``chatroom_get_thread`` in the second segment of the roll-out. Reads that carry it are
-    routed by the FIELD (with the body's ``NEXT:`` line kept only as a lint); reads that do not
-    fall through to body-only resolution — the pre-Layer-3 behaviour.
-
-    An explicitly-null field is treated the same as an absent one (a magickit that ships the key
-    with a null value has stated the same fact as omitting it: the sender did not name a target).
-    Non-string values are ignored defensively: the JSON contract says "string or null", but a bad
-    downstream must never crash the read — the field is dropped and the body's ``NEXT:`` line
-    stays authoritative (which is what the field's absence already meant).
-    """
-    value = msg.get("next_participant")
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
+    """Forwards to :func:`~spirrow_mindwire.conductor.handoff.next_participant_of` (rules there)."""
+    return next_participant_of(msg)
 
 
 def roster_role(roster: Mapping[str, Role], author: str) -> Role | None:

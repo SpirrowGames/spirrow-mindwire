@@ -82,16 +82,26 @@ from typing import TYPE_CHECKING
 from .claude_code import (
     DEFAULT_CLAUDE_CLI,
     DEFAULT_MODEL,
+    DEFAULT_PROMPT_VERSION,
     DEFAULT_TIMEOUT_SECONDS,
+    RUNNABLE_PROMPT_VERSIONS,
     ClaudeCodeComposer,
 )
 from .exceptions import (
     DecisionComposerEmptyError,
     DecisionComposerError,
+    DecisionComposerReferredBackError,
     DecisionComposerTimeoutError,
 )
 from .ports import DecisionRequestComposer
+from .recovery_contract import ReferBackKind
 from .stub import DEFAULT_STUB_IDENTITY, FailingStubComposer, StubComposer
+from .v4_answer import (
+    REFER_BACK_EXTRAS_KEYS,
+    ReferBack,
+    refer_back_diagnostic,
+    substitute_for_tier_c,
+)
 from .value_objects import (
     ComposerStatus,
     DecisionRequestEnvelope,
@@ -125,6 +135,7 @@ def _build_composer(
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     cwd: str | None = None,
     model: str | None = DEFAULT_MODEL,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
 ) -> DecisionRequestComposer:
     """Resolve a backend name into a port implementation.
 
@@ -149,6 +160,7 @@ def _build_composer(
             timeout_seconds=timeout_seconds,
             cwd=cwd,
             model=model,
+            prompt_version=prompt_version,
         )
     # NB: an unknown backend is a usage error, not a composer failure —
     # exit non-zero (see module docstring).
@@ -241,6 +253,52 @@ def _extract_extras(composer: DecisionRequestComposer) -> dict[str, str]:
     return {str(k): str(v) for k, v in raw.items()}
 
 
+def _refer_back_extras(rb: ReferBack) -> dict[str, str]:
+    out = {
+        "composer_route": "refer_back",
+        "refer_back_kind": rb.kind.value,
+        "refer_back_reason": rb.reason,
+        "refer_back_tier_c_substituted": "true" if rb.tier_c_substituted else "false",
+    }
+    if rb.goal_msg_id:
+        out["refer_back_goal"] = rb.goal_msg_id
+    return out
+
+
+def _apply_tier_c_substitution(
+    envelope: DecisionRequestEnvelope, head_body: str | None
+) -> DecisionRequestEnvelope:
+    """Turn a ``means_only`` refer-back into ``needs_supplement`` on a Tier-C head.
+
+    Design rev.2 §2: a Tier-C question is never one the agents may settle themselves, so
+    no refer-back on a Tier-C head says "choose the means yourselves". The rule itself is
+    :func:`.v4_answer.substitute_for_tier_c`; this applies it to the envelope and rebuilds
+    the ``error`` text from the kind in force. ``head_body`` must be the head's FULL body:
+    the head is judged with the conductor's own reader
+    (:func:`spirrow_mindwire.conductor.handoff.declares_tier_c`), and when the full body
+    is not known (``None``) the head cannot be cleared, so it is treated as Tier-C — the
+    safe side. Pinned by ``tests/test_v4_composer.py::TestTierCSubstitution``.
+    """
+    if envelope.composer_status is not ComposerStatus.REFERRED:
+        return envelope
+    if envelope.extras.get("refer_back_kind") != ReferBackKind.MEANS_ONLY.value:
+        return envelope
+    from spirrow_mindwire.conductor.handoff import declares_tier_c
+
+    if head_body is not None and not declares_tier_c(head_body):
+        return envelope
+    rb = substitute_for_tier_c(
+        ReferBack(
+            kind=ReferBackKind.MEANS_ONLY,
+            reason=envelope.extras.get("refer_back_reason", ""),
+            goal_msg_id=envelope.extras.get("refer_back_goal") or None,
+        )
+    )
+    extras = {k: v for k, v in envelope.extras.items() if k not in REFER_BACK_EXTRAS_KEYS}
+    extras.update(_refer_back_extras(rb))
+    return dataclasses.replace(envelope, extras=extras, error=refer_back_diagnostic(rb.kind))
+
+
 def compose_once(
     composer: DecisionRequestComposer,
     request: DecisionRequestInput,
@@ -267,6 +325,18 @@ def compose_once(
     }
     try:
         output = composer.compose(request)
+    except DecisionComposerReferredBackError as exc:
+        # Caught before DecisionComposerError, its base: a valid refer-back is not a failure.
+        extras = _extract_extras(composer)
+        extras.update(_refer_back_extras(exc.refer_back))
+        return DecisionRequestEnvelope(
+            **common,  # type: ignore[arg-type]
+            tail_used=0,
+            composer_status=ComposerStatus.REFERRED,
+            output=None,
+            error=str(exc),
+            extras=extras,
+        )
     except DecisionComposerTimeoutError as exc:
         return DecisionRequestEnvelope(
             **common,  # type: ignore[arg-type]
@@ -857,8 +927,17 @@ def main(argv: list[str] | None = None) -> int:
             "$DecisionComposerTimeoutSeconds; kept as a knob for tests."
         ),
     )
+    parser.add_argument(
+        "--prompt-version",
+        default=DEFAULT_PROMPT_VERSION,
+        choices=RUNNABLE_PROMPT_VERSIONS,
+        help=(
+            "Composer prompt version (default %(default)s). '4' turns on the question-etiquette "
+            "path (refer-back, required recommendation); it stays off until the recovery path "
+            "and the board contract are deployed. Ignored unless --backend claude-code."
+        ),
+    )
     args = parser.parse_args(argv)
-
     if args.input == "-":
         raw = sys.stdin.read()
     else:
@@ -877,6 +956,8 @@ def main(argv: list[str] | None = None) -> int:
     # Precedents keys (_PRECEDENTS_KEYS): same single-source rule as the parked-lane keys.
     precedents_extras: dict[str, str] = {}
     human_stop_extras: dict[str, str] = {}
+    # The full body of the head the composer read, for the v4 Tier-C substitution.
+    head_body_for_tier_c: str | None = None
     if args.tail > 0:
         try:
             (
@@ -931,6 +1012,10 @@ def main(argv: list[str] | None = None) -> int:
                 # the lane on the material and ``head_msg_id_read`` cannot describe two different
                 # messages. Classified on the pre-cap body: the markers sit at the end. A fetcher
                 # that returns no raw body falls back to the (possibly capped) tail body.
+                # The Tier-C substitution takes the FULL body only: a capped body can hide a
+                # trailing TIER-C marker, so without the raw body the head stays unknown
+                # (None = treated as Tier-C; PR #720 gate round 1, Obj-1-4).
+                head_body_for_tier_c = head_body_raw
                 head_body = head_body_raw if head_body_raw is not None else fetched_tail[-1].body
                 parked_extras = _parked_lane_extras(head_body)
                 # PR-3 (rev.2 D-3): the precedents marker of the same head, same branch.
@@ -946,8 +1031,10 @@ def main(argv: list[str] | None = None) -> int:
         timeout_seconds=args.timeout_seconds,
         cwd=args.cwd,
         model=(args.model if args.model != "" else None),
+        prompt_version=args.prompt_version,
     )
     envelope = compose_once(composer, request)
+    envelope = _apply_tier_c_substitution(envelope, head_body_for_tier_c)
     if fetch_extras:
         # Merge fetch telemetry into whatever the composer recorded. The
         # composer's own extras take precedence when a key collides — an
