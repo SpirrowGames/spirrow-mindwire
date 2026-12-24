@@ -67,7 +67,11 @@ from typing import Any
 
 from ..github.client import parse_pr_ref
 from ..identity.normalize import normalize_identity_key
-from ..naysayer.review_rounds import AUTHOR_OBJECTION_LINE_RULE, AUTHOR_OBJECTION_LINE_RULE_PR
+from ..naysayer.review_rounds import (
+    AUTHOR_DESIGN_RULE,
+    AUTHOR_OBJECTION_LINE_RULE,
+    AUTHOR_OBJECTION_LINE_RULE_PR,
+)
 from ..tier_c_admission_gate import (
     ADMIT_LABELS,
     LEGACY_LABEL_MAP,
@@ -1021,6 +1025,46 @@ def posted_at_of(message: Mapping[str, Any]) -> datetime | None:
     except ValueError:
         return None
     return value if value.utcoffset() is not None else None
+
+
+def next_participant_of(message: Mapping[str, Any]) -> str | None:
+    """The structured ``next_participant`` envelope field on ``message``, or ``None``.
+
+    Layer 3 (Bohr msg-179 §3): ``next_participant`` is a top-level field on the message shipped
+    by ``chatroom_get_thread``. Reads that carry it are routed by the FIELD (with the body's
+    ``NEXT:`` line kept only as a lint); reads that do not fall through to body-only resolution.
+
+    An explicitly-null field is treated the same as an absent one, and a non-string or blank
+    value is dropped: the JSON contract says "string or null", and a bad downstream must never
+    crash the read -- the body's ``NEXT:`` line stays authoritative, which is what the field's
+    absence already meant.
+    """
+    value = message.get("next_participant")
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def resolve_head_handoff(latest: Mapping[str, Any], roster: Mapping[str, Role]) -> Handoff:
+    """Resolve a thread's latest message the way the conductor does, from the message itself.
+
+    One call shared by the conductor's per-round head resolution and ``mindwire turn-eligible``
+    (T-conductor-passes-thread-to-session-tools, Bohr msg-12053 Obj-3-3), so the two cannot
+    disagree on the two inputs that change the answer beyond the body: the ``next_participant``
+    envelope field (:func:`next_participant_of`) and the posting time (:func:`posted_at_of`),
+    which decides the ``NEXT: none`` / ``NEXT: operator`` cutoffs. Both are forwarded:
+    ``tests/test_turn_eligible_cli.py::test_helper_cutoff_boundary`` and
+    ``::test_helper_field_wins_over_body`` pin it.
+
+    The conductor's D2 Fermi scoping (:func:`scope_fermi_handoff`) needs the thread owner and is
+    applied by the conductor on top of this result; it is not part of this call.
+    """
+    return resolve_handoff(
+        str(latest.get("content", "")),
+        roster,
+        next_participant=next_participant_of(latest),
+        posted_at=posted_at_of(latest),
+    )
 
 
 def none_refused_after_cutoff(
@@ -1977,14 +2021,14 @@ _check_label_definitions(
     _NAYSAYER_CHECK_CONDITIONS, SUBSTANCE_LABELS, name="_NAYSAYER_CHECK_CONDITIONS"
 )
 # D6-a (Bohr msg-6684, endorsed by Einstein): the naysayer text names the Tier-C types inline to
-# scope the two-hand-back bound to non-Tier-C objections; derived from the gate's set,
+# scope the one-hand-back bound to non-Tier-C objections; derived from the gate's set,
 # never re-spelled.
 _TIER_C_SLASH_LIST = " / ".join(_SUBSTANCE_LABELS_SORTED)
 _NAYSAYER_CHECK_PROSE = "; ".join(
     f"{_NAYSAYER_CHECK_CONDITIONS[label]} (`{label}`)" for label in _SUBSTANCE_LABELS_SORTED
 )
 # Bohr msg-9650 §3 / §1.2: the evidence rule for a security Tier-C, and how ``dispute`` relates
-# to the two-hand-back bound. Rendered into the naysayer's protocol text below.
+# to the one-hand-back bound. Rendered into the naysayer's protocol text below.
 _NAYSAYER_SECURITY_AND_DISPUTE_RULES = (
     " A `security` Tier-C — your own or one you review — needs its `SECURITY-BASIS:` line: an "
     "`exposure` names the location (path:line, commit sha, msg-id), never the value; a `widen` "
@@ -2256,6 +2300,8 @@ _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
         + "\n\n"
         + AUTHOR_OBJECTION_LINE_RULE
         + "\n\n"
+        + AUTHOR_DESIGN_RULE
+        + "\n\n"
         + READ_TOOLS_GUIDANCE
     ),
     # D-3 (T-human-terminal-overuse, Bohr msg-2540 §4 D-3 approved by Einstein msg-2539 Obj-3):
@@ -2299,8 +2345,13 @@ _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
     # for a Tier-C type, labelled, with the shared label guidance; D2'-b — the TIER-C-CHECK is the
     # Tier-C types and nothing else (manual work goes to the HUMAN-TASK form, an unsettled conflict
     # is no longer a human condition); D2'-a / D2'-c — a non-Tier-C objection still unsettled after
-    # two hand-backs is recorded as `Unresolved objection:` and the design goes to the implementer,
-    # so an advisory role cannot stall the thread by handing back forever (Einstein msg-6655).
+    # the hand-back bound is recorded as `Unresolved objection:` and the design goes to the
+    # implementer, so an advisory role cannot stall the thread by handing back forever (Einstein
+    # msg-6655).
+    # The bound was two hand-backs PER OBJECTION, which never fired when each round raised new
+    # objections to the text the last fix added (T-pr-review-threads-outlive-their-prs rounds
+    # 77-93). Takahito 2026-12-22: one hand-back per go, all objections together, and none for an
+    # advisory objection alone.
     # D6-a (Bohr msg-6684 after PR-gate msg-6663's weakest point, endorsed by Einstein msg-6685):
     # that bound applies only to a NON-Tier-C objection. D6-b' (Bohr msg-6694, replacing D6-b after
     # PR-gate's blocking finding on #469; endorsed by Einstein): a Tier-C objection may be handed
@@ -2308,8 +2359,10 @@ _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
     # goes to the human, labelled; straight to the human when no redesign can remove it; never to
     # the implementer at any count.
     Role.NAYSAYER: (
-        "As the naysayer: after your critique, hand back to the proposer if your objections need a "
-        "disposition (`NEXT: <proposer persona>`); if the design is sound and ready to build, hand "
+        "As the naysayer: after your critique, hand back to the proposer if a blocking objection "
+        "needs a disposition (`NEXT: <proposer persona>`). An advisory objection alone is never a "
+        "reason to hand back: carry it along as a suggestion the receiver may take or leave. If "
+        "the design is ready to build, with or without such suggestions, hand "
         "to the implementer (`NEXT: <implementer persona>`) — while this project's loop is running "
         "autonomously the conductor builds it directly, otherwise it routes your go to the human "
         "for the Tier-C decision. You are advisory, not a veto. That hand-back for a disposition "
@@ -2323,8 +2376,11 @@ _ROLE_HANDOFF_GUIDANCE: dict[Role, str] = {
         "already happened, or a thread whose purpose is itself Tier-C — hand it to the human with "
         "the label straight away. A Tier-C objection never goes to the implementer, however many "
         "times it has been handed back. Only when the objection is not one of "
-        f"{_TIER_C_SLASH_LIST} and is still unsettled after you have handed it back to the "
-        "proposer twice: do not hand it back again — record it in your reply "
+        f"{_TIER_C_SLASH_LIST}: you have one hand-back to the proposer for all such objections "
+        "together, old and new, since your latest go to the implementer in this thread. The "
+        "`HAND-BACKS SINCE LAST GO` count on the REVIEW ROUND line is the number already used (no "
+        "line means 0). When it is 1 or more, do not hand back again — record each one still "
+        "blocking in your reply "
         "under an `Unresolved objection:` heading with its class and evidence, then hand to the "
         "implementer as below. The PR gate (where the code is reviewed) and the merge policy "
         "decide whether it merges. When you hand to the implementer, put "
@@ -2386,7 +2442,7 @@ NAYSAYER_CONDITIONAL_PROCEED_GUIDANCE = (
     "condition);\n"
     "(4) no `fix_min` conflicts with what a human decided in this thread, or re-imposes an "
     "option the proposer explicitly rejected with `採用=cut` or `採用=own`; such a conflict goes "
-    "through the normal hand-back path, and its two-hand-back bound;\n"
+    "through the normal hand-back path, and its hand-back bound;\n"
     "(5) none of them is a Tier-C type: the `TIER-C-CHECK` line below is required as for any "
     "go.\n"
     "At most one conditional go per thread, ever: do not issue one in a thread that already "
@@ -2405,7 +2461,7 @@ NAYSAYER_CONDITIONAL_PROCEED_GUIDANCE = (
     "    Cond-3-2\n\n"
     "If the implementer hands a condition back to you as `Cond-<r>-<n>: not applied — <reason>` "
     "(`not applied — split` included), you have exactly two choices: (c) hand back to the "
-    "proposer as an ordinary hand-back, which counts towards the two-hand-back bound, or (d) if "
+    "proposer as an ordinary hand-back, which counts towards the hand-back bound, or (d) if "
     "it is a Tier-C type, hand to the human with the label. In that same reply put, on a line of "
     "its own, `Conditions-aborted: <msg-id of the conditional go>`, naming that go's msg-id "
     "exactly. The aborted go's objections return to the ordinary hand-back path; you may not "
@@ -2561,12 +2617,14 @@ __all__ = [
     "declares_tier_c",
     "human_task_refused",
     "malformed_notice",
+    "next_participant_of",
     "none_refused_after_cutoff",
     "operator_refused_after_cutoff",
     "parse_next_token",
     "posted_at_of",
     "refused_by_terminal_form",
     "resolve_handoff",
+    "resolve_head_handoff",
     "scope_fermi_handoff",
     "settles_by_terminal_form",
     "terminal_form_roster_free",

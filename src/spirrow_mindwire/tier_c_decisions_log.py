@@ -278,6 +278,7 @@ def _entry_to_dict(
     *,
     thread: str | None,
     msg_id: str | None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     """Materialise a :class:`LogEntry` as the on-disk JSONL row shape.
 
@@ -290,6 +291,10 @@ def _entry_to_dict(
     (unit tests, replay probes) they are omitted from the row.
     """
     row: dict[str, Any] = {"kind": entry.kind.value}
+    # PR-4 D4-3: the project is part of magickit B-7's usage key; the single-file log is shared
+    # by every project's conductor, so a thread id alone does not say which one wrote the row.
+    if project is not None:
+        row["project"] = project
     if thread is not None:
         row["thread"] = thread
     if msg_id is not None:
@@ -308,6 +313,7 @@ def append_log_entry(
     *,
     thread: str | None = None,
     msg_id: str | None = None,
+    project: str | None = None,
 ) -> None:
     """Append a single :class:`LogEntry` to the JSONL log at ``log_path``.
 
@@ -323,7 +329,7 @@ def append_log_entry(
     fires. A permission or quota failure on the write is left to
     propagate — the caller must not silently drop admission events.
     """
-    row = _entry_to_dict(entry, thread=thread, msg_id=msg_id)
+    row = _entry_to_dict(entry, thread=thread, msg_id=msg_id, project=project)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(row, ensure_ascii=False, sort_keys=True)
     with log_path.open("a", encoding="utf-8") as fh:
@@ -336,6 +342,7 @@ def append_log_entries(
     *,
     thread: str | None = None,
     msg_id: str | None = None,
+    project: str | None = None,
 ) -> None:
     """Append several :class:`LogEntry` values in the given order.
 
@@ -351,7 +358,7 @@ def append_log_entries(
     story of what the gate did), not a correctness requirement.
     """
     for entry in entries:
-        append_log_entry(log_path, entry, thread=thread, msg_id=msg_id)
+        append_log_entry(log_path, entry, thread=thread, msg_id=msg_id, project=project)
 
 
 def iter_rows(log_path: Path) -> Iterator[dict[str, Any]]:

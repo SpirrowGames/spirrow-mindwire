@@ -681,7 +681,8 @@ def test_stale_read_stops_claim_refused_with_its_verdict_and_no_holder(
     assert outcome.stop_reason is StopReason.CLAIM_REFUSED
     assert disp.spawns == [] and chat.posts == []
     (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
-    assert line.endswith(" claim_verdict=stale_read")
+    assert " claim_verdict=stale_read" in line.split(" last_msg=m1")[1]
+    assert line.endswith(" detail=claim_refused")  # PR-A2: the stop_detail token follows
     assert "claim_holder=" not in line
 
 
@@ -744,3 +745,445 @@ def test_refused_claim_retries_on_backoff_and_resumes_on_the_same_head_once_the_
     assert (Role.IMPLEMENTER, "Heisenberg", _UUID) in disp.spawns
     # The implementer's turn landed on the thread: the head finally moved.
     assert [m["author"] for m in chat.messages][:2] == ["human", "Heisenberg"]
+
+
+# --- The end attempt of a raised run as its own task -------------------------------------------
+# T-naysayer-go-to-implementer-stalls-without-stop-record msg-13034 §1, msg-13036, msg-13038:
+# ``run`` waits for the attempt at most BOARD_CLEANUP_TIMEOUT_S, only the waiter writes
+# ``cleanup_incomplete`` (once per claim still pending, with a reason), and ``run`` re-raises the
+# original exception object.
+
+
+def _cleanup_reasons(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str | None]]:
+    """``(uuid, reason)`` of every ``cleanup_incomplete`` row_left_open log line, in order."""
+    import re
+
+    out: list[tuple[str, str | None]] = []
+    for record in caplog.records:
+        line = record.getMessage()
+        if "session_board.row_left_open" not in line:
+            continue
+        if f"cause={ROW_OPEN_CLEANUP_INCOMPLETE} " not in line:
+            continue
+        uuid = re.search(r"uuid=(\S+)", line)
+        reason = re.search(r"reason=(\S+)", line)
+        assert uuid is not None
+        out.append((uuid.group(1), reason.group(1) if reason else None))
+    return out
+
+
+class _StubbornHalt:
+    """A halt that swallows every cancel until ``release`` is set; ``then`` runs afterwards."""
+
+    def __init__(self, then: BaseException | None = None) -> None:
+        import asyncio
+
+        self.entered = asyncio.Event()
+        self.cancel_seen = asyncio.Event()
+        self.release = asyncio.Event()
+        self._then = then
+
+    async def __call__(self, handle: SessionHandle) -> None:
+        import asyncio
+
+        self.entered.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancel_seen.set()
+        if self._then is not None:
+            raise self._then
+
+
+def _raising_dispatch(disp: _Dispatcher, exc: BaseException) -> None:
+    async def _raise(handle: SessionHandle, event: ChatroomEvent) -> None:
+        raise exc
+
+    disp.dispatch = _raise  # type: ignore[method-assign]
+
+
+async def _drain(conductor: Conductor) -> None:
+    import asyncio
+
+    for _ in range(200):
+        if not conductor._abort_cleanup_tasks:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("end attempt task still running")
+
+
+# How long past the configured wait ``run`` may take to come back: scheduling slack only. A
+# cleanup that waits for the stubborn halt instead never comes back, and one that waits anywhere
+# near the default 30 s bound does not either (PR #727 gate round 1, objection 2).
+_RUN_RETURN_MARGIN_S = 2.0
+
+
+async def _settle(halt: _StubbornHalt, conductor: Conductor, run_task: Any) -> None:
+    """Always called from ``finally``: release the stubborn halt, then let ``run`` and every end
+    attempt task finish, so a failed assertion cannot leave ``asyncio.run``'s shutdown waiting on
+    a task that swallows every cancel. Never raises: the test's own failure stays the reported
+    one."""
+    import asyncio
+
+    halt.release.set()
+    if run_task is not None and not run_task.done():
+        await asyncio.wait({run_task}, timeout=5)
+        if not run_task.done():
+            run_task.cancel()
+    pending = set(conductor._abort_cleanup_tasks)
+    if pending:
+        await asyncio.wait(pending, timeout=5)
+
+
+async def _run_within(run_task: Any, bound: float) -> BaseException | None:
+    """Wait at most ``bound`` for ``run_task`` (an independent deadline); its exception."""
+    import asyncio
+
+    done, _ = await asyncio.wait({run_task}, timeout=bound)
+    assert run_task in done, f"run did not come back within {bound}s"
+    exc: BaseException | None = run_task.exception()
+    return exc
+
+
+def test_cleanup_swallowing_cancel_does_not_hold_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """(a) msg-11700's counter-example: the attempt swallows the cancel and keeps waiting. ``run``
+    still returns within the bound (checked against its own deadline), re-raising the same
+    exception object; the attempt got the cancel; the claim is reported ``timeout`` once and
+    never ``interrupted``."""
+    import asyncio
+
+    monkeypatch.setattr(core_mod, "BOARD_CLEANUP_TIMEOUT_S", 0.05)
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    boom = RuntimeError("adapter blew up")
+    _raising_dispatch(disp, boom)
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+
+    async def _main() -> None:
+        halt = _StubbornHalt()
+        disp.halt = halt  # type: ignore[method-assign]
+        conductor = _conductor(chat, disp, board, sink)
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            raised = await _run_within(run_task, 0.05 + _RUN_RETURN_MARGIN_S)
+            assert raised is boom
+            await asyncio.wait_for(halt.cancel_seen.wait(), 1)
+            assert len(conductor._abort_cleanup_tasks) == 1  # still running, held strongly
+            assert _cleanup_reasons(caplog) == [(_UUID, "timeout")]
+        finally:
+            await _settle(halt, conductor, run_task)
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    # After the attempt finished late, still one cleanup_incomplete for the claim.
+    assert _cleanup_reasons(caplog) == [(_UUID, "timeout")]
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_cancel_while_waiting_reraises_original_runtime_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(b)/(f) The run raised ``RuntimeError``; a cancel arrives while ``run`` waits for the
+    attempt. ``run`` raises that same ``RuntimeError`` object (not ``CancelledError``) well
+    before the default bound, the attempt got the cancel, and the claim is reported
+    ``interrupted`` once, never ``timeout``."""
+    import asyncio
+
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    boom = RuntimeError("adapter blew up")
+    _raising_dispatch(disp, boom)
+    board = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+
+    async def _main() -> None:
+        halt = _StubbornHalt()
+        disp.halt = halt  # type: ignore[method-assign]
+        conductor = _conductor(chat, disp, board, sink)
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            await asyncio.wait_for(halt.entered.wait(), _RUN_RETURN_MARGIN_S)
+            run_task.cancel()
+            raised = await _run_within(run_task, _RUN_RETURN_MARGIN_S)
+            assert raised is boom
+            await asyncio.wait_for(halt.cancel_seen.wait(), 1)
+            assert _cleanup_reasons(caplog) == [(_UUID, "interrupted")]
+        finally:
+            await _settle(halt, conductor, run_task)
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    assert _cleanup_reasons(caplog) == [(_UUID, "interrupted")]
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_late_cleanup_exception_is_collected(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """(c) The abandoned attempt later raises out of its outermost frame. The test never awaits
+    it: the done callback collects the exception, releases the task, and asyncio reports no
+    never-retrieved exception."""
+    import asyncio
+    import gc
+
+    monkeypatch.setattr(core_mod, "BOARD_CLEANUP_TIMEOUT_S", 0.05)
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES, dispatch_raises=True)
+    board = _BoardMcp()
+    unhandled: list[dict[str, Any]] = []
+
+    async def _main() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda _l, ctx: unhandled.append(ctx))
+        halt = _StubbornHalt(then=_CleanupBoom())
+        disp.halt = halt  # type: ignore[method-assign]
+        conductor = _conductor(chat, disp, board)
+        run_task = asyncio.create_task(conductor.run())
+        try:
+            raised = await _run_within(run_task, 0.05 + _RUN_RETURN_MARGIN_S)
+            assert isinstance(raised, RuntimeError)
+            assert "adapter blew up" in str(raised)
+            await asyncio.wait_for(halt.cancel_seen.wait(), 1)
+        finally:
+            await _settle(halt, conductor, run_task)
+        await _drain(conductor)
+        gc.collect()
+        await asyncio.sleep(0)
+
+    asyncio.run(_main())
+    gc.collect()
+    assert unhandled == []
+    assert any(
+        "session_board.cleanup_task_raised" in r.getMessage() and "_CleanupBoom" in r.getMessage()
+        for r in caplog.records
+    )
+    assert _cleanup_reasons(caplog) == [(_UUID, "timeout")]
+
+
+def test_cleanup_task_start_failure_reports_and_reraises_original(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The loop's task factory raises when the end attempt task is created: ``run`` still
+    re-raises the run's own exception object, the claim is reported ``failed`` once, the failure
+    is logged, and the unscheduled coroutine is closed (no never-awaited warning) (PR #727 gate
+    round 1, objection 1)."""
+    import asyncio
+    import gc
+    import warnings
+
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    boom = RuntimeError("adapter blew up")
+    _raising_dispatch(disp, boom)
+    sink: list[RowOpenNotice] = []
+    refused_coros: list[Any] = []
+
+    def _factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> Any:
+        if getattr(coro, "__qualname__", "").endswith("_end_board_sessions"):
+            refused_coros.append(coro)
+            raise RuntimeError("task factory refused")
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    async def _main() -> None:
+        asyncio.get_running_loop().set_task_factory(_factory)
+        conductor = _conductor(chat, disp, _BoardMcp(), sink)
+        with pytest.raises(RuntimeError) as raised:
+            await asyncio.wait_for(conductor.run(), _RUN_RETURN_MARGIN_S)
+        assert raised.value is boom
+        assert conductor._abort_cleanup_tasks == set()
+        assert conductor._board_claims == {}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(_main())
+        gc.collect()
+    assert len(refused_coros) == 1
+    assert refused_coros[0].cr_frame is None  # closed, never started
+    assert not [w for w in caught if "never awaited" in str(w.message)]
+    assert any(
+        "session_board.cleanup_start_failed" in r.getMessage() and "RuntimeError" in r.getMessage()
+        for r in caplog.records
+    )
+    assert _cleanup_reasons(caplog) == [(_UUID, "failed")]
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_late_attempt_leaves_live_claims_alone(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An attempt abandoned on timeout that ends its claim late does not touch the live
+    ``_board_claims``: a newer claim for the same identity, taken meanwhile, is still there
+    (PR #727 gate round 1, objection 3)."""
+    import asyncio
+
+    monkeypatch.setattr(core_mod, "BOARD_CLEANUP_TIMEOUT_S", 0.05)
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    conductor = _conductor(chat, disp, _BoardMcp(), [])
+    conductor._board_claims = {"A": _claim("A", _UUID_A)}
+    sessions = {"A": _handle("A", Role.IMPLEMENTER)}
+    newer = _claim("A", _UUID_B)
+
+    async def _main() -> None:
+        halt = _StubbornHalt()
+        disp.halt = halt  # type: ignore[method-assign]
+        try:
+            await asyncio.wait_for(
+                conductor._end_board_sessions_after_raise(sessions), 0.05 + _RUN_RETURN_MARGIN_S
+            )
+            assert conductor._board_claims == {}
+            conductor._board_claims = {"A": newer}
+        finally:
+            await _settle(halt, conductor, None)
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    assert conductor._board_claims == {"A": newer}
+    assert _cleanup_reasons(caplog) == [(_UUID_A, "timeout")]
+
+
+def _claim(identity: str, uuid: str) -> Any:
+    from spirrow_mindwire.conductor.session_board import ClaimVerdict, SessionClaim
+
+    return SessionClaim(
+        verdict=ClaimVerdict.CLEAR,
+        cc_session_uuid=uuid,
+        thread_id=_THREAD,
+        identity=identity,
+        mindwire_session_id=_TOKEN,
+    )
+
+
+def _handle(identity: str, role: Role) -> SessionHandle:
+    return SessionHandle(
+        session_id=new_ulid(),
+        instance_id=identity,
+        adapter_id="scripted",
+        thread_ref=_thread_ref(),
+        role=role,
+        started_at=_TS,
+    )
+
+
+_UUID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+_UUID_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+_UUID_C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+
+def test_claim_outcomes_split_within_one_attempt(caplog: pytest.LogCaptureFixture) -> None:
+    """(d) One attempt, three claims, the task itself ends normally: A's handling raises
+    (``cleanup_incomplete`` reason ``failed`` once), B is ended (nothing), C has no exit evidence
+    (#691's own ``exit_unconfirmed`` record, no ``cleanup_incomplete``)."""
+    import asyncio
+
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+
+    async def _health(handle: SessionHandle) -> HealthStatus:
+        return HealthStatus(
+            state=SessionState.HALTED,
+            last_active_at=_TS,
+            error=None,
+            details={},
+            exit_confirmed=handle.instance_id != "C",
+        )
+
+    disp.health = _health  # type: ignore[method-assign]
+    board_mcp = _BoardMcp()
+    sink: list[RowOpenNotice] = []
+    conductor = _conductor(chat, disp, board_mcp, sink)
+    board = conductor._session_board
+    assert board is not None
+    real_end = board.end
+
+    async def _end(claim: Any, end_reason: str) -> bool:
+        if claim.cc_session_uuid == _UUID_A:
+            raise RuntimeError("end blew up")
+        return await real_end(claim, end_reason)
+
+    board.end = _end  # type: ignore[method-assign]
+    conductor._board_claims = {
+        "A": _claim("A", _UUID_A),
+        "B": _claim("B", _UUID_B),
+        "C": _claim("C", _UUID_C),
+    }
+    sessions = {i: _handle(i, Role.IMPLEMENTER) for i in ("A", "B", "C")}
+
+    async def _main() -> None:
+        await conductor._end_board_sessions_after_raise(sessions)
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    assert _cleanup_reasons(caplog) == [(_UUID_A, "failed")]
+    assert [e["cc_session_uuid"] for e in board_mcp.ends()] == [_UUID_B]
+    assert sorted((n.cc_session_uuid, n.cause) for n in sink) == [
+        (_UUID_A, ROW_OPEN_CLEANUP_INCOMPLETE),
+        (_UUID_C, ROW_OPEN_EXIT_UNCONFIRMED),
+    ]
+    assert conductor._board_claims == {}
+
+
+def test_cleanup_task_raising_records_failed(caplog: pytest.LogCaptureFixture) -> None:
+    """(d2) The attempt raises out of its outermost frame in time: the claim still pending is
+    reported ``failed`` once, and ``run`` re-raises the run's own exception object."""
+    import asyncio
+
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    boom = RuntimeError("adapter blew up")
+    _raising_dispatch(disp, boom)
+
+    async def _boom_halt(handle: SessionHandle) -> None:
+        raise _CleanupBoom()
+
+    disp.halt = _boom_halt  # type: ignore[method-assign]
+    sink: list[RowOpenNotice] = []
+
+    async def _main() -> None:
+        conductor = _conductor(chat, disp, _BoardMcp(), sink)
+        with pytest.raises(RuntimeError) as raised:
+            await conductor.run()
+        assert raised.value is boom
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    assert _cleanup_reasons(caplog) == [(_UUID, "failed")]
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE]
+
+
+def test_cleanup_cancelled_before_start_records_cancelled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(e) The attempt task is cancelled before its first step, so its body never runs: the
+    waiter still reports each claim ``cancelled`` once."""
+    import asyncio
+
+    caplog.set_level(logging.INFO)
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    sink: list[RowOpenNotice] = []
+    conductor = _conductor(chat, disp, _BoardMcp(), sink)
+    conductor._board_claims = {"A": _claim("A", _UUID_A), "B": _claim("B", _UUID_B)}
+    sessions = {i: _handle(i, Role.IMPLEMENTER) for i in ("A", "B")}
+
+    async def _main() -> None:
+        task, claims, states = conductor._start_abort_cleanup(sessions)
+        assert task is not None
+        task.cancel()
+        await conductor._await_board_cleanup(task, claims, states)
+        await _drain(conductor)
+
+    asyncio.run(_main())
+    assert disp.halted == []  # the body never ran
+    assert _cleanup_reasons(caplog) == [(_UUID_A, "cancelled"), (_UUID_B, "cancelled")]
+    assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE] * 2

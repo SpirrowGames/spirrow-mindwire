@@ -71,11 +71,14 @@ import logging
 import os
 import socket
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import precedent_usages
 from .adapters._sdk_result import emit_sdk_error_marker, find_sdk_error_signal
 from .adapters.claude_code_sdk import ClaudeCodeSdkAdapter, _PathScopeGuard
 from .adapters.decider_lexora import build_decider
@@ -155,7 +158,9 @@ from .dispatcher.event_log import (
 )
 from .dispatcher.registry import InMemoryAdapterRegistry
 from .executor_pool import ExecutorStateStore, LedgerError
+from .executor_pool.git_version_sync import GitVersionSync
 from .executor_pool.local_gate import LocalExecutorGate
+from .executor_pool.report_http import HttpReportReader
 from .git_sync import (
     GIT_SYNC_DEFERRED_EXIT_CODE,
     GitSyncDeferredError,
@@ -182,7 +187,12 @@ from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
 from .ports import RoleAdapter
-from .precedents import NoPrecedentSource, PrecedentsInjector
+from .precedents import (
+    MagickitPrecedentSource,
+    NoPrecedentSource,
+    PrecedentsInjector,
+    PrecedentSource,
+)
 from .preflight import (
     PREFLIGHT_DEFERRED_EXIT_CODE,
     PREFLIGHT_REFUSED_EXIT_CODE,
@@ -194,7 +204,9 @@ from .preflight import (
     preflight_develop_flow,
     preflight_gate,
 )
+from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
 from .repo_projects import load_repo_project_map
+from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
 from .slot_continuation import (
     SLOT_CONTINUE_REFUSED_EXIT_CODE,
     SlotContinuationRefused,
@@ -438,6 +450,8 @@ def build_proposer(
     cli_path: Path | None = None,
     readonly_mcp: McpToolCaller | None = None,
     deploy_facts: DeployFactsSources | None = None,
+    obligations: ObligationsManifest | None = None,
+    etiquette: QuestionEtiquette | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -468,6 +482,10 @@ def build_proposer(
     read-only tools go into ``allowed_tools`` and the guard's exact-name set from this one
     argument. Only the proposer gets it; the implementer and the naysayer builders take no such
     argument. ``None`` attaches nothing.
+
+    ``obligations`` / ``etiquette`` (T-question-etiquette-obligations-and-jev PR-1): the proposer's
+    loop-readable obligations and the QUESTION ETIQUETTE block provider, the same two inputs the
+    implementer and the design-time naysayer get. ``None`` leaves the prompt as it was.
     """
     mcp_tools: frozenset[str] = frozenset()
     if readonly_mcp is not None:
@@ -487,6 +505,8 @@ def build_proposer(
         can_use_tool=_PathScopeGuard(root=repo_dir, mcp_tools=mcp_tools),
         readonly_mcp=readonly_mcp,
         deploy_facts=deploy_facts,
+        obligations=obligations,
+        etiquette=etiquette,
     )
 
 
@@ -500,6 +520,7 @@ def build_implementer(
     ledger_journal_dir: Path | None = None,
     turn_launch_factory: TurnLaunchFactory | None = None,
     readonly_mcp: McpToolCaller | None = None,
+    etiquette: QuestionEtiquette | None = None,
 ) -> ImplementerSdkAdapter:
     """The implementer adapter; inference base URL from env/defaults.
 
@@ -553,13 +574,19 @@ def build_implementer(
         ledger_journal=None if ledger_journal_dir is None else LedgerJournal(ledger_journal_dir),
         turn_launch_factory=turn_launch_factory,
         readonly_mcp=readonly_mcp,
+        etiquette=etiquette,
         # T-implementer-long-job-outlives-turn-budget v6 §2: a halt whose Job exit cannot be
         # confirmed ends the run with exit 7 so slot-finish does not run over a live writer.
         exit_on_unconfirmed_job=True,
     )
 
 
-def build_naysayer(repo_dir: Path, *, obligations: ObligationsManifest) -> NaysayerSdkAdapter:
+def build_naysayer(
+    repo_dir: Path,
+    *,
+    obligations: ObligationsManifest,
+    etiquette: QuestionEtiquette | None = None,
+) -> NaysayerSdkAdapter:
     """The single registry naysayer = the design-time agent (ADR-19 D-1 / driver-化 unify).
 
     The PR-review gate is no longer a registry RoleAdapter (it is the driver built by
@@ -571,7 +598,26 @@ def build_naysayer(repo_dir: Path, *, obligations: ObligationsManifest) -> Naysa
     ``obligations`` is the loop-readable obligations manifest loaded at the
     composition root and passed in by injection.
     """
-    return NaysayerSdkAdapter(cwd=repo_dir, obligations=obligations)
+    return NaysayerSdkAdapter(cwd=repo_dir, obligations=obligations, etiquette=etiquette)
+
+
+def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
+    """The QUESTION ETIQUETTE block provider the three roles share (T-question-etiquette PR-1).
+
+    It reads ``docs/platform/question-etiquette.md`` from the same read-only spirrow-docs clone as
+    the six articles (:func:`resolve_tierc_docs_clone`, ``origin/main``) with the same fetch
+    interval. No Magickit route: Magickit serves only the six articles (``get_tierc_rules``), so
+    the clone is the one route until a Magickit tool for this document exists. A missing clone or
+    file is not a startup error: the block reads UNAVAILABLE and the obligation tells the role what
+    to do then (``OBL-QUESTION-ETIQUETTE``).
+    """
+    return QuestionEtiquette(
+        CanonicalDocSource(
+            clone=resolve_tierc_docs_clone(settings),
+            docs_path=ETIQUETTE_DOCS_PATH,
+            fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
+        )
+    )
 
 
 def _resolve_role_cli_path_or_exit(configured: Path | None) -> Path | None:
@@ -834,6 +880,7 @@ def _build_dispatcher(
         # would be exactly the "correct-but-invisible fail-open" that
         # spec/process/README.md warns against.
         obligations = _load_obligations_or_exit()
+        etiquette = build_question_etiquette(settings)
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(
@@ -844,6 +891,8 @@ def _build_dispatcher(
                 deploy_facts=DeployFactsSources(
                     logs_dir=settings.paths.logs_dir, checkout_dir=daemon_checkout_dir()
                 ),
+                obligations=obligations,
+                etiquette=etiquette,
             )
         if implementer is None:
             implementer = build_implementer(
@@ -855,12 +904,13 @@ def _build_dispatcher(
                 ledger_journal_dir=settings.paths.logs_dir / JOURNAL_DIR_NAME,
                 turn_launch_factory=resolve_implementer_turn_launch(settings, repo_dir),
                 readonly_mcp=mcp,
+                etiquette=etiquette,
             )
         if naysayer is None:
             # No model / cli_path here, by design: the naysayer's independence is
             # its Lexora tier, and a newer CLI breaks that route (422). See
             # ``adapters/_cli_selection``.
-            naysayer = build_naysayer(repo_dir, obligations=obligations)
+            naysayer = build_naysayer(repo_dir, obligations=obligations, etiquette=etiquette)
 
     registry = build_registry(proposer=proposer, implementer=implementer, naysayer=naysayer)
     gateway = MagickitChatroomGateway(
@@ -925,17 +975,29 @@ def build_executor_gate(settings: MindwireSettings) -> LocalExecutorGate:
 
     No ``[executors]`` → the implicit ledger (this machine, ``*``, slots 1, local), no state file.
     An explicit ledger that must not run (:class:`~.executor_pool.LedgerError`) stops startup.
+    With remote rows (unit 4c-2) the reports are read from ``[executor_pool].magickit_url`` and
+    the wanted version is the ``executor/v*`` tag this Conductor's checkout is on; neither is
+    touched without them.
     """
+    pool = settings.executor_pool
+    reader = HttpReportReader(pool.magickit_url) if pool.magickit_url else None
     try:
         return LocalExecutorGate.from_settings(
             settings.executors,
-            settings.executor_pool,
+            pool,
             hostname=socket.gethostname(),
             sweep_projects=(settings.loop.project,),
             state_store=ExecutorStateStore(settings.paths.data_dir / "state"),
+            reports=None if reader is None else reader.list_reports,
+            want_version=_conductor_tag,
         )
     except LedgerError as exc:
         raise SystemExit(f"[executors] refused: {exc}") from exc
+
+
+def _conductor_tag() -> str | None:
+    """The ``executor/v*`` tag this Conductor's own checkout is on, or ``None`` (D11)."""
+    return GitVersionSync(Path(__file__).resolve().parents[2]).running_version()
 
 
 def _runs_in_borrowed_slot(
@@ -1240,6 +1302,60 @@ def _resolve_continue_cap(configured: int | None) -> int:
     return DEFAULT_CONTINUE_CAP if configured is None else configured
 
 
+async def send_precedent_usages(
+    state_dir: Path,
+    *,
+    send: Callable[..., precedent_usages.SendReport | None] | None = None,
+    deadline: float | None = None,
+) -> None:
+    """PR-4 D4-3: one B-7 send pass after the run, off the event loop. Never raises.
+
+    Off unless MINDWIRE_PRECEDENT_USAGES_SEND=on (``precedent_usages.send_if_enabled``). The
+    worker gets the run's ``deadline`` and a cancel event: when this await is cancelled (the
+    run's budget ran out) the event is set, and the worker starts no further POST
+    (tests/test_precedent_usages.py::test_cancelled_pass_starts_no_further_post). A POST
+    already in flight is bounded by the time left before ``deadline``. Never raising is pinned
+    by ``tests/test_precedent_usages.py::test_send_precedent_usages_never_raises``.
+    """
+    fn = send if send is not None else precedent_usages.send_if_enabled
+    cancel = threading.Event()
+    try:
+        report = await asyncio.to_thread(fn, state_dir, deadline=deadline, cancel=cancel)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+    except Exception:
+        logger.warning("precedent usages: send pass failed", exc_info=True)
+        return
+    if report is not None:
+        logger.info(
+            "precedent usages: sent=%d replayed=%d rejected=%d unsendable=%d stopped=%s",
+            report.sent,
+            report.replayed,
+            report.rejected,
+            report.unsendable,
+            report.stopped,
+        )
+
+
+#: PR-4 D4-4: the switch for the live precedents read. ``on`` after trimming, case-insensitive.
+PRECEDENTS_FETCH_ENV = "MINDWIRE_PRECEDENTS_FETCH"
+
+
+def precedents_source(
+    mcp: McpToolCaller, environ: Mapping[str, str] | None = None
+) -> PrecedentSource:
+    """The source the injector reads from: magickit when the switch is ``on``, else none.
+
+    Off by default (T-discretion-precedents-inject-into-role-turns PR-4 D4-4), pinned by
+    ``tests/test_precedents_magickit_source.py::test_precedents_source_switch``.
+    """
+    env = os.environ if environ is None else environ
+    if env.get(PRECEDENTS_FETCH_ENV, "").strip().casefold() == "on":
+        return MagickitPrecedentSource(mcp)
+    return NoPrecedentSource()
+
+
 def build_conductor(
     settings: MindwireSettings,
     *,
@@ -1408,11 +1524,12 @@ def build_conductor(
             # T-thread-relations-unused-so-parallel-rule-cannot-be-checked D-2: per-tick index of
             # observed cross-thread references, shown to every dispatched turn of this thread.
             references_index_path=resolve_thread_references_index_path(settings),
-            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. Until
-            # magickit's read tool ships (PR-4) the source is NoPrecedentSource: no block, and a
-            # ``no_source`` log row and marker on every turn, so the absence is recorded.
+            # T-discretion-precedents-inject-into-role-turns D-1: read per dispatched turn. PR-4
+            # D4-1/D4-4: magickit's ``precedents_active`` over the daemon's own client only when
+            # MINDWIRE_PRECEDENTS_FETCH=on; otherwise NoPrecedentSource (a ``no_source`` log row
+            # and marker on every turn, so the absence is recorded).
             precedents_injector=PrecedentsInjector(
-                NoPrecedentSource(), settings.paths.data_dir / "state"
+                precedents_source(mcp), settings.paths.data_dir / "state"
             ),
             # T-naysayer-conditional-proceed-on-small-fixmin (PR 2): the naysayer is offered the
             # conditional exit only while this project's setting is ``issuing``; every other state
@@ -1486,6 +1603,10 @@ def build_conductor(
             decisions_log_path=resolve_tier_c_decisions_log_path(settings),
             # Wall-clock budget (msg-5498 W-1): the phase the run_timeout event reports.
             run_phase=run_phase,
+            # Stage S turn ledger (T-secretary-guard-carveout msg-13432 §1 / msg-13435 §1): one
+            # epoch per conductor process; a role turn whose launch_attempt is not saved stops
+            # the run on ``ledger_yield``. No off switch (msg-13432 Obj-16-1).
+            turn_ledger=TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME),
             # Gate-only slice (T-sweep-starves-deep-candidates PR-B, msg-6313 §1'): ``--gate-only``
             # from the sweep's gate-lane launch. ``False`` for a hand run and a role-lane launch.
             gate_only=gate_only,
@@ -1678,9 +1799,11 @@ async def run_conductor(
     project = settings.loop.project
     thread_id = cond_cfg.task_thread_id
     chatroom = PostPhaseMcp(mcp, run_phase)
+    # The usage send pass's deadline is the run's own (PR #736 gate round 1, Obj-1-1).
+    run_started = time.monotonic()
 
     async def _body() -> ConductorOutcome:
-        return await _run_conductor_once(
+        outcome = await _run_conductor_once(
             settings,
             mcp=chatroom,
             stop_slot=stop_slot,
@@ -1692,6 +1815,11 @@ async def run_conductor(
             summon_owner_project=summon_owner_project,
             resume_notice=resume_notice,
         )
+        await send_precedent_usages(
+            settings.paths.data_dir / "state",
+            deadline=run_started + cond_cfg.run_budget_s,
+        )
+        return outcome
 
     outcome, timed_out = await run_with_budget(
         _body,
