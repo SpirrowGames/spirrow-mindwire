@@ -200,6 +200,41 @@ def test_legacy_heads_are_sorted_only_with_include_legacy(
     assert _cls(head).cls is SettledClass.NOT_SETTLED
 
 
+def _receiving_head(disposition: Any) -> ThreadHead:
+    """The head of spirrow-lexora ``T-gate-request-spirrow-lexora-134`` (msg-1249) as read on
+    2026-12-23: the gate relay's verdict, ``STOP: done``, with no role and no successor."""
+    msg = {
+        "msg_id": "msg-1249",
+        "content": "naysayer PR-review verdict\n\nSTOP: done",
+        "disposition": disposition,
+        "role": None,
+        "next_participant": None,
+        "timestamp": _OLD,
+        "author": "pr-gate-relay",
+    }
+    return ThreadHead(
+        "spirrow-lexora",
+        "T-gate-request-spirrow-lexora-134",
+        "orchestrator",
+        ("gate-request", "naysayer"),
+        msg,
+    )
+
+
+@pytest.mark.parametrize("disposition", [None, {"kind": "done"}])
+@pytest.mark.parametrize("include_legacy", [False, True])
+def test_a_receiving_thread_head_is_never_closed(disposition: Any, include_legacy: bool) -> None:
+    """T-gate-request-receiving-thread-leftovers §2 (v1.1): a gate-request receiving thread
+    whose head has msg-1249's shape is not closed by ``settled_close`` with or without a stored
+    ``done``. A regression test of that shape only: it does not detect the relay changing what
+    it posts (Obj-1-2 cut)."""
+    verdict = _cls(
+        _receiving_head(disposition), closer="settled-closer", include_legacy=include_legacy
+    )
+    assert verdict.cls is not SettledClass.WOULD_CLOSE
+    assert verdict.cls is not SettledClass.OWNER_CAN_CLOSE
+
+
 def test_a_legacy_handoff_is_not_settled_even_with_include_legacy() -> None:
     head = _head({**_msg(content="Go.\n\nNEXT: Heisenberg"), "disposition": None})
     assert _cls(head, include_legacy=True).cls is SettledClass.NOT_SETTLED
