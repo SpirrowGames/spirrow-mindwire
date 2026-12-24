@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 from spirrow_mindwire.secretary_shadow.turn_ledger import (
     LaunchOutcome,
     LedgerSnapshot,
@@ -717,3 +719,264 @@ def test_pre_window_hole_without_after_launch_rows_is_not_launched() -> None:
     v = r.eval()
     assert v.verdict is Verdict.NOT_LAUNCHED
     assert v.spawn_failed is False
+
+
+# -- other epochs in the same file (msg-13409 §3.2, msg-13432 §3, msg-13435 §2) -----------------
+
+
+class Shared:
+    """Two ledgers (two conductor processes) appending to one file, in call order."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.a = TurnLedger(writer=self.lines.append, epoch="A")
+        self.b = TurnLedger(writer=self._write_b, epoch="B")
+        self.b_fail_next = 0
+
+    def _write_b(self, line: str) -> None:
+        if self.b_fail_next:
+            self.b_fail_next -= 1
+            raise OSError("x")
+        self.lines.append(line)
+
+    @property
+    def rows(self) -> list[dict[str, Any]]:
+        return [json.loads(x) for x in self.lines]
+
+    def a_go(self) -> None:
+        self.a.launch_attempt(project=P, thread=T, turn_id="N1", role="naysayer")
+        self.a.launch_result(
+            project=P, thread=T, turn_id="N1", role="naysayer", outcome=LaunchOutcome.OK
+        )
+        att = self.a.post_begin(project=P, thread=T, post_kind="turn_output", turn_id="N1")
+        self.a.post_done(att, project=P, thread=T, msg_id=ORIGIN, turn_epoch="A")
+
+    def b_launch(self, turn_id: str, outcome: LaunchOutcome | None) -> bool:
+        saved = self.b.launch_attempt_saved(
+            project=P, thread=T, turn_id=turn_id, role="implementer"
+        )
+        if saved and outcome is not None:
+            self.b.launch_result(
+                project=P, thread=T, turn_id=turn_id, role="implementer", outcome=outcome
+            )
+        return saved
+
+    def a_stop_marker(self) -> None:
+        """A's last row before the stop (any row of A for this thread)."""
+        self.a.launch_attempt(project=P, thread="other", turn_id="Z", role="proposer")
+
+    def eval(self) -> Any:
+        return evaluate_window(
+            self.rows,
+            project=P,
+            thread=T,
+            origin_msg_id=ORIGIN,
+            source=PostSource.TURN_OUTPUT,
+            boundary=self.a.snapshot(),
+        )
+
+
+def test_round14_sequence_other_epoch_cannot_launch_unrecorded() -> None:
+    """Round 14: B's launch_attempt and outcome both fail. Under save-before-launch B does not
+    launch (saved is False), so the window's not_launched is true, not a misjudgement."""
+    s = Shared()
+    s.a_go()
+    s.b_fail_next = 1
+    launched = s.b_launch("I1", LaunchOutcome.OK)
+    assert launched is False  # the dispatcher would stop on ledger_yield here
+    s.a_stop_marker()
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_other_epoch_attempt_inside_window_is_undeterminable() -> None:
+    s = Shared()
+    s.a_go()
+    assert s.b_launch("I1", None)  # saved, then B stopped before its result
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_overlap")
+
+
+def test_other_epoch_attempt_with_result_inside_window_is_undeterminable() -> None:
+    s = Shared()
+    s.a_go()
+    assert s.b_launch("I1", LaunchOutcome.OK)
+    s.a_stop_marker()
+    assert s.eval().reason == "cross_epoch_overlap"
+
+
+def test_other_epoch_open_attempt_before_window_is_undeterminable() -> None:
+    s = Shared()
+    assert s.b_launch("I0", None)  # B's attempt before the window, never resolved
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_open_attempt")
+
+
+def test_other_epoch_result_only_after_window_start_leaves_attempt_open() -> None:
+    s = Shared()
+    assert s.b_launch("I0", None)
+    s.a_go()
+    s.b.launch_result(
+        project=P, thread=T, turn_id="I0", role="implementer", outcome=LaunchOutcome.OK
+    )
+    s.a_stop_marker()
+    assert s.eval().reason == "cross_epoch_open_attempt"
+
+
+def test_other_epoch_only_outside_window_keeps_verdict() -> None:
+    """Obj-17-2: the other epoch carries launch_gate_v=1 and left no open attempt before the
+    window, and wrote nothing after the window began."""
+    s = Shared()
+    assert s.b_launch("I0", LaunchOutcome.FAILED)  # resolved before the window
+    s.a_go()
+    s.a_stop_marker()
+    assert all(r["launch_gate_v"] == 1 for r in s.rows)
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_other_epoch_launch_before_snapshot_but_after_last_row_is_undeterminable() -> None:
+    """PR #743 Obj-1: B launches between A's last row and A's snapshot. The snapshot cannot
+    place B's rows, so a foreign attempt anywhere after the window began is undeterminable."""
+    s = Shared()
+    s.a_go()
+    s.a_stop_marker()
+    assert s.b_launch("I1", LaunchOutcome.OK)
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_overlap")
+
+
+def test_other_epoch_launch_after_snapshot_is_also_undeterminable() -> None:
+    """PR #743 Obj-1 fix_cut: the reversed order (snapshot first) gives the same rows, so it
+    gets the same conservative verdict."""
+    s = Shared()
+    s.a_go()
+    s.a_stop_marker()
+    boundary = s.a.snapshot()
+    assert s.b_launch("I9", None)
+    v = evaluate_window(
+        s.rows,
+        project=P,
+        thread=T,
+        origin_msg_id=ORIGIN,
+        source=PostSource.TURN_OUTPUT,
+        boundary=boundary,
+    )
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_overlap")
+
+
+def _foreign(**over: Any) -> str:
+    row = {
+        "kind": "launch_attempt",
+        "epoch": "B0",
+        "seq": 0,
+        "project": P,
+        "thread": T,
+        "turn_id": "I0",
+        "role": "implementer",
+        "launch_gate_v": 1,
+    }
+    row.update(over)
+    return json.dumps(row)
+
+
+def test_foreign_attempt_with_unhashable_turn_id_is_undeterminable() -> None:
+    """PR #743 Obj-3: a list turn_id must not raise TypeError."""
+    s = Shared()
+    s.lines.append(_foreign(turn_id=[]))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_malformed_row")
+
+
+def test_foreign_result_without_outcome_does_not_close_attempt() -> None:
+    """PR #743 Obj-3: a result row lacking its outcome is not completion evidence."""
+    s = Shared()
+    s.lines.append(_foreign())
+    s.lines.append(_foreign(kind="launch_result", seq=1))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_malformed_row")
+
+
+@pytest.mark.parametrize("bad", [0, False, True, "", "1", 2, None])
+def test_unsupported_launch_gate_v_is_undeterminable(bad: Any) -> None:
+    """PR #743 Obj-5: only the integer version 1 counts as the save-before-launch rule."""
+    s = Shared()
+    s.lines.append(_foreign(kind="launch_result", outcome="ok", launch_gate_v=bad))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
+
+
+def test_other_epoch_other_thread_is_ignored() -> None:
+    s = Shared()
+    s.a_go()
+    s.b.launch_attempt(project=P, thread="elsewhere", turn_id="I1", role="implementer")
+    s.a_stop_marker()
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_row_without_launch_gate_v_before_window_is_undeterminable() -> None:
+    s = Shared()
+    old = {
+        "kind": "launch_result",
+        "epoch": "OLD",
+        "seq": 0,
+        "project": P,
+        "thread": "x",
+        "turn_id": "q",
+        "role": "implementer",
+        "outcome": "ok",
+    }
+    s.lines.append(json.dumps(old))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
+
+
+def test_row_without_launch_gate_v_after_window_is_undeterminable() -> None:
+    """PR #743 round 2 Obj-1: a trailing legacy row may precede the stop snapshot."""
+    s = Shared()
+    s.a_go()
+    s.a_stop_marker()
+    s.lines.append(json.dumps({"kind": "gap", "epoch": "OLD", "seq": 0, "lost_seq_ranges": []}))
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
+
+
+def test_foreign_result_for_other_role_does_not_close_attempt() -> None:
+    """PR #743 round 2 Obj-2: a result of another role is not completion evidence."""
+    s = Shared()
+    s.lines.append(_foreign(role="implementer"))
+    s.lines.append(_foreign(kind="launch_result", seq=1, role="naysayer", outcome="ok"))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_open_attempt")
+
+
+def test_foreign_result_for_same_role_closes_attempt() -> None:
+    s = Shared()
+    s.lines.append(_foreign(role="implementer"))
+    s.lines.append(_foreign(kind="launch_result", seq=1, role="implementer", outcome="ok"))
+    s.a_go()
+    s.a_stop_marker()
+    assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_repeated_open_foreign_attempt_key_is_undeterminable() -> None:
+    """PR #743 round 3 Obj-1: a second attempt must not overwrite an open one's role."""
+    s = Shared()
+    s.lines.append(_foreign(role="implementer"))
+    s.lines.append(_foreign(seq=1, role="naysayer"))
+    s.lines.append(_foreign(kind="launch_result", seq=2, role="naysayer", outcome="ok"))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_malformed_row")

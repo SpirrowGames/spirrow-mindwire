@@ -73,6 +73,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -299,6 +300,7 @@ from .tierc_gate import (
 
 if TYPE_CHECKING:
     from ..naysayer.pr_review import PrReviewOutcome
+    from ..secretary_shadow.turn_ledger import TurnLedger
 
 logger = logging.getLogger(__name__)
 
@@ -627,6 +629,11 @@ class StopReason(StrEnum):
     # the head and the next tick starts it with a full budget. Like ``slice_end``: not terminal,
     # notifies nobody; a head that keeps yielding is bounded by the stall watchdog.
     BUDGET_YIELD = "budget_yield"
+    # T-secretary-guard-carveout round 18 (Bohr msg-13435 §1, endorsed by Einstein msg-13436): the
+    # turn ledger could not save the role turn's ``launch_attempt`` row, so the turn was not
+    # started. Like ``budget_yield``: nothing is dispatched or posted, the head is unchanged and
+    # the next tick re-runs it; a head that keeps yielding is bounded by the stall watchdog.
+    LEDGER_YIELD = "ledger_yield"
     # Same thread (msg-9837 D3''): the budget expired while the run was in a phase that wrote
     # nothing outside and had no post in flight (``run_budget.AUTO_RESUME_PHASES``). Returned by
     # ``loop_runner.run_conductor``, never by :meth:`Conductor.run`. No notice; the head is
@@ -840,6 +847,7 @@ class Conductor:
         retry_of: RetryOf | None = None,
         decisions_log_path: Path | None = None,
         run_phase: RunPhase | None = None,
+        turn_ledger: TurnLedger | None = None,
         gate_only: bool = False,
         summon_owner_project: str | None = None,
         summon_owner_control: SummonOwnerSource | None = None,
@@ -1057,6 +1065,9 @@ class Conductor:
         # Wall-clock budget (msg-5498 W-1): where the run is, for the ``phase`` field of
         # ``conductor.run_timeout``. ``None`` = nobody reads it (tests, library callers).
         self._run_phase = run_phase
+        # Stage S turn ledger (T-secretary-guard-carveout round 17-18): when wired, a role turn is
+        # dispatched only after its ``launch_attempt`` row was saved. ``None`` = not wired.
+        self._turn_ledger = turn_ledger
         # Per-project loop control (Part C). ``None`` means no control plane was wired — NOT that
         # one was consulted and answered; the conductor then holds the pre-inversion
         # ``supervised`` baseline, so a bare Conductor never self-authorises code. The state is
@@ -1172,6 +1183,10 @@ class Conductor:
             except _BudgetYield as y:
                 outcome = self._stop(
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
+                )
+            except _LedgerYield as y:
+                outcome = self._stop(
+                    y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
             try:
@@ -5382,6 +5397,16 @@ class Conductor:
             forced=forced,
             forced_saveable=forced_saveable,
         )
+        # Budget first, then the ledger (Einstein msg-13436 Obj-18-1): a budget stop writes no
+        # ``launch_attempt``. Pinned by
+        # tests/test_conductor_ledger_yield.py::test_budget_yield_writes_no_launch_attempt.
+        ledger_turn_id = self._check_ledger(
+            role.value,
+            rounds=rounds,
+            last_msg_id=_msg_id(msg) or None,
+            forced=forced,
+            forced_saveable=forced_saveable,
+        )
         notice = retry_notice_for(self._retry_of, role.value, rounds=rounds)
         retreat = self._pending_clone_retreat(role)
         if role is Role.IMPLEMENTER:
@@ -5463,6 +5488,8 @@ class Conductor:
                     resume_notice_delivered=self._resume_notice_delivered,
                 )
             raise
+        if ledger_turn_id is not None:
+            self._record_launch_ok(role.value, ledger_turn_id)
         if turn is not None and self._run_phase is not None:
             self._run_phase.end_turn(turn)
         if first_resume_dispatch:
@@ -5726,6 +5753,73 @@ class Conductor:
             forced_saveable=forced_saveable,
         )
 
+    def _check_ledger(
+        self,
+        role: str,
+        *,
+        rounds: int,
+        last_msg_id: str | None,
+        forced: int,
+        forced_saveable: int,
+    ) -> str | None:
+        """Raise :class:`_LedgerYield` unless the turn's ``launch_attempt`` row was saved.
+
+        Returns the saved row's ``turn_id`` (``None`` when no ledger is wired), so the dispatch
+        can close the attempt with a ``launch_result`` once its outcome is known.
+
+        Only role turns pass here; the PR gate is not a role turn and writes no row (Bohr
+        msg-13435 §2). No ledger wired = always passes. A save that did not finish (lock,
+        write or close failed) dispatches nothing: pinned by
+        tests/test_conductor_ledger_yield.py::test_unsaved_launch_attempt_dispatches_nothing.
+        """
+        ledger = self._turn_ledger
+        if ledger is None:
+            return None
+        turn_id = uuid.uuid4().hex
+        if ledger.launch_attempt_saved(
+            project=self._thread_ref.project_id,
+            thread=self._thread_ref.thread_id,
+            turn_id=turn_id,
+            role=role,
+        ):
+            return turn_id
+        logger.warning(
+            "conductor.ledger_yield thread=%s role=%s rounds=%d: launch_attempt not saved, "
+            "turn not started",
+            self._thread_ref.thread_id,
+            role,
+            rounds,
+        )
+        raise _LedgerYield(
+            rounds=rounds,
+            last_msg_id=last_msg_id,
+            forced=forced,
+            forced_saveable=forced_saveable,
+        )
+
+    def _record_launch_ok(self, role: str, turn_id: str) -> None:
+        """Close a saved ``launch_attempt`` after its dispatch returned (PR #743 review Obj-2).
+
+        Only a dispatch that returned records ``ok``; a dispatch that raised or was cancelled
+        leaves the attempt open, since its outcome is not established, and the evaluator then
+        reads it as unresolved. A failed result write is likewise an open attempt (the ledger
+        records the lost seq as a gap). Pinned by
+        tests/test_conductor_ledger_yield.py::test_dispatched_turn_records_launch_result_ok and
+        ::test_failed_dispatch_leaves_attempt_open.
+        """
+        ledger = self._turn_ledger
+        if ledger is None:
+            return
+        from ..secretary_shadow.turn_ledger import LaunchOutcome
+
+        ledger.launch_result(
+            project=self._thread_ref.project_id,
+            thread=self._thread_ref.thread_id,
+            turn_id=turn_id,
+            role=role,
+            outcome=LaunchOutcome.OK,
+        )
+
     def _claim_refused_stop(
         self,
         rounds: int,
@@ -5813,6 +5907,23 @@ class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an e
         self, *, rounds: int, last_msg_id: str | None, forced: int, forced_saveable: int
     ) -> None:
         super().__init__("budget_yield")
+        self.rounds = rounds
+        self.last_msg_id = last_msg_id
+        self.forced = forced
+        self.forced_saveable = forced_saveable
+
+
+class _LedgerYield(Exception):  # noqa: N818 — a control-flow signal, not an error
+    """A role turn was not started because its ``launch_attempt`` row was not saved.
+
+    Raised by :meth:`Conductor._check_ledger` and caught only in :meth:`Conductor.run`, which
+    turns it into the :attr:`StopReason.LEDGER_YIELD` stop against ``last_msg_id``.
+    """
+
+    def __init__(
+        self, *, rounds: int, last_msg_id: str | None, forced: int, forced_saveable: int
+    ) -> None:
+        super().__init__("ledger_yield")
         self.rounds = rounds
         self.last_msg_id = last_msg_id
         self.forced = forced

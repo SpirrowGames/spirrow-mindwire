@@ -15,6 +15,7 @@ import pytest
 from spirrow_mindwire.secretary_shadow.turn_ledger import (
     _LOCK_POLL_S,
     GAP_RANGES_MAX,
+    LAUNCH_GATE_V,
     LaunchOutcome,
     LedgerLockTimeoutError,
     TurnLedger,
@@ -418,3 +419,120 @@ def test_lock_wait_must_be_finite_and_nonnegative(tmp_path: Path, bad: object) -
         TurnLedger(tmp_path / "l.jsonl", lock_wait_s=bad)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         TurnLedger(writer=FlakyWriter(), lock_wait_s=bad)  # type: ignore[arg-type]
+
+
+# -- save before launch (msg-13432 §2-3, msg-13435; Einstein round 17 Obj-17-3) ----------------
+
+
+class ScriptedWriter:
+    """Fails the calls whose 0-based index is in ``fail_at``; keeps the others."""
+
+    def __init__(self, fail_at: set[int]) -> None:
+        self.fail_at = fail_at
+        self.calls = 0
+        self.lines: list[str] = []
+
+    def __call__(self, line: str) -> None:
+        i = self.calls
+        self.calls += 1
+        if i in self.fail_at:
+            raise OSError("write failed")
+        self.lines.append(line)
+
+    def rows(self) -> list[dict[str, object]]:
+        return [json.loads(x) for x in self.lines]
+
+
+def _saved(led: TurnLedger, turn_id: str = "A") -> bool:
+    return led.launch_attempt_saved(project="p", thread="t", turn_id=turn_id, role="implementer")
+
+
+def test_launch_attempt_saved_true_only_when_written(tmp_path: Path) -> None:
+    path = tmp_path / "l.jsonl"
+    led = TurnLedger(path, epoch="E")
+    assert _saved(led) is True
+    rows, _ = read_turn_ledger(path)
+    assert [(r["seq"], r["kind"], r["turn_id"]) for r in rows] == [(0, "launch_attempt", "A")]
+
+
+class _CloseFails:
+    """A file object whose writes land but whose close raises."""
+
+    def __init__(self, real: object) -> None:
+        self._real = real
+
+    def __enter__(self) -> _CloseFails:
+        return self
+
+    def write(self, data: str) -> int:
+        return self._real.write(data)  # type: ignore[attr-defined, no-any-return]
+
+    def __exit__(self, *exc: object) -> None:
+        self._real.close()  # type: ignore[attr-defined]
+        raise OSError("close failed")
+
+
+def test_launch_attempt_saved_false_on_every_failure_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock not taken, write raising, close raising, and a gap row that was written while the
+    checked row itself failed: each is ``False``."""
+    # 1. lock not taken in time
+    path = tmp_path / "lock.jsonl"
+    led = TurnLedger(path, epoch="E", lock_wait_s=0.0)
+    holder = LedgerLock(lock_path_for(path))
+    assert holder.acquire({"pid": os.getpid()})
+    try:
+        assert _saved(led) is False
+    finally:
+        holder.release()
+
+    # 2. the write itself raises
+    assert _saved(TurnLedger(writer=ScriptedWriter({0}), epoch="E")) is False
+
+    # 3. the write lands but the close raises (lock was taken)
+    path3 = tmp_path / "close.jsonl"
+    led3 = TurnLedger(path3, epoch="E")
+    real_open = Path.open
+
+    def open_close_fails(self: Path, *a: object, **k: object) -> object:
+        fh = real_open(self, *a, **k)  # type: ignore[call-overload]
+        return _CloseFails(fh) if self == path3 else fh
+
+    monkeypatch.setattr(Path, "open", open_close_fails)
+    assert _saved(led3) is False
+    monkeypatch.undo()
+
+    # 4. a pending gap row is written, then the checked row fails: still False
+    w = ScriptedWriter({0, 2})
+    led4 = TurnLedger(writer=w, epoch="E")
+    led4.launch_attempt(project="p", thread="t", turn_id="X", role="implementer")  # seq 0 lost
+    assert _saved(led4, "Y") is False
+    assert [(r["kind"], r["seq"]) for r in w.rows()] == [("gap", 1)]
+
+
+def test_unsaved_launch_attempt_is_a_hole_with_a_gap() -> None:
+    """The checked entry shares the append path: its failed seq is accounted like any other."""
+    w = ScriptedWriter({0})
+    led = TurnLedger(writer=w, epoch="E")
+    assert _saved(led, "A") is False
+    assert led.snapshot().unwritten_pending is True
+    assert _saved(led, "B") is True
+    rows = w.rows()
+    assert [(r["seq"], r["kind"]) for r in rows] == [(1, "gap"), (2, "launch_attempt")]
+    assert rows[0]["lost_seq_ranges"] == [[0, 0]]
+    assert led.snapshot().unwritten_pending is False
+
+
+def test_every_row_carries_launch_gate_v() -> None:
+    w = ScriptedWriter({0})
+    led = TurnLedger(writer=w, epoch="E")
+    led.launch_attempt(project="p", thread="t", turn_id="A", role="implementer")  # lost
+    led.launch_result(
+        project="p", thread="t", turn_id="A", role="implementer", outcome=LaunchOutcome.OK
+    )
+    attempt = led.post_begin(project="p", thread="t", post_kind="turn", turn_id="A")
+    led.post_done(attempt, project="p", thread="t", msg_id="m1")
+    rows = w.rows()
+    assert [r["kind"] for r in rows] == ["gap", "launch_result", "post_begin", "post_done"]
+    assert all(r["launch_gate_v"] == LAUNCH_GATE_V for r in rows)
