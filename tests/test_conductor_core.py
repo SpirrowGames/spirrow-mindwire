@@ -601,6 +601,18 @@ async def test_round_cap_backstops_a_nonconverging_loop() -> None:
     assert len(disp.dispatches) == 3
 
 
+def _is_new_notice(post: dict[str, Any], *reasons: StopReason) -> bool:
+    """True for a D3 NEW_NOTICE (msg-11626) posted for one of ``reasons``.
+
+    The one place the tests encode the notice heading (``Conductor stop — <reason>``), built from
+    :class:`StopReason` so a renamed reason value follows automatically. Other modules import it.
+    """
+    if post.get("author") != CONDUCTOR_RELAY_AUTHOR:
+        return False
+    content = str(post.get("content", ""))
+    return any(content.startswith(f"Conductor stop — {r.value}\n") for r in reasons)
+
+
 @pytest.mark.anyio
 async def test_dispatched_silent_posts_one_new_notice(caplog: pytest.LogCaptureFixture) -> None:
     # D3 NEW_NOTICE (msg-11626): the head is still a ROLE handoff nobody acted on, so one
@@ -614,6 +626,9 @@ async def test_dispatched_silent_posts_one_new_notice(caplog: pytest.LogCaptureF
     notices = [p for p in mcp.posts if p["author"] == CONDUCTOR_RELAY_AUTHOR]
     assert len(notices) == 1
     assert "dispatched_silent" in notices[0]["content"]
+    # The role WAS launched; the notice must not deny it (PR #748 round 1 Obj-1-1).
+    assert "誰も起動していません" not in notices[0]["content"]
+    assert "この run ではこれ以上 role を起動しません。" in notices[0]["content"]
     assert notices[0]["content"].rstrip().splitlines()[-1] == "NEXT: human"
     assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
     line = _conductor_stop_line(caplog).split()
@@ -641,7 +656,29 @@ async def test_round_cap_posts_one_new_notice(caplog: pytest.LogCaptureFixture) 
     assert len(notices) == 1
     assert "round_cap" in notices[0]["content"]
     assert notices[0]["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert "誰も起動していません" not in notices[0]["content"]
+    assert "この run ではこれ以上 role を起動しません。" in notices[0]["content"]
     assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
+    assert "detail=round_cap" in _conductor_stop_line(caplog).split()
+
+
+@pytest.mark.anyio
+async def test_round_cap_on_a_human_head_posts_no_notice_and_keeps_processed_msg(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # D3 (msg-11626): at the cap, a final head that is NOT a ROLE handoff explains the stop
+    # itself → no conductor notice, and the stop keeps the pre-notice processed_msg_id.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="start\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["needs a person\n\nNEXT: human"]})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, max_rounds=1).run()
+    assert outcome.stop_reason is StopReason.ROUND_CAP
+    assert len(disp.dispatches) == 1
+    assert [p for p in mcp.posts if p["author"] == CONDUCTOR_RELAY_AUTHOR] == []
+    head_id = mcp._messages[-1]["msg_id"]
+    assert outcome.last_msg_id == "m1"
+    assert outcome.last_msg_id != head_id
     assert "detail=round_cap" in _conductor_stop_line(caplog).split()
 
 

@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_conductor_core import _FakeChatroomMcp, _ScriptedDispatcher, _thread_ref
+from test_conductor_core import (
+    _FakeChatroomMcp,
+    _is_new_notice,
+    _ScriptedDispatcher,
+    _thread_ref,
+)
 
 from spirrow_mindwire.clone_guard import CloneGuard, DirtyCloneError, DirtyCloneReason
 from spirrow_mindwire.conductor.continuation import (
@@ -75,13 +80,11 @@ def _relays(mcp: _FakeChatroomMcp) -> list[dict[str, Any]]:
     ]
 
 
-#: D3 NEW_NOTICE headings (msg-11626): posted when a scripted role stays silent. Not what these
-#: tests are about, so their relay counts leave them out.
-_D3_NOTICE_PREFIXES = ("Conductor stop — no_progress_to_human", "Conductor stop — round_cap")
-
-
 def _is_d3_notice(post: dict[str, Any]) -> bool:
-    return str(post.get("content", "")).startswith(_D3_NOTICE_PREFIXES)
+    # D3 NEW_NOTICE (msg-11626): posted when a scripted role stays silent or the run hits its
+    # cap. Not what these tests are about, so their relay counts leave them out; the heading
+    # itself is encoded once, in test_conductor_core._is_new_notice.
+    return _is_new_notice(post, StopReason.NO_PROGRESS, StopReason.ROUND_CAP)
 
 
 # ------------------------------------------------------------------ 1. relay routes to implementer

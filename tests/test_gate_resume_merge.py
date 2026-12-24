@@ -25,6 +25,7 @@ import pytest
 from test_conductor_core import (
     _ROSTER,
     _FakeChatroomMcp,
+    _is_new_notice,
     _ScriptedDispatcher,
     _thread_ref,
 )
@@ -472,14 +473,12 @@ async def test_verified_merge_relay_dispatches_the_implementer_not_guard_i() -> 
     await _conductor(mcp, disp, merge=_Merge()).run()
     assert disp.dispatches[0] == (Role.IMPLEMENTER, "m2")
     assert Role.NAYSAYER not in [role for role, _ in disp.dispatches]
-    # No guard-(i) write-back and no gate notice: the only post besides the D3 round_cap notice
-    # (msg-11626; the run is capped at one round on the implementer's ROLE handoff) is the
-    # implementer's own.
-    assert [
-        post["author"]
-        for post in mcp.posts
-        if not str(post["content"]).startswith("Conductor stop — round_cap")
-    ] == ["Heisenberg"]
+    # No guard-(i) write-back and no gate notice: the posts are exactly the implementer's own
+    # and then the D3 round_cap notice (msg-11626; the run is capped at one round on the
+    # implementer's ROLE handoff).
+    assert len(mcp.posts) == 2
+    assert mcp.posts[0]["author"] == "Heisenberg"
+    assert _is_new_notice(mcp.posts[1], StopReason.ROUND_CAP)
     assert all("guard (i)" not in str(post["content"]) for post in mcp.posts)
 
 

@@ -693,7 +693,7 @@ async def test_the_stall_launch_stands_down_on_every_outcome_and_names_it(
 
 
 @pytest.mark.anyio
-async def test_a_silent_implementer_after_verified_is_still_bounded_by_the_watchdog() -> None:
+async def test_a_silent_implementer_after_verified_stops_with_a_dispatched_silent_notice() -> None:
     # The regression msg-7565 names: had the watchdog been consulted only on retry outcomes, a
     # VERIFIED head whose implementer never posts would be resumed forever. Since D3 (msg-11626,
     # NEW_NOTICE for dispatched_silent) the first silent launch already ends it: the conductor

@@ -4461,7 +4461,7 @@ class Conductor:
         body = (
             f"Conductor stop — {reason.value}\n\n"
             f"{head_id} の handoff を受けましたが、{why}ため、この run は止まりました。"
-            "誰も起動していません。\n\n"
+            "この run ではこれ以上 role を起動しません。\n\n"
             "NEXT: human"
         )
         notice_id = _msg_id(await self._post_as_conductor_relay(body))
