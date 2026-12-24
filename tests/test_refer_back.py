@@ -14,6 +14,7 @@ from spirrow_mindwire.decision_request.refer_back import (
     ReservationStore,
     advance,
     decide,
+    may_reserve,
     outcome,
 )
 
@@ -156,3 +157,71 @@ def test_terminal_reservation_is_not_advanced(tmp_path: Path) -> None:
     assert (
         advance(store, "r1", Observation(tick=9, head="msg-2", eligible=True), lambda: None) == done
     )
+
+
+def test_emergency_stop_while_sending_never_releases(tmp_path: Path) -> None:
+    """rev.10 §7: an emergency stop in ``sending`` ends confirmed or unconfirmed."""
+    store = ReservationStore(tmp_path)
+    store.write(SENDING)
+    for tick in range(1, 4):
+        advance(store, "r1", Observation(tick=tick, head="msg-1", eligible=False), lambda: None)
+    final = store.read("r1")
+    assert final is not None and final.state is PostState.UNCONFIRMED
+    found = decide(SENDING, Observation(tick=1, head="msg-1", eligible=False, lookup=Lookup.FOUND))
+    assert found.state is PostState.CONFIRMED
+
+
+def test_late_post_after_unconfirmed_neither_resends_nor_rereserves(tmp_path: Path) -> None:
+    """rev.10 §7: a lost response, deadline, then R appears late (stale or not)."""
+    store = ReservationStore(tmp_path)
+    store.write(RES)
+    calls: list[int] = []
+    advance(store, "r1", Observation(tick=1, head="msg-1", eligible=True), lambda: calls.append(1))
+    for tick in (2, 3):
+        advance(
+            store,
+            "r1",
+            Observation(tick=tick, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
+            lambda: calls.append(1),
+        )
+    late = advance(
+        store,
+        "r1",
+        Observation(tick=4, head="msg-7", eligible=True, lookup=Lookup.FOUND),
+        lambda: calls.append(1),
+    )
+    assert late.state is PostState.UNCONFIRMED
+    assert calls == [1]
+    out = outcome(late)
+    assert out is not None and not out.slot_returned
+    assert not may_reserve("msg-1", [late])
+
+
+def test_may_reserve_blocks_only_open_confirmed_unconfirmed() -> None:
+    def at(state: PostState) -> Reservation:
+        return Reservation(reservation_id="x", origin_head="msg-1", created_tick=0, state=state)
+
+    for state in (
+        PostState.RESERVED,
+        PostState.SENDING,
+        PostState.CONFIRMED,
+        PostState.UNCONFIRMED,
+    ):
+        assert not may_reserve("msg-1", [at(state)])
+    for state in (PostState.RELEASED, PostState.SUPERSEDED):
+        assert may_reserve("msg-1", [at(state)])
+    assert may_reserve("msg-2", [at(PostState.CONFIRMED)])
+
+
+def test_released_ineligible_then_new_reservation_posts(tmp_path: Path) -> None:
+    """rev.9 §7: released(ineligible), the stop lifts, a second attempt reserves and posts."""
+    first = decide(RES, Observation(tick=1, head="msg-1", eligible=False))
+    assert first.state is PostState.RELEASED
+    assert may_reserve("msg-1", [first])
+    store = ReservationStore(tmp_path)
+    store.write(Reservation(reservation_id="r2", origin_head="msg-1", created_tick=2))
+    calls: list[int] = []
+    nxt = advance(
+        store, "r2", Observation(tick=3, head="msg-1", eligible=True), lambda: calls.append(1)
+    )
+    assert nxt.state is PostState.SENDING and calls == [1]

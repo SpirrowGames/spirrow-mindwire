@@ -23,7 +23,7 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -163,6 +163,26 @@ def outcome(res: Reservation) -> Outcome | None:
     return None
 
 
+ORIGIN_BLOCKING = frozenset({PostState.CONFIRMED, PostState.UNCONFIRMED})
+"""Terminals after which the same origin is never sent to again (rev.9 B37, msg-12888)."""
+
+
+def may_reserve(origin_head: str, existing: Iterable[Reservation]) -> bool:
+    """True when a new reservation for ``origin_head`` is allowed.
+
+    Refused while a reservation for the origin is still open, and after one ended
+    ``confirmed`` or ``unconfirmed``; ``released`` and ``superseded`` end only that
+    reservation. Pinned by
+    ``tests/test_refer_back.py::test_may_reserve_blocks_only_open_confirmed_unconfirmed``.
+    """
+    for res in existing:
+        if res.origin_head != origin_head:
+            continue
+        if res.state in NON_TERMINAL or res.state in ORIGIN_BLOCKING:
+            return False
+    return True
+
+
 class ReservationStore:
     """One JSON file per reservation, replaced atomically on every write."""
 
@@ -221,6 +241,7 @@ def advance(
 __all__ = [
     "DEADLINE_TICKS",
     "NON_TERMINAL",
+    "ORIGIN_BLOCKING",
     "Lookup",
     "Observation",
     "Outcome",
@@ -230,5 +251,6 @@ __all__ = [
     "ReservationStore",
     "advance",
     "decide",
+    "may_reserve",
     "outcome",
 ]
