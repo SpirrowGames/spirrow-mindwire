@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from spirrow_mindwire.config import ExecutorLocalConfig
-from spirrow_mindwire.executor_pool.executor_port import TurnRequest, TurnResult
+from spirrow_mindwire.executor_pool.executor_port import ClaimGrant, TurnRequest, TurnResult
 from spirrow_mindwire.executor_pool.executor_report import (
     OUTSIDE_POOL,
     UNRESOLVABLE,
@@ -31,10 +34,16 @@ PROJECT = "spirrow-playproof"
 class FakePort:
     requests: list[TurnRequest] = field(default_factory=list)
     claimable: bool = True
+    # What the claim answer carries as its token; a sentinel default stands for a good one.
+    token: object = "tok-DUMMY-SECRET-0001"
+    complete_ok: bool = True
     publish_raises: bool = False
     calls: list[tuple[str, object]] = field(default_factory=list)
     reports: list[ExecutorReport] = field(default_factory=list)
     results: list[TurnResult] = field(default_factory=list)
+    heartbeat_ok: bool = True
+    heartbeat_raises_once: bool = False
+    heartbeat_threads: list[threading.Thread] = field(default_factory=list)
 
     def publish_report(self, report: ExecutorReport) -> None:
         self.calls.append(("publish_report", report.name))
@@ -49,16 +58,25 @@ class FakePort:
         self.calls.append(("next_request", executor))
         return self.requests[0] if self.requests else None
 
-    def claim(self, request_id: str, executor: str) -> bool:
+    def claim(self, request_id: str, executor: str) -> ClaimGrant | None:
         self.calls.append(("claim", request_id))
-        return self.claimable
+        return ClaimGrant(request_id, self.token) if self.claimable else None
 
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         self.calls.append(("reject", (request_id, reason)))
 
-    def complete(self, result: TurnResult) -> None:
-        self.calls.append(("complete", result.request_id))
+    def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
+        self.calls.append(("heartbeat", (request_id, claim_token)))
+        self.heartbeat_threads.append(threading.current_thread())
+        if self.heartbeat_raises_once:
+            self.heartbeat_raises_once = False
+            raise RuntimeError("HB-SENTINEL-TEXT")
+        return self.heartbeat_ok
+
+    def complete(self, result: TurnResult, claim_token: str, *, executor: str) -> bool:
+        self.calls.append(("complete", (result.request_id, claim_token)))
         self.results.append(result)
+        return self.complete_ok
 
     def names(self) -> list[str]:
         return [c[0] for c in self.calls]
@@ -90,9 +108,13 @@ class FakeSync:
 class FakeRunner:
     raises: bool = False
     ran: list[str] = field(default_factory=list)
+    #: Called inside run (the heartbeat tests wait there for beats).
+    during: Callable[[], None] | None = None
 
     def run(self, request: TurnRequest, report: ExecutorReport) -> TurnResult:
         self.ran.append(request.request_id)
+        if self.during is not None:
+            self.during()
         if self.raises:
             raise RuntimeError("boom")
         return TurnResult(request_id=request.request_id, ok=True, body="done")
@@ -129,6 +151,7 @@ def _tick(
     configured: bool = True,
     accept: bool = True,
     slots_per_repo: int = 1,
+    heartbeat_interval_s: float = 3600.0,
 ) -> ExecutorTick:
     dirty_set = {p.resolve() for p in dirty}
     return ExecutorTick(
@@ -142,6 +165,7 @@ def _tick(
         leased=lambda: leased or {},
         clock=lambda: 1000.0,
         accept_requests=accept,
+        heartbeat_interval_s=heartbeat_interval_s,
     )
 
 
@@ -302,12 +326,57 @@ def test_lost_claim_starts_no_turn(tmp_path: Path) -> None:
     assert "complete" not in port.names()
 
 
-def test_runner_that_raises_still_returns_a_failed_result(tmp_path: Path) -> None:
+def test_runner_that_raises_sends_no_complete(tmp_path: Path) -> None:
+    """Obj-29-1: a run that raised writes no complete; the row stays claimed (Conductor: 10)."""
     _slots(tmp_path)
     port = FakePort(requests=[_req()])
     out = _tick(tmp_path, port=port, runner=FakeRunner(raises=True)).run()
-    assert out.status == "ran"
-    assert port.results[0].ok is False and "boom" in (port.results[0].error or "")
+    assert out.status == "run_failed" and out.alerts
+    assert "complete" not in port.names() and port.results == []
+
+
+def test_complete_carries_the_claim_answers_token(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+    _tick(tmp_path, port=port).run()
+    assert ("complete", ("r1", "tok-DUMMY-SECRET-0001")) in port.calls
+
+
+@pytest.mark.parametrize("token", [None, "", 0, 1, True, b"tok", ["tok"], {"t": "tok"}])
+def test_unusable_claim_token_starts_nothing(tmp_path: Path, token: object) -> None:
+    """Obj-33-3: a claim answer whose token is missing, empty or not a ``str`` starts no run and
+    sends neither heartbeat nor complete."""
+    _slots(tmp_path)
+    port, runner = FakePort(requests=[_req()], token=token), FakeRunner()
+    out = _tick(tmp_path, port=port, runner=runner).run()
+    assert out.status == "claim_token_invalid" and runner.ran == []
+    assert port.names() == ["publish_report", "next_request", "claim"]
+
+
+def test_refused_complete_is_sent_once(tmp_path: Path) -> None:
+    """Obj-33-3: a well-formed token whose complete is refused is sent exactly once."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], complete_ok=False)
+    out = _tick(tmp_path, port=port).run()
+    assert out.status == "complete_refused"
+    assert port.names().count("complete") == 1
+
+
+def test_token_never_reaches_outcome_or_alerts(tmp_path: Path) -> None:
+    _slots(tmp_path)
+    for port in (
+        FakePort(requests=[_req()]),
+        FakePort(requests=[_req()], complete_ok=False),
+    ):
+        out = _tick(tmp_path, port=port, runner=FakeRunner()).run()
+        assert "DUMMY-SECRET" not in repr(out)
+    port = FakePort(requests=[_req()])
+    out = _tick(tmp_path, port=port, runner=FakeRunner(raises=True)).run()
+    assert "DUMMY-SECRET" not in repr(out)
+
+
+def test_claim_grant_repr_hides_the_token() -> None:
+    assert "DUMMY-SECRET" not in repr(ClaimGrant("r1", "tok-DUMMY-SECRET-0001"))
 
 
 def test_unpublished_report_takes_no_request(tmp_path: Path) -> None:
@@ -449,3 +518,93 @@ def test_cyclic_slot_symlink_is_dirty_and_others_reported(tmp_path: Path) -> Non
     assert first.state == "dirty" and first.detail in (UNRESOLVABLE, OUTSIDE_POOL)
     assert (second.state, second.detail) == ("clean", None)
     assert seen == [root / PROJECT / "slot-02"]
+
+
+def _wait_for(port: FakePort, n: int) -> Callable[[], None]:
+    def during() -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if port.names().count("heartbeat") >= n:
+                return
+            time.sleep(0.005)
+
+    return during
+
+
+def test_heartbeat_runs_during_the_turn(tmp_path: Path) -> None:
+    """Condition 10: heartbeats go from the claiming process while the run is in progress, carry
+    the claim's token, and stop before complete is sent."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+    runner = FakeRunner(during=_wait_for(port, 2))
+    out = _tick(tmp_path, port=port, runner=runner, heartbeat_interval_s=0.01).run()
+    assert out.status == "ran"
+    beats = [c for c in port.calls if c[0] == "heartbeat"]
+    assert len(beats) >= 2
+    assert all(c[1] == ("r1", "tok-DUMMY-SECRET-0001") for c in beats)
+    names = port.names()
+    assert names[-1] == "complete"
+    assert "heartbeat" not in names[names.index("complete") :]
+
+
+def test_refused_heartbeat_is_not_resent(tmp_path: Path) -> None:
+    """A refused heartbeat (409 / 422 -> ``False``) is sent once; no further beat follows."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], heartbeat_ok=False)
+
+    def during() -> None:
+        _wait_for(port, 1)()
+        # The worker ends on a refusal; once it has ended no further beat can follow.
+        for t in port.heartbeat_threads:
+            t.join(timeout=5.0)
+
+    runner = FakeRunner(during=during)
+    _tick(tmp_path, port=port, runner=runner, heartbeat_interval_s=0.01).run()
+    assert port.heartbeat_threads
+    assert not any(t.is_alive() for t in port.heartbeat_threads)
+    assert port.names().count("heartbeat") == 1
+
+
+def test_no_heartbeat_without_a_usable_token_or_claim(tmp_path: Path) -> None:
+    """Obj-33-3: a claim with no usable token, or a lost claim, sends no heartbeat."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], token="")
+    _tick(tmp_path, port=port, heartbeat_interval_s=0.001).run()
+    assert "heartbeat" not in port.names()
+
+
+def test_heartbeat_stops_when_runner_raises_base_exception(tmp_path: Path) -> None:
+    """Obj-r1-4: a BaseException from the runner still stops the heartbeat, and propagates."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()])
+
+    def during() -> None:
+        _wait_for(port, 1)()
+        raise KeyboardInterrupt
+
+    tick = _tick(tmp_path, port=port, runner=FakeRunner(during=during), heartbeat_interval_s=0.01)
+    with pytest.raises(KeyboardInterrupt):
+        tick.run()
+    before = port.names().count("heartbeat")
+    assert before >= 1  # the heartbeat was really running before the interruption
+    # the tested tick's own worker was joined: no process-wide thread scan, no sleep
+    assert port.heartbeat_threads
+    assert not any(t.is_alive() for t in port.heartbeat_threads)
+    assert port.names().count("heartbeat") == before
+    assert "complete" not in port.names()
+
+
+def test_raising_heartbeat_is_logged_without_text_and_retried(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Obj-r1-7: a raising heartbeat is logged by type only and the next beat is still sent."""
+    _slots(tmp_path)
+    port = FakePort(requests=[_req()], heartbeat_raises_once=True)
+    runner = FakeRunner(during=_wait_for(port, 2))
+    with caplog.at_level(logging.ERROR):
+        out = _tick(tmp_path, port=port, runner=runner, heartbeat_interval_s=0.01).run()
+    assert out.status == "ran"
+    assert port.names().count("heartbeat") >= 2
+    assert port.names().count("complete") == 1
+    assert "HB-SENTINEL-TEXT" not in caplog.text
+    assert "RuntimeError" in caplog.text

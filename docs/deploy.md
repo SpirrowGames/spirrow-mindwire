@@ -463,7 +463,18 @@ How the conductor reads it, for **every** Jev judgement (no restart needed after
    log has `ERROR tierc rules unavailable: …`. There is no fallback to an earlier version.
 
 At startup the clone must exist and resolve `origin/main` **even when Magickit answers**, and one
-valid version must load; otherwise the conductor refuses to start. A `rules_path` left in
+valid version must load; otherwise the conductor refuses to start. A failed fetch does not by itself
+stop it: when the clone's last fetched `origin/main` still holds a valid rules file, the conductor
+runs on that cached version and every judgement says `fetch 失敗、コミット <sha> で判定`
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_fetch_failure_reads_stale_with_note`).
+If that line shows up, check the executor's SSH setup (the `Host` entry, the key, the proxy) as the
+user the conductor runs as. Startup is refused, among other cases, when the clone is missing
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_missing_clone_refuses_even_when_magickit_answers`)
+or its `origin/main` holds an unparsable rules file
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_broken_main_at_start_refuses`). An
+`origin/main` with no rules file at all is a read error of the clone
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_missing_file_on_main_raises`), so an
+existing clone is not on its own a usable cached version. A `rules_path` left in
 `mindwire.toml` also refuses startup (the settings do not load). A leftover
 `<data_dir>/config/tierc_rules.toml` is not read; the conductor says so once at startup.
 
@@ -477,7 +488,41 @@ its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
 **Setup on each executor** (once; D-5):
 
 1. Register a **read-only** deploy key for spirrow-docs and place its private key on the executor
-   (no write access). Point the clone's SSH at it.
+   (no write access). Point the clone's SSH at it with a `Host` entry in the executor user's
+   `~/.ssh/config`.
+   - **Egress through the proxy.** Where the executor reaches the internet only through Squid,
+     `github.com:22` is refused (firewall and Squid alike; observed on {{HOST_LOOP}}, msg-12485 §3; see [[platform:infra-registry]]).
+     Use GitHub's SSH-over-HTTPS-port route through Squid instead, which Squid already allows
+     (`CONNECT ssh.github.com:443`); nothing is added to the allow-list and Squid is not bypassed:
+
+     ```
+     Host github-spirrow-docs-ro
+       HostName ssh.github.com
+       Port 443
+       HostKeyAlias github.com
+       User git
+       IdentityFile ~/.ssh/<read-only key>
+       IdentitiesOnly yes
+       ProxyCommand "C:/Program Files/Git/mingw64/bin/connect.exe" -H <squid host:port> %h %p
+     ```
+
+     `HostKeyAlias github.com` makes `known_hosts` record the key under `github.com`. The clone URL
+     is then `git@github-spirrow-docs-ro:SpirrowGames/spirrow-docs.git`.
+   - **Check the host key before trusting it**, and collect it without authenticating
+     (`ssh-keyscan` cannot use the proxy):
+     1. `ssh -o BatchMode=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o UserKnownHostsFile=<tmp> -o StrictHostKeyChecking=accept-new -T github-spirrow-docs-ro`
+        — the authentication failure here is expected; only the host key is wanted. Every
+        authentication method is off and `BatchMode=yes` forbids any prompt, so nothing (no key
+        signature, no password, no keyboard-interactive answer) is offered to a host whose key has
+        not been checked yet.
+     2. `ssh-keygen -lf <tmp>` and compare the ED25519 fingerprint with GitHub's published one
+        (docs.github.com "GitHub's SSH key fingerprints" and `ssh_key_fingerprints.SHA256_ED25519`
+        in `https://api.github.com/meta`). If they differ, stop and report.
+     3. Only when they match, append the line to `~/.ssh/known_hosts`, delete `<tmp>`, then
+        authenticate normally: `ssh -o BatchMode=yes -T github-spirrow-docs-ro` answers
+        `Hi SpirrowGames/spirrow-docs! You've successfully authenticated, …`. That command exits
+        with status 1 even on success, because GitHub offers no shell; the greeting, not the exit
+        status, is the success signal.
 2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
 3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present. Also check
    `[decider.tierc.source].docs_path`: if it is set to the earlier default

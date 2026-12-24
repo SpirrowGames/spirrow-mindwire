@@ -54,7 +54,7 @@ from typing import Any
 import httpx
 
 from ..config import EXECUTOR_HTTP_NAME_PATTERN, executor_name_fits_url, redact_url_userinfo
-from .executor_port import TurnRequest, TurnResult
+from .executor_port import ClaimGrant, TurnRequest, TurnResult
 from .executor_report import ExecutorReport
 from .ledger import Ledger
 from .select import Observation, ProjectClones
@@ -182,13 +182,16 @@ class HttpReportPort:
     def next_request(self, executor: str) -> TurnRequest | None:
         return None
 
-    def claim(self, request_id: str, executor: str) -> bool:
+    def claim(self, request_id: str, executor: str) -> ClaimGrant | None:
         raise RuntimeError("the report port takes no request")
 
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         raise RuntimeError("the report port takes no request")
 
-    def complete(self, result: TurnResult) -> None:
+    def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
+        raise RuntimeError("the report port takes no request")
+
+    def complete(self, result: TurnResult, claim_token: str, *, executor: str) -> bool:
         raise RuntimeError("the report port takes no request")
 
 

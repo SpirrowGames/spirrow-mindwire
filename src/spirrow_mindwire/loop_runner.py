@@ -205,6 +205,7 @@ from .preflight import (
 )
 from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
 from .repo_projects import load_repo_project_map
+from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
 from .slot_continuation import (
     SLOT_CONTINUE_REFUSED_EXIT_CODE,
     SlotContinuationRefused,
@@ -1596,6 +1597,10 @@ def build_conductor(
             decisions_log_path=resolve_tier_c_decisions_log_path(settings),
             # Wall-clock budget (msg-5498 W-1): the phase the run_timeout event reports.
             run_phase=run_phase,
+            # Stage S turn ledger (T-secretary-guard-carveout msg-13432 §1 / msg-13435 §1): one
+            # epoch per conductor process; a role turn whose launch_attempt is not saved stops
+            # the run on ``ledger_yield``. No off switch (msg-13432 Obj-16-1).
+            turn_ledger=TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME),
             # Gate-only slice (T-sweep-starves-deep-candidates PR-B, msg-6313 §1'): ``--gate-only``
             # from the sweep's gate-lane launch. ``False`` for a hand run and a role-lane launch.
             gate_only=gate_only,
