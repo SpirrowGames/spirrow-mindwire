@@ -70,7 +70,18 @@ def _conductor(
 
 
 def _relays(mcp: _FakeChatroomMcp) -> list[dict[str, Any]]:
-    return [p for p in mcp.posts if p.get("author") == CONDUCTOR_RELAY_AUTHOR]
+    return [
+        p for p in mcp.posts if p.get("author") == CONDUCTOR_RELAY_AUTHOR and not _is_d3_notice(p)
+    ]
+
+
+#: D3 NEW_NOTICE headings (msg-11626): posted when a scripted role stays silent. Not what these
+#: tests are about, so their relay counts leave them out.
+_D3_NOTICE_PREFIXES = ("Conductor stop — no_progress_to_human", "Conductor stop — round_cap")
+
+
+def _is_d3_notice(post: dict[str, Any]) -> bool:
+    return str(post.get("content", "")).startswith(_D3_NOTICE_PREFIXES)
 
 
 # ------------------------------------------------------------------ 1. relay routes to implementer
@@ -94,6 +105,26 @@ async def test_1_relay_ends_on_next_implementer_and_dispatches_it() -> None:
     # The implementer is dispatched on the relay (the adapter's self-filter never sees its own
     # report as the trigger).
     assert disp.dispatches[0] == (Role.IMPLEMENTER, "m3")
+
+
+@pytest.mark.anyio
+async def test_an_earlier_relay_in_the_run_does_not_hide_a_later_silent_stop() -> None:
+    # PR-B reproduction (msg-13114 / msg-13538): a continue relay earlier in the same run must not
+    # stand in for the record of a later stop. The implementer the relay dispatched stays silent,
+    # so the run still posts its own dispatched_silent notice after the relay, and that notice is
+    # the stop head.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Einstein", content=_ENTRY)
+    mcp.seed(author="Heisenberg", content=_report("write tests"))
+    disp = _ScriptedDispatcher(mcp, {})
+
+    outcome = await _conductor(mcp, disp).run()
+
+    assert outcome.stop_reason is StopReason.NO_PROGRESS
+    conductor_posts = [p for p in mcp.posts if p.get("author") == CONDUCTOR_RELAY_AUTHOR]
+    assert [_is_d3_notice(p) for p in conductor_posts] == [False, True]
+    assert conductor_posts[1]["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
 
 
 @pytest.mark.anyio
