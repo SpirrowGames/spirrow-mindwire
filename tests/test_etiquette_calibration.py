@@ -143,3 +143,56 @@ def test_publish_refused_when_another_process_wrote_the_flag(tmp_path: Path) -> 
     halt.flag_path.write_text('{"reason": "other process"}', encoding="utf-8")
     assert not cal.publish_record(tmp_path, halt, {"tier": "light"})
     assert not (tmp_path / cal.CALIBRATION_RECORD_FILENAME).exists()
+
+
+@needs_flock
+def test_lock_file_open_failure_is_lock_error(tmp_path: Path) -> None:
+    (tmp_path / cal.CALIBRATION_LOCK_FILENAME).mkdir()  # a directory at the lock-file path
+    with pytest.raises(cal.CalibrationNotStartedError) as info, cal.calibration_lock(tmp_path):
+        pytest.fail("the body must not run")
+    assert info.value.refusal is cal.CalibrationRefusal.LOCK_ERROR
+
+
+def test_lock_file_open_failure_is_lock_error_injected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "fcntl", type(sys)("fcntl"))
+
+    def ro(*_: object, **__: object) -> int:
+        raise OSError(errno.EROFS, "read-only file system")
+
+    monkeypatch.setattr(os, "open", ro)
+    with pytest.raises(cal.CalibrationNotStartedError) as info, cal.calibration_lock(tmp_path):
+        pytest.fail("the body must not run")
+    assert info.value.refusal is cal.CalibrationRefusal.LOCK_ERROR
+
+
+def test_revoke_twice_same_stamp_keeps_both_records(tmp_path: Path) -> None:
+    record = tmp_path / cal.CALIBRATION_RECORD_FILENAME
+    now = datetime(2026, 12, 24, 16, 0, 0, tzinfo=UTC)
+    record.write_text('{"r": "A"}', encoding="utf-8")
+    first = cal.revoke_previous_record(tmp_path, now=now)
+    record.write_text('{"r": "B"}', encoding="utf-8")
+    second = cal.revoke_previous_record(tmp_path, now=now)
+    assert first is not None and second is not None and first != second
+    assert first.read_text(encoding="utf-8") == '{"r": "A"}'
+    assert second.read_text(encoding="utf-8") == '{"r": "B"}'
+
+
+def test_publish_refused_when_flag_appears_during_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    halt = _halt(tmp_path)
+    original = Path.write_text
+
+    def write_then_halt(self: Path, *a: Any, **k: Any) -> int:
+        n = original(self, *a, **k)
+        if self.name.endswith(".tmp"):
+            halt.flag_path.parent.mkdir(parents=True, exist_ok=True)
+            original(halt.flag_path, '{"reason": "other process"}', encoding="utf-8")
+        return n
+
+    monkeypatch.setattr(Path, "write_text", write_then_halt)
+    assert not cal.publish_record(tmp_path, halt, {"tier": "light"})
+    assert not (tmp_path / cal.CALIBRATION_RECORD_FILENAME).exists()
+    assert not (tmp_path / "etiquette_calibration.json.tmp").exists()

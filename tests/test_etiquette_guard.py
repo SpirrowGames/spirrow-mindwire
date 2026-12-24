@@ -95,3 +95,35 @@ def test_etiquette_tier_defaults_to_off_and_is_closed() -> None:
     assert DeciderTierCConfig(etiquette_tier="heavy").etiquette_tier == "heavy"
     with pytest.raises(ValueError):
         DeciderTierCConfig(etiquette_tier="deep")  # type: ignore[arg-type]
+
+
+def test_fresh_instance_with_regular_file_blocker_is_halted(tmp_path: Path) -> None:
+    """A regular file where ``state`` should be: a fresh, unlatched instance must still refuse."""
+    blocker = tmp_path / "state"
+    blocker.write_text("not a directory", encoding="utf-8")
+    fresh = EtiquetteHalt(blocker / "etiquette_halt.json")
+    assert not fresh.latched
+    assert fresh.flag_present()
+    assert _check(fresh) is SendRefusal.HALT_FLAG_PRESENT
+
+
+def test_flag_stat_error_is_halted(halt: EtiquetteHalt, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(self: Path, *a: object, **k: object) -> object:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(Path, "stat", denied)
+    assert halt.flag_present()
+
+
+def test_missing_state_dir_is_genuine_absence(halt: EtiquetteHalt) -> None:
+    assert not halt.flag_path.parent.exists()
+    assert not halt.flag_present()
+
+
+def test_tier_vocabulary_matches_the_backend_table() -> None:
+    import typing
+
+    from spirrow_mindwire.decider.etiquette_backend import TIER_BACKENDS
+
+    annotation = DeciderTierCConfig.model_fields["etiquette_tier"].annotation
+    assert set(typing.get_args(annotation)) - {""} == set(TIER_BACKENDS)

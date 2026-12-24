@@ -57,7 +57,14 @@ def calibration_lock(data_dir: Path) -> Iterator[None]:
     except ImportError as exc:  # not the central Linux host (D-3h)
         raise CalibrationNotStartedError(CalibrationRefusal.FLOCK_UNAVAILABLE) from exc
     path = data_dir / CALIBRATION_LOCK_FILENAME
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        # A26: an unopenable lock file (unwritable dir, read-only fs, a directory at the path) is
+        # a lock error, not contention. Pinned by
+        # tests/test_etiquette_calibration.py::test_lock_file_open_failure_is_lock_error.
+        logger.error("etiquette calibration lock file could not be opened: %s", exc)
+        raise CalibrationNotStartedError(CalibrationRefusal.LOCK_ERROR, str(exc)) from exc
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -77,7 +84,18 @@ def revoke_previous_record(data_dir: Path, *, now: datetime | None = None) -> Pa
     """Step 2: rename an existing record aside; absent is a normal start."""
     record = data_dir / CALIBRATION_RECORD_FILENAME
     stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
-    target = record.with_name(f"{record.name}.revoked-{stamp}")
+    if not record.exists():
+        return None
+    # An earlier revoked record with the same second-resolution stamp must not be overwritten
+    # (os.rename replaces on POSIX), so pick the first unused suffix. Runs under the calibration
+    # lock. Pinned by
+    # tests/test_etiquette_calibration.py::test_revoke_twice_same_stamp_keeps_both_records.
+    base = f"{record.name}.revoked-{stamp}"
+    target = record.with_name(base)
+    n = 1
+    while target.exists() or target.is_symlink():
+        target = record.with_name(f"{base}-{n}")
+        n += 1
     try:
         os.rename(record, target)
     except FileNotFoundError:
@@ -94,5 +112,13 @@ def publish_record(data_dir: Path, halt: EtiquetteHalt, record: dict[str, object
     final = data_dir / CALIBRATION_RECORD_FILENAME
     tmp = final.with_name(final.name + ".tmp")
     tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    # Re-check after preparing the tmp file, immediately before the replace: a halt that arrived
+    # during the write refuses publication and the tmp is removed. This narrows the race to the
+    # check-and-replace boundary; it is not cross-process atomic. Pinned by
+    # tests/test_etiquette_calibration.py::test_publish_refused_when_flag_appears_during_write.
+    if halt.latched or halt.flag_present():
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        return False
     os.replace(tmp, final)
     return True

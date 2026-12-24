@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import stat
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -58,11 +59,31 @@ class EtiquetteHalt:
         return self._etiquette_halted
 
     def flag_present(self) -> bool:
+        # stat(), not exists(): exists() reports False for some errors (e.g. a regular file where
+        # the ``state`` directory should be), which would fail open. Only genuine absence
+        # (ENOENT) counts as "no flag"; any other error is halted. Pinned by
+        # tests/test_etiquette_guard.py::test_fresh_instance_with_regular_file_blocker_is_halted
+        # and ::test_flag_stat_error_is_halted.
         try:
-            return self.flag_path.exists()
+            self.flag_path.stat()
+        except FileNotFoundError:
+            # Windows reports a regular-file ancestor as "not found" too, so absence counts only
+            # when the nearest existing ancestor is a directory.
+            return not self._nearest_ancestor_is_dir()
         except OSError:
-            # An unreadable flag location is treated as halted: fail-closed.
             return True
+        return True
+
+    def _nearest_ancestor_is_dir(self) -> bool:
+        for ancestor in self.flag_path.parents:
+            try:
+                st = ancestor.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return stat.S_ISDIR(st.st_mode)
+        return False
 
     def trip(self, reason: str) -> bool:
         """Latch first (cannot fail), then write the flag; return whether the file was written."""
