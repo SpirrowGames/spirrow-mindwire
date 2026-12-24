@@ -1,0 +1,2 @@
+{"epoch": "08ce465b0a8d48daa7fe348b48ea533f", "kind": "launch_attempt", "launch_gate_v": 1, "project": "spirrow-mindwire", "role": "naysayer", "seq": 0, "thread": "T-cond", "turn_id": "e8b325c15d7d42238cf596cf0d50892e"}
+{"epoch": "08ce465b0a8d48daa7fe348b48ea533f", "kind": "launch_result", "launch_gate_v": 1, "outcome": "ok", "project": "spirrow-mindwire", "role": "naysayer", "seq": 1, "thread": "T-cond", "turn_id": "e8b325c15d7d42238cf596cf0d50892e"}
