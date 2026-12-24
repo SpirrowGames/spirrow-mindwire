@@ -133,10 +133,14 @@ def quota_telemetry_from_env(
     host = env.get(ENV_HOST, "")
     if not host:
         return None
-    if not _HOST_RE.match(host):
-        logger.warning(
-            "quota-telemetry disabled: %s is not a logical name (value not logged)", ENV_HOST
-        )
+    if not _HOST_RE.fullmatch(host):
+        # Best-effort diagnostic: a raising handler must not turn "C1 off" into a failed
+        # spawn. Pinned by tests/test_quota_telemetry.py::
+        # test_an_invalid_host_with_a_raising_warning_handler_is_still_off.
+        with contextlib.suppress(Exception):
+            logger.warning(
+                "quota-telemetry disabled: %s is not a logical name (value not logged)", ENV_HOST
+            )
         return None
     version = sdk_version()
     return QuotaTelemetry(
@@ -191,7 +195,7 @@ def reduce_rate_limit_info(
     ``raw`` and the overage fields are never touched.
     """
     window = getattr(info, "rate_limit_type", None)
-    if window not in QUOTA_WINDOWS:
+    if not isinstance(window, str) or window not in QUOTA_WINDOWS:
         return None
     util = getattr(info, "utilization", None)
     resets = getattr(info, "resets_at", None)
@@ -212,12 +216,10 @@ def reduce_rate_limit_info(
             code = RESULT_NO_FIELD
     elif not _is_number(util) or not unit_confirmed:
         code = RESULT_SCHEMA_MISMATCH
+    elif 0 <= util <= 1:  # range-checked before float(): a huge int must not overflow
+        used_percent = float(util) * 100.0
     else:
-        pct = float(util) * 100.0
-        if 0.0 <= pct <= 100.0:
-            used_percent = pct
-        else:
-            code = RESULT_SCHEMA_MISMATCH
+        code = RESULT_SCHEMA_MISMATCH
     if code == RESULT_SCHEMA_MISMATCH:
         used_percent = None
     return window, used_percent, resets_at, code
@@ -238,11 +240,15 @@ class QuotaTelemetry:
 
     def on_rate_limit(self, event: Any) -> None:
         """Record one ``RateLimitEvent`` received during the drain. Never raises."""
+        self._turn_events += 1
         try:
-            self._turn_events += 1
             reduced = reduce_rate_limit_info(
                 getattr(event, "rate_limit_info", None), unit_confirmed=self.unit_confirmed
             )
+        except Exception:  # an unexpected reduction failure is a dropped event, not a lost one
+            self._turn_dropped += 1
+            return
+        try:
             if reduced is None:
                 self._turn_dropped += 1
                 return
@@ -265,7 +271,8 @@ class QuotaTelemetry:
                     else round((received_at - prev).total_seconds(), 3),
                 )
             )
-        except Exception:  # telemetry must never fail the turn
+        except Exception:  # telemetry must never fail the turn; count it so events reconcile
+            self._turn_dropped += 1
             return
 
     def _take_lines(self) -> list[str]:

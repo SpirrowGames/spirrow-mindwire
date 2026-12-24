@@ -99,7 +99,9 @@ def test_inv0_unset_env_collects_and_logs_nothing(caplog: pytest.LogCaptureFixtu
     assert _lines(caplog) == []
 
 
-@pytest.mark.parametrize("bad", ["Host-A", "100.64.0.1", "a.b", "x" * 64, "-lead", "a b"])
+@pytest.mark.parametrize(
+    "bad", ["Host-A", "100.64.0.1", "a.b", "x" * 64, "-lead", "a b", "loop-1\n"]
+)
 def test_a_non_logical_host_disables_c1_without_echoing_it(
     bad: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -190,6 +192,20 @@ async def test_event_line_carries_exactly_the_pinned_keys(
         await q.flush_after_turn()
     event_line, turn_line = _lines(caplog)
     fields = _fields(event_line, "quota-telemetry event ")
+    # Spelled out here, not imported: widening the disclosed schema must be a test edit.
+    assert set(fields) == {
+        "source",
+        "window",
+        "used_percent",
+        "resets_at",
+        "observed_at",
+        "received_at",
+        "host",
+        "result_code",
+        "attribution",
+        "received_count",
+        "interval_s",
+    }
     assert set(fields) == QUOTA_LOG_KEYS
     assert fields["source"] == "sdk_event"
     assert fields["window"] == "five_hour"
@@ -269,6 +285,45 @@ def test_on_rate_limit_swallows_a_malformed_event() -> None:
     q.now = boom
     q.on_rate_limit(_rle("five_hour"))  # raises inside, must not escape
     q.on_rate_limit(object())  # not an event at all
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400)])
+def test_a_huge_integer_utilization_is_schema_mismatch(value: int) -> None:
+    reduced = reduce_rate_limit_info(_rle("five_hour", value).rate_limit_info, unit_confirmed=True)
+    assert reduced is not None
+    assert reduced[1] is None and reduced[3] == "schema_mismatch"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", [[], {}, "five_hour"])
+async def test_every_event_is_kept_or_dropped_in_the_summary(
+    window: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    q = QuotaTelemetry(host="loop-1", unit_confirmed=True, now=_clock(_T0))
+    util: Any = 10**400 if window == "five_hour" else 0.4
+    q.on_rate_limit(_rle(window, util))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await q.flush_after_turn()
+    turn_line = _lines(caplog)[-1]
+    fields = _fields(turn_line, "quota-telemetry turn ")
+    events, kept, dropped = (
+        int(fields["rate_limit_events"]),
+        int(fields["kept"]),
+        int(fields["dropped"]),
+    )
+    assert events == 1 and kept + dropped == events
+
+
+def test_an_invalid_host_with_a_raising_warning_handler_is_still_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import spirrow_mindwire.adapters._quota_telemetry as mod
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("log disk gone")
+
+    monkeypatch.setattr(mod.logger, "warning", boom)
+    assert quota_telemetry_from_env({ENV_HOST: "Bad-Host"}) is None
 
 
 class _BlockingHandler(logging.Handler):
