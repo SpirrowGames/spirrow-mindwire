@@ -2,12 +2,45 @@
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
 
-from spirrow_mindwire.adapters import _command_line
-from spirrow_mindwire.obligations import ObligationsManifest, load_manifest
+#: Stands in for the home directory while ``config`` computes ``DEFAULT_DATA_DIR``.
+_THROWAWAY_HOME = Path(tempfile.mkdtemp(prefix="mindwire-tests-home-"))
+atexit.register(shutil.rmtree, _THROWAWAY_HOME, ignore_errors=True)
+
+
+def _drop_data_dir_env() -> None:
+    """Remove every variable that sets ``paths`` (pydantic-settings ignores the names' case)."""
+    for name in list(os.environ):
+        if name.upper() == "MINDWIRE_PATHS" or name.upper().startswith("MINDWIRE_PATHS__"):
+            del os.environ[name]
+
+
+# Keep the suite out of the loop host's data folder. This runs at import, before any test module
+# or fixture, because both routes to the real folder are open by then:
+#
+# * ``MINDWIRE_PATHS__DATA_DIR`` beats the ``data_dir`` in a test's own TOML.
+# * Without the variable, the default is ``~/spirrow-mindwire-data``: the same folder on that
+#   host. ``config`` fixes it at import, in a constant and in a pydantic field default, so the
+#   home directory is replaced for that one import.
+#
+# ``test_loop_runner.py`` wrote ``T-cond`` rows to the live ``state/turn_ledger.jsonl`` and
+# ``state/precedents_fetch_log.jsonl`` by either route.
+#
+# A test that needs the variable sets it with ``monkeypatch.setenv`` as usual.
+_drop_data_dir_env()
+with pytest.MonkeyPatch.context() as _mp:
+    _mp.setattr(Path, "home", lambda: _THROWAWAY_HOME)
+    import spirrow_mindwire.config  # noqa: F401
+
+from spirrow_mindwire.adapters import _command_line  # noqa: E402
+from spirrow_mindwire.obligations import ObligationsManifest, load_manifest  # noqa: E402
 
 
 @pytest.fixture(scope="session")
