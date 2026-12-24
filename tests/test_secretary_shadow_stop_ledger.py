@@ -90,3 +90,57 @@ def test_build_stop_row_fields() -> None:
     }
     assert row["g3"]["state"] == "not_evaluated"
     json.dumps(row)  # serialisable as one JSONL row
+
+
+def _failing(_line: str) -> None:
+    raise OSError("disk full")
+
+
+def test_stop_ledger_writes_one_jsonl_row(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from spirrow_mindwire.secretary_shadow.stop_ledger import StopLedger
+    from spirrow_mindwire.secretary_shadow.turn_ledger import TurnLedger
+
+    lines: list[str] = []
+    tl = TurnLedger(writer=lines.append, epoch="E")
+    path = tmp_path / "state" / "stop_ledger.jsonl"
+    sl = StopLedger(tl, path)
+    assert sl.append({"kind": "stop", "project": "p", "thread": "T", "stop_reason": "human"})
+    rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    assert rows == [{"kind": "stop", "project": "p", "thread": "T", "stop_reason": "human"}]
+    assert lines == []  # no gap row on success
+
+
+def test_stop_write_failure_leaves_gap_row() -> None:
+    from spirrow_mindwire.secretary_shadow.stop_ledger import StopLedger
+    from spirrow_mindwire.secretary_shadow.turn_ledger import TurnLedger
+
+    lines: list[str] = []
+    tl = TurnLedger(writer=lines.append, epoch="E")
+    sl = StopLedger(tl, writer=_failing)
+    assert sl.append({"project": "p", "thread": "T", "stop_reason": "human"}) is False
+    (gap,) = [json.loads(x) for x in lines]
+    assert gap["kind"] == "gap" and gap["reason"] == "stop_write_failed"
+    assert gap["lost_seq_ranges"] == [] and gap["thread"] == "T"
+    assert gap["stop_reason"] == "human"
+
+
+def test_both_writes_failing_never_raises() -> None:
+    # Obj-19-1: the R-stop write and the gap write fail together; the caller goes on.
+    from spirrow_mindwire.secretary_shadow.stop_ledger import StopLedger
+    from spirrow_mindwire.secretary_shadow.turn_ledger import TurnLedger
+
+    tl = TurnLedger(writer=_failing, epoch="E")
+    sl = StopLedger(tl, writer=_failing)
+    assert sl.append({"project": "p", "thread": "T", "stop_reason": "human"}) is False
+    # The lost gap row is itself remembered by R-turn, so the end boundary shows it.
+    assert tl.snapshot().unwritten_pending is True
+
+
+def test_stop_ledger_needs_path_or_writer() -> None:
+    import pytest
+
+    from spirrow_mindwire.secretary_shadow.stop_ledger import StopLedger
+    from spirrow_mindwire.secretary_shadow.turn_ledger import TurnLedger
+
+    with pytest.raises(ValueError):
+        StopLedger(TurnLedger(writer=lambda _l: None))

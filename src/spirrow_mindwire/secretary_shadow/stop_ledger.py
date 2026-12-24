@@ -6,18 +6,23 @@ boundary), msg-13471 §2 (PR-4 scope) and msg-13474 (G3 reference revised: the G
 into the R-stop row itself; ``not_evaluated`` is decided by the stop path, never by an empty
 memory state). Einstein's go: msg-13472 (round 19) and the round-20 reply to msg-13474.
 
-This first slice holds only the pure parts: the G3 reference (:func:`g3_reference`) and the row
-(:func:`build_stop_row`). The conductor wiring, the file writer and the evaluator side are later
-slices of PR-4.
+This module holds the G3 reference (:func:`g3_reference`), the row (:func:`build_stop_row`) and
+the writer (:class:`StopLedger`). The conductor wiring and the evaluator side are later slices
+of PR-4.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
-from .turn_ledger import LedgerSnapshot
+from .turn_ledger import LOCK_WAIT_S, LedgerSnapshot, TurnLedger, Writer, _file_writer
+
+_log = logging.getLogger(__name__)
 
 #: Version of the R-stop row layout.
 STOP_ROW_V = 1
@@ -158,3 +163,47 @@ def build_stop_row(
         },
         "g3": g3,
     }
+
+
+class StopLedger:
+    """Appends R-stop rows to ``<data_dir>/state/stop_ledger.jsonl`` (msg-12851 §1).
+
+    Writing is observation, never gating (msg-13471 §2.3): a failed write is logged at WARNING,
+    reported to ``turn_ledger`` as a diagnostic ``gap`` row, and :meth:`append` returns ``False``
+    without raising, also when that ``gap`` write fails too (Obj-19-1;
+    ``tests/test_secretary_shadow_stop_ledger.py::test_both_writes_failing_never_raises``).
+    ``writer`` is injectable for tests; by default rows go to ``path`` under the same kind of
+    cross-process append lock R-turn uses.
+    """
+
+    def __init__(
+        self,
+        turn_ledger: TurnLedger,
+        path: Path | None = None,
+        *,
+        writer: Writer | None = None,
+        lock_wait_s: float = LOCK_WAIT_S,
+    ) -> None:
+        if writer is None:
+            if path is None:
+                raise ValueError("StopLedger needs a path or a writer")
+            writer = _file_writer(path, lock_wait_s)
+        self._write = writer
+        self._turn_ledger = turn_ledger
+
+    def append(self, row: dict[str, Any]) -> bool:
+        """Write one R-stop row; ``True`` only when the writer returned normally for it."""
+        try:
+            self._write(json.dumps(row, ensure_ascii=False, sort_keys=True))
+        except Exception as exc:  # observation never gates
+            _log.warning("stop ledger: write failed: %s", exc)
+            try:
+                self._turn_ledger.stop_write_failed(
+                    project=str(row.get("project")),
+                    thread=str(row.get("thread")),
+                    stop_reason=str(row.get("stop_reason")),
+                )
+            except Exception as gap_exc:  # the gap row is auxiliary only
+                _log.warning("stop ledger: gap report failed: %s", gap_exc)
+            return False
+        return True
