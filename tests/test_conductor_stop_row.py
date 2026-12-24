@@ -184,9 +184,30 @@ async def test_pr_gate_post_is_the_stop_origin_and_writes_no_launch_row() -> Non
     assert outcome.stop_reason is StopReason.HUMAN
     assert [r for r in turn_sink.lines if r.get("kind") == "launch_attempt"] == []
     (row,) = sink.lines
-    assert row["origin_msg_id"] == outcome.last_msg_id == "m2"  # the gate's relay post
-    # Measured behaviour, reported to the thread rather than fixed here (msg-13522 "想定と違った
-    # とき"): the relay was posted inside the round, after the head (m1) was saved, so the saved
-    # head is not ``last_msg_id`` and the row is ``origin_unavailable``.
-    assert row["origin_sha256"] is None
-    assert row["origin_missing_reason"] == ORIGIN_UNAVAILABLE
+    # msg-13621 §1 (c), case 2: the stop's last msg is the gate's relay m2, posted in this round;
+    # the origin is the head m1 the round fetched, and m2 is recorded as the stop post.
+    assert outcome.last_msg_id == "m2"
+    assert row["origin_msg_id"] == "m1"
+    assert row["origin_sha256"] == _sha(_content_of(mcp, "m1"))
+    assert row["origin_missing_reason"] is None
+    assert row["stop_msg_id"] == "m2"
+
+
+def test_post_of_an_earlier_round_is_not_a_stop_post() -> None:
+    # Obj-23-2: only posts of the current round count. A post id noted in an earlier round is
+    # cleared at the round start, so a stop on it is origin_unavailable, not case 2.
+    mcp = _FakeChatroomMcp()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, _ScriptedDispatcher(mcp, {}), sink)
+    conductor._stop_origin = ("m1", _sha("x"))
+    conductor._note_round_post("m2")
+    conductor._stop(0, StopReason.EMPTY, "m2", 0, 0)
+    conductor._round_posts = set()  # what the next round's start does
+    conductor._note_round_post("m3")
+    conductor._stop(1, StopReason.EMPTY, "m2", 0, 0)
+    first, second = sink.lines
+    assert (first["origin_msg_id"], first["stop_msg_id"]) == ("m1", "m2")
+    assert first["origin_sha256"] == _sha("x")
+    assert (second["origin_msg_id"], second["stop_msg_id"]) == ("m2", None)
+    assert second["origin_sha256"] is None
+    assert second["origin_missing_reason"] == ORIGIN_UNAVAILABLE
