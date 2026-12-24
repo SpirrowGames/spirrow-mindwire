@@ -70,7 +70,9 @@ def test_remote_row_is_read_with_a_magickit_url(tmp_path: Path) -> None:
     s = _load(
         tmp_path,
         '[executors.sg-proof-dev-01]\ntransport = "remote"\ncapabilities = ["ue"]\n'
-        'projects = ["spirrow-playproof"]\n' + _POOL + 'magickit_url = "http://mk:8000"\n',
+        'projects = ["spirrow-playproof"]\n'
+        + _POOL
+        + 'magickit_url = "http://mk:8000"\nexecutor_recover = true\n',
     )
     assert s.executors["sg-proof-dev-01"].transport == "remote"
     assert s.executor_pool.magickit_url == "http://mk:8000"
@@ -83,6 +85,30 @@ def test_remote_row_without_a_magickit_url_is_refused(tmp_path: Path) -> None:
             '[executors.sg-proof-dev-01]\ntransport = "remote"\n'
             'projects = ["spirrow-playproof"]\n' + _POOL,
         )
+
+
+@pytest.mark.parametrize("recover", [None, "false"])
+def test_remote_row_without_executor_recover_is_refused(
+    tmp_path: Path, recover: str | None
+) -> None:
+    """msg-12683 Obj-24-1: remote with recover OFF is refused at load, with no value echoed."""
+    line = "" if recover is None else f"executor_recover = {recover}\n"
+    with pytest.raises(ValueError, match="executor_recover") as err:
+        _load(
+            tmp_path,
+            '[executors.sg-proof-dev-01]\ntransport = "remote"\n'
+            'projects = ["spirrow-playproof"]\n'
+            + _POOL
+            + 'magickit_url = "http://mk:8000"\n'
+            + line,
+        )
+    assert "mk:8000" not in str(err.value)
+
+
+def test_local_only_ledger_with_recover_off_is_read(tmp_path: Path) -> None:
+    """INV-0: no remote row, recover OFF — read as before."""
+    s = _load(tmp_path, '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL)
+    assert s.executor_pool.executor_recover is False
 
 
 def test_remote_row_with_empty_projects_is_refused(tmp_path: Path) -> None:

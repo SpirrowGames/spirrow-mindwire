@@ -957,6 +957,12 @@ class ExecutorPoolConfig(_StrictModel):
     """Magickit's HTTP root (the part before ``/v1``), where the Conductor reads the remote
     executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
     unused otherwise (INV-0)."""
+    executor_recover: bool = False
+    """Whether the sweep runs ``mindwire executor-recover`` before any launch (4c-3b; msg-12681
+    §3a, msg-12683 Obj-24-1). A ledger with a ``transport = "remote"`` row is refused at load
+    unless this is ``true``, so a run whose exit was never confirmed cannot be followed by a
+    launch on another machine. Pinned by tests/test_executor_pool_config.py::
+    test_remote_row_without_executor_recover_is_refused. Default off (INV-0)."""
 
     @field_validator("magickit_url")
     @classmethod
@@ -1158,6 +1164,12 @@ class MindwireSettings(BaseSettings):
             raise ValueError(
                 f"[executors] has transport='remote' rows {remotes}, so "
                 "[executor_pool].magickit_url must be set: their reports are read from Magickit"
+            )
+        if remotes and not pool.executor_recover:
+            # No setting value is echoed (msg-12683 Obj-24-1): only the rule and the key.
+            raise ValueError(
+                "[executors] has a transport='remote' row, so [executor_pool].executor_recover "
+                "must be true: a remote run whose exit was not confirmed must hold every launch"
             )
         return self
 

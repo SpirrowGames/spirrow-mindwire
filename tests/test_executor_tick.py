@@ -552,16 +552,21 @@ def test_refused_heartbeat_is_not_resent(tmp_path: Path) -> None:
     _slots(tmp_path)
     port = FakePort(requests=[_req()], heartbeat_ok=False)
 
+    alive_while_running: list[bool] = []
+
     def during() -> None:
         _wait_for(port, 1)()
-        # The worker ends on a refusal; once it has ended no further beat can follow.
+        # The worker ends on a refusal; once it has ended no further beat can follow. Liveness
+        # is recorded here, before run()'s cleanup stops the worker, so only the worker's own
+        # termination can make it False (#741 round 5 advisory).
         for t in port.heartbeat_threads:
             t.join(timeout=5.0)
+        alive_while_running.extend(t.is_alive() for t in port.heartbeat_threads)
 
     runner = FakeRunner(during=during)
     _tick(tmp_path, port=port, runner=runner, heartbeat_interval_s=0.01).run()
     assert port.heartbeat_threads
-    assert not any(t.is_alive() for t in port.heartbeat_threads)
+    assert alive_while_running and not any(alive_while_running)
     assert port.names().count("heartbeat") == 1
 
 
