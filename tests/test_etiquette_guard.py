@@ -1,0 +1,97 @@
+"""D-3j — the checks before every etiquette send, and the stop latch."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spirrow_mindwire.config import DeciderTierCConfig
+from spirrow_mindwire.decider.etiquette_guard import (
+    EtiquetteHalt,
+    PassRecord,
+    SendRefusal,
+    check_before_send,
+)
+
+_OK = PassRecord(tier="light", backend="light")
+
+
+def _check(halt: EtiquetteHalt, **over: Any) -> SendRefusal | None:
+    kw: dict[str, Any] = {
+        "halt": halt,
+        "tier": "light",
+        "calibrating": False,
+        "pass_record": _OK,
+        "canonical_available": True,
+        "inference_in_flight": False,
+    }
+    kw.update(over)
+    return check_before_send(**kw)
+
+
+@pytest.fixture
+def halt(tmp_path: Path) -> EtiquetteHalt:
+    return EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json")
+
+
+def test_production_sends_when_every_condition_holds(halt: EtiquetteHalt) -> None:
+    assert _check(halt) is None
+
+
+@pytest.mark.parametrize(
+    ("over", "refusal"),
+    [
+        ({"tier": ""}, SendRefusal.UNKNOWN_TIER),
+        ({"tier": "medium"}, SendRefusal.UNKNOWN_TIER),
+        ({"pass_record": None}, SendRefusal.NOT_ENABLED),
+        ({"pass_record": PassRecord("light", "deep")}, SendRefusal.NOT_ENABLED),
+        ({"pass_record": PassRecord("heavy", "deep")}, SendRefusal.NOT_ENABLED),
+        ({"calibrating": True}, SendRefusal.NOT_ENABLED),
+        ({"canonical_available": False}, SendRefusal.CANONICAL_UNAVAILABLE),
+        ({"inference_in_flight": True}, SendRefusal.INFERENCE_IN_FLIGHT),
+    ],
+)
+def test_each_condition_refuses(
+    halt: EtiquetteHalt, over: dict[str, Any], refusal: SendRefusal
+) -> None:
+    assert _check(halt, **over) is refusal
+
+
+def test_calibration_sends_only_after_the_record_is_withdrawn(halt: EtiquetteHalt) -> None:
+    assert _check(halt, calibrating=True, pass_record=None) is None
+
+
+def test_unknown_tier_refuses_in_calibration_too(halt: EtiquetteHalt) -> None:
+    assert _check(halt, tier="", calibrating=True, pass_record=None) is SendRefusal.UNKNOWN_TIER
+
+
+def test_mismatch_on_a_stops_b_in_the_same_tick(halt: EtiquetteHalt) -> None:
+    assert _check(halt) is None  # request A goes out
+    assert halt.trip("backend_name_mismatch") is True
+    assert halt.flag_path.exists()
+    assert _check(halt) is SendRefusal.HALTED_IN_PROCESS  # request B does not
+
+
+def test_unwritable_flag_still_latches(tmp_path: Path) -> None:
+    blocker = tmp_path / "state"
+    blocker.write_text("not a directory", encoding="utf-8")
+    halt = EtiquetteHalt(blocker / "etiquette_halt.json")
+    assert halt.trip("backend_type_mismatch") is False
+    assert halt.latched
+    assert _check(halt) is SendRefusal.HALTED_IN_PROCESS
+
+
+def test_flag_written_by_another_process_stops_the_next_send(halt: EtiquetteHalt) -> None:
+    assert _check(halt) is None
+    other = EtiquetteHalt(halt.flag_path)
+    other.trip("late_mismatch")
+    assert _check(halt) is SendRefusal.HALT_FLAG_PRESENT
+
+
+def test_etiquette_tier_defaults_to_off_and_is_closed() -> None:
+    assert DeciderTierCConfig().etiquette_tier == ""
+    assert DeciderTierCConfig(etiquette_tier="heavy").etiquette_tier == "heavy"
+    with pytest.raises(ValueError):
+        DeciderTierCConfig(etiquette_tier="deep")  # type: ignore[arg-type]

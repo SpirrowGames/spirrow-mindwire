@@ -1,0 +1,109 @@
+"""The checks made before every etiquette inference is sent (D-3j), and the stop latch.
+
+Spec: thread T-question-etiquette-obligations-and-jev — Bohr msg-12907 D-3j (common conditions,
+checked in order immediately before *each* send, never reused from the tick start; on a backend
+mismatch: set the in-process latch first, then write the stop-flag file, then notify), D-3a''
+(a tier outside the table is refused before sending, in calibration and production alike).
+
+The latch is a plain attribute, so tripping it cannot fail; a stop-flag file that cannot be
+written still leaves the latch set, so later sends in this process are refused. A flag written by
+another process takes effect at the next send, because the file is looked at every time.
+Pinned by ``tests/test_etiquette_guard.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from spirrow_mindwire.decider.etiquette_backend import TIER_BACKENDS
+
+logger = logging.getLogger(__name__)
+
+ETIQUETTE_HALT_FILENAME = "etiquette_halt.json"
+"""The stop flag under ``<data_dir>/state/``, shared by calibration and production (D-3h)."""
+
+
+class SendRefusal(StrEnum):
+    """Why an etiquette inference was not sent, in D-3j's checking order."""
+
+    HALTED_IN_PROCESS = "halted_in_process"
+    HALT_FLAG_PRESENT = "halt_flag_present"
+    UNKNOWN_TIER = "unknown_tier"
+    NOT_ENABLED = "not_enabled"
+    CANONICAL_UNAVAILABLE = "canonical_unavailable"
+    INFERENCE_IN_FLIGHT = "inference_in_flight"
+
+
+@dataclass(frozen=True)
+class PassRecord:
+    """A calibration pass. Only ``tier`` and ``backend`` decide enabling (D-3k)."""
+
+    tier: str
+    backend: str
+
+
+class EtiquetteHalt:
+    """The in-process latch (``_etiquette_halted``) plus the shared stop-flag file."""
+
+    def __init__(self, flag_path: Path) -> None:
+        self.flag_path = flag_path
+        self._etiquette_halted = False
+
+    @property
+    def latched(self) -> bool:
+        return self._etiquette_halted
+
+    def flag_present(self) -> bool:
+        try:
+            return self.flag_path.exists()
+        except OSError:
+            # An unreadable flag location is treated as halted: fail-closed.
+            return True
+
+    def trip(self, reason: str) -> bool:
+        """Latch first (cannot fail), then write the flag; return whether the file was written."""
+        self._etiquette_halted = True
+        try:
+            self.flag_path.parent.mkdir(parents=True, exist_ok=True)
+            self.flag_path.write_text(json.dumps({"reason": reason}), encoding="utf-8")
+        except OSError as exc:
+            logger.error("etiquette halt flag not written (latch is set): %s", exc)
+            return False
+        return True
+
+
+def check_before_send(
+    *,
+    halt: EtiquetteHalt,
+    tier: str,
+    calibrating: bool,
+    pass_record: PassRecord | None,
+    canonical_available: bool,
+    inference_in_flight: bool,
+) -> SendRefusal | None:
+    """D-3j's six conditions, top to bottom; ``None`` means the inference may be sent.
+
+    Production needs a pass record equal to the table's ``{tier, backend}``; calibration needs
+    the record to have been withdrawn already (D-3i').
+    """
+    if halt.latched:
+        return SendRefusal.HALTED_IN_PROCESS
+    if halt.flag_present():
+        return SendRefusal.HALT_FLAG_PRESENT
+    backend = TIER_BACKENDS.get(tier)
+    if backend is None:
+        return SendRefusal.UNKNOWN_TIER
+    if calibrating:
+        if pass_record is not None:
+            return SendRefusal.NOT_ENABLED
+    elif pass_record != PassRecord(tier=tier, backend=backend):
+        return SendRefusal.NOT_ENABLED
+    if not canonical_available:
+        return SendRefusal.CANONICAL_UNAVAILABLE
+    if inference_in_flight:
+        return SendRefusal.INFERENCE_IN_FLIGHT
+    return None
