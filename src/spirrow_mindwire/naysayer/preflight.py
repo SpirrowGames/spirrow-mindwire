@@ -106,6 +106,7 @@ from ..lexora.client import (
     LexoraClient,
     LexoraError,
 )
+from ..lexora.hold import NaysayerBackendHeld, classify_lexora_failure, is_transient_hold
 from ..route_authority import ROUTE_REDACTED, route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import AttestationRecord, join_backends
@@ -471,6 +472,13 @@ async def attest_backend(
             except _BackendMismatchError:
                 raise  # verdict, not transient — see the docstring
             except (PreflightError, LexoraError) as exc:
+                held = classify_lexora_failure(exc)
+                if held is not None and is_transient_hold(held):
+                    # T-transient-naysayer-502-should-not-quarantine D-2: Lexora named a
+                    # transient hold. Re-probing seconds later meets the same hold, so stop here
+                    # and hand the wrapper the hold itself (exit 16, wait and retry). Nothing is
+                    # attested, so nothing can be posted (requirement 4).
+                    raise NaysayerBackendHeld(held, "naysayer") from exc
                 last = exc
                 continue
             return AttestationRecord(
@@ -487,7 +495,7 @@ async def attest_backend(
             await owned.aclose()
     raise PreflightError(
         f"preflight could not attest tier {tier!r} at {route} after {attempts} attempt(s): {last}"
-    )
+    ) from last
 
 
 TurnRowReader = Callable[[str], Awaitable[list[dict[str, Any]]]]
