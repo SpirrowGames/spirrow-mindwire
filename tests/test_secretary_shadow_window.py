@@ -940,9 +940,31 @@ def test_row_without_launch_gate_v_before_window_is_undeterminable() -> None:
     assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
 
 
-def test_row_without_launch_gate_v_after_window_is_not_read() -> None:
+def test_row_without_launch_gate_v_after_window_is_undeterminable() -> None:
+    """PR #743 round 2 Obj-1: a trailing legacy row may precede the stop snapshot."""
     s = Shared()
     s.a_go()
     s.a_stop_marker()
     s.lines.append(json.dumps({"kind": "gap", "epoch": "OLD", "seq": 0, "lost_seq_ranges": []}))
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "launch_gate_v_missing")
+
+
+def test_foreign_result_for_other_role_does_not_close_attempt() -> None:
+    """PR #743 round 2 Obj-2: a result of another role is not completion evidence."""
+    s = Shared()
+    s.lines.append(_foreign(role="implementer"))
+    s.lines.append(_foreign(kind="launch_result", seq=1, role="naysayer", outcome="ok"))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_open_attempt")
+
+
+def test_foreign_result_for_same_role_closes_attempt() -> None:
+    s = Shared()
+    s.lines.append(_foreign(role="implementer"))
+    s.lines.append(_foreign(kind="launch_result", seq=1, role="implementer", outcome="ok"))
+    s.a_go()
+    s.a_stop_marker()
     assert s.eval().verdict is Verdict.NOT_LAUNCHED

@@ -22,10 +22,12 @@ launched only after its ``launch_attempt`` row was saved (msg-13432 §1, msg-134
 turn of another epoch always leaves that row; three rules turn its presence into
 ``undeterminable`` (msg-13409 §3.2, msg-13432 §3, msg-13435 §2):
 
-* ``launch_gate_v_missing`` — a row of any epoch at or before the window's last row lacks
+* ``launch_gate_v_missing`` — a row of any epoch anywhere in the file lacks a supported
   ``launch_gate_v``: its writer did not follow the save-before-launch rule, so its launches may
-  have left no row at all
-  (``tests/test_secretary_shadow_window.py::test_row_without_launch_gate_v_before_window_is_undeterminable``).
+  have left no row at all, and a row after the window's last row may still precede the stop
+  snapshot
+  (``tests/test_secretary_shadow_window.py::test_row_without_launch_gate_v_before_window_is_undeterminable``,
+  ``tests/test_secretary_shadow_window.py::test_row_without_launch_gate_v_after_window_is_undeterminable``).
 * ``cross_epoch_overlap`` (a) — another epoch's ``launch_attempt`` for this thread lies between
   the window's first and last rows in file order
   (``tests/test_secretary_shadow_window.py::test_other_epoch_attempt_inside_window_is_undeterminable``).
@@ -138,9 +140,12 @@ def _cross_epoch(
     if first_idx is None or last_idx is None or last_idx < first_idx:
         return "window_position_unknown"
     project, thread = begin.get("project"), begin.get("thread")
-    open_attempts: dict[tuple[str, str], int] = {}  # (epoch, turn_id) -> file index
+    open_attempts: dict[tuple[str, str], Any] = {}  # (epoch, turn_id) -> attempt's role
     for i, r in enumerate(all_rows):
-        if i <= last_idx and not _launch_gate_v_ok(r.get("launch_gate_v")):
+        # Throughout the file, not only up to the window's last row: the stop snapshot names
+        # A's last row only, so a trailing row from a writer that does not follow
+        # save-before-launch may precede the snapshot (PR #743 round 2 Obj-1).
+        if not _launch_gate_v_ok(r.get("launch_gate_v")):
             return "launch_gate_v_missing"
         if r.get("epoch") == epoch:
             continue
@@ -160,8 +165,10 @@ def _cross_epoch(
             # trailing foreign attempt may precede the snapshot (PR #743 Obj-1, fix_cut).
             if i > first_idx:
                 return "cross_epoch_overlap"
-            open_attempts[key] = i
-        elif i < first_idx:
+            open_attempts[key] = r.get("role")
+        elif i < first_idx and key in open_attempts and open_attempts[key] == r.get("role"):
+            # A result closes an attempt only for the same role; a contradictory pair
+            # leaves it open (PR #743 round 2 Obj-2).
             open_attempts.pop(key, None)
     if open_attempts:
         return "cross_epoch_open_attempt"
