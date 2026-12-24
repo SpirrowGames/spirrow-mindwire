@@ -116,6 +116,7 @@ from ..magickit.ledger_notes import (
 from ..naysayer.adr_index import load_adr_entries
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
+from ..question_etiquette import QuestionEtiquette, join_prompt
 from ..thread_context import build_turn_prompt
 from ..turn_isolation.errors import TURN_LAUNCH_ROUTE_FAILED, TurnIsolationStop
 from ..ulid_util import new_ulid
@@ -840,6 +841,7 @@ class ImplementerSdkAdapter:
         ledger_journal: LedgerJournal | None = None,
         turn_launch_factory: Any = None,
         readonly_mcp: McpToolCaller | None = None,
+        etiquette: QuestionEtiquette | None = None,
     ) -> None:
         self._cwd = Path(cwd)
         # ADR-2026-12-06-26: when a Magickit client is given, each session also gets the
@@ -892,6 +894,12 @@ class ImplementerSdkAdapter:
             f"{obligations.render_role_obligations(Role.IMPLEMENTER)}\n\n"
             f"{_adr_index_block()}"
         )
+        # T-question-etiquette-obligations-and-jev PR-1: the QUESTION ETIQUETTE block is read at
+        # every spawn (= every turn), from the latest revision the docs clone has fetched, and
+        # appended to ``_system_prompt`` for that session only, so a revised canonical text
+        # reaches the loop without a restart once the clone has fetched it. ``None`` appends
+        # nothing.
+        self._etiquette = etiquette
         self._extra_env = dict(extra_env or {})
         self._client_factory = client_factory or _default_client_factory
         self._sessions: dict[SessionHandle, _Session] = {}
@@ -976,6 +984,7 @@ class ImplementerSdkAdapter:
         readonly_server: Any = None,
         telemetry: TurnTelemetryState | None = None,
         cc_session_uuid: str | None = None,
+        etiquette_block: str = "",
     ) -> ClaudeAgentOptions:
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
@@ -1009,7 +1018,7 @@ class ImplementerSdkAdapter:
             "cwd": self._cwd,
             # Through a file, not ``--system-prompt``: this prompt carries the ADR index and
             # outgrew the Windows command-line limit on 2026-10-24 (see ``_command_line``).
-            "system_prompt": system_prompt_file(self._system_prompt),
+            "system_prompt": system_prompt_file(join_prompt(self._system_prompt, etiquette_block)),
             # Expose the implementer's built-in toolset. ``tools=[]`` DISABLES all
             # built-ins (SDK 0.1.77 → ``--tools ""``), so this list is what the
             # session can call — and, with no per-call guard, the only limit on it.
@@ -1105,11 +1114,15 @@ class ImplementerSdkAdapter:
                     f"cc_session_uuid {chosen_uuid!r} is not a UUID (role {role.value} on "
                     f"thread {thread_ref.thread_id})"
                 ) from exc
+        etiquette_block = (
+            "" if self._etiquette is None else await asyncio.to_thread(self._etiquette.render)
+        )
         options = self._make_options(
             ledger_server=None if ledger is None else ledger[1],
             readonly_server=self._readonly_for(role, ctx),
             telemetry=telemetry,
             cc_session_uuid=chosen_uuid,
+            etiquette_block=etiquette_block,
         )
         try:
             check_command_line(options)

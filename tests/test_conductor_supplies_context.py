@@ -24,7 +24,7 @@ from test_conductor_core import (
     _ScriptedRollupSource,
 )
 
-from spirrow_mindwire.conductor.core import Conductor, StopReason
+from spirrow_mindwire.conductor.core import Conductor, RelayPostFailedError
 from spirrow_mindwire.github.client import ReviewEvent
 from spirrow_mindwire.value_objects import ChatroomEvent, Role, SessionHandle, ThreadRef
 
@@ -217,8 +217,10 @@ async def test_ci_route_without_msg_id_stops_at_human_before_the_builder() -> No
     gate = _ScriptedPrGate(mcp, ReviewEvent.APPROVE)
     disp = _ScriptedDispatcher(mcp, {})
     source = _ScriptedRollupSource(_rollup(*_RED))
-    outcome = await _conductor(mcp, disp, orchestrator=gate, rollup_source=source).run()
-    assert outcome.stop_reason is StopReason.HUMAN
+    # No post returns a msg_id, so the pr_gate_unrouted notice fails too: non-zero exit
+    # (msg-13237), still before any implementer dispatch.
+    with pytest.raises(RelayPostFailedError):
+        await _conductor(mcp, disp, orchestrator=gate, rollup_source=source).run()
     assert disp.dispatches == []
 
 
