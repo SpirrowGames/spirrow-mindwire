@@ -1080,9 +1080,11 @@ class Conductor:
         # Stage S stop ledger (msg-13483 / msg-13522): one R-stop row per ``_stop``. Observation
         # only — a failed row never changes the stop. ``None`` = not wired.
         self._stop_ledger = stop_ledger
-        # ``(msg_id, sha256 of content)`` of the head fetched in this run's latest round
-        # (msg-13483 §2). Saved once per round; ``_stop`` uses it only when its id is the stop's
-        # ``last_msg_id``.
+        # ``(msg_id, content)`` of the head fetched in the current round (msg-13483 §2), kept only
+        # when a stop ledger is wired and cleared at every round start (``_begin_round``). It is
+        # hashed inside ``_record_stop_row``'s exception boundary, never on the routing path. A
+        # stop uses it as the origin when its ``last_msg_id`` is that head (case 1) or a post the
+        # conductor made in this round (case 2, the post is the stop post).
         self._stop_origin: tuple[str, str] | None = None
         # Ids of the posts the conductor made in the current round (its own relays and the PR
         # gate's relay), cleared at every round start. Ids only, never a hash of the sent body
@@ -1406,8 +1408,7 @@ class Conductor:
         for round_index in range(self._max_rounds):
             if self._run_phase is not None:
                 self._run_phase.rounds_started = round_index + 1
-            self._g3_prefetched_this_round = False
-            self._round_posts = set()
+            self._begin_round()
             # Control first: a `hold` then costs one MCP read and no thread fetch, and reading it
             # per round rather than per run is what bounds an operator's HOLD to one round of
             # latency. Unreadable ⇒ `hold` (control.FAILSAFE_CONTROL_STATE) — never fail open.
@@ -1439,10 +1440,8 @@ class Conductor:
                 )
             latest = messages[-1]
             latest_msg_id = _msg_id(latest)
-            self._stop_origin = (
-                latest_msg_id,
-                hashlib.sha256(_content(latest).encode("utf-8")).hexdigest(),
-            )
+            if self._stop_ledger is not None:
+                self._stop_origin = (latest_msg_id, _content(latest))
             # No-progress guard: the role dispatched last round posted nothing new (empty reply /
             # self-filtered / handed to itself). Do not spin — flag a human (Obj3 spirit).
             if processed_msg_id is not None and latest_msg_id == processed_msg_id:
@@ -6342,6 +6341,15 @@ class Conductor:
             forced_naysayer_turns_saveable=forced_saveable,
         )
 
+    def _begin_round(self) -> None:
+        """Reset the round-local stop provenance: the saved head, this round's post ids and the
+        G3 prefetch flag. Pinned by
+        tests/test_conductor_stop_row.py::test_begin_round_clears_round_local_provenance.
+        """
+        self._g3_prefetched_this_round = False
+        self._round_posts = set()
+        self._stop_origin = None
+
     def _note_round_post(self, msg_id: str | None) -> None:
         """Remember that the conductor posted ``msg_id`` in this round (msg-13621 §1 (c))."""
         if msg_id:
@@ -6359,8 +6367,10 @@ class Conductor:
         tests/test_conductor_stop_row.py::test_stop_writes_row_with_origin_hash /
         ::test_stop_on_unsaved_head_is_origin_unavailable /
         ::test_failing_stop_ledger_does_not_change_the_stop /
-        ::test_pr_gate_post_is_the_stop_origin_and_writes_no_launch_row /
-        ::test_post_of_an_earlier_round_is_not_a_stop_post.
+        ::test_pr_gate_relay_is_the_stop_post_and_writes_no_launch_row /
+        ::test_post_of_an_earlier_round_is_not_a_stop_post /
+        ::test_g3_on_origin_survives_a_distinct_stop_post /
+        ::test_unencodable_head_is_origin_unavailable.
         """
         ledger = self._stop_ledger
         if ledger is None:
@@ -6378,12 +6388,20 @@ class Conductor:
             stop_post: str | None = None
             missing: str | None = None
             if last_msg_id and saved is not None and saved[0] == last_msg_id:
-                origin_id, origin_sha = saved
+                origin_id = saved[0]
             elif last_msg_id and saved is not None and last_msg_id in self._round_posts:
-                origin_id, origin_sha = saved
+                origin_id = saved[0]
                 stop_post = last_msg_id
             else:
-                origin_id, origin_sha, missing = last_msg_id, None, ORIGIN_UNAVAILABLE
+                origin_id, saved = last_msg_id, None
+            origin_sha = None
+            if saved is not None:
+                try:
+                    origin_sha = hashlib.sha256(saved[1].encode("utf-8")).hexdigest()
+                except UnicodeEncodeError:  # e.g. an unpaired surrogate from JSON
+                    origin_sha = None
+            if origin_sha is None:
+                missing = ORIGIN_UNAVAILABLE
             # G3 is matched on the origin, not on the stop post (Obj-23-1).
             on_path, result = self._g3_stop_inputs(origin_id)
             row = build_stop_row(

@@ -27,8 +27,9 @@ _log = logging.getLogger(__name__)
 #: Version of the R-stop row layout.
 STOP_ROW_V = 1
 STOP_LEDGER_FILENAME = "stop_ledger.jsonl"
-#: ``origin_missing_reason`` when the head saved this round is absent or is not the stop's
-#: ``last_msg_id`` (msg-13483 §2): ``origin_sha256`` is then ``None``, never a guess.
+#: ``origin_missing_reason`` when the stop's ``last_msg_id`` is neither the head saved this round
+#: nor a post the conductor made in this round, or that head cannot be hashed (msg-13483 §2,
+#: msg-13621 §1 (c)): ``origin_sha256`` is then ``None``, never a guess.
 ORIGIN_UNAVAILABLE = "origin_unavailable"
 
 
