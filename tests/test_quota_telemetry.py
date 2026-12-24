@@ -9,6 +9,7 @@ a turn past its budget.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -28,6 +29,7 @@ from claude_agent_sdk import (
 from spirrow_mindwire.adapters import _quota_telemetry as qt
 from spirrow_mindwire.adapters._quota_telemetry import (
     ENV_HOST,
+    ENV_LOG,
     QUOTA_LOG_KEYS,
     QuotaTelemetry,
     quota_telemetry_from_env,
@@ -53,14 +55,54 @@ _SINK = "spirrow_mindwire.adapters._quota_telemetry.sink"
 
 
 @pytest.fixture(autouse=True)
-def _capture_the_quota_sink(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
-    """The sink does not propagate (Obj-1-1), so attach caplog to it directly."""
+def _capture_the_quota_sink(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """The sink does not propagate (Obj-1-1), so attach caplog to it directly; give every test
+    its own owned destination file, and close it afterwards."""
+    monkeypatch.setenv(ENV_LOG, str(tmp_path / "quota.log"))
     sink = logging.getLogger(_SINK)
     sink.addHandler(caplog.handler)
     try:
         yield
     finally:
         sink.removeHandler(caplog.handler)
+        with qt._sink_lock:
+            fd, qt._sink_fd, qt._sink_path = qt._sink_fd, None, None
+        if fd is not None:
+            os.close(fd)
+
+
+def _on_env() -> dict[str, str]:
+    return {ENV_HOST: "loop-1", ENV_LOG: os.environ[ENV_LOG]}
+
+
+class _Recorder:
+    """Stands in for the production write (``qt._fd_write``); optionally blocks once."""
+
+    def __init__(self, *, block_first: bool = False) -> None:
+        self.lines: list[str] = []
+        self.entered = threading.Event()
+        self.gate = threading.Event()
+        self._block = block_first
+
+    def __call__(self, fd: int, data: bytes) -> None:
+        if self._block:
+            self._block = False
+            self.entered.set()
+            self.gate.wait(timeout=10)
+        self.lines.append(data.decode("utf-8").rstrip("\n"))
+
+
+@pytest.fixture
+def recorder(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Recorder]:
+    rec = _Recorder()
+    assert qt._open_sink(os.environ[ENV_LOG])
+    monkeypatch.setattr(qt, "_fd_write", rec)
+    try:
+        yield rec
+    finally:
+        rec.gate.set()
 
 
 _T0 = datetime(2026, 12, 18, 3, 0, tzinfo=UTC)
@@ -126,18 +168,23 @@ def test_a_non_logical_host_disables_c1_without_echoing_it(
 
 
 def test_a_logical_host_enables_c1_with_the_unit_gate_from_the_sdk_version() -> None:
-    on = quota_telemetry_from_env({ENV_HOST: "loop-1"}, sdk_version=lambda: "0.1.77")
+    on = quota_telemetry_from_env(_on_env(), sdk_version=lambda: "0.1.77")
     assert on is not None and on.host == "loop-1" and on.unit_confirmed
-    other = quota_telemetry_from_env({ENV_HOST: "loop-1"}, sdk_version=lambda: "0.2.0")
+    other = quota_telemetry_from_env(_on_env(), sdk_version=lambda: "0.2.0")
     assert other is not None and not other.unit_confirmed
-    unknown = quota_telemetry_from_env({ENV_HOST: "loop-1"}, sdk_version=lambda: None)
+    unknown = quota_telemetry_from_env(_on_env(), sdk_version=lambda: None)
     assert unknown is not None and not unknown.unit_confirmed
 
 
+def test_no_isolated_destination_turns_c1_off(tmp_path: Path) -> None:
+    assert quota_telemetry_from_env({ENV_HOST: "loop-1"}) is None
+    assert quota_telemetry_from_env({ENV_HOST: "loop-1", ENV_LOG: ""}) is None
+    # a directory cannot be opened for append
+    assert quota_telemetry_from_env({ENV_HOST: "loop-1", ENV_LOG: str(tmp_path)}) is None
+
+
 def test_a_cli_path_override_leaves_the_unit_unconfirmed() -> None:
-    q = quota_telemetry_from_env(
-        {ENV_HOST: "loop-1"}, sdk_version=lambda: "0.1.77", cli_path="/opt/claude"
-    )
+    q = quota_telemetry_from_env(_on_env(), sdk_version=lambda: "0.1.77", cli_path="/opt/claude")
     assert q is not None and q.unit_confirmed is False
 
 
@@ -347,15 +394,6 @@ def test_an_invalid_host_with_a_raising_warning_handler_is_still_off(
     assert quota_telemetry_from_env({ENV_HOST: "Bad-Host"}) is None
 
 
-class _BlockingHandler(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__()
-        self.gate = threading.Event()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.gate.wait(timeout=10)
-
-
 @pytest.mark.anyio
 async def test_flush_swallows_a_raising_handler(monkeypatch: pytest.MonkeyPatch) -> None:
     q = QuotaTelemetry(host="loop-1", unit_confirmed=True)
@@ -368,56 +406,111 @@ async def test_flush_swallows_a_raising_handler(monkeypatch: pytest.MonkeyPatch)
     await q.flush_after_turn()
 
 
-class _BlockedSink:
-    """Put a blocking handler on the quota sink; release it on exit."""
-
-    def __enter__(self) -> _BlockingHandler:
-        self.handler = _BlockingHandler()
-        logging.getLogger(_SINK).addHandler(self.handler)
-        return self.handler
-
-    def __exit__(self, *_a: object) -> None:
-        self.handler.gate.set()
-        logging.getLogger(_SINK).removeHandler(self.handler)
+@pytest.mark.anyio
+async def test_lines_reach_the_owned_file() -> None:
+    q = quota_telemetry_from_env(_on_env(), sdk_version=lambda: "0.1.77")
+    assert q is not None
+    q.on_rate_limit(_rle("five_hour"))
+    await q.flush_after_turn()
+    text = Path(os.environ[ENV_LOG]).read_text(encoding="utf-8")
+    assert text.count("quota-telemetry event ") == 1
+    assert text.count("quota-telemetry turn host=loop-1") == 1
 
 
 @pytest.mark.anyio
-async def test_flush_returns_within_budget_when_handler_blocks() -> None:
-    with _BlockedSink():
+async def test_flush_returns_within_budget_when_handler_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = _Recorder(block_first=True)
+    assert qt._open_sink(os.environ[ENV_LOG])
+    monkeypatch.setattr(qt, "_fd_write", rec)
+    try:
         q = QuotaTelemetry(host="loop-1", unit_confirmed=True)
         q.on_rate_limit(_rle("five_hour"))
         started = time.monotonic()
         await q.flush_after_turn(budget_s=0.2)
+        assert rec.entered.is_set()
         assert time.monotonic() - started < 1.5
+    finally:
+        rec.gate.set()
 
 
 @pytest.mark.anyio
-async def test_repeated_timeouts_keep_the_queue_bounded() -> None:
-    with _BlockedSink():
+async def test_ordinary_logging_is_not_blocked_by_a_blocked_quota_sink(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rec = _Recorder(block_first=True)
+    assert qt._open_sink(os.environ[ENV_LOG])
+    monkeypatch.setattr(qt, "_fd_write", rec)
+    ordinary = logging.getLogger("spirrow_mindwire.conductor.core")
+    handler = logging.StreamHandler()  # the conductor's kind of handler, on stderr
+    ordinary.addHandler(handler)
+    try:
+        q = QuotaTelemetry(host="loop-1", unit_confirmed=True)
+        q.on_rate_limit(_rle("five_hour"))
+        await q.flush_after_turn(budget_s=0.1)
+        assert rec.entered.wait(timeout=2)  # the production quota write is blocked now
+        assert not logging.getLogger(_SINK).propagate
+        started = time.monotonic()
+        ordinary.warning("ordinary line")
+        logging.getLogger(_LOGGER).warning("module line")
+        assert time.monotonic() - started < 0.5
+        assert "ordinary line" in capsys.readouterr().err
+        assert rec.lines == []  # still blocked: the ordinary line did not wait for it
+    finally:
+        rec.gate.set()
+        ordinary.removeHandler(handler)
+
+
+async def _flush_until_settled(q: QuotaTelemetry, budget_s: float) -> None:
+    started = time.monotonic()
+    await q.flush_after_turn(budget_s=budget_s)
+    assert time.monotonic() - started < budget_s + 1.0
+
+
+@pytest.mark.anyio
+async def test_expired_output_is_discarded_and_a_fresh_batch_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = _Recorder(block_first=True)
+    assert qt._open_sink(os.environ[ENV_LOG])
+    monkeypatch.setattr(qt, "_fd_write", rec)
+    try:
+        a = QuotaTelemetry(host="loop-a", unit_confirmed=True)
+        a.on_rate_limit(_rle("five_hour"))
+        a.on_rate_limit(_rle("seven_day"))
+        await a.flush_after_turn(budget_s=0.1)
+        assert rec.entered.wait(timeout=2)  # writer is inside A's first line
+        for host in ("loop-b", "loop-c"):  # queued behind it, and expire there
+            await QuotaTelemetry(host=host, unit_confirmed=True).flush_after_turn(budget_s=0.05)
+        time.sleep(0.1)
+        rec.gate.set()
+        await _flush_until_settled(QuotaTelemetry(host="loop-d", unit_confirmed=True), 2.0)
+    finally:
+        rec.gate.set()
+    # the in-flight line of A, then the fresh batch D; the rest of A and all of B, C discarded
+    assert len(rec.lines) == 2, rec.lines
+    assert rec.lines[0].startswith("quota-telemetry event ") and "host=loop-a" in rec.lines[0]
+    assert rec.lines[1].startswith("quota-telemetry turn host=loop-d ")
+
+
+@pytest.mark.anyio
+async def test_repeated_timeouts_keep_the_queue_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = _Recorder(block_first=True)
+    assert qt._open_sink(os.environ[ENV_LOG])
+    monkeypatch.setattr(qt, "_fd_write", rec)
+    try:
         q = QuotaTelemetry(host="loop-1", unit_confirmed=True)
         started = time.monotonic()
         for _ in range(qt.MAX_QUEUED_BATCHES * 3):
             q.on_rate_limit(_rle("five_hour"))
             await q.flush_after_turn(budget_s=0.05)
+        assert rec.entered.is_set()
         assert qt._queue.qsize() <= qt.MAX_QUEUED_BATCHES
         assert len([t for t in threading.enumerate() if t.name == "quota-telemetry"]) == 1
         assert time.monotonic() - started < 0.05 * qt.MAX_QUEUED_BATCHES * 3 + 2.0
-
-
-@pytest.mark.anyio
-async def test_ordinary_logging_is_not_blocked_by_a_blocked_quota_sink(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with _BlockedSink(), caplog.at_level(logging.INFO):
-        q = QuotaTelemetry(host="loop-1", unit_confirmed=True)
-        q.on_rate_limit(_rle("five_hour"))
-        await q.flush_after_turn(budget_s=0.1)
-        assert not logging.getLogger(_SINK).propagate
-        started = time.monotonic()
-        logging.getLogger("spirrow_mindwire.conductor.core").info("ordinary line")
-        logging.getLogger(_LOGGER).info("module line")
-        assert time.monotonic() - started < 0.5
-        assert "ordinary line" in caplog.text
+    finally:
+        rec.gate.set()
 
 
 @pytest.mark.anyio
@@ -435,6 +528,30 @@ async def test_a_slow_formatter_stays_inside_the_budget(monkeypatch: pytest.Monk
     started = time.monotonic()
     await q.flush_after_turn(budget_s=0.2)
     assert time.monotonic() - started < 0.45
+
+
+@pytest.mark.anyio
+async def test_an_expired_slow_batch_frees_the_writer_for_the_next(
+    monkeypatch: pytest.MonkeyPatch, recorder: _Recorder
+) -> None:
+    real = qt.QuotaObservation.log_fields
+
+    def slow_for_a(self: Any, host: str) -> Any:
+        if host == "loop-a":
+            time.sleep(0.5)
+        return real(self, host)
+
+    monkeypatch.setattr(qt.QuotaObservation, "log_fields", slow_for_a)
+    a = QuotaTelemetry(host="loop-a", unit_confirmed=True)
+    for _ in range(5):
+        a.on_rate_limit(_rle("five_hour"))
+    await a.flush_after_turn(budget_s=0.2)
+    b = QuotaTelemetry(host="loop-b", unit_confirmed=True)
+    b.on_rate_limit(_rle("five_hour"))
+    await _flush_until_settled(b, 2.0)
+    # A stopped after its one slow step (~0.5 s), not after all five (~2.5 s): B got through
+    assert not any("host=loop-a" in line for line in recorder.lines)
+    assert any(line.startswith("quota-telemetry turn host=loop-b ") for line in recorder.lines)
 
 
 def test_the_default_budget_is_two_seconds() -> None:

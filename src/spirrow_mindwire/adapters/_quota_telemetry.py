@@ -10,9 +10,11 @@ msg-12347 Obj-5-3 / Obj-5-4, msg-12512 §2, msg-12516 Obj-8-1 (Einstein msg-1251
 per-turn summary line. Nothing is sent to Magickit: the external write path is only built
 once check 5 of the thread's open-checks list holds (msg-12512 §2).
 
-**Reader and surface.** The reader is the operator reading the conductor's local log
-(``quota-telemetry`` lines) during the stage-1 preliminary study. This module never posts to
-a chatroom thread.
+**Reader and surface.** The reader is the operator during the stage-1 preliminary study. The
+``quota-telemetry`` lines are appended to the file named by ``MINDWIRE_QUOTA_TELEMETRY_LOG``
+(a local file on the machine running the turn, not the conductor log); the operator reads
+that file, and checks that collection works by seeing a ``quota-telemetry turn`` line appear
+after each turn. This module never posts to a chatroom thread.
 
 **Field rules (the Tier A boundary).** A line carries numbers, UTC times, a logical host
 name and enum codes only: no exception text, no raw event, no ``raw`` dict, no session or
@@ -42,17 +44,24 @@ its budget (2 s by default) even when the log handler blocks — pinned by
 ``tests/test_quota_telemetry.py::test_flush_swallows_a_raising_handler``.
 
 **Isolated sink.** Quota lines go to :data:`sink_logger`, which does not propagate to the
-conductor's handlers; its one handler writes to stderr without taking a handler lock, so a
-blocked quota write cannot block ordinary logging — pinned by
+conductor's handlers. Its one handler writes with ``os.write`` to a file descriptor this
+module opens on ``MINDWIRE_QUOTA_TELEMETRY_LOG`` and owns alone: it shares no handler, no
+Python stream and no stream lock with ordinary logging, so a blocked quota write cannot block
+ordinary logging — pinned by
 ``tests/test_quota_telemetry.py::test_ordinary_logging_is_not_blocked_by_a_blocked_quota_sink``.
+With the host set but no usable destination, C1 is off (no isolated destination, no output)
+— pinned by ``tests/test_quota_telemetry.py::test_no_isolated_destination_turns_c1_off``.
 One module-level writer thread drains a bounded queue (:data:`MAX_QUEUED_BATCHES`); a batch
 that does not fit is dropped, and a batch (or the rest of one) whose deadline has passed is
 discarded — pinned by
-``tests/test_quota_telemetry.py::test_repeated_timeouts_keep_the_queue_bounded``. The
-deadline starts when the flush is called and covers formatting, which runs on the writer
-thread — pinned by ``tests/test_quota_telemetry.py::test_a_slow_formatter_stays_inside_the_budget``.
-A write already inside the handler when its deadline passes is not interrupted: that one line
-may still be written late, and the writer thread waits on it.
+``tests/test_quota_telemetry.py::test_expired_output_is_discarded_and_a_fresh_batch_arrives``.
+The deadline starts when the flush is called and covers formatting, which runs on the writer
+thread one observation at a time, with the deadline checked before formatting each line and
+again before writing it — pinned by
+``tests/test_quota_telemetry.py::test_a_slow_formatter_stays_inside_the_budget`` and
+``tests/test_quota_telemetry.py::test_an_expired_slow_batch_frees_the_writer_for_the_next``.
+A write or a formatting step already started when its deadline passes is not interrupted:
+that one line may still be written late, and the writer thread waits on it.
 """
 
 from __future__ import annotations
@@ -63,7 +72,6 @@ import logging
 import os
 import queue
 import re
-import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -81,10 +89,17 @@ MAX_QUEUED_BATCHES = 4
 """Upper bound on flushes waiting for the writer thread; one more is dropped, not queued."""
 
 
+def _fd_write(fd: int, data: bytes) -> None:
+    """The one place a quota byte is written (a seam for the blocked-write tests)."""
+    while data:
+        n = os.write(fd, data)
+        data = data[n:]
+
+
 class _SinkHandler(logging.Handler):
-    """Writes to the current ``sys.stderr``. Only the writer thread calls it, so ``handle``
-    skips the handler lock and ``flush`` is a no-op: ``logging.shutdown`` never waits on a
-    blocked quota write."""
+    """Writes to the module-owned descriptor :data:`_sink_fd` (nothing when it is unset).
+    Only the writer thread calls it, so ``handle`` skips the handler lock and ``flush`` is a
+    no-op: ``logging.shutdown`` never waits on a blocked quota write."""
 
     def handle(self, record: logging.LogRecord) -> bool:
         if not self.filter(record):
@@ -93,12 +108,11 @@ class _SinkHandler(logging.Handler):
         return True
 
     def emit(self, record: logging.LogRecord) -> None:
-        try:
-            stream = sys.stderr
-            stream.write(self.format(record) + "\n")
-            stream.flush()
-        except Exception:
-            pass
+        fd = _sink_fd
+        if fd is None:
+            return
+        with contextlib.suppress(Exception):
+            _fd_write(fd, (self.format(record) + "\n").encode("utf-8"))
 
     def flush(self) -> None:
         return
@@ -109,7 +123,29 @@ if not any(isinstance(h, _SinkHandler) for h in sink_logger.handlers):
 sink_logger.setLevel(logging.INFO)
 sink_logger.propagate = False
 
-_Batch = tuple[float, "Callable[[], list[str]]", "Callable[[], None]"]
+_sink_fd: int | None = None
+_sink_path: str | None = None
+_sink_lock = threading.Lock()
+
+
+def _open_sink(path: str) -> bool:
+    """Open (once per path) the descriptor quota lines are appended to. Never raises."""
+    global _sink_fd, _sink_path
+    try:
+        with _sink_lock:
+            if _sink_fd is not None and _sink_path == path:
+                return True
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            old, _sink_fd, _sink_path = _sink_fd, fd, path
+        if old is not None:
+            with contextlib.suppress(OSError):
+                os.close(old)
+        return True
+    except Exception:
+        return False
+
+
+_Batch = tuple[float, "Callable[[], list[Callable[[], str]]]", "Callable[[], None]"]
 _queue: queue.Queue[_Batch] = queue.Queue(maxsize=MAX_QUEUED_BATCHES)
 _writer_lock = threading.Lock()
 _writer: threading.Thread | None = None
@@ -120,9 +156,12 @@ def _writer_loop() -> None:
         deadline, build, settle = _queue.get()
         try:
             if time.monotonic() < deadline:
-                for line in build():
+                for make_line in build():
                     if time.monotonic() >= deadline:
-                        break  # the rest of this batch is past its deadline: discard it
+                        break  # past the deadline: do not start formatting the rest
+                    line = make_line()
+                    if time.monotonic() >= deadline:
+                        break  # formatted too late: discard it and the rest
                     sink_logger.info("%s", line)
         except Exception:
             pass
@@ -146,6 +185,9 @@ def _submit(batch: _Batch) -> bool:
 
 ENV_HOST = "MINDWIRE_QUOTA_TELEMETRY_HOST"
 """Logical name of the machine running the turn. Unset = C1 off (INV-0)."""
+
+ENV_LOG = "MINDWIRE_QUOTA_TELEMETRY_LOG"
+"""Local file the quota lines are appended to. Unset or unopenable = C1 off."""
 
 POST_TURN_BUDGET_S = 2.0
 """Upper bound on the post-turn write (msg-12345 §2: 待ち時間の上限は 2 秒)."""
@@ -214,7 +256,8 @@ def quota_telemetry_from_env(
     Off when ``MINDWIRE_QUOTA_TELEMETRY_HOST`` is unset or empty (INV-0), and also when it is
     not a logical name (lowercase letters, digits and ``-``, at most 63 characters): a value
     that does not look like a logical name may be a hostname or an address, which must not
-    reach a log line, so it is refused with a warning that does not echo it.
+    reach a log line, so it is refused with a warning that does not echo it. Off as well when
+    ``MINDWIRE_QUOTA_TELEMETRY_LOG`` is unset or cannot be opened for append.
 
     The unit evidence is for the CLI bundled with the confirmed SDK version, so an adapter
     that overrides the executable (``cli_path`` set) gets ``unit_confirmed=False`` and its
@@ -233,6 +276,14 @@ def quota_telemetry_from_env(
             logger.warning(
                 "quota-telemetry disabled: %s is not a logical name (value not logged)", ENV_HOST
             )
+        return None
+    log_path = env.get(ENV_LOG, "")
+    if not log_path or not _open_sink(log_path):
+        # No isolated destination: C1 stays off rather than write where ordinary logging
+        # writes. Pinned by tests/test_quota_telemetry.py::
+        # test_no_isolated_destination_turns_c1_off.
+        with contextlib.suppress(Exception):
+            logger.warning("quota-telemetry disabled: %s is unset or cannot be opened", ENV_LOG)
         return None
     version = sdk_version()
     return QuotaTelemetry(
@@ -377,17 +428,25 @@ class QuotaTelemetry:
         self._turn_dropped = 0
         return pending, events, dropped
 
-    def _format(self, pending: list[QuotaObservation], events: int, dropped: int) -> list[str]:
-        lines = [
-            "quota-telemetry event "
-            + " ".join(f"{k}={v}" for k, v in sorted(o.log_fields(self.host).items()))
-            for o in pending
-        ]
-        lines.append(
-            f"quota-telemetry turn host={self.host} source={SOURCE} rate_limit_events={events} "
-            f"kept={len(pending)} dropped={dropped}"
-        )
-        return lines
+    def _format(
+        self, pending: list[QuotaObservation], events: int, dropped: int
+    ) -> list[Callable[[], str]]:
+        """One thunk per line, so the writer formats lazily and checks its deadline between."""
+        host = self.host
+
+        def event_line(o: QuotaObservation) -> Callable[[], str]:
+            return lambda: (
+                "quota-telemetry event "
+                + " ".join(f"{k}={v}" for k, v in sorted(o.log_fields(host).items()))
+            )
+
+        def turn_line() -> str:
+            return (
+                f"quota-telemetry turn host={host} source={SOURCE} rate_limit_events={events} "
+                f"kept={len(pending)} dropped={dropped}"
+            )
+
+        return [*(event_line(o) for o in pending), turn_line]
 
     async def flush_after_turn(self, *, budget_s: float = POST_TURN_BUDGET_S) -> None:
         """Hand this turn's lines to the writer thread and wait at most ``budget_s``.
@@ -410,7 +469,7 @@ class QuotaTelemetry:
                 with contextlib.suppress(RuntimeError):  # loop already closed
                     loop.call_soon_threadsafe(_settle_on_loop)
 
-            def _build() -> list[str]:
+            def _build() -> list[Callable[[], str]]:
                 return self._format(pending, events, dropped)
 
             if not _submit((deadline, _build, _settle)):
@@ -424,6 +483,7 @@ class QuotaTelemetry:
 __all__ = [
     "ATTRIBUTION_UNCONFIRMED",
     "ENV_HOST",
+    "ENV_LOG",
     "MAX_QUEUED_BATCHES",
     "POST_TURN_BUDGET_S",
     "QUOTA_LOG_KEYS",
