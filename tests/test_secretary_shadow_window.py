@@ -968,3 +968,15 @@ def test_foreign_result_for_same_role_closes_attempt() -> None:
     s.a_go()
     s.a_stop_marker()
     assert s.eval().verdict is Verdict.NOT_LAUNCHED
+
+
+def test_repeated_open_foreign_attempt_key_is_undeterminable() -> None:
+    """PR #743 round 3 Obj-1: a second attempt must not overwrite an open one's role."""
+    s = Shared()
+    s.lines.append(_foreign(role="implementer"))
+    s.lines.append(_foreign(seq=1, role="naysayer"))
+    s.lines.append(_foreign(kind="launch_result", seq=2, role="naysayer", outcome="ok"))
+    s.a_go()
+    s.a_stop_marker()
+    v = s.eval()
+    assert (v.verdict, v.reason) == (Verdict.UNDETERMINABLE, "cross_epoch_malformed_row")

@@ -165,6 +165,10 @@ def _cross_epoch(
             # trailing foreign attempt may precede the snapshot (PR #743 Obj-1, fix_cut).
             if i > first_idx:
                 return "cross_epoch_overlap"
+            if key in open_attempts:
+                # A second attempt on a key still open would overwrite the role a result
+                # is matched against, so it is contradictory evidence (PR #743 round 3 Obj-1).
+                return "cross_epoch_malformed_row"
             open_attempts[key] = r.get("role")
         elif i < first_idx and key in open_attempts and open_attempts[key] == r.get("role"):
             # A result closes an attempt only for the same role; a contradictory pair
