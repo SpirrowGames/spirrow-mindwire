@@ -1128,6 +1128,11 @@ class Conductor:
         # point where G3 is consulted), ``None`` when that test did not pass. Recorded only, for
         # the R-stop ``g3`` field (msg-13474 §2, Obj-20-2): it does not change routing.
         self._g3_on_path_head: str | None = None
+        # Head id ``_g3_close_reason`` was set for by :meth:`_proceed_vetoed_for` (``None`` when
+        # it is unset). Recorded only, so the R-stop ``g3`` field never pairs one head's cached
+        # result with another head's close reason (PR #744 gate, Obj 1); cleared with
+        # ``_proceed_veto`` at every prefetch and with ``_g3_close_reason`` at every ``_route``.
+        self._g3_close_head: str | None = None
         # Every OFFLINE condition that closed carve-out ③ on the last guard-(i) REDIRECT, plus the
         # G1 scan behind it (Bohr msg-7202 §2 (b) / msg-7204 B1); ``None`` when ``_route`` did not
         # redirect. Read by the redirect notice so it names what closed instead of "あるいは".
@@ -2644,6 +2649,7 @@ class Conductor:
                 )
             head_id = _msg_id(messages[-1])
             self._g3_close_reason = None
+            self._g3_close_head = None
             self._guard_i_closures = None
             self._guard_i_scan = None
             # One G1 scan per route, shared by the verdict thunk and the redirect diagnosis
@@ -3709,11 +3715,14 @@ class Conductor:
 
         ``g3_on_path`` comes from the target test ``_prefetch_proceed_veto`` itself ran for this
         head (Obj-20-2), not from a second copy of it. ``result`` is ``_proceed_veto`` and
-        ``_g3_close_reason`` taken together as one snapshot (Obj-20-1). ``matched_rule`` and
+        ``_g3_close_reason`` taken together (Obj-20-1); the close reason is copied only when
+        :meth:`_proceed_vetoed_for` set it for that same head since the last prefetch, and is
+        ``None`` otherwise (e.g. a stop between prefetch and ``_route``). ``matched_rule`` and
         ``should_ask_human`` stay ``None``: :func:`run_proceed_veto` returns only
         ``(vetoed, ask_score)`` (msg-13474 §3).
         (``tests/test_conductor_core.py::test_g3_stop_inputs_after_prefetch`` /
-        ``::test_g3_stop_inputs_without_prefetch_is_off_path``.)
+        ``::test_g3_stop_inputs_without_prefetch_is_off_path`` /
+        ``::test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head``.)
         """
         from ..secretary_shadow.stop_ledger import G3Result
 
@@ -3726,7 +3735,7 @@ class Conductor:
             head_msg_id=head_id,
             vetoed=vetoed,
             ask_score=ask_score,
-            close_reason=self._g3_close_reason,
+            close_reason=self._g3_close_reason if self._g3_close_head == head_id else None,
         )
 
     def _proceed_vetoed_for(self, head_msg_id: str) -> bool:
@@ -3743,11 +3752,13 @@ class Conductor:
         if not head_msg_id or cached is None or cached[0] != head_msg_id:
             logger.error("G3 prefetch missing for head=%s; carve-out ③ closed", head_msg_id)
             self._g3_close_reason = "prefetch-missing"
+            self._g3_close_head = head_msg_id or None
             return True
         _, vetoed, ask_score = cached
         if vetoed:
             score = "?" if ask_score is None else f"{ask_score:.2f}"
             self._g3_close_reason = f"veto:{score}"
+            self._g3_close_head = head_msg_id
         return vetoed
 
     async def _prefetch_proceed_veto(
@@ -3764,6 +3775,7 @@ class Conductor:
         """
         self._proceed_veto = None
         self._g3_on_path_head = None
+        self._g3_close_head = None
         if not messages or handoff.kind is not HandoffKind.ROLE:
             return
         if handoff.role is not self._implementer_role:

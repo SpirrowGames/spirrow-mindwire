@@ -20,7 +20,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .turn_ledger import LOCK_WAIT_S, LedgerSnapshot, TurnLedger, Writer, _file_writer
+from .turn_ledger import LOCK_WAIT_S, LedgerSnapshot, TurnLedger, Writer, file_writer
 
 _log = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ class StopLedger:
         if writer is None:
             if path is None:
                 raise ValueError("StopLedger needs a path or a writer")
-            writer = _file_writer(path, lock_wait_s)
+            writer = file_writer(path, lock_wait_s)
         self._write = writer
         self._turn_ledger = turn_ledger
 

@@ -198,7 +198,7 @@ def _acquire_within(
     raise LedgerLockTimeoutError(f"append lock not taken within {lock_wait_s:g}s")
 
 
-def _file_writer(path: Path, lock_wait_s: float) -> Writer:
+def file_writer(path: Path, lock_wait_s: float) -> Writer:
     lock_wait_s = _check_lock_wait_s(lock_wait_s)
     lock_path = lock_path_for(path)
 
@@ -234,7 +234,7 @@ class TurnLedger:
         if writer is None:
             if path is None:
                 raise ValueError("TurnLedger needs a path or a writer")
-            writer = _file_writer(path, lock_wait_s)
+            writer = file_writer(path, lock_wait_s)
         self._write = writer
         self.epoch = epoch or uuid.uuid4().hex
         self._lock = threading.Lock()

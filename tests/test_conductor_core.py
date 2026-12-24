@@ -1683,6 +1683,33 @@ def test_g3_stop_inputs_without_prefetch_is_off_path() -> None:
 
 
 @pytest.mark.anyio
+async def test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head() -> None:
+    # PR #744 gate Obj 1/2: a real veto through prefetch + route records its reason and score;
+    # a later successful prefetch of another head must not carry that reason over.
+    messages, handoff = _proceed_thread()
+    vetoing = _run_conductor(decider=_VerdictDecider(TierCVerdictKind.CONFIRMED, ask_score=0.9))
+    await vetoing._prefetch_proceed_veto(handoff, messages, 0)
+    route = vetoing._route(handoff, messages)
+    assert route.target_role is not Role.IMPLEMENTER
+    on_path, result = vetoing._g3_stop_inputs("m3")
+    assert on_path is True and result is not None
+    assert (result.head_msg_id, result.vetoed, result.ask_score, result.close_reason) == (
+        "m3",
+        True,
+        0.9,
+        "veto:0.90",
+    )
+    # Head m4 is prefetched (not vetoed) but not yet routed: A's reason must not ride along.
+    vetoing._decider = _VerdictDecider(TierCVerdictKind.LIKELY_NOT, ask_score=0.1)
+    other = [*messages[:-1], {**messages[-1], "msg_id": "m4"}]
+    await vetoing._prefetch_proceed_veto(handoff, other, 1)
+    assert vetoing._g3_close_reason == "veto:0.90"  # routing state itself is untouched
+    on_path, result = vetoing._g3_stop_inputs("m4")
+    assert on_path is True and result is not None
+    assert (result.head_msg_id, result.vetoed, result.close_reason) == ("m4", False, None)
+
+
+@pytest.mark.anyio
 async def test_g3_stop_inputs_reset_by_a_non_target_prefetch() -> None:
     from spirrow_mindwire.conductor.handoff import resolve_handoff
 
