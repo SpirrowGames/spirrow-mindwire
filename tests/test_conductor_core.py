@@ -601,6 +601,102 @@ async def test_round_cap_backstops_a_nonconverging_loop() -> None:
     assert len(disp.dispatches) == 3
 
 
+def _is_new_notice(post: dict[str, Any], *reasons: StopReason) -> bool:
+    """True for a D3 NEW_NOTICE (msg-11626) posted for one of ``reasons``.
+
+    The one place the tests encode the notice heading (``Conductor stop — <reason>``), built from
+    :class:`StopReason` so a renamed reason value follows automatically. Other modules import it.
+    """
+    if post.get("author") != CONDUCTOR_RELAY_AUTHOR:
+        return False
+    content = str(post.get("content", ""))
+    return any(content.startswith(f"Conductor stop — {r.value}\n") for r in reasons)
+
+
+@pytest.mark.anyio
+async def test_dispatched_silent_posts_one_new_notice(caplog: pytest.LogCaptureFixture) -> None:
+    # D3 NEW_NOTICE (msg-11626): the head is still a ROLE handoff nobody acted on, so one
+    # conductor-relay notice ending in NEXT: human is posted and becomes the stop head.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="human", content="approved, go\n\nNEXT: Heisenberg")
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp).run()
+    assert outcome.stop_reason is StopReason.NO_PROGRESS
+    notices = [p for p in mcp.posts if p["author"] == CONDUCTOR_RELAY_AUTHOR]
+    assert len(notices) == 1
+    assert "dispatched_silent" in notices[0]["content"]
+    # The role WAS launched; the notice must not deny it (PR #748 round 1 Obj-1-1).
+    assert "誰も起動していません" not in notices[0]["content"]
+    assert "この run ではこれ以上 role を起動しません。" in notices[0]["content"]
+    assert notices[0]["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=dispatched_silent" in line
+    assert "relay_post_failed=1" not in line
+
+
+@pytest.mark.anyio
+async def test_round_cap_posts_one_new_notice(caplog: pytest.LogCaptureFixture) -> None:
+    # D3 NEW_NOTICE (msg-11626): the run stops at the cap on a ROLE handoff → one notice.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="start\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(
+        mcp,
+        {
+            Role.NAYSAYER: [f"nay {i}\n\nNEXT: Bohr" for i in range(10)],
+            Role.PROPOSER: [f"prop {i}\n\nNEXT: Einstein" for i in range(10)],
+        },
+    )
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, max_rounds=3).run()
+    assert outcome.stop_reason is StopReason.ROUND_CAP
+    assert len(disp.dispatches) == 3
+    notices = [p for p in mcp.posts if p["author"] == CONDUCTOR_RELAY_AUTHOR]
+    assert len(notices) == 1
+    assert "round_cap" in notices[0]["content"]
+    assert notices[0]["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert "誰も起動していません" not in notices[0]["content"]
+    assert "この run ではこれ以上 role を起動しません。" in notices[0]["content"]
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
+    assert "detail=round_cap" in _conductor_stop_line(caplog).split()
+
+
+@pytest.mark.anyio
+async def test_round_cap_on_a_human_head_posts_no_notice_and_keeps_processed_msg(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # D3 (msg-11626): at the cap, a final head that is NOT a ROLE handoff explains the stop
+    # itself → no conductor notice, and the stop keeps the pre-notice processed_msg_id.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="start\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["needs a person\n\nNEXT: human"]})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, max_rounds=1).run()
+    assert outcome.stop_reason is StopReason.ROUND_CAP
+    assert len(disp.dispatches) == 1
+    assert [p for p in mcp.posts if p["author"] == CONDUCTOR_RELAY_AUTHOR] == []
+    head_id = mcp._messages[-1]["msg_id"]
+    assert outcome.last_msg_id == "m1"
+    assert outcome.last_msg_id != head_id
+    assert "detail=round_cap" in _conductor_stop_line(caplog).split()
+
+
+@pytest.mark.anyio
+async def test_dispatched_silent_notice_without_msg_id_exits_with_relay_post_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # D3: a NEW_NOTICE that comes back without a msg_id → relay_post_failed=1, non-zero exit.
+    mcp = _NoMsgIdForAuthorsMcp(CONDUCTOR_RELAY_AUTHOR)
+    mcp.seed(author="human", content="approved, go\n\nNEXT: Heisenberg")
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO), pytest.raises(conductor_core.RelayPostFailedError):
+        await _conductor(mcp, disp).run()
+    line = _conductor_stop_line(caplog).split()
+    assert "reason=no_progress_to_human" in line
+    assert "relay_post_failed=1" in line
+
+
 @pytest.mark.anyio
 async def test_session_is_reused_across_turns() -> None:
     # A role dispatched twice in one run is spawned once (session reuse → accumulated context).
@@ -1203,6 +1299,28 @@ async def test_supervised_state_stops_the_naysayer_proceed_at_the_human() -> Non
 
 
 @pytest.mark.anyio
+async def test_supervised_naysayer_go_leaves_a_human_stop_record_not_go_gate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # PR-B reproduction (msg-13114 / msg-13538), the supervised case: after a naysayer go under
+    # control=supervised the run writes the guard-(i) redirect and a stop line naming it, and the
+    # Decider never evaluated the go, so the stop is HUMAN / guard_i_redirect, never GO_GATE.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="human", content="kickoff\n\nNEXT: Bohr")
+    disp = _design_to_code_dispatcher(mcp)
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, control=_FakeControl(ControlState.SUPERVISED)).run()
+    assert Role.IMPLEMENTER not in [role for role, _ in disp.dispatches]
+    assert outcome.stop_reason is StopReason.HUMAN
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=guard_i_redirect" in line
+    assert "reason=go_gate_to_human" not in line
+    redirects = [p for p in mcp.posts if p["author"] == CONDUCTOR_RELAY_AUTHOR]
+    assert len(redirects) == 1
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
+
+
+@pytest.mark.anyio
 async def test_no_control_source_holds_the_supervised_baseline() -> None:
     # A Conductor with no control plane wired must NOT read as "granted autonomy". It holds the
     # pre-inversion baseline: the design loop turns, the naysayer's proceed does not reach code.
@@ -1562,10 +1680,77 @@ async def test_d4_g3_confirmed_vetoes_and_the_notice_says_so() -> None:
         mcp, disp, control=_FakeControl(ControlState.RUN), decider=decider
     ).run()
     assert Role.IMPLEMENTER not in [role for role, _ in disp.dispatches]
-    assert outcome.stop_reason is StopReason.HUMAN
+    # D5/D6 (msg-13034 §3): the Decider evaluated the go and sent it to a person → GO_GATE.
+    assert outcome.stop_reason is StopReason.GO_GATE
     assert decider.proceed_calls == 1
     relays = [m["content"] for m in mcp._messages if m["author"] == CONDUCTOR_RELAY_AUTHOR]
     assert any("Jev が人に聞くべきと判定 (p=0.60)" in body for body in relays), relays
+
+
+@pytest.mark.anyio
+async def test_g3_veto_redirect_stops_on_go_gate(caplog: pytest.LogCaptureFixture) -> None:
+    # D5/D6 (msg-13034 §3, msg-13114): a naysayer go the Decider evaluated and sent to a person
+    # stops on go_gate_to_human, the stop line says so, the implementer is not dispatched, and
+    # the stop head is the guard-(i) write-back (so head_skip sees a moved head).
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="human", content="kickoff\n\nNEXT: Bohr")
+    decider = _VerdictDecider(TierCVerdictKind.CONFIRMED, ask_score=0.7)
+    disp = _design_to_code_dispatcher(mcp)
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(
+            mcp, disp, control=_FakeControl(ControlState.RUN), decider=decider
+        ).run()
+    assert Role.IMPLEMENTER not in [role for role, _ in disp.dispatches]
+    assert outcome.stop_reason is StopReason.GO_GATE
+    line = _conductor_stop_line(caplog).split()
+    assert "reason=go_gate_to_human" in line
+    assert "detail=go_gate_to_human" in line
+    assert "relay_post_failed=1" not in line
+    redirects = [m for m in mcp._messages if m["author"] == CONDUCTOR_RELAY_AUTHOR]
+    assert len(redirects) == 1
+    assert outcome.last_msg_id == redirects[0]["msg_id"]
+
+
+@pytest.mark.anyio
+async def test_guard_i_redirect_without_decider_keeps_human_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # D5 negative (msg-13034 §3; msg-13290 is the live case): G2 closes ③ before the Decider is
+    # asked, so nothing evaluated the go — the stop keeps HUMAN / guard_i_redirect, never GO_GATE.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="human", content="kickoff\n\nNEXT: Bohr")
+    decider = _VerdictDecider(TierCVerdictKind.CONFIRMED, ask_score=0.9)
+    disp = _design_to_code_dispatcher(
+        mcp, naysayer_reply=_attested("sound, build it\n\nNEXT: Heisenberg")
+    )
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(
+            mcp, disp, control=_FakeControl(ControlState.RUN), decider=decider
+        ).run()
+    assert decider.proceed_calls == 0
+    assert Role.IMPLEMENTER not in [role for role, _ in disp.dispatches]
+    assert outcome.stop_reason is StopReason.HUMAN
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=guard_i_redirect" in line
+    assert "reason=go_gate_to_human" not in line
+
+
+@pytest.mark.anyio
+async def test_guard_i_redirect_without_msg_id_exits_with_relay_post_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # EXISTING_POST (msg-11626 D3): the go_gate_to_human write-back came back without a msg_id,
+    # so the stop line carries relay_post_failed=1 and the run exits non-zero; no dispatch.
+    mcp = _NoMsgIdForAuthorsMcp(CONDUCTOR_RELAY_AUTHOR)
+    mcp.seed(author="human", content="kickoff\n\nNEXT: Bohr")
+    decider = _VerdictDecider(TierCVerdictKind.CONFIRMED, ask_score=0.7)
+    disp = _design_to_code_dispatcher(mcp)
+    with caplog.at_level(logging.INFO), pytest.raises(conductor_core.RelayPostFailedError):
+        await _conductor(mcp, disp, control=_FakeControl(ControlState.RUN), decider=decider).run()
+    assert Role.IMPLEMENTER not in [role for role, _ in disp.dispatches]
+    line = _conductor_stop_line(caplog).split()
+    assert "reason=go_gate_to_human" in line
+    assert "relay_post_failed=1" in line
 
 
 @pytest.mark.anyio
@@ -2681,7 +2866,8 @@ async def test_admission_routes_the_implementer_on_a_first_red_and_stamps_the_ma
     outcome = await _conductor(mcp, disp, orchestrator=gate, rollup_source=source).run()
     assert gate.fired == []
     assert [role for role, _ in disp.dispatches] == [Role.IMPLEMENTER]
-    posted = mcp.posts[-1]
+    # The scripted implementer stays silent, so a D3 dispatched_silent notice follows the route.
+    posted = [p for p in mcp.posts if p["author"] != CONDUCTOR_RELAY_AUTHOR][-1]
     assert posted["author"] == "pr-gate-relay"
     # The marker is the one new record design §5.2A.5 sanctions, and it names only the failing
     # check — a green sibling must not be reported as broken to the implementer.
@@ -2904,7 +3090,9 @@ async def test_r12_refire_after_a_ci_hold_routes_the_implementer_on_red() -> Non
     await _conductor(mcp, disp, orchestrator=gate, rollup_source=source).run()
     assert gate.fired == []
     assert [role for role, _ in disp.dispatches] == [Role.IMPLEMENTER]  # R4
-    assert ci_route_heads([mcp.posts[-1]["content"]]) == frozenset({_HEAD})
+    # The silent implementer adds a D3 dispatched_silent notice after the route post.
+    gate_posts = [p for p in mcp.posts if p["author"] != CONDUCTOR_RELAY_AUTHOR]
+    assert ci_route_heads([gate_posts[-1]["content"]]) == frozenset({_HEAD})
 
 
 def _seed_unknown_wait_then_refire(mcp: _FakeChatroomMcp, waits: int = 1) -> None:
