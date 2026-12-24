@@ -258,6 +258,29 @@ class RequestRow:
     status: str
     result: Mapping[str, Any] | None = None
     reject_reason: str | None = None
+    #: Magickit's stored row state (``done`` for a completed row) and its ``completion_auth``
+    #: column, both kept exactly as decoded from JSON (any type) so that
+    #: :func:`completed_with_claim_token` can judge them strictly.
+    state: Any = None
+    completion_auth: Any = None
+
+
+def completed_with_claim_token(row: RequestRow) -> bool:
+    """Whether ``row`` may ground an automatic recovery: its ``state`` is ``"done"`` and its
+    ``completion_auth`` is the ``str`` ``"token"`` exactly (msg-13354 §1).
+
+    ``completion_auth='token'`` shows only that the completion carried that claim's token, not
+    who the executor is (Magickit D5). Every other value — ``None``, a missing field, ``True``,
+    ``"TOKEN"``, ``"token "``, ``""``, ``1``, or ``"token"`` on a row that is not ``done`` —
+    answers ``False``. Pinned by
+    ``tests/test_executor_remote_magickit.py::test_completed_with_claim_token_is_strict``.
+    """
+    return (
+        type(row.state) is str
+        and row.state == "done"
+        and type(row.completion_auth) is str
+        and row.completion_auth == "token"
+    )
 
 
 WithdrawOutcome = Literal["withdrawn", "claimed", "completed"]
