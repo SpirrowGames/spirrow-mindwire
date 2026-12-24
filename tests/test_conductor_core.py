@@ -1949,8 +1949,9 @@ async def test_merge_route_dispatches_the_implementer_and_is_not_a_merge_wait() 
 @pytest.mark.anyio
 async def test_pr_gate_sentinel_without_orchestrator_routes_to_human() -> None:
     # Fail-safe: a pr-review sentinel with no orchestrator wired (PR-gate disabled) routes to the
-    # human rather than silently stranding — nothing is fired or relayed. The one post is the
-    # conductor-relay pr_gate_unrouted notice (msg-13200 / msg-13209), not a gate relay.
+    # human rather than silently stranding — the gate never fires and no implementer is
+    # dispatched. The one post is the conductor-relay pr_gate_unrouted notice (msg-13200 /
+    # msg-13209), not a gate relay.
     mcp = _FakeChatroomMcp()
     mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
     disp = _ScriptedDispatcher(mcp, {})
@@ -3308,6 +3309,31 @@ async def test_ci_route_without_msg_id_goes_through_the_shared_unrouted_notice(
     assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
     assert "detail=pr_gate_unrouted" in _conductor_stop_line(caplog).split()
     assert mcp._messages[-1]["msg_id"] == outcome.last_msg_id
+
+
+@pytest.mark.anyio
+async def test_request_changes_relay_without_msg_id_posts_one_unrouted_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Round 3 Obj-1: the REQUEST_CHANGES verdict relay came back without a msg_id but the
+    # conductor notice lands — exactly one unrouted notice, the stop sits on it, nobody runs.
+    mcp = _NoMsgIdForAuthorsMcp("pr-gate-relay")
+    mcp.seed(author="Heisenberg", content="opened\n\nNEXT: pr-review acme/widgets#7")
+    gate = _ScriptedPrGate(mcp, ReviewEvent.REQUEST_CHANGES)
+    disp = _ScriptedDispatcher(mcp, {})
+    with caplog.at_level(logging.INFO):
+        outcome = await _conductor(mcp, disp, orchestrator=gate).run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert gate.fired == ["acme/widgets#7"]
+    assert disp.dispatches == []
+    (notice,) = _conductor_relay_posts(mcp)
+    assert notice["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    line = _conductor_stop_line(caplog).split()
+    assert "detail=pr_gate_unrouted" in line
+    assert "relay_post_failed=1" not in line
+    assert mcp._messages[-1]["msg_id"] == outcome.last_msg_id
+    assert mcp._messages[-1]["author"] == "conductor-relay"
+    assert f"last_msg={outcome.last_msg_id}" in line
 
 
 @pytest.mark.anyio
