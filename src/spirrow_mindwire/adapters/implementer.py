@@ -137,6 +137,7 @@ from ._cli_selection import cli_selection_kwargs
 from ._command_line import check_command_line, system_prompt_file
 from ._connect_budget import DEFAULT_CONNECT_TIMEOUT_SECONDS
 from ._env_scrub import scrubbed_secret_env
+from ._quota_telemetry import QuotaTelemetry, quota_telemetry_from_env
 from ._sdk_job_hook import (
     _JOB_HANDLE_CTX,
     JobState,
@@ -351,10 +352,14 @@ async def _drain_reply_bounded(
     on_init: Callable[[str], None],
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
+    on_rate_limit: Callable[[Any], None] | None = None,
 ) -> str:
-    """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``."""
+    """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``.
+
+    ``on_rate_limit`` is passed through to :func:`_drain_reply` (C1, T-quota-aware-backend-swap-
+    claude-codex W3); ``None`` leaves the drain as before."""
     result: str = await _run_bounded(
-        lambda: _drain_reply(client, on_init=on_init),
+        lambda: _drain_reply(client, on_init=on_init, on_rate_limit=on_rate_limit),
         deadline=deadline,
         on_unconfirmed=on_unconfirmed,
         on_expired=on_expired,
@@ -723,6 +728,8 @@ class _Session:
     # D-1' turn telemetry (T-implementer-context-drop-unexplained): the in-flight trigger id the
     # PreCompact hook reads, and the session's cumulative prompt bytes.
     telemetry: TurnTelemetryState = field(default_factory=TurnTelemetryState)
+    # C1 (T-quota-aware-backend-swap-claude-codex W3): ``None`` when C1 is off (INV-0).
+    quota: QuotaTelemetry | None = None
 
 
 def _build_prompt(event: ChatroomEvent, own_role: Role) -> str:
@@ -1142,6 +1149,7 @@ class ImplementerSdkAdapter:
             options=options,
             ledger_head=None if ledger is None else ledger[0],
             telemetry=telemetry,
+            quota=quota_telemetry_from_env(cli_path=self._cli_path),
         )
         session_registered = False
         client: _SdkClient | None = None
@@ -1369,6 +1377,7 @@ class ImplementerSdkAdapter:
                     on_init=observed_uuid.append,
                     on_unconfirmed=_unconfirmed,
                     on_expired=lambda: _finalize(False),
+                    on_rate_limit=None if session.quota is None else session.quota.on_rate_limit,
                 )
             except BaseException:
                 _finalize(False)
@@ -1410,6 +1419,8 @@ class ImplementerSdkAdapter:
             # T45: recorded on success AND failure (a timed-out turn is the one whose
             # transcript is wanted).
             await _note_cc_session_uuid(session, handle, next(iter(observed_uuid), None))
+            if session.quota is not None:
+                await session.quota.flush_after_turn()
 
         session.last_active_at = datetime.now(UTC)
         session.state = SessionState.IDLE
