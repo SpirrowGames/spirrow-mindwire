@@ -5,6 +5,7 @@ Acceptance cases are numbered after Bohr's §E (msg-12094, amended through msg-1
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 import subprocess
@@ -247,7 +248,7 @@ class _Caller:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         assert name == "chatroom_post_message"
-        self.calls.append(arguments)
+        self.calls.append(copy.deepcopy(arguments))  # a snapshot, not a shared reference
         if self.error is not None:
             raise self.error
         return self.result
@@ -386,7 +387,7 @@ class _DispositionCaller(_Caller):
         self.error_type = error_type
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        self.calls.append(arguments)
+        self.calls.append(copy.deepcopy(arguments))  # a snapshot, not a shared reference
         if len(self.calls) == 1 and "disposition" in arguments:
             raise MagickitMcpError("refused", error_type=self.error_type)
         return {"msg": {"msg_id": f"msg-{len(self.calls)}"}}
