@@ -144,6 +144,48 @@ kinds:
       - S0 check SC-3 (durable record) and SC-2 (exclusion covers conductor and sweep).
     verified: false
 
+  - id: EV-PROPOSER-VERSION
+    what: >-
+      A proposer post that is a new version of the design (T-DESIGN-SUBMIT), and the structured
+      record that closes post-merge checks (T-POST-MERGE-DONE).
+    issuance: >-
+      OPEN (S0): no structured design-version marker has been identified yet. Today a version is
+      recognised only from free text ("v2", "v3"), which D-3 does not allow as input.
+    verification: open
+    target: design_version
+    expiry: superseded by the next version of the same design
+    on_missing: awaiting_human(unknown_evidence) (D-5)
+    class: decision_fact
+    open:
+      - Decide whether a structured design-version field is requested (msg-12137 §8 route).
+    verified: false
+
+  - id: EV-WAIT-DECLARATION
+    what: A structured BLOCKED-ON arm (thread / pr / deploy / queue-empty) and its reference.
+    issuance: >-
+      Today the arm is parsed from the head's control lines (OLD-BLOCKED-ON in
+      rules-inventory.yaml), i.e. a body line; a structured issuing path is not identified yet.
+    verification: open
+    target: the awaited thread / PR / deploy request / queue
+    expiry: the arm resolves (sweep), or the thread receives a newer decision input
+    on_missing: no wait is entered; the row that would have applied is evaluated instead
+    class: decision_fact
+    verified: false
+
+  - id: EV-RESOURCE-FACT
+    what: >-
+      Resource / execution limits that put a thread in `stalled` (stall, HOLD, round cap, spawn
+      refused, turn timeout) — the only inputs allowed to use `stalled` (msg-12137 §3).
+    issuance: >-
+      existing local records: stall ledger, loop_resource HOLD, ROUND_CAP (core.py:602 at
+      ca11fe51), spawn_refused records.
+    verification: read from the issuing module's own record
+    target: thread (and repo for HOLD)
+    expiry: the limit is lifted
+    on_missing: no stall; normal rows apply
+    class: decision_fact
+    verified: false
+
   - id: EV-AUDIT-ROW
     what: >-
       Row id taken, evidence ids used, NEXT-line disagreements (msg-12137 §4), replay diffs.

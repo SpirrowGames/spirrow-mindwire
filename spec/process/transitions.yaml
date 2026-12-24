@@ -31,6 +31,7 @@ states:
   - {id: changes_requested, target: pr_head_base}
   - {id: approved,         target: pr_head_base}
   - {id: advisory_triage,  target: pr_head_base}
+  - {id: merge_eligibility, target: pr_head_base}   # transient: the common eligibility check runs here (v2 §5)
   - {id: merge_ready_auto, target: pr_head_base}
   - {id: merge_ready_human, target: pr_head_base}
   - {id: merge_retry,      target: pr_head_base}
@@ -147,7 +148,10 @@ rows:
   - id: T-GATE-APPROVE
     from: gate_pending
     input: EV-GATE-VERDICT
-    condition: APPROVE on the current head (CI green is implied, ADR-16 — body not read, see notes)
+    condition: >-
+      APPROVE on the current head. CI green is NOT taken from the APPROVE: ADR-16 (docs/adr/
+      ADR-2026-06-03-16-naysayer-ci-gate.md:46) makes content-APPROVE and CI-green two independent
+      necessary conditions; CI is checked by the merge-eligibility rows
     to: approved
     next: none
     side_effect: none
@@ -208,18 +212,67 @@ rows:
     side_effect: none
     needs_human: true
     verified: false
-  - id: T-MERGE-INELIGIBLE
+  - id: T-MERGE-INELIG-BASE
     from: [merge_eligibility, merge_ready_auto, merge_retry]
     input: EV-GH-FACT
     condition: >-
-      a condition of the eligibility check fails. Routes per failed condition: base changed or
-      REQUEST_CHANGES later -> gate_pending; CI red -> changes_requested; conflict ->
-      changes_requested; PR closed -> awaiting_human(pr_closed). Not re-listed as separate rows
-      yet (TODO(S0): split per condition).
-    to: per_condition
-    next: per_condition
-    side_effect: none
+      the base changed (head unchanged): verdicts for the old base are void
+    to: gate_pending
+    next: pr_gate
+    side_effect: gate_run
     needs_human: false
+    verified: false
+  - id: T-MERGE-INELIG-RC
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      a REQUEST_CHANGES on the current head arrived after the APPROVE
+    to: changes_requested
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-MERGE-INELIG-CI
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      required CI on the current head is red (ADR-16: fail-closed)
+    to: changes_requested
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-MERGE-INELIG-CI-UNKNOWN
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      required CI on the current head is pending or unreadable (ADR-16 §UNKNOWN: not green)
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-MERGE-INELIG-CONFLICT
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      the PR has a merge conflict with its base
+    to: changes_requested
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-MERGE-INELIG-CLOSED
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      the PR is closed without merge
+    to: awaiting_human
+    hold_kind: pr_closed
+    next: human
+    side_effect: decision_card
+    needs_human: true
     verified: false
   - id: T-MERGE-DONE
     from: [merge_ready_auto, merge_ready_human, merge_retry]
@@ -334,7 +387,7 @@ old_rule_map:
   OLD-G3-DECIDER-VETO: pending
   OLD-ADMISSION: pending (split per R-row first)
   OLD-R6-ROUTE: T-GATE-SAME-HEAD
-  OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIGIBLE (per-kind split pending)
+  OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIG-* (per-kind split pending)
   OLD-NEXT-TOKEN: "retired as input: compared and logged only (msg-12137 §4)"
   OLD-ABSENT-TO-HUMAN: T-UNKNOWN
   OLD-SELF-HANDOFF: pending
@@ -359,10 +412,34 @@ old_rule_map:
   OLD-SETTLED-CLOSE: pending
   OLD-RESOURCE-HOLD: T-RESOURCE-STALL
 
+# Incident expectations (msg-12137 §7, msg-12141 §7, msg-12145). Each S1 test asserts the four
+# expectations: row id, next state, next actor, whether a side effect may be issued.
+cases:
+  - id: CASE-G1
+    source: T-g1-tierc-scan-ignores-fenced-examples
+    input: a valid attested naysayer go; a `TIER-C:` line only inside a fenced example in the body; no structured declaration
+    expect: {row: T-DESIGN-GO, state: implementing, next: implementer, side_effect_allowed: true}
+    note: body lines are not an input (D-3); only EV-TIER-C-DECLARATION enters T-TIERC-DECLARED
+  - id: CASE-683
+    source: T-pr-review-threads-outlive-their-prs msg-11840 -> msg-11877, msg-11838
+    input: APPROVE on develop with one advisory; the advisory recorded `waived`
+    expect: {row: T-MERGE-ELIGIBLE-AUTO, state: merge_ready_auto, next: merger, side_effect_allowed: true}
+    path: T-GATE-APPROVE -> T-APPROVE-ADVISORY -> T-ADVISORY-ALL-DISPOSED -> T-MERGE-ELIGIBLE-AUTO
+  - id: CASE-690-HISTORY
+    source: msg-11992 (replay only; not a success example for automatic retry, msg-12145)
+    input: the record of the time
+    expect: >-
+      T-MERGE-FAIL-NOT-SENT if msg-11992 proves not_sent, otherwise T-MERGE-FAIL-UNKNOWN
+      (awaiting_human(unknown_evidence)). Decided by S0 check SC-4 (open).
+  - id: CASE-690-REGRESSION
+    source: msg-12145 (S1 regression test)
+    input: >-
+      merge attempt failed, explicitly not_sent; current head fb7ded43-type APPROVE still valid;
+      eligibility check passes; attempt number within the cap
+    expect: {row: T-MERGE-FAIL-NOT-SENT, state: merge_retry, next: merger, side_effect_allowed: true}
+
 # Open in this draft:
-#  - evidence kinds referenced here but not yet in evidence.yaml: EV-PROPOSER-VERSION,
-#    EV-WAIT-DECLARATION, EV-RESOURCE-FACT, and the `merge_eligibility` pseudo-state (to be either
-#    a real state or folded into T-MERGE-ELIGIBLE-*).
-#  - every `pending` entry in old_rule_map; incident expectations (G1, #683, #690 actual history vs
-#    #690-type regression, msg-12145) to be added as `cases`.
-#  - ADR bodies not yet read; no row has been checked against any ADR text.
+#  - EV-PROPOSER-VERSION and EV-WAIT-DECLARATION have no structured issuing path yet (see
+#    evidence.yaml); rows reading them cannot be automatic until one exists (D-5).
+#  - every `pending` entry in old_rule_map.
+#  - ADR bodies: only ADR-16 lines 31/46/73 read so far; no other ADR checked.
