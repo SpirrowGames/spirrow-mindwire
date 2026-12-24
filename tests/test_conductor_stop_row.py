@@ -154,3 +154,39 @@ async def test_stop_before_prefetch_on_the_same_head_reads_no_earlier_g3_state()
     # ... but the stop row reads none of it.
     assert row["g3"]["state"] == "not_evaluated"
     assert row["g3"].get("close_reason") is None
+
+
+@pytest.mark.anyio
+async def test_pr_gate_post_is_the_stop_origin_and_writes_no_launch_row() -> None:
+    # Obj-18-3 (posting half): the PR gate is not a role turn, so it writes no launch_attempt, but
+    # the relay it posted is a thread post like any other and is the stop's origin.
+    from test_conductor_core import _ScriptedPrGate
+
+    from spirrow_mindwire.github.client import ReviewEvent
+
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Heisenberg", content="opened the PR\n\nNEXT: pr-review acme/widgets#7")
+    disp = _ScriptedDispatcher(mcp, {})
+    turn_sink = _Sink()
+    turn = TurnLedger(writer=turn_sink)
+    sink = _Sink()
+    conductor = Conductor(
+        mcp=mcp,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        orchestrator=_ScriptedPrGate(mcp, ReviewEvent.COMMENT),
+        turn_ledger=turn,
+        stop_ledger=StopLedger(turn, writer=sink),
+    )
+    outcome = await conductor.run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert [r for r in turn_sink.lines if r.get("kind") == "launch_attempt"] == []
+    (row,) = sink.lines
+    assert row["origin_msg_id"] == outcome.last_msg_id == "m2"  # the gate's relay post
+    # Measured behaviour, reported to the thread rather than fixed here (msg-13522 "想定と違った
+    # とき"): the relay was posted inside the round, after the head (m1) was saved, so the saved
+    # head is not ``last_msg_id`` and the row is ``origin_unavailable``.
+    assert row["origin_sha256"] is None
+    assert row["origin_missing_reason"] == ORIGIN_UNAVAILABLE
