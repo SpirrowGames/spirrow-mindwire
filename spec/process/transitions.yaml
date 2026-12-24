@@ -1,0 +1,368 @@
+# Transition table — the CANONICAL definition of thread stages for the Conductor (msg-12137 §1, A2).
+#
+# Thread: T-conductor-owns-thread-state-machine, S0 (documents only).
+# Agreed design: Bohr msg-12135 (v1) §2, as revised by msg-12137 (v2) §2-§7, msg-12141 (v3) §1-§4,
+# §7, msg-12143 (v4) §1-§3, msg-12145 (v5). Go: Einstein msg-12146 (objections: []).
+#
+# What this file is:
+#   - `states`  : every stage a thread can be in. Every stage carries a target (design version, or
+#                 PR number + head + base, msg-12137 §2 B2/B8).
+#   - `rows`    : every allowed transition. A transition not listed here is not allowed: D-5
+#                 (msg-12037) sends it to awaiting_human(unknown_evidence).
+#   - `old_rule_map` : every OLD-* id of spec/process/rules-inventory.yaml mapped to a row id or to
+#                 `retired: <reason>` (A2). S1 tests that the code's row-id set equals the row ids
+#                 here (msg-12137 §1 A3); S1 hand-writes the code — no engine reads this file.
+#
+# Inputs (`input`) are evidence kinds of spec/process/evidence.yaml (EV-*). D-3: a row never reads
+# a `NEXT:` line, an author name or free body text. `NEXT:` is compared and logged only
+# (msg-12137 §4).
+#
+# Status: DRAFT, first pass. `verified: false` on a row means its input has not yet been confirmed
+# readable in structured form (S0 checks SC-1..SC-4 in evidence.yaml). Rows whose input is not
+# confirmed stay non-automatic until it is (msg-12141 §1, §3: fail to awaiting_human).
+
+schema_version: 1
+
+states:
+  - {id: proposing,        target: design_version}
+  - {id: design_review,    target: design_version}
+  - {id: implementing,     target: design_version_or_pr}
+  - {id: gate_pending,     target: pr_head_base}
+  - {id: changes_requested, target: pr_head_base}
+  - {id: approved,         target: pr_head_base}
+  - {id: advisory_triage,  target: pr_head_base}
+  - {id: merge_ready_auto, target: pr_head_base}
+  - {id: merge_ready_human, target: pr_head_base}
+  - {id: merge_retry,      target: pr_head_base}
+  - {id: post_merge,       target: pr}
+  - {id: done,             target: none}
+  # Holding states (msg-12137 §3 B1/B6): each records prior_stage, reason, awaited input + target.
+  # Resuming re-evaluates the ORIGINAL row's condition (no generic resume row).
+  - {id: awaiting_human,   target: inherited, kinds: [tier_c, approval, unknown_evidence, merge_human, pr_closed]}
+  - {id: waiting,          target: inherited, kinds: [thread, pr, deploy, queue_empty]}
+  - {id: stalled,          target: inherited, kinds: [resource_cap, execution_failure]}
+
+rows:
+  # ---- design -------------------------------------------------------------------------------
+  - id: T-DESIGN-SUBMIT
+    from: proposing
+    input: EV-PROPOSER-VERSION
+    condition: a proposer version of the design is recorded for the current design target
+    to: design_review
+    next: naysayer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-DESIGN-OBJECTIONS
+    from: design_review
+    input: EV-NAYSAYER-VERDICT
+    condition: final verdict == objections, attest valid, target == current design version
+    to: proposing
+    next: proposer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-DESIGN-GO
+    from: design_review
+    input: EV-NAYSAYER-VERDICT
+    condition: >-
+      guard (i) (D-2): final verdict in {go, go_with_unresolved}, attest valid, target == current
+      design version. The only row into implementing from design.
+    to: implementing
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-DESIGN-RULING
+    from: design_review
+    input: EV-HUMAN-RULING
+    condition: >-
+      guard (i) (D-2), human branch: a valid ruling bound to this stage and design target.
+    to: implementing
+    next: implementer
+    side_effect: dispatch
+    needs_human: true
+    verified: false
+  - id: T-DESIGN-TIERC
+    from: design_review
+    input: EV-NAYSAYER-VERDICT
+    condition: final verdict == needs_human_ruling (msg-12143 §1; the procedure decides it)
+    to: awaiting_human
+    hold_kind: tier_c
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-TIERC-DECLARED
+    from: any_active
+    input: EV-TIER-C-DECLARATION
+    condition: >-
+      a structured Tier-C declaration (T-tierc-declaration-structured-field) bound to the current
+      target. Body lines (G1) are not read.
+    to: awaiting_human
+    hold_kind: tier_c
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+
+  # ---- implementation and PR gate -------------------------------------------------------------
+  - id: T-PR-OPENED
+    from: implementing
+    input: EV-GH-FACT
+    condition: exactly one open PR for the thread with a `Thread:` line; its head is new to the gate
+    to: gate_pending
+    next: pr_gate
+    side_effect: gate_run
+    needs_human: false
+    verified: false
+  - id: T-PR-AMBIGUOUS
+    from: [implementing, gate_pending]
+    input: EV-GH-FACT
+    condition: two or more open PRs for the thread, or the target cannot be fixed (msg-12137 §2)
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-GATE-RC
+    from: gate_pending
+    input: EV-GATE-VERDICT
+    condition: REQUEST_CHANGES on the current head
+    to: changes_requested
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-FIX-PUSHED
+    from: [changes_requested, advisory_triage, approved, merge_ready_auto, merge_ready_human, merge_retry]
+    input: EV-GH-FACT
+    condition: PR head changed; every verdict, disposition and ruling for the old head is void
+    to: gate_pending
+    next: pr_gate
+    side_effect: gate_run
+    needs_human: false
+    verified: false
+  - id: T-GATE-APPROVE
+    from: gate_pending
+    input: EV-GATE-VERDICT
+    condition: APPROVE on the current head (CI green is implied, ADR-16 — body not read, see notes)
+    to: approved
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-GATE-SAME-HEAD
+    from: gate_pending
+    input: EV-GATE-VERDICT
+    condition: >-
+      a verdict already exists for this exact head (old R6). No new gate run; the thread goes on
+      from that verdict's row (#690: the next step was merge, not pr-review — msg-12135 §0).
+    to: by_existing_verdict
+    next: by_existing_verdict
+    side_effect: none
+    needs_human: false
+    verified: false
+
+  # ---- approved -> merge ----------------------------------------------------------------------
+  - id: T-APPROVE-ADVISORY
+    from: approved
+    input: EV-GATE-VERDICT
+    condition: the APPROVE carries one or more advisories (identified by verdict id + index)
+    to: advisory_triage
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-ADVISORY-ALL-DISPOSED
+    from: advisory_triage
+    input: EV-ADVISORY-DISPOSITION
+    condition: >-
+      every advisory of this verdict is `addressed` or `waived`, none `open`; a `addressed` one
+      that changed the head goes T-FIX-PUSHED instead (#683, msg-12137 §5 B4).
+    to: merge_eligibility
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-MERGE-ELIGIBLE-AUTO
+    from: [approved, merge_eligibility, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      common merge-eligibility check (same function for first try and retry, msg-12137 §5 B5):
+      repo, PR open, current head, current base, latest valid gate verdict on current head is
+      APPROVE, merge policy says base is auto-merge, required CI green, no conflict, no advisory
+      left open. Merge is issued with the expected head (`--match-head-commit`).
+    to: merge_ready_auto
+    next: merger
+    side_effect: merge
+    needs_human: false
+    verified: false
+  - id: T-MERGE-ELIGIBLE-HUMAN
+    from: [approved, merge_eligibility]
+    input: EV-GH-FACT
+    condition: eligibility holds but the base is not auto-merge (e.g. main)
+    to: merge_ready_human
+    next: human
+    side_effect: none
+    needs_human: true
+    verified: false
+  - id: T-MERGE-INELIGIBLE
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: >-
+      a condition of the eligibility check fails. Routes per failed condition: base changed or
+      REQUEST_CHANGES later -> gate_pending; CI red -> changes_requested; conflict ->
+      changes_requested; PR closed -> awaiting_human(pr_closed). Not re-listed as separate rows
+      yet (TODO(S0): split per condition).
+    to: per_condition
+    next: per_condition
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-MERGE-DONE
+    from: [merge_ready_auto, merge_ready_human, merge_retry]
+    input: EV-GH-FACT
+    condition: PR is merged (observed on GitHub)
+    to: post_merge
+    next: implementer
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-MERGE-FAIL-NOT-SENT
+    from: [merge_ready_auto, merge_retry]
+    input: EV-MERGE-ATTEMPT
+    condition: >-
+      attempt failed and is CONFIRMED NOT SENT (e.g. TLS handshake / pre-connect DNS failure) or
+      CONFIRMED REFUSED by GitHub; attempt number advances; within cap and backoff (msg-12143 §2).
+      Re-runs T-MERGE-ELIGIBLE-AUTO's check before the next try.
+    to: merge_retry
+    next: merger
+    side_effect: merge
+    needs_human: false
+    verified: false
+  - id: T-MERGE-FAIL-UNKNOWN
+    from: [merge_ready_auto, merge_retry]
+    input: EV-MERGE-ATTEMPT
+    condition: >-
+      outcome unknown (timeout after send, response cut). Attempt number does NOT advance; an open
+      PR does not clear the unknown. Merged observed -> T-MERGE-DONE; otherwise this row.
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-MERGE-RETRY-CAP
+    from: merge_retry
+    input: EV-MERGE-ATTEMPT
+    condition: attempt cap or backoff budget exceeded
+    to: awaiting_human
+    hold_kind: merge_human
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-POST-MERGE-DONE
+    from: post_merge
+    input: EV-PROPOSER-VERSION
+    condition: TODO(S0) — the structured record that closes post-merge checks is not identified yet
+    to: done
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+
+  # ---- holds and resumes ----------------------------------------------------------------------
+  - id: T-HUMAN-RULING-RESUME
+    from: awaiting_human
+    input: EV-HUMAN-RULING
+    condition: >-
+      a valid ruling bound to prior_stage + target (+ head). Head changed while waiting -> ruling
+      void, ask again. Resume re-evaluates the prior row's own condition (msg-12137 §3).
+    to: prior_row
+    next: prior_row
+    side_effect: per_prior_row
+    needs_human: true
+    verified: false
+  - id: T-WAIT-ARM
+    from: any_active
+    input: EV-WAIT-DECLARATION
+    condition: a structured BLOCKED-ON arm (thread / pr / deploy / queue-empty) — TODO(S0) source
+    to: waiting
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-WAIT-FIRED
+    from: waiting
+    input: EV-GH-FACT
+    condition: the awaited arm resolved; resume re-evaluates the prior row's condition
+    to: prior_row
+    next: prior_row
+    side_effect: per_prior_row
+    needs_human: false
+    verified: false
+  - id: T-RESOURCE-STALL
+    from: any_active
+    input: EV-RESOURCE-FACT
+    condition: a resource / execution limit (stall, HOLD, round cap, spawn refused) — only these use stalled
+    to: stalled
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-UNKNOWN
+    from: any
+    input: none
+    condition: no row matches, or an input is unreadable / mis-targeted / out of order (D-5)
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: true
+
+# OLD rule -> new row or retirement (A2). `pending` = not decided in this draft.
+old_rule_map:
+  OLD-GUARD-I: T-DESIGN-GO + T-DESIGN-RULING (guard is a row condition only, D-2)
+  OLD-CARVE-OUT-I: T-DESIGN-RULING
+  OLD-CARVE-OUT-II: "retired: pr-review handoffs are decided by state (T-PR-OPENED / T-FIX-PUSHED), not by NEXT form"
+  OLD-CARVE-OUT-III: pending
+  OLD-G1: "T-TIERC-DECLARED (body scan retired: D-3)"
+  OLD-G3-DECIDER-VETO: pending
+  OLD-ADMISSION: pending (split per R-row first)
+  OLD-R6-ROUTE: T-GATE-SAME-HEAD
+  OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIGIBLE (per-kind split pending)
+  OLD-NEXT-TOKEN: "retired as input: compared and logged only (msg-12137 §4)"
+  OLD-ABSENT-TO-HUMAN: T-UNKNOWN
+  OLD-SELF-HANDOFF: pending
+  OLD-CONTINUE: pending
+  OLD-STOP-DONE: T-POST-MERGE-DONE (pending)
+  OLD-BLOCKED-ON: T-WAIT-ARM + T-WAIT-FIRED
+  OLD-HUMAN-TASK: pending
+  OLD-CONTROL-STATE: pending
+  OLD-STALL: T-RESOURCE-STALL
+  OLD-SPAWN-REFUSED: T-RESOURCE-STALL
+  OLD-TERMINAL-STOPS: pending
+  OLD-NO-PROGRESS: T-RESOURCE-STALL (pending)
+  OLD-CONTINUE-CAP: pending
+  OLD-NONTERMINAL-RETRY: pending
+  OLD-MERGE-WAIT: T-MERGE-ELIGIBLE-HUMAN
+  OLD-PR-SETTLED: pending
+  OLD-UNSPAWNABLE-TARGET: T-UNKNOWN (pending)
+  OLD-TIER-C-CONFLICT: T-TIERC-DECLARED (pending)
+  OLD-PR-EVENT-1B: T-PR-OPENED + T-FIX-PUSHED (pending)
+  OLD-AUTO-GATE-1C: T-PR-OPENED (pending)
+  OLD-PARK-WAKE: T-WAIT-FIRED (pending)
+  OLD-SETTLED-CLOSE: pending
+  OLD-RESOURCE-HOLD: T-RESOURCE-STALL
+
+# Open in this draft:
+#  - evidence kinds referenced here but not yet in evidence.yaml: EV-PROPOSER-VERSION,
+#    EV-WAIT-DECLARATION, EV-RESOURCE-FACT, and the `merge_eligibility` pseudo-state (to be either
+#    a real state or folded into T-MERGE-ELIGIBLE-*).
+#  - every `pending` entry in old_rule_map; incident expectations (G1, #683, #690 actual history vs
+#    #690-type regression, msg-12145) to be added as `cases`.
+#  - ADR bodies not yet read; no row has been checked against any ADR text.
