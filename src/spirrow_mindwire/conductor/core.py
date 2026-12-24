@@ -300,6 +300,7 @@ from .tierc_gate import (
 
 if TYPE_CHECKING:
     from ..naysayer.pr_review import PrReviewOutcome
+    from ..ownership_push import RoutingPusher
     from ..secretary_shadow.stop_ledger import G3Result
     from ..secretary_shadow.turn_ledger import TurnLedger
 
@@ -862,6 +863,7 @@ class Conductor:
         references_index_path: Path | None = None,
         session_board: SessionBoard | None = None,
         precedents_injector: PrecedentsInjector | None = None,
+        ownership_pusher: RoutingPusher | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -921,6 +923,10 @@ class Conductor:
         # Set by ``_route`` on an admitted / capped CONTINUE; consumed by ``run`` right after.
         self._continuation: tuple[ContinueVerdict, ContinuePlan] | None = None
         self._thread_ref = thread_ref
+        # B5 (T-conductor-pushes-ownership-evidence): one single ownership PUT per routed head.
+        # ``None`` (the default) sends nothing. The caller builds one pusher per tick, so its
+        # stop-after-first-failure state is per tick.
+        self._ownership_pusher = ownership_pusher
         # The tags of the last ``chatroom_get_thread`` read (None until one succeeds or when
         # the response carries none) — handed to every event for the naysayer's N-3 routing.
         self._thread_tags: tuple[str, ...] | None = None
@@ -1872,6 +1878,7 @@ class Conductor:
             # proposer's handoff, a supervised project or an undeclared proceed costs no call.
             await self._prefetch_proceed_veto(handoff, messages, round_index)
             route = self._route(handoff, messages)
+            self._push_ownership(messages)
             continuation, self._continuation = self._continuation, None
             if continuation is not None:
                 acted = await self._act_on_continuation(
@@ -2573,6 +2580,20 @@ class Conductor:
             if identity.casefold() == author.casefold():
                 return identity, role
         raise KeyError(author)
+
+    def _push_ownership(self, messages: list[dict[str, Any]]) -> None:
+        """B5: hand the routed head to the ownership pusher (T-conductor-pushes-ownership-evidence).
+
+        Pinned by tests/test_ownership_push.py::test_conductor_push_ownership_sends_routed_head.
+        """
+        if self._ownership_pusher is None or not messages:
+            return
+        self._ownership_pusher.push(
+            self._thread_ref.project_id,
+            self._thread_ref.thread_id,
+            messages[-1],
+            self._roster,
+        )
 
     def _route(self, handoff: Handoff, messages: list[dict[str, Any]]) -> RouteDecision:
         """Decide who to dispatch (``role is None`` = stop with the returned ``StopReason``).

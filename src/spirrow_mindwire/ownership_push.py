@@ -447,6 +447,27 @@ def load_projects(sweep_config: Path) -> tuple[list[str], str]:
     return sweep_projects(sweep), f"sweep_projects({sweep_config})"
 
 
+def routing_pusher_from_env(
+    sweep_config: Path, env: Mapping[str, str] | None = None
+) -> RoutingPusher | None:
+    """The B5 pusher a conductor run gets, or ``None`` when B5 is not configured.
+
+    ``None`` when ``MINDWIRE_DECISION_DASHBOARD_URL`` is unset/blank or ``sweep.json`` cannot be
+    read: routing must not depend on this send, so a loop run is never refused for it (the CLI is
+    where the env is fail-fast). Pinned by
+    tests/test_ownership_push.py::test_routing_pusher_from_env_none_without_url_or_sweep.
+    """
+    url = (os.environ if env is None else env).get(DASHBOARD_URL_ENV, "").strip()
+    if not url:
+        return None
+    try:
+        projects, _source = load_projects(sweep_config)
+    except (OSError, ValueError) as exc:
+        logger.warning("ownership_push.routing_disabled %s: %s", type(exc).__name__, exc)
+        return None
+    return RoutingPusher(projects, url, http_putter())
+
+
 def measurement(result: ScanResult, seconds: float) -> dict[str, Any]:
     """M1 (scan seconds), M2 (snapshot body bytes), M3 (input requests by kind)."""
     body = json.dumps(result.snapshot_body(), ensure_ascii=False).encode("utf-8")

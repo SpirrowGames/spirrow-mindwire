@@ -449,3 +449,40 @@ def test_measurement_has_m1_m2_m3() -> None:
     assert out["m1_scan_seconds"] == 1.235
     assert out["m2_snapshot_bytes"] == len(json.dumps(result.snapshot_body()).encode())
     assert set(out["m3_requests"]) == {"chatroom_list_threads", "chatroom_get_thread"}
+
+
+def test_conductor_push_ownership_sends_routed_head() -> None:
+    """B5 wiring: the conductor hands the routed head (messages[-1]) of its own thread."""
+    from types import SimpleNamespace
+
+    from spirrow_mindwire.conductor.core import Conductor
+    from spirrow_mindwire.value_objects import ThreadRef
+
+    calls: list[tuple[Any, ...]] = []
+
+    def push(*a: Any) -> bool:
+        calls.append(a)
+        return True
+
+    pusher = SimpleNamespace(push=push)
+    ref = ThreadRef(project_id="p", thread_id="T-x", chatroom_uri="u")
+    head = msg("msg-2", "Bohr", "x\nNEXT: Heisenberg")
+    fake = SimpleNamespace(_ownership_pusher=pusher, _thread_ref=ref, _roster=ROSTER)
+    Conductor._push_ownership(fake, [msg("msg-1", "Bohr", "a"), head])  # type: ignore[arg-type]
+    assert calls == [("p", "T-x", head, ROSTER)]
+    calls.clear()
+    Conductor._push_ownership(fake, [])  # type: ignore[arg-type]
+    none_set = SimpleNamespace(_ownership_pusher=None, _thread_ref=ref, _roster=ROSTER)
+    Conductor._push_ownership(none_set, [head])  # type: ignore[arg-type]
+    assert calls == []
+
+
+def test_routing_pusher_from_env_none_without_url_or_sweep(tmp_path: Path) -> None:
+    sweep = tmp_path / "sweep.json"
+    assert ownership_push.routing_pusher_from_env(sweep, {}) is None
+    url = {ownership_push.DASHBOARD_URL_ENV: "http://m"}
+    assert ownership_push.routing_pusher_from_env(sweep, url) is None  # missing file
+    sweep.write_text(json.dumps({"projects": ["spirrow-mindwire"]}), encoding="utf-8")
+    pusher = ownership_push.routing_pusher_from_env(sweep, url)
+    assert pusher is not None
+    assert pusher.projects == frozenset(["spirrow-mindwire"])

@@ -186,6 +186,7 @@ from .naysayer.pr_review import NaysayerPrReviewDriver
 from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
+from .ownership_push import routing_pusher_from_env
 from .ports import RoleAdapter
 from .precedents import (
     MagickitPrecedentSource,
@@ -1536,6 +1537,9 @@ def build_conductor(
             # conditional exit only while this project's setting is ``issuing``; every other state
             # (absent, ``verify_only``, unknown) offers nothing (msg-7960 Obj-5-1).
             conditional_proceed_notice=_conditional_proceed_notice(settings, loop_cfg.project),
+            # T-conductor-pushes-ownership-evidence B5: one pusher per conductor run, so its
+            # stop-after-first-failure state never outlives the run; None when not configured.
+            ownership_pusher=routing_pusher_from_env(settings.paths.config_dir / "sweep.json"),
             thread_ref=thread_ref,
             roster=dict(cond_cfg.roster),
             naysayer_identity=cond_cfg.naysayer_identity,
