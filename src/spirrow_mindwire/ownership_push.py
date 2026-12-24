@@ -31,13 +31,19 @@ Nothing here is retried and there is no ack ledger: the next full scan fills any
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import json
 import logging
+import os
 import re
+import sys
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote
 
@@ -356,6 +362,163 @@ def http_putter(*, timeout: float = 3.0) -> Putter:
     return put
 
 
+class RoutingPusher:
+    """B5: one single PUT per routed thread, for the projects of the scan list only (msg-13581).
+
+    A project outside ``projects`` makes no record and no PUT: such a record would never be
+    re-judged by a snapshot. After the first failed PUT the pusher sends nothing more until
+    :meth:`new_tick` (msg-13575 Obj-1-5). It never raises, so a failed send cannot change routing.
+    The judgement goes through :func:`record_from_payload`, i.e. #704's functions.
+    """
+
+    def __init__(
+        self,
+        projects: Iterable[str],
+        base_url: str,
+        putter: Putter,
+        *,
+        clock: Clock = _now,
+    ) -> None:
+        self.projects = frozenset(projects)
+        self.base_url = base_url
+        self.putter = putter
+        self.clock = clock
+        self.stopped = False
+
+    def new_tick(self) -> None:
+        self.stopped = False
+
+    def push(
+        self,
+        project: str,
+        thread_id: str,
+        latest: Mapping[str, Any],
+        roster: Mapping[str, Role],
+    ) -> bool:
+        """``True`` when a record was sent and accepted (``kept`` included)."""
+        if self.stopped or project not in self.projects:
+            return False
+        try:
+            read_at = iso_z(self.clock())
+            if is_skipped_thread(thread_id):
+                msg_id = latest.get("msg_id")
+                if not _is_id(msg_id):
+                    return False
+                assert isinstance(msg_id, str)
+                record: OwnershipRecord | None = OwnershipRecord(
+                    project, thread_id, msg_id, State.NONE, read_at
+                )
+            else:
+                envelope = {"thread": {"status": "active"}, "messages": [dict(latest)]}
+                record = record_from_payload(project, thread_id, envelope, roster, read_at).record
+            if record is None:
+                return False
+            outcome = self.putter(record_url(self.base_url, record), record.body())
+        except Exception as exc:  # routing must not depend on this send
+            logger.warning("ownership_push.routing_put_crashed %s: %s", type(exc).__name__, exc)
+            self.stopped = True
+            return False
+        if not outcome.ok:
+            logger.warning(
+                "ownership_push.routing_put_failed status=%s detail=%s",
+                outcome.status,
+                outcome.detail,
+            )
+            self.stopped = True
+            return False
+        return True
+
+
+#: Where the dashboard base URL comes from (ADR-2026-09-18-22: env required, fail fast).
+DASHBOARD_URL_ENV: Final = "MINDWIRE_DECISION_DASHBOARD_URL"
+
+
+def load_projects(sweep_config: Path) -> tuple[list[str], str]:
+    """The one project list B3 and B5 use: ``sweep_projects`` of ``sweep.json`` (msg-13581).
+
+    Returns ``(projects, source)``; ``source`` names the file the list was read from, so the
+    dry-run shows the effective list and where it came from.
+    """
+    from .settled_close.config import sweep_projects
+
+    sweep = json.loads(sweep_config.read_text(encoding="utf-8-sig"))
+    if not isinstance(sweep, dict):
+        raise ValueError("sweep.json must be an object")
+    return sweep_projects(sweep), f"sweep_projects({sweep_config})"
+
+
+def measurement(result: ScanResult, seconds: float) -> dict[str, Any]:
+    """M1 (scan seconds), M2 (snapshot body bytes), M3 (input requests by kind)."""
+    body = json.dumps(result.snapshot_body(), ensure_ascii=False).encode("utf-8")
+    return {
+        "m1_scan_seconds": round(seconds, 3),
+        "m2_snapshot_bytes": len(body),
+        "m3_requests": {
+            name: {"calls": c.calls, "bytes": c.bytes}
+            for name, c in sorted(result.requests.items())
+        },
+    }
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--sweep-config", type=Path, required=True, help="sweep.json")
+    parser.add_argument("--dry-run", action="store_true", help="scan and measure; PUT nothing")
+    parser.add_argument("--url", default=None, help="magickit MCP URL (default: in-code/env)")
+
+
+def run(args: argparse.Namespace) -> int:
+    """Print one ASCII JSON line. Exit 0 the pass ran, 2 bad input/config, 1 it crashed.
+
+    An incomplete scan or a refused PUT is not a crash: it is in the JSON line (and the log).
+    """
+    from .config import load_settings
+    from .magickit.client import StreamableHttpChatroomMcp
+    from .magickit.read_only import ReadOnlyMcp
+    from .pr_ownership import READ_TOOLS
+
+    base_url = os.environ.get(DASHBOARD_URL_ENV, "").strip()
+    if not args.dry_run and not base_url:
+        print(f"ownership-push: {DASHBOARD_URL_ENV} is not set", file=sys.stderr)
+        return 2
+    try:
+        projects, source = load_projects(args.sweep_config)
+    except (OSError, ValueError) as exc:
+        print(f"ownership-push: bad --sweep-config: {exc}", file=sys.stderr)
+        return 2
+    if not projects:
+        print(f"ownership-push: {source} names no project", file=sys.stderr)
+        return 2
+    try:
+        mcp = ReadOnlyMcp(StreamableHttpChatroomMcp(args.url), READ_TOOLS, label="ownership-push")
+        started = time.monotonic()
+        result = asyncio.run(scan(mcp, projects, lambda: dict(load_settings().conductor.roster)))
+        seconds = time.monotonic() - started
+        out: dict[str, Any] = {
+            "projects": result.projects,
+            "projects_source": source,
+            "scan_started_at": result.scan_started_at,
+            "complete": result.complete,
+            "incomplete": result.incomplete,
+            "records": len(result.records),
+            "dry_run": bool(args.dry_run),
+            **measurement(result, seconds),
+        }
+        if not args.dry_run:
+            report = send(result, base_url, http_putter())
+            out["send"] = {
+                "mode": report.mode,
+                "snapshot_status": report.snapshot_status,
+                "sent": report.sent,
+                "stopped_after_failure": report.stopped_after_failure,
+                "detail": report.detail,
+            }
+    except Exception as exc:
+        print(f"ownership-push: pass failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+    return 0
+
+
 __all__ = [
     "LIST_LIMIT",
     "OPEN_STATUSES",
@@ -363,14 +526,19 @@ __all__ = [
     "Judged",
     "OwnershipRecord",
     "PutResult",
+    "RoutingPusher",
     "ScanResult",
     "SendReport",
     "State",
+    "add_arguments",
     "http_putter",
     "iso_z",
+    "load_projects",
+    "measurement",
     "put_records",
     "record_from_payload",
     "record_url",
+    "run",
     "scan",
     "send",
     "snapshot_url",

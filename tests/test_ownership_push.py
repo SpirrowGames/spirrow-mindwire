@@ -366,3 +366,86 @@ def test_b_output_matches_the_reviewing_example() -> None:
         "msg_id": example["msg_id"],
         **example["body"],
     }
+
+
+# --- B5: the routing pusher ---------------------------------------------------------------------
+
+
+def test_routing_pusher_sends_only_for_scanned_projects() -> None:
+    put = Recorder([])
+    pusher = ownership_push.RoutingPusher(["p"], "http://m", put, clock=Clock())
+    latest = msg("msg-1", "Heisenberg", f"NEXT: pr-review {PR}")
+    assert pusher.push("p", "T-a", latest, ROSTER)
+    assert not pusher.push("other", "T-a", latest, ROSTER)
+    assert put.urls == ["http://m/v1/ownership/p/T-a/msg-1"]
+
+
+def test_routing_pusher_stops_after_first_failure_until_next_tick() -> None:
+    put = Recorder([None, 200])
+    pusher = ownership_push.RoutingPusher(["p"], "http://m", put, clock=Clock())
+    latest = msg("msg-1", "Bohr", "NEXT: Heisenberg")
+    assert not pusher.push("p", "T-a", latest, ROSTER)
+    assert not pusher.push("p", "T-b", latest, ROSTER)
+    assert len(put.urls) == 1
+    pusher.new_tick()
+    assert pusher.push("p", "T-b", latest, ROSTER)
+
+
+def test_routing_pusher_never_raises() -> None:
+    def boom(url: str, body: dict[str, Any]) -> PutResult:
+        raise RuntimeError("down")
+
+    pusher = ownership_push.RoutingPusher(["p"], "http://m", boom, clock=Clock())
+    assert not pusher.push("p", "T-a", msg("msg-1", "Bohr", "x"), ROSTER)
+    assert pusher.stopped
+
+
+def test_routing_pusher_goes_through_the_shared_functions(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    real_tail, real_read = pr_ownership.tail_evidence, pr_ownership.thread_read_from_payload
+
+    def spy_tail(*a: Any, **k: Any) -> Any:
+        seen.append("tail_evidence")
+        return real_tail(*a, **k)
+
+    def spy_read(*a: Any, **k: Any) -> Any:
+        seen.append("thread_read_from_payload")
+        return real_read(*a, **k)
+
+    monkeypatch.setattr(ownership_push, "tail_evidence", spy_tail)
+    monkeypatch.setattr(ownership_push, "thread_read_from_payload", spy_read)
+    pusher = ownership_push.RoutingPusher(["p"], "http://m", Recorder([]), clock=Clock())
+    pusher.push("p", "T-a", msg("msg-1", "Bohr", "NEXT: Heisenberg"), ROSTER)
+    assert seen == ["thread_read_from_payload", "tail_evidence"]
+
+
+# --- CLI -----------------------------------------------------------------------------------------
+
+
+def test_load_projects_reports_the_list_and_its_source(tmp_path: Path) -> None:
+    cfg = tmp_path / "sweep.json"
+    cfg.write_text(json.dumps({"clones": {"b": {}}, "projects": ["a"]}), encoding="utf-8")
+    projects, source = ownership_push.load_projects(cfg)
+    assert projects == ["a", "b"]
+    assert source == f"sweep_projects({cfg})"
+
+
+def test_run_without_dashboard_url_fails_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    monkeypatch.delenv(ownership_push.DASHBOARD_URL_ENV, raising=False)
+    cfg = tmp_path / "sweep.json"
+    cfg.write_text(json.dumps({"projects": ["a"]}), encoding="utf-8")
+    args = argparse.Namespace(sweep_config=cfg, dry_run=False, url=None)
+    assert ownership_push.run(args) == 2
+    assert ownership_push.DASHBOARD_URL_ENV in capsys.readouterr().err
+
+
+def test_measurement_has_m1_m2_m3() -> None:
+    result = run_scan(FakeMcp({"p/T-a": payload(msg("msg-1", "Bohr", "x"))}), ["p"])
+    out = ownership_push.measurement(result, 1.23456)
+    assert out["m1_scan_seconds"] == 1.235
+    assert out["m2_snapshot_bytes"] == len(json.dumps(result.snapshot_body()).encode())
+    assert set(out["m3_requests"]) == {"chatroom_list_threads", "chatroom_get_thread"}
