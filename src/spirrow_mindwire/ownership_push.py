@@ -189,9 +189,13 @@ def _now() -> datetime:
 
 
 async def _call(mcp: ToolCaller, result: ScanResult, name: str, arguments: dict[str, Any]) -> Any:
-    payload = await mcp.call_tool(name, arguments)
+    # The attempt is counted before the await, so a failed request still appears in M3;
+    # bytes only accrue for a returned payload (pinned by
+    # tests/test_ownership_push.py::test_listing_failure_is_incomplete and
+    # ::test_transport_failure_makes_no_record).
     count = result.requests.setdefault(name, RequestCount())
     count.calls += 1
+    payload = await mcp.call_tool(name, arguments)
     count.bytes += len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
     return payload
 
@@ -347,14 +351,27 @@ def send(result: ScanResult, base_url: str, putter: Putter) -> SendReport:
     return report
 
 
-def http_putter(*, timeout: float = 3.0) -> Putter:
-    """PUT JSON with httpx, never through a proxy (``trust_env=False``, as in stall_ledger)."""
+def encode_body(body: dict[str, Any]) -> bytes:
+    """The one byte serialisation used both to send a body and to measure M2."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def http_putter(*, timeout: float = 3.0, transport: Any = None) -> Putter:
+    """PUT JSON with httpx, never through a proxy (``trust_env=False``, as in stall_ledger).
+
+    The body bytes are :func:`encode_body`'s, so M2 is the size actually sent (pinned by
+    tests/test_ownership_push.py::test_m2_is_the_size_the_putter_sends).
+    """
     import httpx
 
     def put(url: str, body: dict[str, Any]) -> PutResult:
         try:
-            with httpx.Client(timeout=timeout, trust_env=False) as client:
-                response = client.put(url, json=body)
+            with httpx.Client(timeout=timeout, trust_env=False, transport=transport) as client:
+                response = client.put(
+                    url,
+                    content=encode_body(body),
+                    headers={"Content-Type": "application/json"},
+                )
         except httpx.HTTPError as exc:
             return PutResult(None, type(exc).__name__)
         return PutResult(response.status_code, response.text[:200])
@@ -367,7 +384,9 @@ class RoutingPusher:
 
     A project outside ``projects`` makes no record and no PUT: such a record would never be
     re-judged by a snapshot. After the first failed PUT the pusher sends nothing more until
-    :meth:`new_tick` (msg-13575 Obj-1-5). It never raises, so a failed send cannot change routing.
+    the end of its life: the loop runner builds one pusher per conductor run, so the failure
+    state never outlives the run (msg-13575 Obj-1-5). It never raises, so a failed send cannot
+    change routing.
     The judgement goes through :func:`record_from_payload`, i.e. #704's functions.
     """
 
@@ -383,9 +402,6 @@ class RoutingPusher:
         self.base_url = base_url
         self.putter = putter
         self.clock = clock
-        self.stopped = False
-
-    def new_tick(self) -> None:
         self.stopped = False
 
     def push(
@@ -470,7 +486,7 @@ def routing_pusher_from_env(
 
 def measurement(result: ScanResult, seconds: float) -> dict[str, Any]:
     """M1 (scan seconds), M2 (snapshot body bytes), M3 (input requests by kind)."""
-    body = json.dumps(result.snapshot_body(), ensure_ascii=False).encode("utf-8")
+    body = encode_body(result.snapshot_body())
     return {
         "m1_scan_seconds": round(seconds, 3),
         "m2_snapshot_bytes": len(body),

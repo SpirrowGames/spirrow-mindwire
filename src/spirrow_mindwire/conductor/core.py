@@ -1889,7 +1889,7 @@ class Conductor:
             # proposer's handoff, a supervised project or an undeclared proceed costs no call.
             await self._prefetch_proceed_veto(handoff, messages, round_index)
             route = self._route(handoff, messages)
-            self._push_ownership(messages)
+            await self._push_ownership(messages)
             continuation, self._continuation = self._continuation, None
             if continuation is not None:
                 acted = await self._act_on_continuation(
@@ -2641,14 +2641,18 @@ class Conductor:
                 return identity, role
         raise KeyError(author)
 
-    def _push_ownership(self, messages: list[dict[str, Any]]) -> None:
+    async def _push_ownership(self, messages: list[dict[str, Any]]) -> None:
         """B5: hand the routed head to the ownership pusher (T-conductor-pushes-ownership-evidence).
 
-        Pinned by tests/test_ownership_push.py::test_conductor_push_ownership_sends_routed_head.
+        The synchronous PUT runs in a worker thread, so other coroutines on the loop keep
+        progressing while it waits. Pinned by
+        tests/test_ownership_push.py::test_conductor_push_ownership_sends_routed_head and
+        ::test_conductor_push_ownership_does_not_block_the_loop.
         """
         if self._ownership_pusher is None or not messages:
             return
-        self._ownership_pusher.push(
+        await asyncio.to_thread(
+            self._ownership_pusher.push,
             self._thread_ref.project_id,
             self._thread_ref.thread_id,
             messages[-1],

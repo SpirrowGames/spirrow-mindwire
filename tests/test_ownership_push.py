@@ -150,6 +150,7 @@ def test_transport_failure_makes_no_record() -> None:
     result = run_scan(mcp, ["p"])
     assert [r.thread_id for r in result.records] == ["T-b"]
     assert not result.complete
+    assert result.requests["chatroom_get_thread"].calls == 2  # the failed read is counted
 
 
 def test_skipped_thread_is_none_from_the_listing_without_a_read() -> None:
@@ -239,7 +240,10 @@ def test_complete_scan_read_at_never_before_scan_started_at() -> None:
 def test_listing_failure_is_incomplete() -> None:
     mcp = FakeMcp({"p/T-a": payload(msg("msg-1", "Bohr", "x"))})
     mcp.fail_list.add("p")
-    assert run_scan(mcp, ["p"]).incomplete == ["list_failed:p:MagickitMcpError"]
+    result = run_scan(mcp, ["p"])
+    assert result.incomplete == ["list_failed:p:MagickitMcpError"]
+    assert result.requests["chatroom_list_threads"].calls == 1
+    assert result.requests["chatroom_list_threads"].bytes == 0
 
 
 def test_total_mismatch_is_incomplete() -> None:
@@ -368,6 +372,41 @@ def test_b_output_matches_the_reviewing_example() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("thread_id", "make"),
+    [
+        (
+            "T-example-confirmed",
+            lambda e: relay(
+                e["body"]["evidence"][0]["pr"],
+                e["body"]["evidence"][0]["evidence_head"],
+                "NEXT: Heisenberg",
+                e["msg_id"],
+            ),
+        ),
+        ("T-example-human", lambda e: msg(e["msg_id"], "Heisenberg", "done\nNEXT: human")),
+    ],
+)
+def test_b_output_matches_the_generated_examples(thread_id: str, make: Any) -> None:
+    """The confirmed and human examples are produced from a message, not copied (advisory 6)."""
+    data = json.loads(EXAMPLES.read_text(encoding="utf-8"))
+    example = next(e for e in data["examples"] if e["thread_id"] == thread_id)
+    judged = record_from_payload(
+        example["project"],
+        example["thread_id"],
+        payload(make(example)),
+        ROSTER,
+        example["body"]["read_at"],
+    )
+    assert judged.record is not None
+    assert judged.record.snapshot_row() == {
+        "project": example["project"],
+        "thread_id": example["thread_id"],
+        "msg_id": example["msg_id"],
+        **example["body"],
+    }
+
+
 # --- B5: the routing pusher ---------------------------------------------------------------------
 
 
@@ -380,15 +419,16 @@ def test_routing_pusher_sends_only_for_scanned_projects() -> None:
     assert put.urls == ["http://m/v1/ownership/p/T-a/msg-1"]
 
 
-def test_routing_pusher_stops_after_first_failure_until_next_tick() -> None:
+def test_routing_pusher_stops_after_first_failure_a_new_pusher_resumes() -> None:
     put = Recorder([None, 200])
     pusher = ownership_push.RoutingPusher(["p"], "http://m", put, clock=Clock())
     latest = msg("msg-1", "Bohr", "NEXT: Heisenberg")
     assert not pusher.push("p", "T-a", latest, ROSTER)
     assert not pusher.push("p", "T-b", latest, ROSTER)
     assert len(put.urls) == 1
-    pusher.new_tick()
-    assert pusher.push("p", "T-b", latest, ROSTER)
+    # production builds one pusher per conductor run (loop_runner): the next run's pusher sends
+    successor = ownership_push.RoutingPusher(["p"], "http://m", put, clock=Clock())
+    assert successor.push("p", "T-b", latest, ROSTER)
 
 
 def test_routing_pusher_never_raises() -> None:
@@ -447,7 +487,64 @@ def test_measurement_has_m1_m2_m3() -> None:
     result = run_scan(FakeMcp({"p/T-a": payload(msg("msg-1", "Bohr", "x"))}), ["p"])
     out = ownership_push.measurement(result, 1.23456)
     assert out["m1_scan_seconds"] == 1.235
-    assert out["m2_snapshot_bytes"] == len(json.dumps(result.snapshot_body()).encode())
+    assert out["m2_snapshot_bytes"] == len(ownership_push.encode_body(result.snapshot_body()))
+
+
+def test_m2_is_the_size_the_putter_sends() -> None:
+    import httpx
+
+    result = run_scan(FakeMcp({"p/T-a": payload(msg("msg-1", "Bohr", "NEXT: Heisenberg"))}), ["p"])
+    sent: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json={"outcome": "stored"})
+
+    put = ownership_push.http_putter(transport=httpx.MockTransport(handler))
+    assert put("http://m/v1/ownership/snapshot", result.snapshot_body()).status == 200
+    assert len(sent) == 1
+    assert ownership_push.measurement(result, 0.0)["m2_snapshot_bytes"] == len(sent[0])
+    assert json.loads(sent[0]) == result.snapshot_body()
+
+
+def test_dry_run_cli_measures_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+    from types import SimpleNamespace
+
+    from spirrow_mindwire import config as config_mod
+    from spirrow_mindwire.magickit import client as client_mod
+    from spirrow_mindwire.magickit import read_only as read_only_mod
+
+    fake = FakeMcp({"a/T-a": payload(msg("msg-1", "Bohr", "NEXT: Heisenberg"))})
+    monkeypatch.setenv(ownership_push.DASHBOARD_URL_ENV, "http://dashboard")
+    monkeypatch.setattr(client_mod, "StreamableHttpChatroomMcp", lambda url: fake)
+    monkeypatch.setattr(read_only_mod, "ReadOnlyMcp", lambda inner, tools, label: inner)
+    monkeypatch.setattr(
+        config_mod,
+        "load_settings",
+        lambda: SimpleNamespace(conductor=SimpleNamespace(roster=ROSTER)),
+    )
+
+    def no_putter(**_: Any) -> Any:
+        raise AssertionError("dry run must not build a putter")
+
+    def no_send(*_: Any, **__: Any) -> Any:
+        raise AssertionError("dry run must not send")
+
+    monkeypatch.setattr(ownership_push, "http_putter", no_putter)
+    monkeypatch.setattr(ownership_push, "send", no_send)
+    cfg = tmp_path / "sweep.json"
+    cfg.write_text(json.dumps({"projects": ["a"]}), encoding="utf-8")
+    args = argparse.Namespace(sweep_config=cfg, dry_run=True, url=None)
+    assert ownership_push.run(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True
+    assert "send" not in out
+    assert out["records"] == 1
+    assert out["m3_requests"]["chatroom_get_thread"]["calls"] == 1
+    assert out["m2_snapshot_bytes"] > 0
     assert set(out["m3_requests"]) == {"chatroom_list_threads", "chatroom_get_thread"}
 
 
@@ -468,13 +565,46 @@ def test_conductor_push_ownership_sends_routed_head() -> None:
     ref = ThreadRef(project_id="p", thread_id="T-x", chatroom_uri="u")
     head = msg("msg-2", "Bohr", "x\nNEXT: Heisenberg")
     fake = SimpleNamespace(_ownership_pusher=pusher, _thread_ref=ref, _roster=ROSTER)
-    Conductor._push_ownership(fake, [msg("msg-1", "Bohr", "a"), head])  # type: ignore[arg-type]
+    asyncio.run(Conductor._push_ownership(fake, [msg("msg-1", "Bohr", "a"), head]))  # type: ignore[arg-type]
     assert calls == [("p", "T-x", head, ROSTER)]
     calls.clear()
-    Conductor._push_ownership(fake, [])  # type: ignore[arg-type]
+    asyncio.run(Conductor._push_ownership(fake, []))  # type: ignore[arg-type]
     none_set = SimpleNamespace(_ownership_pusher=None, _thread_ref=ref, _roster=ROSTER)
-    Conductor._push_ownership(none_set, [head])  # type: ignore[arg-type]
+    asyncio.run(Conductor._push_ownership(none_set, [head]))  # type: ignore[arg-type]
     assert calls == []
+
+
+def test_conductor_push_ownership_does_not_block_the_loop() -> None:
+    """A delayed synchronous PUT runs off the event loop: another coroutine progresses meanwhile."""
+    import threading
+    from types import SimpleNamespace
+
+    from spirrow_mindwire.conductor.core import Conductor
+    from spirrow_mindwire.value_objects import ThreadRef
+
+    release = threading.Event()
+
+    def slow_push(*a: Any) -> bool:
+        assert release.wait(5), "the other coroutine never ran while the PUT was pending"
+        return True
+
+    ref = ThreadRef(project_id="p", thread_id="T-x", chatroom_uri="u")
+    fake = SimpleNamespace(
+        _ownership_pusher=SimpleNamespace(push=slow_push), _thread_ref=ref, _roster=ROSTER
+    )
+
+    async def other() -> None:
+        await asyncio.sleep(0.01)
+        release.set()
+
+    async def main() -> None:
+        await asyncio.gather(
+            Conductor._push_ownership(fake, [msg("msg-1", "Bohr", "a")]),  # type: ignore[arg-type]
+            other(),
+        )
+
+    asyncio.run(main())
+    assert release.is_set()
 
 
 def test_routing_pusher_from_env_none_without_url_or_sweep(tmp_path: Path) -> None:
