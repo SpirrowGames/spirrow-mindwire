@@ -68,12 +68,14 @@ from .allowlist import (
 )
 from .phase0 import INTAKE_STATUSES
 from .phase1 import LEDGER_ID_PREFIX, LedgerRow
-from .phase2 import NotReached, Phase2Report, Phase2Settings, State, ToolCaller
-
-#: The review-request receiving thread prefix (``conductor.gate_records``). Kept literal
-#: here so this module does not import the conductor; pinned equal by
-#: ``::test_receiving_prefix_matches_the_conductor``.
-RECEIVING_THREAD_PREFIX = "T-gate-request-"
+from .phase2 import (
+    RECEIVING_THREAD_PREFIX,
+    NotReached,
+    Phase2Report,
+    Phase2Settings,
+    State,
+    ToolCaller,
+)
 
 #: Page size of the strict listing.
 LIST_PAGE = 200

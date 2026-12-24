@@ -6057,8 +6057,13 @@ function Push-DecisionMaterial {
         [string]$Project,
         [string]$ThreadId,
         [string]$StopReason,
-        $Envelope
+        $Envelope,
+        # The stop line's detail= (T-naysayer-go-to-implementer-stalls-without-stop-record PR-A2
+        # item 5). Written with stop_reason= right after the key on every `material push` line;
+        # '-' when the stop line carried none (a line written before PR-A1).
+        [string]$Detail = ''
     )
+    $stopNote = "stop_reason=$(if ($StopReason) { $StopReason } else { '-' }) detail=$(if ($Detail) { $Detail } else { '-' })"
 
     # DM-3: same dedup predicate as the notification. A same-signature repeat tick must not
     # re-fire the PUT any more than it re-fires the notification. Without this gate the tick-
@@ -6075,7 +6080,7 @@ function Push-DecisionMaterial {
         # No composer output at all — the wrapper will fire the raw ping. Do not PUT; there is
         # nothing to PUT. Still a decision with no material on the board (D-3).
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — composer が envelope を返さなかった ∴ 材料を送らない"
+        Write-Log "material push skipped: $Key $stopNote — composer が envelope を返さなかった ∴ 材料を送らない"
         return @{ outcome = 'missing'; reason = 'composer_failed'; put = $null }
     }
 
@@ -6090,7 +6095,7 @@ function Push-DecisionMaterial {
     # no partial save. Sending it produces a guaranteed 400 that does nothing useful. Skip cleanly.
     if ($status -and $status -ne 'ok') {
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — composer_status=$status ∴ 材料なし"
+        Write-Log "material push skipped: $Key $stopNote — composer_status=$status ∴ 材料なし"
         return @{ outcome = 'missing'; reason = "composer_status=$status"; put = $null }
     }
 
@@ -6100,7 +6105,7 @@ function Push-DecisionMaterial {
     $head = Get-ComposerReadHead -Envelope $Envelope
     if (-not $head) {
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — composer が読んだ head が不明 (extras.head_msg_id_read 無し) ∴ 材料を送らない (ページは J-absent)"
+        Write-Log "material push skipped: $Key $stopNote — composer が読んだ head が不明 (extras.head_msg_id_read 無し) ∴ 材料を送らない (ページは J-absent)"
         # The composer records why it has no head (2026-10-04: `tail_fetch_error: ModuleNotFoundError:
         # No module named 'ulid'`). Carrying it into the reason is what makes the ⚠ line and the
         # digest row say what broke instead of only that something did.
@@ -6125,7 +6130,7 @@ function Push-DecisionMaterial {
     # just the composer_status half.
     if ($null -eq $output) {
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — envelope に output が無い (composer_status=ok だが output=null) ∴ 材料を送らない"
+        Write-Log "material push skipped: $Key $stopNote — envelope に output が無い (composer_status=ok だが output=null) ∴ 材料を送らない"
         return @{ outcome = 'missing'; reason = 'no_output'; put = $null }
     }
 
@@ -6270,7 +6275,7 @@ function Push-DecisionMaterial {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; retrying without rules): $Key head=$head $jevNote $($rulesHash.note) $rulesNote $spawnNote — $firstSnippet"
+        Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; retrying without rules): $Key $stopNote head=$head $jevNote $($rulesHash.note) $rulesNote $spawnNote — $firstSnippet"
         $body.Remove('rules')
         $bodyJson = $body | ConvertTo-Json -Depth 6 -Compress
         $rulesNote = "rules=dropped (first_put=http_$firstStatus/$rejectCode)"
@@ -6297,17 +6302,17 @@ function Push-DecisionMaterial {
             }
             catch { }
         }
-        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote $($rulesHash.note) $rulesLog $spawnNote ($($result.elapsed_ms) ms) url=$url link=$link"
+        Write-Log "material push: $Key $stopNote head=$head replaced=$replaced $jevNote $($rulesHash.note) $rulesLog $spawnNote ($($result.elapsed_ms) ms) url=$url link=$link"
     }
     elseif ($result.status) {
         $bodySnippet = if ($result.body) {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — HTTP $($result.status) $bodySnippet — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key $stopNote head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — HTTP $($result.status) $bodySnippet — 通知は継続"
     }
     else {
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — $($result.error) — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key $stopNote head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — $($result.error) — 通知は継続"
     }
     if ($result.ok) { return @{ outcome = 'pushed'; reason = $null; put = $result } }
     $why = if ($result.status) { "put_http_$($result.status)" } else { 'put_error' }
@@ -6691,7 +6696,9 @@ function Set-MaterialMissing {
     param(
         [hashtable]$State, [string]$Key, [string]$Signature, [string]$Reason,
         [string]$Project, [string]$ThreadId, [string]$LastMsgId, [string]$StopReason, [int]$Rounds,
-        [datetime]$Now = (Get-Date).ToUniversalTime()
+        [datetime]$Now = (Get-Date).ToUniversalTime(),
+        # The stop line's detail= (PR-A2 item 5); $null in the record when the stop line had none.
+        [string]$Detail = ''
     )
     $nowIso = $Now.ToUniversalTime().ToString('o')
     $prev = if ($State.ContainsKey($Key)) { $State[$Key] } else { $null }
@@ -6708,7 +6715,7 @@ function Set-MaterialMissing {
         signature = $Signature; reason = $Reason
         first_seen = $firstSeen; last_attempt = $nowIso; attempts = $attempts
         project = $Project; thread_id = $ThreadId; last_msg_id = $LastMsgId
-        stop_reason = $StopReason; rounds = $Rounds
+        stop_reason = $StopReason; detail = $(if ($Detail) { $Detail } else { $null }); rounds = $Rounds
     }
 }
 
@@ -6756,6 +6763,7 @@ function Invoke-MaterialMissingRetry {
         $thread = "$(Get-EnvelopeField -Object $rec -Name 'thread_id')"
         $lastMsg = "$(Get-EnvelopeField -Object $rec -Name 'last_msg_id')"
         $stopReason = "$(Get-EnvelopeField -Object $rec -Name 'stop_reason')"
+        $stopDetail = "$(Get-EnvelopeField -Object $rec -Name 'detail')"
         $rounds = [int](Get-EnvelopeField -Object $rec -Name 'rounds')
 
         Confirm-LogWorthKeeping
@@ -6766,7 +6774,8 @@ function Invoke-MaterialMissingRetry {
         # An empty NotifyState: the retry bypasses the notification dedup on purpose. The
         # notification for this signature already went out, with its ⚠ line.
         $push = Push-DecisionMaterial -NotifyState @{} -Key $key -Signature $sig `
-            -Project $project -ThreadId $thread -StopReason $stopReason -Envelope $envelope
+            -Project $project -ThreadId $thread -StopReason $stopReason -Envelope $envelope `
+            -Detail $stopDetail
         $retried++
         if ($push.outcome -eq 'pushed') {
             Write-Log "material-missing recovered: $key — material pushed on retry"
@@ -6775,7 +6784,7 @@ function Invoke-MaterialMissingRetry {
         else {
             Set-MaterialMissing -State $MissingState -Key $key -Signature $sig -Reason "$($push.reason)" `
                 -Project $project -ThreadId $thread -LastMsgId $lastMsg -StopReason $stopReason `
-                -Rounds $rounds -Now $Now
+                -Rounds $rounds -Now $Now -Detail $stopDetail
         }
     }
     return $retried
@@ -6840,7 +6849,10 @@ function Send-HumanParkAlert {
         # line is added either way, because it depends only on this tick's outcome.
         [hashtable]$MaterialMissingState = $null,
         # The stop line's blocked_target= (T-next-names-unspawnable-identity D2), for the header.
-        [string]$BlockedTarget = ''
+        [string]$BlockedTarget = '',
+        # The stop line's detail= (PR-A2 item 5), carried into the material push line and the
+        # material-missing record.
+        [string]$StopDetail = ''
     )
 
     # T-next-operator-is-silent D4' (Bohr msg-5932 / msg-5934): operator work is not a decision,
@@ -6880,7 +6892,8 @@ function Send-HumanParkAlert {
     # suppresses the notification. The body below branches on it in exactly one way (D-3, which
     # amends D-34): a 'missing' outcome prepends the ⚠ line; the rest of the body is unchanged.
     $push = Push-DecisionMaterial -NotifyState $NotifyState -Key $Key -Signature $Signature `
-        -Project $Project -ThreadId $ThreadId -StopReason $StopReason -Envelope $envelope
+        -Project $Project -ThreadId $ThreadId -StopReason $StopReason -Envelope $envelope `
+        -Detail $StopDetail
 
     # D-3: record the outcome, and on 'missing' put a ⚠ line at the top of this notification. On
     # 2026-10-04 the notifications reached a person while the skips did not, so this is the
@@ -6892,7 +6905,7 @@ function Send-HumanParkAlert {
         if ($null -ne $MaterialMissingState) {
             Set-MaterialMissing -State $MaterialMissingState -Key $Key -Signature $Signature `
                 -Reason "$($push.reason)" -Project $Project -ThreadId $ThreadId -LastMsgId $LastMsgId `
-                -StopReason $StopReason -Rounds $Rounds
+                -StopReason $StopReason -Rounds $Rounds -Detail $StopDetail
         }
     }
     elseif ($push.outcome -eq 'pushed' -and $null -ne $MaterialMissingState -and $MaterialMissingState.ContainsKey($Key)) {
@@ -9899,7 +9912,7 @@ try {
                 -Project $cand.project -ThreadId $thread `
                 -Signature $sig -LastMsgId $verdict.last_msg `
                 -StopReason $verdict.reason -Rounds $verdict.rounds `
-                -RawFallback $rawFallback -BlockedTarget $phraseDetail
+                -RawFallback $rawFallback -BlockedTarget $phraseDetail -StopDetail $verdict.detail
         }
 
         if (Test-ShortDurationOver -Lane $lane -TurnClass $turnClass `

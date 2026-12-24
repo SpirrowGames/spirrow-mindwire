@@ -57,6 +57,8 @@ PUSH_FIELDS = {
     "time",
     "outcome",
     "key",
+    "stop_reason",
+    "detail",
     "head",
     "rules_hash",
     "rules_commit",
@@ -258,6 +260,8 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "time": "2026-12-08T09:02:00+09:00",
             "outcome": "pushed",
             "key": "spirrow-mindwire/T-x",
+            "stop_reason": None,
+            "detail": None,
             "head": "msg-777",
             "rules_hash": RULES_SHA,
             "rules_commit": None,
@@ -268,6 +272,8 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "time": "2026-12-08T09:03:00+09:00",
             "outcome": "failed",
             "key": "spirrow-mindwire/T-y",
+            "stop_reason": None,
+            "detail": None,
             "head": "msg-778",  # not msg-999 from the HTTP body snippet
             "rules_hash": "absent",
             "rules_commit": None,
@@ -278,6 +284,8 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "time": "2026-12-08T09:04:00+09:00",
             "outcome": "rules_rejected",
             "key": "spirrow-mindwire/T-x",
+            "stop_reason": None,
+            "detail": None,
             "head": "msg-779",
             "rules_hash": RULES_SHA,
             "rules_commit": None,
@@ -288,6 +296,8 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
             "time": "2026-12-08T09:05:00+09:00",
             "outcome": "skipped",
             "key": "spirrow-mindwire/T-z",
+            "stop_reason": None,
+            "detail": None,
             "head": None,
             "rules_hash": None,
             "rules_commit": None,
@@ -297,6 +307,50 @@ def test_material_push_records_are_exactly_the_fixed_fields(tmp_path: Path) -> N
     ]
     assert all(set(r) == PUSH_FIELDS for r in payload["records"])
     assert payload["dropped_lines"] == 1
+
+
+def test_push_records_read_stop_reason_and_detail() -> None:
+    """PR-A2 item 5 (Obj-20-1/20-2): new lines carry ``stop_reason=`` / ``detail=`` after the
+    key; an old line in the same input reads both as ``None`` (nothing carries over from the line
+    before it) and its other fields read as before. Two ``human`` details stay apart."""
+    from spirrow_mindwire.claude_code.tools.deploy_facts_server import (
+        parse_material_push_records,
+    )
+
+    lines = [
+        _p(
+            "2026-12-08 09:02:00+09:00",
+            "material push: spirrow-mindwire/T-x stop_reason=human detail=pr_gate_unrouted "
+            f"head=msg-777 replaced=False jev=present rules_hash={RULES_SHA} rules=sent(n=6) "
+            "spawn_blocked=absent (42 ms) url=u link=l",
+        ),
+        _p(
+            "2026-12-08 09:03:00+09:00",
+            "material push: spirrow-mindwire/T-y head=msg-778 replaced=False jev=present "
+            f"rules_hash={RULES_SHA} rules=sent(n=6) spawn_blocked=absent (42 ms) url=u link=l",
+        ),
+        _p(
+            "2026-12-08 09:04:00+09:00",
+            "material push FAILED (non-fatal): spirrow-mindwire/T-z stop_reason=human "
+            "detail=pr_gate_escalated head=msg-779 jev=absent rules_hash=absent rules=absent "
+            "spawn_blocked=absent — HTTP 500 x — 通知は継続",
+        ),
+        _p(
+            "2026-12-08 09:05:00+09:00",
+            "material push skipped: spirrow-mindwire/T-w stop_reason=round_cap detail=- "
+            "— composer_status=error ∴ 材料なし",
+        ),
+    ]
+    records = parse_material_push_records(lines, None, None)["records"]
+    assert [(r["key"], r["stop_reason"], r["detail"]) for r in records] == [
+        ("spirrow-mindwire/T-x", "human", "pr_gate_unrouted"),
+        ("spirrow-mindwire/T-y", None, None),
+        ("spirrow-mindwire/T-z", "human", "pr_gate_escalated"),
+        ("spirrow-mindwire/T-w", "round_cap", None),
+    ]
+    assert [r["head"] for r in records] == ["msg-777", "msg-778", "msg-779", None]
+    assert records[0]["rules_state"] == records[1]["rules_state"] == "sent"
+    assert records[0]["rules_hash"] == records[1]["rules_hash"] == RULES_SHA
 
 
 def test_material_push_key_and_since_filter(tmp_path: Path) -> None:
@@ -588,11 +642,13 @@ def test_daemon_checkout_dir_is_this_package_checkout() -> None:
         'Write-Log "repo up to date ($($sync.head))"',
         "repo up to date ($($sync.head)); venv synced (deps_hash differed from the last "
         'successful sync)"',
-        'Write-Log "material push: $Key head=$head replaced=$replaced',
-        'Write-Log "material push FAILED (non-fatal): $Key head=$head',
+        'Write-Log "material push: $Key $stopNote head=$head replaced=$replaced',
+        'Write-Log "material push FAILED (non-fatal): $Key $stopNote head=$head',
         'Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; '
-        "retrying without rules): $Key head=$head",
-        'Write-Log "material push skipped: $Key — ',
+        "retrying without rules): $Key $stopNote head=$head",
+        'Write-Log "material push skipped: $Key $stopNote — ',
+        "$stopNote = \"stop_reason=$(if ($StopReason) { $StopReason } else { '-' }) "
+        "detail=$(if ($Detail) { $Detail } else { '-' })\"",
         '$logPath = Join-Path $logDir ("conductor-" + (Get-Date -Format "yyyy-MM-dd") + ".log")',
     ],
 )

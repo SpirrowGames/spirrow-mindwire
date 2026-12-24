@@ -147,6 +147,11 @@ _PUSH_OUTCOME = {
 # accept the same ids (#694 PR-gate round 4 advisory, Bohr msg-12211). Pinned by
 # ``tests/test_deploy_facts_server.py::test_head_and_rules_commit_accept_the_same_message_ids``.
 _MSG_ID = r"msg-\d{1,12}"
+# ``stop_reason=<r> detail=<d>`` directly after the key (T-naysayer-go-to-implementer-stalls-
+# without-stop-record PR-A2 item 5); ``-`` is "the stop line carried none". A line written before
+# the wrapper added the run has no such prefix and reads both as ``None``. pin:
+# ``tests/test_deploy_facts_server.py::test_push_records_read_stop_reason_and_detail``.
+_STOP_NOTE_RE = re.compile(r"\A stop_reason=([a-z_]{1,40}|-) detail=([a-z_]{1,40}|-)(?= |\Z)")
 _HEAD_AT_START_RE = re.compile(rf"\A head=({_MSG_ID})(?= )")
 _RULES_HASH_ANCHOR = " rules_hash="
 _RULES_HASH_VALUE_RE = re.compile(
@@ -284,7 +289,8 @@ def parse_material_push_records(
 ) -> dict[str, Any]:
     """Material-push records with fixed fields only.
 
-    ``{time, outcome, key, head, rules_hash, rules_commit, rules_state, rules_n}``
+    ``{time, outcome, key, stop_reason, detail, head, rules_hash, rules_commit, rules_state,
+    rules_n}`` (``stop_reason`` / ``detail``: ``None`` on a line that predates them).
     (``rules_commit``: T-tierc-rules-source-in-spirrow-docs). ``outcome`` is ``pushed`` /
     ``failed`` / ``rules_rejected`` / ``skipped``; ``rules_state`` is ``sent`` / ``absent`` /
     ``dropped`` or ``None`` when the line carries no ``rules=`` token or it cannot be told apart
@@ -316,15 +322,25 @@ def parse_material_push_records(
         kind = m.group("kind")
         outcome = _PUSH_OUTCOME.get(kind, "rules_rejected")
         head = rules_hash = rules_state = rules_commit = None
+        stop_reason: str | None = None
+        detail: str | None = None
         rules_n: int | None = None
+        rest = m.group("rest")
+        sm = _STOP_NOTE_RE.match(rest)
+        if sm:
+            stop_reason = None if sm.group(1) == "-" else sm.group(1)
+            detail = None if sm.group(2) == "-" else sm.group(2)
+            rest = rest[sm.end() :]
         if outcome != "skipped":
-            head, rules_hash, rules_state, rules_n = _push_fields(m.group("rest"))
-            rules_commit = _rules_commit_field(m.group("rest"))
+            head, rules_hash, rules_state, rules_n = _push_fields(rest)
+            rules_commit = _rules_commit_field(rest)
         records.append(
             {
                 "time": when.isoformat(),
                 "outcome": outcome,
                 "key": line_key,
+                "stop_reason": stop_reason,
+                "detail": detail,
                 "head": head,
                 "rules_hash": rules_hash,
                 "rules_commit": rules_commit,

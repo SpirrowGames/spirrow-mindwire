@@ -46,7 +46,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, TypedDict, cast
@@ -96,6 +96,29 @@ from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
 from .conditions_check import ConditionsOutcome, ConditionsResolver, DesignConditionsCheck
+from .final_check import OUTCOME_APPROVE as FC_OUTCOME_APPROVE
+from .final_check import R_CHANGED_AFTER_APPROVE as FC_R_CHANGED_AFTER_APPROVE
+from .final_check import R_DELTA_UNREADABLE as FC_R_DELTA_UNREADABLE
+from .final_check import R_NO_OPEN_OBJECTIONS as FC_R_NO_OPEN_OBJECTIONS
+from .final_check import DeltaFacts, check_delta
+from .final_check_driver import (
+    Entry,
+    FinalCheckPorts,
+    HeadCi,
+    ModelInterruptedError,
+    ModelReply,
+    ModelUnavailableError,
+    Prepared,
+    Refused,
+    run_final_check,
+)
+from .final_check_material import (
+    build_prompt,
+    ledger_refusal,
+    open_objection_set,
+    split_hunks,
+)
+from .final_check_store import FinalCheckStore
 from .gate_input.build import build_widened_input
 from .gate_input.capacity import (
     WidenedInputSettings,
@@ -103,7 +126,7 @@ from .gate_input.capacity import (
     require_within_capacity,
 )
 from .gate_input.syntax_client import SyntaxUnitsClient
-from .interdiff import build_interdiff, special_changes_differ
+from .interdiff import Interdiff, build_interdiff, special_changes_differ
 from .n3_routing import (
     N3Request,
     TierDecision,
@@ -153,6 +176,7 @@ from .pr_scope import (
 )
 from .preflight import TRACE_READ_LIMIT, TurnRowReader, attest_turn
 from .principles import (
+    CODEX_BACKEND,
     CODEX_OUTPUT_RESERVE_TOKENS,
     N3_CONFIG_PATH,
     NAYSAYER_MODEL_TIER,
@@ -181,7 +205,7 @@ from .review_rounds import (
     log_round,
     read_objection_block,
 )
-from .settled_ledger import build_ledger, count_hits
+from .settled_ledger import author_answers, build_ledger, count_hits
 
 logger = logging.getLogger(__name__)
 
@@ -2615,6 +2639,17 @@ _ADR_POINTER_TIMEOUT_SECONDS = _DEFAULT_TIMEOUT_SECONDS / 2
 # room for slow reads, while a wedged ledger cannot hold a review open for long.
 _ATTEST_DEADLINE_SECONDS = 30.0
 
+#: How long a final check waits for the per-PR lock another run of the same PR holds (design v5
+#: §1): that run's model call, its backend read-back, and the outbox wait plus POST retries.
+_FINAL_CHECK_PR_LOCK_TIMEOUT_S = LEXORA_BACKEND_TIMEOUT_SECONDS + _ATTEST_DEADLINE_SECONDS + 660.0
+
+
+def _blocking_count(body: str | None) -> str:
+    """One round's blocking count for the decision card; ``?`` when the block is unreadable."""
+    report = parse_objections(body or "")
+    return "?" if report.status is ObjectionParse.MISSING else str(len(report.blocking))
+
+
 # ``max_tokens`` for pass 2. Deliberately smaller than pass 1 because pass 2's entire
 # legitimate output is a small JSON array (see MAX_POINTER_PAYLOAD_BYTES rationale in
 # :mod:`.pr_review_adr_pointers`). A tighter budget also caps the pathological runaway:
@@ -2853,7 +2888,12 @@ class NaysayerPrReviewDriver:
         widened_input: WidenedInputSettings | None = None,
         syntax_client: SyntaxUnitsClient | None = None,
         review_outbox: ReviewOutbox | None = None,
+        final_check: bool = False,
     ) -> None:
+        # T-pr-gate-cap-final-closure-check v2 §8: the post-cap final check. It acts only when
+        # ``max_review_rounds > 0``, ``shadow`` is off and the outbox is wired
+        # (:meth:`_final_check_active`); otherwise the cap escalation is exactly as before.
+        self._final_check = final_check
         # T-gate-records-submitted-review-id C: where the submitted review ids are recorded.
         # ``None`` records nothing (tests / callers that never submit for real).
         self._outbox = review_outbox
@@ -2988,6 +3028,14 @@ class NaysayerPrReviewDriver:
                 ci_gated=True,
                 adr_pointer_selection=selection,
             )
+
+        # The post-cap final check (T-pr-gate-cap-final-closure-check v5 §2): its state table runs
+        # before the cap and before the head-unchanged skip, so a PR with a final-check claim
+        # never re-enters the normal review. ``None`` = no claim and nothing to start: go on.
+        if self._final_check_active(ci):
+            fc_outcome = await self._final_check_gate(pr, ci, post_critique=post_critique)
+            if fc_outcome is not None:
+                return fc_outcome
 
         # Debounce (cost lever, default off): consult the PR's prior naysayer reviews to (a) skip a
         # re-review of an unchanged head, or (b) cap the re-review rounds — both BEFORE the costly
@@ -4008,6 +4056,302 @@ class NaysayerPrReviewDriver:
             would_cap=would_cap,
             adr_pointer_selection=selection,
         )
+
+    # ─── The post-cap final check (T-pr-gate-cap-final-closure-check) ──────────────────────
+
+    def _final_check_active(self, ci: CiStatus) -> bool:
+        """v2 §8: on only with the setting, a cap, enforcing mode, a wired outbox and a head."""
+        return (
+            self._final_check
+            and self._max_review_rounds > 0
+            and not self._shadow
+            and self._outbox is not None
+            and ci.head_sha is not None
+        )
+
+    async def _final_check_gate(
+        self, pr: PrRef, ci: CiStatus, *, post_critique: PostCritique
+    ) -> PrReviewOutcome | None:
+        """Run the final check's state table and, at the cap, the entry table (v2 §1, v5 §2/§4).
+
+        Entry (cap hit, CI green — the L1 gate above already answered every other CI state):
+
+        * H ≠ L and L went out through the outbox (v5 §4) → start the final check (one claim);
+        * H ≠ L and L is not in the outbox (capped before the outbox was wired) → ``None``: the
+          cap escalation below, as before;
+        * H = L and L is APPROVED → the prior APPROVE is re-emitted (the head-unchanged skip);
+        * H = L and L is CHANGES_REQUESTED → a COMMENT hold that names no claim: the final
+          check waits for a fix push (a critique-less RC is never re-posted, msg-4802 C-1).
+
+        A failed strict read of the reviews raises: the gate stops loudly (v6 §1). Every input
+        below comes from the one strict snapshot the driver reads under the per-PR lock (pinned by
+        tests/test_final_check_gate.py::test_cap_hit_new_head_runs_final_check_and_approves).
+        """
+        assert self._outbox is not None and ci.head_sha is not None
+        head = ci.head_sha
+        store = FinalCheckStore(
+            self._outbox,
+            pr_lock_timeout_s=_FINAL_CHECK_PR_LOCK_TIMEOUT_S,
+            sleep=self._sleep,
+        )
+        prior: list[ReviewInfo] = []
+        verdicts: list[ReviewInfo] = []
+        posted: list[str] = []
+
+        async def entry(reviews: Sequence[ReviewInfo]) -> Entry:
+            prior[:] = [r for r in reviews if r.login == self._review_login]
+            verdicts[:] = sorted(
+                (r for r in prior if r.state in _VERDICT_STATES), key=lambda r: r.submitted_at or ""
+            )
+            on_head = [v for v in verdicts if v.commit_id == head]
+            latest_on_head = on_head[-1].review_id if on_head else None
+            last = verdicts[-1] if verdicts else None
+            if self._max_review_rounds > len(verdicts) or last is None or not last.commit_id:
+                return Entry(False, latest_on_head)
+            if last.commit_id == head:
+                return Entry(False, latest_on_head)
+            recorded = await store.l_recorded(
+                pr=pr.slug, head_sha=last.commit_id, review_id=last.review_id
+            )
+            return Entry(recorded, latest_on_head)
+
+        async def post(outcome: str, body: str) -> None:
+            event = ReviewEvent.APPROVE if outcome == FC_OUTCOME_APPROVE else ReviewEvent.COMMENT
+            receipt = await self._post_and_submit(
+                pr,
+                verdict=event,
+                body=append_marker(body, _not_attempted_selection()),
+                head_sha=head,
+                post_critique=post_critique,
+            )
+            posted.append(receipt.body)
+
+        async def prepare() -> Prepared | Refused:
+            return await self._final_check_material(pr, ci, verdicts[-1], verdicts)
+
+        async def recheck() -> HeadCi:
+            now = await self._github.fetch_ci_status(pr)
+            return HeadCi(now.head_sha, now.state is CiState.SUCCESS)
+
+        async def fetch() -> list[ReviewInfo]:
+            return await self._github.fetch_pr_reviews_strict(pr)
+
+        result = await run_final_check(
+            pr=pr.slug,
+            pr_slug=pr.slug,
+            head_sha=head,
+            ci_success=ci.state is CiState.SUCCESS,
+            gate_login=self._review_login,
+            store=store,
+            ports=FinalCheckPorts(fetch, prepare, self._final_check_call, recheck, post, entry),
+        )
+        latest = verdicts[-1] if verdicts else None
+        if result is None:
+            if (
+                self._max_review_rounds > len(verdicts)
+                or latest is None
+                or latest.commit_id != head
+            ):
+                return None
+            if latest.state == "APPROVED":
+                skip = self._skip_unchanged_response(pr, ci, prior)
+                if skip is not None:
+                    return await self._emit_head_unchanged_skip(
+                        ci, skip=skip, post_critique=post_critique
+                    )
+                return None
+            body = (
+                f"Naysayer final check for {pr.slug}: the review-round cap is reached and the "
+                f"head ({head[:12]}) has not changed since the last review. The final check "
+                f"runs once, on the next head that answers the open objections.\n\n"
+                f"VERDICT: COMMENT"
+            )
+            await post("hold", body)
+            return self._final_check_outcome(ci, ReviewEvent.COMMENT, posted[-1], fresh=True)
+        if result.action == "restore_approval":
+            note = (
+                f"Naysayer final check for {pr.slug}: the final APPROVE for head {head[:12]} "
+                f"stands (claim {result.claim_id})."
+            )
+            return self._final_check_outcome(ci, ReviewEvent.APPROVE, note, fresh=False)
+        if result.action == "revisit_human":
+            note = f"Naysayer final check for {pr.slug}: waiting on the human (already notified)."
+            return self._final_check_outcome(ci, ReviewEvent.COMMENT, note, fresh=False)
+        event = ReviewEvent.APPROVE if result.outcome == FC_OUTCOME_APPROVE else ReviewEvent.COMMENT
+        return self._final_check_outcome(
+            ci, event, posted[-1] if posted else "", fresh=result.action == "ran"
+        )
+
+    def _final_check_outcome(
+        self, ci: CiStatus, verdict: ReviewEvent, body: str, *, fresh: bool
+    ) -> PrReviewOutcome:
+        """The one outcome site of the final check. ``fresh`` (a judgment made in this run, or the
+        hold) carries today's principles version; a re-emitted earlier decision carries none,
+        the same contract as the replay and head-unchanged paths."""
+        return PrReviewOutcome(
+            verdict=verdict,
+            body=body,
+            ci_state=ci.state,
+            head_sha=ci.head_sha,
+            principles_version=principles_version() if fresh else None,
+            rounds_capped=True,
+            adr_pointer_selection=_not_attempted_selection(),
+        )
+
+    async def _final_check_material(
+        self, pr: PrRef, ci: CiStatus, latest: ReviewInfo, verdicts: list[ReviewInfo]
+    ) -> Prepared | Refused:
+        """The open objection set, the L→H delta and the prompt, or the reason one is incomplete
+        (v2 §2/§3, v3 §2/§3/§4, v5 §5, v6 §5). Nothing here calls the model."""
+        head = ci.head_sha or ""
+        last = latest.commit_id or ""
+        report = parse_objections(latest.body or "")
+        facts: dict[str, Any] = {
+            "L": last[:12],
+            "H": head[:12],
+            "L verdict": latest.state,
+            "CI": ci.state.value,
+            "update": "L→H observed",
+            "blocking per round": ", ".join(_blocking_count(v.body) for v in verdicts),
+        }
+        try:
+            base_ref, _diff_head = await self._github.fetch_pr_base_and_head(pr)
+            delta_facts, interdiff = await self._final_check_delta(pr, base_ref, last, head)
+        except GitHubHTTPError as exc:
+            return Refused(FC_R_DELTA_UNREADABLE, dict(facts, delta=f"compare unreadable ({exc})"))
+        if latest.state == "APPROVED":
+            changed = bool(interdiff is not None and interdiff.text)
+            reason = FC_R_CHANGED_AFTER_APPROVE if changed else FC_R_NO_OPEN_OBJECTIONS
+            return Refused(reason, facts)
+        objections = None if report.status is ObjectionParse.MISSING else report.objections
+        oset = open_objection_set(
+            body=latest.body or "",
+            round_number=len(verdicts),
+            objections=objections,
+            partial=False,
+        )
+        if oset.refused is not None:
+            return Refused(oset.refused, facts)
+        body_read = await self._read_pr_body(pr)
+        answers = author_answers(body_read.body) if body_read.body is not None else None
+        for obj in oset.objections:
+            gate_side = " ".join(_defang_prior(oset.evidence.get(obj.obj_id, "")).split())[:200]
+            if answers is None:
+                author = "取得不能"
+            elif obj.obj_id in answers:
+                author = f"採用={answers[obj.obj_id].adoption}"
+            else:
+                author = "回答なし"
+            facts[obj.obj_id] = f"gate: {gate_side} / author: {author}"
+        try:
+            ledger = build_ledger(
+                [v.body or "" for v in verdicts], body_read.body, defang=_defang_prior
+            ).rendered
+        except Exception as exc:  # the ledger reader never raises on content; a bug is unreadable
+            logger.warning("final check: ledger for %s failed (%s)", pr.slug, exc)
+            ledger_text: str | None = None
+        else:
+            ledger_text = ledger
+        refused = ledger_refusal(ledger_text)
+        if refused is not None:
+            return Refused(refused, facts)
+        assert ledger_text is not None
+        text = interdiff.text if interdiff is not None else None
+        examined = interdiff.examined if interdiff is not None else frozenset()
+        bad = check_delta(delta_facts, interdiff_text=text, examined=examined)
+        if bad is not None:
+            return Refused(bad[0], dict(facts, delta=bad[1]))
+        assert text is not None
+        hunks, hunkless = split_hunks(text)
+        if hunkless or not hunks:
+            detail = f"no hunk: {', '.join(hunkless[:5])}" if hunkless else "no hunk"
+            return Refused(FC_R_DELTA_UNREADABLE, dict(facts, delta=detail))
+        prompt = build_prompt(
+            pr_slug=pr.slug,
+            ledger=ledger_text,
+            objections=oset.objections,
+            evidence=oset.evidence,
+            hunks=hunks,
+        )
+        if isinstance(prompt, str):
+            return Refused(prompt, facts)
+        return Prepared(*prompt, oset.objections, [ref for ref, _ in hunks], facts)
+
+    async def _final_check_delta(
+        self, pr: PrRef, base_ref: str, last: str, head: str
+    ) -> tuple[DeltaFacts, Interdiff | None]:
+        """Read what :func:`~.final_check.check_delta` judges. GitHub errors propagate."""
+        status = await self._github.fetch_compare_status(pr.owner, pr.repo, last, head)
+        then = await self._github.fetch_compare_facts(pr.owner, pr.repo, base_ref, last)
+        now = await self._github.fetch_compare_facts(pr.owner, pr.repo, base_ref, head)
+        span = await self._github.fetch_compare_facts(pr.owner, pr.repo, last, head)
+        facts = DeltaFacts(
+            prev_merge_base=then.merge_base_sha or None,
+            now_merge_base=now.merge_base_sha or None,
+            prev_is_ancestor=status == "ahead",
+            lists_complete=then.complete and now.complete and span.complete,
+            range_files=frozenset(span.paths),
+            special_changes=(),
+        )
+        if facts.prev_merge_base != facts.now_merge_base or not facts.lists_complete:
+            return facts, None  # check_delta names the reason; nothing more is read
+        then_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, last)
+        now_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, head)
+        facts = replace(facts, special_changes=special_changes_differ(then_diff, now_diff))
+
+        async def read_at(path: str, ref: str) -> str | None:
+            return await self._github.fetch_file_at(pr, path=path, ref=ref)
+
+        built = await build_interdiff(
+            read_at,
+            prev_base=then.merge_base_sha,
+            prev_head=last,
+            now_base=now.merge_base_sha,
+            now_head=head,
+            prev_paths=then.paths,
+            now_paths=now.paths,
+        )
+        return facts, (built if built.text is not None else None)
+
+    async def _final_check_call(self, system_prompt: str, user_prompt: str) -> ModelReply:
+        """One call to the naysayer tier, no retry, no fallback (msg-12781), and the backend that
+        answered read back from the cost rows — fail-closed here, unlike the normal gate's log
+        line (v3 §1, v4 §5): an unread backend is ``None``, which the driver refuses."""
+        trace_id = new_ulid()
+        try:
+            completion = await self._lexora.chat_completion(
+                model=NAYSAYER_MODEL_TIER,
+                messages=[
+                    ChatMessage(role="system", content=system_prompt),
+                    ChatMessage(role="user", content=user_prompt),
+                ],
+                max_tokens=min(self._max_tokens, CODEX_OUTPUT_RESERVE_TOKENS),
+                trace_id=trace_id,
+            )
+        except LexoraTimeoutError as exc:
+            raise ModelInterruptedError(str(exc)) from exc
+        except LexoraHTTPError as exc:
+            if exc.status_code is None:
+                raise ModelInterruptedError(str(exc)) from exc
+            raise ModelUnavailableError(str(exc)) from exc
+        backend: str | None = None
+        if self._turn_rows is not None:
+            try:
+                record = await asyncio.wait_for(
+                    attest_turn(
+                        route=self._attest_route,
+                        tier=NAYSAYER_MODEL_TIER,
+                        allowed=frozenset({CODEX_BACKEND}),
+                        trace_id=trace_id,
+                        read_rows=self._turn_rows,
+                        sleep=self._sleep,
+                    ),
+                    timeout=_ATTEST_DEADLINE_SECONDS,
+                )
+                backend = record.backend
+            except Exception as exc:  # fail-closed: no proven backend, the answer is refused
+                logger.warning("final check: backend read-back failed (%s)", exc)
+        return ModelReply(completion.content or "", backend)
 
     @staticmethod
     def _latest_verdict_review(prior: list[ReviewInfo]) -> ReviewInfo | None:
