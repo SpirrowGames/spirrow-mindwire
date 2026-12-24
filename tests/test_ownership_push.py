@@ -377,9 +377,11 @@ def test_b_output_matches_the_reviewing_example() -> None:
     [
         (
             "T-example-confirmed",
+            # The relay is written out independently of the fixture (PR-gate round 2
+            # advisory 1): drifting the fixture's pr or evidence_head reds this test.
             lambda e: relay(
-                e["body"]["evidence"][0]["pr"],
-                e["body"]["evidence"][0]["evidence_head"],
+                "SpirrowGames/spirrow-magickit#213",
+                "15bb74e27d04e17b077429713d39305186ea6197",
                 "NEXT: Heisenberg",
                 e["msg_id"],
             ),

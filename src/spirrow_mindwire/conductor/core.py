@@ -930,8 +930,8 @@ class Conductor:
         self._continuation: tuple[ContinueVerdict, ContinuePlan] | None = None
         self._thread_ref = thread_ref
         # B5 (T-conductor-pushes-ownership-evidence): one single ownership PUT per routed head.
-        # ``None`` (the default) sends nothing. The caller builds one pusher per tick, so its
-        # stop-after-first-failure state is per tick.
+        # ``None`` (the default) sends nothing. The caller builds one pusher per conductor
+        # run, so its stop-after-first-failure state lasts one conductor run.
         self._ownership_pusher = ownership_pusher
         # The tags of the last ``chatroom_get_thread`` read (None until one succeeds or when
         # the response carries none) — handed to every event for the naysayer's N-3 routing.
