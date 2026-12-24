@@ -9,8 +9,8 @@
 # Exit 10 carries one of exactly four stop reasons, on an output line `stop-reason=<reason>`:
 #   inflight-row             — a row is still in the inflight ledger after recovery. The only
 #                              values it may show are the executor name and the run id.
-#   marker-absent            — the `*` marker is not there.
-#   marker-corrupt           — the `*` marker cannot be read.
+#   marker-absent            — the `*` marker with reason=absent (or no inflight file at all).
+#   marker-corrupt           — the `*` marker with reason=corrupt, or an unreadable inflight file.
 #   remote-ledger-unreadable — state/remote-dispatch-ledger.json cannot be read.
 # Exit 10 with no recognised reason, and any other non-zero exit, still stop the launch; their log
 # line names only the exit code (no command output is echoed, so no value can leak through it).
