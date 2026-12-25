@@ -18,8 +18,11 @@ from spirrow_mindwire.decision_request.claude_code import (
     ClaudeCodeComposer,
     SubprocessResult,
 )
-from spirrow_mindwire.decision_request.cli import _apply_tier_c_substitution, compose_once
-from spirrow_mindwire.decision_request.v4_answer import TIER_C_SUBSTITUTED_REASON
+from spirrow_mindwire.decision_request.cli import (
+    _head_is_tier_c,
+    _refuse_refer_back_on_tier_c,
+    compose_once,
+)
 from spirrow_mindwire.decision_request.value_objects import (
     ComposerStatus,
     DecisionRequestEnvelope,
@@ -32,6 +35,8 @@ class _Runner:
     def __init__(self, answer: dict[str, Any]) -> None:
         self.answer = answer
         self.argv: list[str] = []
+        self.input_bytes = b""
+        self.calls = 0
 
     def __call__(
         self,
@@ -43,6 +48,8 @@ class _Runner:
         env: dict[str, str],
     ) -> SubprocessResult:
         self.argv = argv
+        self.input_bytes = input_bytes
+        self.calls += 1
         payload = {"result": json.dumps(self.answer), "total_cost_usd": 0.01}
         return SubprocessResult(0, json.dumps(payload).encode("utf-8"), b"")
 
@@ -84,8 +91,11 @@ REFER: dict[str, Any] = {
 }
 
 
-def _envelope(answer: dict[str, Any], version: str) -> DecisionRequestEnvelope:
+def _envelope(
+    answer: dict[str, Any], version: str, *, tier_c: bool = False
+) -> DecisionRequestEnvelope:
     composer = ClaudeCodeComposer(runner=_Runner(answer), cwd=".", prompt_version=version)
+    composer.head_tier_c = tier_c
     return compose_once(composer, _request())
 
 
@@ -138,7 +148,6 @@ def test_refer_back_answer_becomes_referred_envelope() -> None:
     assert env.extras["refer_back_kind"] == "means_only"
     assert env.extras["refer_back_goal"] == "msg-1"
     assert env.extras["refer_back_reason"].startswith("Frames vs wall time")
-    assert env.extras["refer_back_tier_c_substituted"] == "false"
     # Round-trips through the on-disk shape.
     assert DecisionRequestEnvelope.from_json(env.to_json()) == env
 
@@ -148,52 +157,102 @@ def test_invalid_refer_back_is_an_error() -> None:
     assert env.composer_status is ComposerStatus.ERROR
 
 
-class TestTierCSubstitution:
-    def _referred(self, kind: str = "means_only") -> DecisionRequestEnvelope:
+NO_REC_TIER_C: dict[str, Any] = dict(
+    HUMAN,
+    recommendation=None,
+    recommendation_reason=None,
+    recommendation_absent={"kind": "tier_c_unwritable", "reason": "no tail fact favours one"},
+)
+
+TIER_C_HEAD = "Which measure?\nASK: pick one\nTIER-C: cost\nNEXT: human"
+
+
+class TestHeadTierC:
+    """msg-13958 option (i): the head's Tier-C status is read before the call and a
+    Tier-C question is never sent back (question etiquette v1.2 §0/§6)."""
+
+    def test_head_reading_uses_the_conductor_reader_and_unread_is_tier_c(self) -> None:
+        assert _head_is_tier_c(TIER_C_HEAD) is True
+        assert _head_is_tier_c("Which measure?\nNEXT: human") is False
+        assert _head_is_tier_c(None) is True
+
+    @pytest.mark.parametrize("kind", ["means_only", "needs_supplement"])
+    def test_tier_c_head_turns_both_refer_back_kinds_into_error(self, kind: str) -> None:
+        answer = dict(REFER, kind=kind)
+        assert _envelope(answer, "4").composer_status is ComposerStatus.REFERRED
+        env = _envelope(answer, "4", tier_c=True)
+        # Was REFERRED (means_only -> needs_supplement) before msg-13958; now ERROR.
+        assert env.composer_status is ComposerStatus.ERROR
+        assert env.output is None
+        assert "refer_back_kind" not in env.extras
+
+    @pytest.mark.parametrize("kind", ["means_only", "needs_supplement"])
+    def test_referred_envelope_on_a_tier_c_head_becomes_error(self, kind: str) -> None:
         env = _envelope(dict(REFER, kind=kind), "4")
-        assert env.composer_status is ComposerStatus.REFERRED
-        return env
+        out = _refuse_refer_back_on_tier_c(env, tier_c=True)
+        assert out.composer_status is ComposerStatus.ERROR
+        assert out.output is None
+        assert out.error and "Tier-C" in out.error and kind in out.error
+        assert not any(k.startswith("refer_back_") for k in out.extras)
+        assert "composer_route" not in out.extras
+        # A plain head keeps the refer-back exactly.
+        assert _refuse_refer_back_on_tier_c(env, tier_c=False) == env
 
-    def test_tier_c_head_turns_means_only_into_needs_supplement(self) -> None:
-        head = "Which measure?\nASK: pick one\nTIER-C: cost\nNEXT: human"
-        out = _apply_tier_c_substitution(self._referred(), head)
-        assert out.extras["refer_back_kind"] == "needs_supplement"
-        assert out.extras["refer_back_tier_c_substituted"] == "true"
-        # PR #720 gate round 1, Obj-1-10: the diagnostic names the kind in force.
-        assert out.error == "referred back to the agents (needs_supplement)"
-        assert "means_only" not in (out.error or "")
-        assert out.extras["refer_back_goal"] == "msg-1"
-        # PR #721 gate round 1, Obj-1-1: the model's means_only reason is not carried over.
-        assert out.extras["refer_back_reason"] == TIER_C_SUBSTITUTED_REASON
-
-    def test_plain_head_keeps_means_only(self) -> None:
-        env = self._referred()
-        assert _apply_tier_c_substitution(env, "Which measure?\nNEXT: human") == env
-
-    def test_unread_head_is_treated_as_tier_c(self) -> None:
-        out = _apply_tier_c_substitution(self._referred(), None)
-        assert out.extras["refer_back_kind"] == "needs_supplement"
-        # PR #721 gate round 2, Obj-2-1: the reason must not claim the head IS Tier-C,
-        # only that it has to be treated as such.
-        reason = out.extras["refer_back_reason"]
-        assert reason == TIER_C_SUBSTITUTED_REASON
-        assert "must be treated as Tier-C" in reason
-        assert "cannot be ruled out" in reason
-        assert "is Tier-C" not in reason
-
-    def test_needs_supplement_and_non_referred_are_untouched(self) -> None:
-        env = self._referred("needs_supplement")
-        assert _apply_tier_c_substitution(env, None) == env
+    def test_non_referred_envelopes_are_untouched(self) -> None:
         ok = _envelope(HUMAN, "4")
-        assert _apply_tier_c_substitution(ok, None) == ok
+        assert _refuse_refer_back_on_tier_c(ok, tier_c=True) == ok
+        bad = _envelope(dict(REFER, goal_msg_id="msg-404"), "4")
+        assert _refuse_refer_back_on_tier_c(bad, tier_c=True) == bad
+
+    def test_tier_c_card_without_recommendation_reaches_the_person_flagged(self) -> None:
+        env = _envelope(NO_REC_TIER_C, "4", tier_c=True)
+        assert env.composer_status is ComposerStatus.OK
+        assert env.output is not None and env.output.recommendation is None
+        assert env.extras["recommendation_absent_kind"] == "tier_c_unwritable"
+        assert env.extras["recommendation_shortfall"] == "true"
+        assert env.extras["recommendation_absent_reason"] == "no tail fact favours one"
+        assert DecisionRequestEnvelope.from_json(env.to_json()) == env
+
+    def test_not_needed_card_on_a_plain_head_is_recorded_not_counted(self) -> None:
+        answer = dict(
+            NO_REC_TIER_C,
+            recommendation_absent={"kind": "not_needed", "reason": "asks only for a token"},
+        )
+        env = _envelope(answer, "4")
+        assert env.composer_status is ComposerStatus.OK
+        assert env.extras["recommendation_absent_kind"] == "not_needed"
+        assert env.extras["recommendation_shortfall"] == "false"
+
+    def test_plain_head_without_recommendation_is_still_an_error(self) -> None:
+        env = _envelope(NO_REC_TIER_C, "4")
+        assert env.composer_status is ComposerStatus.ERROR
+
+    @pytest.mark.parametrize("tier_c", [True, False])
+    def test_tier_c_reaches_the_v4_user_prompt(self, tier_c: bool) -> None:
+        runner = _Runner(HUMAN)
+        composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="4")
+        composer.head_tier_c = tier_c
+        compose_once(composer, _request())
+        assert f"tier_c: {'true' if tier_c else 'false'}".encode() in runner.input_bytes
+
+    def test_v3_user_prompt_and_result_ignore_head_tier_c(self) -> None:
+        plain, marked = _Runner(HUMAN), _Runner(HUMAN)
+        a = ClaudeCodeComposer(runner=plain, cwd=".")
+        b = ClaudeCodeComposer(runner=marked, cwd=".")
+        b.head_tier_c = True
+        env_a, env_b = compose_once(a, _request()), compose_once(b, _request())
+        assert plain.input_bytes == marked.input_bytes
+        assert b"tier_c:" not in plain.input_bytes
+        assert env_a.output == env_b.output and env_a.composer_status == env_b.composer_status
 
 
 def test_cli_capped_head_without_raw_body_is_treated_as_tier_c(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # PR #720 gate round 1, Obj-1-4: the fetcher returns no raw (pre-cap) head body, and
-    # the capped body has lost the trailing TIER-C marker. The head cannot be cleared, so
-    # means_only must still become needs_supplement.
+    # the capped body has lost the trailing TIER-C marker. The head cannot be cleared, so it
+    # is Tier-C: the composer is told so, and a refer-back answer becomes ERROR (msg-13958;
+    # before that it became a needs_supplement refer-back).
     from io import StringIO
 
     from spirrow_mindwire.decision_request import claude_code as cc_mod
@@ -229,10 +288,8 @@ def test_cli_capped_head_without_raw_body_is_treated_as_tier_c(
     )
     assert rc == 0
     row = json.loads(capsys.readouterr().out)
-    assert row["composer_status"] == "referred"
-    assert row["extras"]["refer_back_kind"] == "needs_supplement"
-    assert row["extras"]["refer_back_tier_c_substituted"] == "true"
-    assert row["error"] == "referred back to the agents (needs_supplement)"
+    assert row["composer_status"] == "error"
+    assert "refer_back_kind" not in row["extras"]
 
 
 def test_cli_prompt_version_choices_follow_the_registry(

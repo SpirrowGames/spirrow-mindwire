@@ -57,7 +57,7 @@ from .exceptions import (
     DecisionComposerReferredBackError,
     DecisionComposerTimeoutError,
 )
-from .v4_answer import ReferBack, validate_v4_answer
+from .v4_answer import HumanCard, ReferBack, validate_v4_card
 from .value_objects import (
     DecisionOption,
     DecisionRequestInput,
@@ -410,6 +410,12 @@ class ClaudeCodeComposer:
         self._cwd = cwd if cwd is not None else tempfile.gettempdir()
         self._runner = runner if runner is not None else _default_runner
         self.last_extras = {}
+        self.head_tier_c = False
+        """Whether the head is Tier-C, as the CLI read it with the conductor's own
+        ``declares_tier_c`` before the call (msg-13958 option (i); an unreadable head is
+        Tier-C). Used on the v4 path only: it goes into the user prompt and into
+        :func:`.v4_answer.validate_v4_card`; v3 ignores it. Pinned by
+        ``tests/test_v4_composer.py::TestHeadTierC``."""
 
     # ---- public API ------------------------------------------------------- #
 
@@ -526,18 +532,25 @@ class ClaudeCodeComposer:
 
         if self._prompt_version == "3":
             return _shape_composer_answer(answer, tail_used=len(request.tail))
-        verdict = validate_v4_answer(
+        verdict = validate_v4_card(
             answer,
             tail_msg_ids={m.msg_id for m in request.tail},
             tail_used=len(request.tail),
+            tier_c=self.head_tier_c,
         )
-        # The Tier-C substitution (v4_answer.substitute_for_tier_c) needs the head's full
-        # body, which only the CLI holds (the tail body may be capped); the CLI applies it.
         if isinstance(verdict, ReferBack):
             self.last_extras["composer_route"] = "refer_back"
             raise DecisionComposerReferredBackError(verdict)
+        assert isinstance(verdict, HumanCard)
         self.last_extras["composer_route"] = "human"
-        return verdict
+        absent = verdict.recommendation_absent
+        if absent is not None:
+            # The audit record of a card with no recommendation (msg-13952): kind 1 is
+            # counted as a shortfall, kind 2 is recorded but not counted.
+            self.last_extras["recommendation_absent_kind"] = absent.kind
+            self.last_extras["recommendation_absent_reason"] = absent.reason
+            self.last_extras["recommendation_shortfall"] = "true" if absent.shortfall else "false"
+        return verdict.output
 
     # ---- prompt helpers --------------------------------------------------- #
 
@@ -569,6 +582,9 @@ class ClaudeCodeComposer:
                 f"stop_reason={request.stop_reason}, rounds={request.rounds}"
             ),
         ]
+        if self._prompt_version != "3":
+            # v4 path only: v3's user prompt stays byte-for-byte as it was (msg-13959).
+            header_lines.append(f"tier_c: {'true' if self.head_tier_c else 'false'}")
         header = "\n".join(header_lines)
 
         if request.tail:
