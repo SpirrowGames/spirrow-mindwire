@@ -445,15 +445,101 @@ async def test_cancel_during_reread_writes_row_and_reraises() -> None:
     conductor._stop_origin = ("m1", "design\n\nNEXT: Einstein")
     conductor._stop(0, StopReason.EMPTY, "m1", 0, 0)
 
-    async def cancelled() -> Any:
-        raise asyncio.CancelledError
+    reader_cancelled = asyncio.Event()
 
-    conductor._read_thread_for_stop = cancelled  # type: ignore[method-assign]
+    async def blocking() -> Any:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            reader_cancelled.set()
+            raise
+
+    conductor._read_thread_for_stop = blocking  # type: ignore[method-assign]
+    parent = asyncio.ensure_future(conductor._finalize_stop_row())
+    await asyncio.sleep(0.01)
+    parent.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await conductor._finalize_stop_row()
+        await parent
     (row,) = sink.lines
     assert row["observation_missing_reason"] == "stop_read_failed"
     assert conductor._pending_stop_row is None
+    await asyncio.wait_for(reader_cancelled.wait(), timeout=1.0)  # the cancel reached the read
+    await asyncio.sleep(0)
+    assert not conductor._stop_reread_tasks
+    assert len(sink.lines) == 1
+
+
+def _slow_cancel_reader(
+    *, cleanup_s: float, answer_after_cancel: bool
+) -> tuple[Any, dict[str, bool]]:
+    import asyncio
+
+    state = {"ended": False}
+
+    async def reader() -> Any:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(cleanup_s)  # slow to release after the cancel
+            state["ended"] = True
+            if answer_after_cancel:
+                return [], 0, None  # suppresses the cancel and "succeeds" after the deadline
+            raise
+        return [], 0, None
+
+    return reader, state
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer_after_cancel", [False, True])
+async def test_reread_timeout_bounds_a_slow_to_cancel_reader(
+    monkeypatch: pytest.MonkeyPatch, answer_after_cancel: bool
+) -> None:
+    import asyncio
+    import time
+
+    from spirrow_mindwire.conductor import core
+
+    monkeypatch.setattr(core, "STOP_REREAD_TIMEOUT_S", 0.05)
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    reader, state = _slow_cancel_reader(cleanup_s=0.5, answer_after_cancel=answer_after_cancel)
+    conductor._read_thread_for_stop = reader  # type: ignore[method-assign]
+    started = time.monotonic()
+    outcome = await conductor.run()
+    elapsed = time.monotonic() - started
+    assert outcome.stop_reason is StopReason.HUMAN
+    assert elapsed < 0.4  # did not wait for the 0.5 s cancel cleanup
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+    assert not state["ended"]
+    await asyncio.sleep(0.7)
+    assert state["ended"] and not conductor._stop_reread_tasks
+    assert len(sink.lines) == 1
+
+
+@pytest.mark.anyio
+async def test_reread_result_after_deadline_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from spirrow_mindwire.conductor import core
+
+    monkeypatch.setattr(core, "STOP_REREAD_TIMEOUT_S", 0.05)
+    mcp, _ = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, _ScriptedDispatcher(mcp, {}), sink)
+    conductor._stop_origin = ("m1", "design\n\nNEXT: Einstein")
+    conductor._stop(0, StopReason.EMPTY, "m1", 0, 0)
+    reader, state = _slow_cancel_reader(cleanup_s=0.05, answer_after_cancel=True)
+    conductor._read_thread_for_stop = reader  # type: ignore[method-assign]
+    await conductor._finalize_stop_row()
+    await asyncio.sleep(0.2)
+    assert state["ended"]
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
 
 
 class _ShapedMcp(_CountingMcp):

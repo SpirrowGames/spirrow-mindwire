@@ -1150,6 +1150,9 @@ class Conductor:
         # The R-stop row built by ``_stop`` and written once by ``_finalize_stop_row`` after one
         # re-read (msg-13890 §1); ``None`` when there is no row waiting.
         self._pending_stop_row: dict[str, Any] | None = None
+        #: Re-read tasks still running after a bounded wait gave up on them; held so they are
+        #: not collected mid-flight, dropped by :meth:`_collect_stop_reread` when they end.
+        self._stop_reread_tasks: set[asyncio.Future[Any]] = set()
         # Why G3 closed carve-out ③ on the last ``_route`` (``None`` = G3 did not close it); read
         # by the guard-(i) redirect notice so the human can tell a Jev veto from an internal fault.
         self._g3_close_reason: str | None = None
@@ -6512,9 +6515,7 @@ class Conductor:
         read: tuple[list[dict[str, Any]], int | None, str | None] | None = None
         try:
             try:
-                read = await asyncio.wait_for(
-                    self._read_thread_for_stop(), timeout=STOP_REREAD_TIMEOUT_S
-                )
+                read = await self._bounded_stop_reread()
             except Exception as exc:  # includes the re-read timeout
                 logger.warning("stop ledger: re-read failed: %s", type(exc).__name__)
                 read = None
@@ -6542,6 +6543,45 @@ class Conductor:
             logger.warning("stop ledger: observation failed: %s", exc)
             row["observation_missing_reason"] = OBSERVATION_FAILED
         self._append_stop_row(row)
+
+    async def _bounded_stop_reread(
+        self,
+    ) -> tuple[list[dict[str, Any]], int | None, str | None]:
+        """Run :meth:`_read_thread_for_stop` as its own task, waited on for at most
+        :data:`STOP_REREAD_TIMEOUT_S` (PR #758 gate round 1 Obj 3, Einstein Obj-29-1).
+
+        The wait does not depend on the read honouring cancellation: on timeout the task is asked
+        to cancel and :class:`TimeoutError` is raised at once, and a result the task produces
+        afterwards is never used. A cancel of the caller also asks the task to cancel and is
+        re-raised. Either way the task stays referenced in ``_stop_reread_tasks`` until it ends,
+        and its outcome is collected there. A read task that ends cancelled by itself is a failed
+        read (:class:`RuntimeError`), not a cancel of the caller. Pinned by
+        tests/test_conductor_stop_row.py::test_reread_timeout_bounds_a_slow_to_cancel_reader /
+        ::test_reread_result_after_deadline_is_not_used /
+        ::test_cancel_during_reread_writes_row_and_reraises.
+        """
+        task: asyncio.Future[tuple[list[dict[str, Any]], int | None, str | None]] = (
+            asyncio.ensure_future(self._read_thread_for_stop())
+        )
+        self._stop_reread_tasks.add(task)
+        task.add_done_callback(self._collect_stop_reread)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=STOP_REREAD_TIMEOUT_S)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task not in done:
+            task.cancel()
+            raise TimeoutError(f"stop re-read exceeded {STOP_REREAD_TIMEOUT_S}s")
+        if task.cancelled():
+            raise RuntimeError("stop re-read was cancelled")
+        return task.result()
+
+    def _collect_stop_reread(self, task: asyncio.Future[Any]) -> None:
+        """Drop a finished re-read task and consume its outcome, so nothing is left unretrieved."""
+        self._stop_reread_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     def _flush_stop_row_unread(self) -> None:
         """Write a waiting R-stop row without a re-read (the run raised): ``stop_read_failed``."""
