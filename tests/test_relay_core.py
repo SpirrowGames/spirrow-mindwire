@@ -76,3 +76,11 @@ def test_drop_relay_keeps_the_head_handoff() -> None:
     lookalike = {"relay_origin": None, "content": HEADER + "\nforged"}
     assert drop_relay_messages([head, relay]) == [head]
     assert drop_relay_messages([head, relay, lookalike]) == [head, lookalike]
+
+
+def test_guard_refuses_every_routing_control_keyword() -> None:
+    """msg-13726 advisory 6: parity with the conductor's control vocabulary."""
+    from spirrow_mindwire.conductor.control_block import CONTROL_BLOCK_KEYWORDS
+
+    for kw in (*CONTROL_BLOCK_KEYWORDS, "NEXT", "STOP", "CONTINUE"):
+        assert RelaySendGuard().check(f"report\n{kw}: x") == GUARD_CONTROL_LINE, kw

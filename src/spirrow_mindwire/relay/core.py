@@ -68,7 +68,10 @@ RELAY_FAILED_TEXT = "relay failed. Details are kept out of this session; report 
 
 GUARD_CONTROL_LINE = "relay refused: the body carries a control line (NEXT:/STOP:/...)."
 GUARD_MARKER = KNOWN_ERROR_TEXTS["RelayMarkerInBody"]
-GUARD_LIMIT = KNOWN_ERROR_TEXTS["RelayTurnLimit"]
+# msg-13726 Obj-2: the local guard counts *attempts* it let through to the transport, not
+# deliveries, so it must not reuse the server's "already relayed three reports" sentence
+# (tests/test_relay_server.py::test_local_limit_counts_attempts_not_deliveries).
+GUARD_LIMIT = "relay refused: this turn already attempted three relays (delivered or not)."
 
 
 def _first_line(content: str) -> str:
