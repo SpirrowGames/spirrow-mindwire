@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -10,6 +11,8 @@ from spirrow_mindwire.adapters._job_launcher import (
     LauncherEntryError,
     resolve_launcher_entry,
 )
+from spirrow_mindwire.adapters.claude_code_sdk import ClaudeCodeSdkAdapter, ClaudeCodeSdkSpawnError
+from spirrow_mindwire.value_objects import Role
 
 
 def _files(tmp_path: Path) -> tuple[Path, Path]:
@@ -59,3 +62,78 @@ def test_on_never_falls_back(tmp_path: Path) -> None:
     with pytest.raises(LauncherEntryError) as e:
         resolve_launcher_entry("on", launcher=launcher, target_cli=tmp_path / "nope")
     assert e.value.reason == "target_missing"
+
+
+class _NoClient:
+    def __init__(self) -> None:
+        self.options: list[object] = []
+
+    def __call__(self, options: object) -> object:
+        self.options.append(options)
+        raise RuntimeError("stop after options are built")
+
+
+def _spawn(adapter: ClaudeCodeSdkAdapter) -> None:
+    import asyncio
+
+    from spirrow_mindwire.ports import SpawnContext
+    from spirrow_mindwire.value_objects import ThreadRef
+
+    async def _noop(_x: object) -> None:
+        return None
+
+    ctx = SpawnContext(
+        on_reply=_noop, on_event_log=_noop, own_role=Role.IMPLEMENTER, own_instance_id="i"
+    )
+    ref = ThreadRef(project_id="p", thread_id="01JTHREAD", chatroom_uri="mc://t/1")
+    asyncio.run(adapter.spawn(ref, Role.IMPLEMENTER, ctx))
+
+
+def test_adapter_off_keeps_cli_path(tmp_path: Path) -> None:
+    launcher, cli = _files(tmp_path)
+    factory: Any = _NoClient()
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path, cli_path=cli, client_factory=factory, job_launcher_path=launcher
+    )
+    with pytest.raises(ClaudeCodeSdkSpawnError):
+        _spawn(adapter)
+    assert len(factory.options) == 1
+    opts = factory.options[0]
+    assert str(opts.cli_path) == str(cli)
+    assert "M9H_TARGET" not in opts.env
+
+
+def test_adapter_on_routes_cli_path_through_launcher(tmp_path: Path) -> None:
+    launcher, cli = _files(tmp_path)
+    factory: Any = _NoClient()
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path,
+        cli_path=cli,
+        client_factory=factory,
+        job_launcher="on",
+        job_launcher_path=launcher,
+    )
+    with pytest.raises(ClaudeCodeSdkSpawnError):
+        _spawn(adapter)
+    opts = factory.options[0]
+    assert str(opts.cli_path) == str(launcher)
+    assert opts.env["M9H_TARGET"] == str(cli)
+
+
+@pytest.mark.parametrize("which", ["launcher_missing", "invalid_setting"])
+def test_adapter_on_missing_launcher_starts_nothing(tmp_path: Path, which: str) -> None:
+    """F: an unusable explicit "on" builds no client at all, so no default CLI starts."""
+    launcher, cli = _files(tmp_path)
+    launcher.unlink()
+    factory: Any = _NoClient()
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path,
+        cli_path=cli,
+        client_factory=factory,
+        job_launcher="on" if which == "launcher_missing" else "yes",
+        job_launcher_path=launcher,
+    )
+    with pytest.raises(LauncherEntryError) as info:
+        _spawn(adapter)
+    assert info.value.reason == which
+    assert factory.options == []

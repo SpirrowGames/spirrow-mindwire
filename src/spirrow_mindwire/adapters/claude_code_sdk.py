@@ -95,6 +95,7 @@ from ._connect_budget import (
     connect_bounded,
 )
 from ._env_scrub import scrubbed_secret_env
+from ._job_launcher import resolve_launcher_entry
 from ._sdk_result import (
     SdkIsErrorSignal,
     capture_is_error_detail,
@@ -500,8 +501,19 @@ class ClaudeCodeSdkAdapter:
         spawn_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         readonly_mcp: McpToolCaller | None = None,
         deploy_facts: DeployFactsSources | None = None,
+        job_launcher: str | None = None,
+        job_launcher_path: str | Path | None = None,
     ) -> None:
         self._cwd = cwd
+        # M-9i (T-agent-context-redaction-and-post-chokepoint msg-12505/12507): the launcher is
+        # owned here, in the adapter; a role builder only passes the setting. Default ``None`` =
+        # off: the options are exactly what they were before (pinned by
+        # ``tests/test_m9i_job_launcher_entry.py::test_adapter_off_keeps_cli_path``). An
+        # explicit ``"on"`` that cannot be used raises before any client is built, so the
+        # default CLI is never started instead (pinned by
+        # ``tests/test_m9i_job_launcher_entry.py::test_adapter_on_missing_launcher_starts_nothing``).
+        self._job_launcher = job_launcher
+        self._job_launcher_path = job_launcher_path
         # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
         # given, each session gets the in-process ``mindwire-deploy-facts`` server (three read-only
         # tools, fixed fields only) and its tool names in ``allowed_tools``. Only
@@ -554,6 +566,14 @@ class ClaudeCodeSdkAdapter:
                 self._deploy_facts, role=role, on_event=ctx.on_event_log
             )
             allowed_tools.extend(DEPLOY_FACTS_ALLOWED_TOOLS)
+        entry = resolve_launcher_entry(
+            self._job_launcher, launcher=self._job_launcher_path, target_cli=self._cli_path
+        )
+        session_env = scrubbed_secret_env()
+        cli_path = self._cli_path
+        if entry is not None:
+            cli_path = entry.cli_path
+            session_env = {**session_env, **entry.env}
         options = ClaudeAgentOptions(
             cwd=self._cwd,
             # Through a file, as the other two roles do (see ``_command_line``).
@@ -575,10 +595,10 @@ class ClaudeCodeSdkAdapter:
             **session_isolation_kwargs(),
             # I-4 (T-gate-records-submitted-review-id msg-9923): this session holds
             # built-in tools and so a shell; it gets none of the daemon's tokens.
-            env=scrubbed_secret_env(),
+            env=session_env,
             # Model / CLI binary, omitted entirely when the composition root chose
             # neither (see ``_cli_selection``).
-            **cli_selection_kwargs(model=self._model, cli_path=self._cli_path),
+            **cli_selection_kwargs(model=self._model, cli_path=cli_path),
             # D-1' Point-4: observe auto-compaction of this reused session (primary path only).
             hooks=precompact_hooks(telemetry),
         )
