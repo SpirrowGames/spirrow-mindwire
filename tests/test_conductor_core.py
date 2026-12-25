@@ -1852,7 +1852,7 @@ async def test_g3_stop_inputs_after_prefetch() -> None:
     assert on_path is True
     assert result is not None
     assert (result.head_msg_id, result.vetoed, result.close_reason) == ("m3", False, None)
-    assert result.matched_rule is None and result.should_ask_human is None
+    assert result.matched_rule is None  # no Decider result carries no rule (PR-5a)
     assert g3_reference(g3_on_path=on_path, origin_msg_id="m3", result=result)["state"] == (
         "evaluated"
     )

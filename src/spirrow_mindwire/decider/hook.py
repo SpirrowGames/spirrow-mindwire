@@ -665,11 +665,32 @@ async def run_proceed_veto(
     roster: Mapping[str, Role],
     messages: Sequence[ThreadMessage],
 ) -> tuple[bool, float | None]:
+    """``(vetoed, ask_score)`` of :func:`run_proceed_veto_detail` (its docstring has the rules).
+
+    Kept as a wrapper so existing callers see the same two values (msg-13890 §2; pinned by
+    ``tests/test_conductor_stop_row.py::test_proceed_veto_detail_matches_wrapper``).
+    """
+    vetoed, ask_score, _rule = await run_proceed_veto_detail(
+        decider, thread_id=thread_id, round_index=round_index, roster=roster, messages=messages
+    )
+    return vetoed, ask_score
+
+
+async def run_proceed_veto_detail(
+    decider: Decider | None,
+    *,
+    thread_id: str,
+    round_index: int,
+    roster: Mapping[str, Role],
+    messages: Sequence[ThreadMessage],
+) -> tuple[bool, float | None, str | None]:
     """D-4' G3 as a veto (T-pr-2b-3-human-identity-delegate msg-5219 Takahito "a" decide, Bohr
     msg-5227 R2 / msg-5229 R3', Einstein msg-5228 / msg-5230): did the Tier-C Decider judge that
     the naysayer's proceed handoff at the head of ``messages`` must go to the human?
 
-    Returns ``(vetoed, ask_score)``. **This is a gate, not an observer**, and it is monotone in the
+    Returns ``(vetoed, ask_score, matched_rule)``; ``matched_rule`` is the Decider result's own
+    field, ``None`` when there is no result (observation only, for the R-stop row — msg-13890
+    §2). **This is a gate, not an observer**, and it is monotone in the
     safe direction: a veto can only *close* carve-out ③, never open a route the rule-based guard
     (G1 / G2) would have closed. Only an actionable tierc-v2 ``CONFIRMED`` vetoes
     (:func:`proceed_vetoed`). Every way of not getting such a verdict answers ``False`` — the
@@ -693,7 +714,7 @@ async def run_proceed_veto(
     chatroom fallback surface is involved.
     """
     if decider is None or not messages:
-        return False, None
+        return False, None, None
     try:
         state = state_builder(
             turn_from_messages(
@@ -710,7 +731,7 @@ async def run_proceed_veto(
         logger.warning(
             "decider proceed veto failed; G3 veto unavailable; G1/G2 decide", exc_info=True
         )
-        return False, None
+        return False, None, None
     vetoed = proceed_vetoed(dr)
     ask_score = veto_ask_score(dr)
     if dr is not None:
@@ -726,7 +747,7 @@ async def run_proceed_veto(
         logger.info(
             "decider_proceed_clearance %s", json.dumps(record, ensure_ascii=False, sort_keys=True)
         )
-    return vetoed, ask_score
+    return vetoed, ask_score, (dr.matched_rule if dr is not None else None)
 
 
 __all__ = [
@@ -751,6 +772,7 @@ __all__ = [
     "proceed_vetoed",
     "routed_from_route",
     "run_proceed_veto",
+    "run_proceed_veto_detail",
     "run_tierc_hook",
     "turn_from_messages",
     "veto_ask_score",

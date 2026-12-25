@@ -25,8 +25,12 @@ from .turn_ledger import LOCK_WAIT_S, LedgerSnapshot, TurnLedger, Writer, file_w
 
 _log = logging.getLogger(__name__)
 
-#: Version of the R-stop row layout.
-STOP_ROW_V = 1
+#: Version of the R-stop row layout. v2 (msg-13890 §1-2): the stop-time observation fields of
+#: :func:`stop_observation`, ``g3.matched_rule`` from the Decider, no ``g3.should_ask_human``
+#: (``ask_score`` is the one source). The producer of this version has no S2 switch, so
+#: ``s2_applied`` is always ``false``; the PR that brings S2 bumps this version and wires
+#: ``s2_applied`` to the switch itself. A row of an older version is not filled in later.
+STOP_ROW_V = 2
 STOP_LEDGER_FILENAME = "stop_ledger.jsonl"
 #: ``origin_missing_reason`` when the stop's ``last_msg_id`` is neither the head saved this round
 #: nor a post the conductor made in this round, or that head cannot be hashed (msg-13483 §2,
@@ -60,7 +64,6 @@ class G3Result:
     ask_score: float | None
     close_reason: str | None = None
     matched_rule: str | None = None
-    should_ask_human: bool | None = None
 
 
 def g3_reference(
@@ -85,7 +88,6 @@ def g3_reference(
         "ask_score": None,
         "close_reason": None,
         "matched_rule": None,
-        "should_ask_human": None,
     }
     if not g3_on_path:
         return {"state": str(G3State.NOT_EVALUATED), **empty}
@@ -110,7 +112,6 @@ def g3_reference(
         "ask_score": result.ask_score,
         "close_reason": result.close_reason,
         "matched_rule": result.matched_rule,
-        "should_ask_human": result.should_ask_human,
     }
 
 
@@ -151,6 +152,7 @@ def build_stop_row(
     (``tests/test_secretary_shadow_stop_ledger.py::test_build_stop_row_fields``.)
     """
     return {
+        **EMPTY_OBSERVATION,
         "kind": "stop",
         "stop_row_v": STOP_ROW_V,
         "project": project,
@@ -232,6 +234,7 @@ class StopLedger:
 
 #: ``*_missing_reason`` values of the stop-time observation (msg-13890 §1, Einstein round 28).
 STOP_READ_FAILED = "stop_read_failed"
+OBSERVATION_FAILED = "observation_failed"
 BOUNDARY_UNKNOWN = "boundary_unknown"
 ORDER_UNVERIFIED = "order_unverified"
 ORIGIN_CHANGED = "origin_changed"
@@ -240,9 +243,22 @@ COMMON_EXCLUSION_LABELS = frozenset({"cost", "irreversible", "security"})
 _SECURITY_BASIS_RE = r"\A\s*SECURITY-BASIS\s*:"
 
 
+#: The observation fields as :func:`build_stop_row` writes them before the re-read.
+EMPTY_OBSERVATION: dict[str, Any] = {
+    "inspected": None,
+    "common_exclusion_hit": None,
+    "exclusion_hit_ids": None,
+    "posts_after_origin": None,
+    "after_stop_count": None,
+    "observation_missing_reason": None,
+}
+
+
 def _msg_number(msg_id: str) -> int | None:
-    head, _, tail = msg_id.rpartition("-")
-    return int(tail) if head and tail.isdigit() else None
+    import re
+
+    match = re.search(r"\A\D+(\d+)\Z", msg_id)
+    return int(match.group(1)) if match is not None else None
 
 
 def _hits_common_exclusion(body: str) -> bool:
@@ -283,18 +299,11 @@ def stop_observation(
       ``None`` (``origin_unavailable``) or the origin / stop post is not in the list; it is
       ``ORIGIN_CHANGED`` when the re-read origin no longer hashes to ``origin_sha256``
       (Obj-28-2; ``::test_origin_edited_is_origin_changed``), and ``ORDER_UNVERIFIED`` when the
-      ``msg-<n>`` numbers of the list are not strictly increasing: the server's ordering
+      trailing numbers (``msg-<n>``) of the list are not strictly increasing: the server's ordering
       guarantee is not readable from this repository, so the order is checked, not assumed
       (``::test_unordered_list_is_order_unverified``).
     """
-    empty: dict[str, Any] = {
-        "inspected": None,
-        "common_exclusion_hit": None,
-        "exclusion_hit_ids": None,
-        "posts_after_origin": None,
-        "after_stop_count": None,
-        "observation_missing_reason": None,
-    }
+    empty = dict(EMPTY_OBSERVATION)
     if messages is None:
         return {**empty, "observation_missing_reason": STOP_READ_FAILED}
     ids = [str(m.get("msg_id", "")) for m in messages]

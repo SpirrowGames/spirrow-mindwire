@@ -135,7 +135,7 @@ def test_unordered_list_is_order_unverified() -> None:
     obs = _obs([_m(4, "a"), _m(3, "go")])
     assert obs["observation_missing_reason"] == ORDER_UNVERIFIED
     assert (
-        _obs([{"msg_id": "m3", "content": "go"}], origin="m3")["observation_missing_reason"]
+        _obs([{"msg_id": "head", "content": "go"}], origin="head")["observation_missing_reason"]
         == ORDER_UNVERIFIED
     )
 
