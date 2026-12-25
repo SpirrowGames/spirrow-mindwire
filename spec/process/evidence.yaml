@@ -201,6 +201,10 @@ s0_checks:
   # Turn B (2026-12-24) findings. `status` is one of: open (not investigated), partial
   # (investigated, not concluded), absent_confirmed (looked and the structured input is not
   # there: carries basis + request_thread), present.
+  # Ready condition for `verified: false` (msg-13774, Einstein msg-13713 advisory 2): it may
+  # remain only on an item that was investigated and whose structured input was confirmed
+  # absent; such an item carries basis (file:line) and request_thread. The same holds for
+  # transition rows without an SC id. Uninvestigated `verified: false` blocks ready.
   - id: SC-1
     question: Final design verdicts readable in structured form? (msg-12141 §1, msg-12143 §1)
     status: absent_confirmed
@@ -212,7 +216,7 @@ s0_checks:
       hold / ...): "unresolved" occurs in src/spirrow_mindwire/naysayer/ only in
       adr_reverse_check.py, and an empty `[]` cannot tell go from go-with-unresolved. So `[]`
       alone does not distinguish the four verdicts of msg-12143 §1.
-    request_thread: null  # to be opened (msg-12137 §8; msg-13653 says a separate thread)
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
   - id: SC-1b
     question: Is there a structured record of an advisory disposition (address / waive)? (#683)
     status: absent_confirmed
@@ -220,7 +224,7 @@ s0_checks:
       grep over src/spirrow_mindwire for advisory_disposition / AdvisoryDisposition / waive /
       "advisory.*declin": no hit. gate_records.py L881 prior_advisory_approvals only counts
       advisory APPROVEs; the #683 waive (msg-11838) exists as free text only.
-    request_thread: null  # to be opened (msg-12137 §8)
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
   - id: SC-2
     question: Do both the conductor and the sweep pass the same exclusion? (msg-12141 §3)
     status: partial
@@ -231,6 +235,20 @@ s0_checks:
       used per slot by clone_slot_lease.py L254 and naysayer/final_check_store.py L24. Not yet
       shown: whether conductor and sweep ever serialise on one common lock for the same thread
       / PR. Preliminary reading: they do not.
+      Turn C trace (2026-12-25, msg-13712 Obj-7-2), stopped part-way:
+      (a) sweep path: pr_review_sweep/scheduled_cli.py L226 / L462 hold StateLock(state_dir)
+      for the whole run; per its module docstring (L1-L60) the sweep closes ledger threads
+      whose PR is merged and executes no merge itself. Lock object: <state_dir>/lock, scope:
+      the whole run.
+      (b) normal path: no merge-executing function was found under src/spirrow_mindwire
+      (grep for merge-executing defs: only conductor/core.py L327 / gate_records.py L650 /
+      gate_resume.py L132 MERGE enum values and gate_resume.py L404 _verify_merge, which
+      verifies, not executes). The merge is carried out by the implementer's agent turn after
+      the MERGE-SELF relay; the per-PR lock naysayer/final_check_store.py L72 covers the
+      gate's final check only. Not yet traced: the dispatch from the MERGE-SELF relay to that
+      turn (conductor core / gate_resume.py L404 callers) and whether the clone slot lease
+      (clone_slot_lease.py L254, per slot, not per PR) is the only exclusion on it.
+      Conclusion pending; reported to Bohr per msg-13712 (stop where the trace ends).
   - id: SC-3
     question: >-
       Is there a restart-durable record that can hold merge-attempt facts? (msg-12141 §4,
@@ -241,10 +259,23 @@ s0_checks:
       trace is the MERGE-SELF relay line in a message body (conductor/gate_records.py L713
       render_merge_self_line, L728 merge_self_fields, L745 is_merge_self_relay), which is body
       text, not a structured durable record. S2 is held until the tracking thread lands.
-    request_thread: null  # to be opened; S2 held (msg-12145)
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '2', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one; S2 held (msg-12145)'}
   - id: SC-4
     question: >-
       Does the #690 failure (msg-11992 TLS) count as not_sent from the record of the time?
       (msg-12143 §2, msg-12145). Affects only the replay classification, not the S1
       regression test's expectation.
-    status: open  # msg-11992 not read this turn
+    status: present
+    classification: not_sent  # msg-13774 DECIDED
+    basis: >-
+      msg-11992 (T-sweeper-cannot-close-its-own-system-alerts, Heisenberg,
+      2026-12-11T18:17:14Z). Decisive point: the merge procedure stopped at step 2b, where
+      `git fetch origin develop refs/pull/690/head` failed with a schannel TLS handshake
+      error. Step 2b comes before the merge and push steps, so no merge operation was
+      reached. Consistent with it, not decisive alone: step 1 and the step-3 re-read both
+      gave state=OPEN, head fb7ded43, mergeCommit=null, and the body says "Nothing was
+      merged or pushed" (Einstein advisory 3 on msg-13774: those alone would not tell a failure after
+      sending apart).
+    source_kind: free_text_history  # an agent's report body. Used only as a historical
+      # source for classifying a past case in the replay; it is not a transition input, so
+      # D-3 (structured inputs only) does not apply to it (msg-13774).
