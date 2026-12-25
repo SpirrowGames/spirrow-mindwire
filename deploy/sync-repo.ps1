@@ -44,75 +44,45 @@
 # (`spec/loop-autonomy-control.md`), and a fast-forward cannot conflict with them.
 #
 # **The venv is synced here and nowhere else** (T-composer-entrypoint-missing-drops-decision-cards
-# D-2'; T-daemon-venv-editable-install-points-at-slot r14). Every daemon Python is started by
-# deploy/DaemonPython.ps1's Start-DaemonPython from `.venv\Scripts\python.exe` directly, never
-# through `uv run`, so nothing else can re-sync the venv:
+# D-2'). Every launch the wrapper makes is `uv run --no-sync python -m ...`, so nothing re-syncs the
+# venv in the middle of a tick. That makes this step the only place a broken venv gets repaired, so
+# it must not give up after one failed try:
 #
 # - Trigger: `deps_hash` (SHA-256 over `pyproject.toml` + `uv.lock`) differs from the hash recorded
-#   by the last SUCCESSFUL sync in -StatePath (default `<data_dir>/state/venv-sync.json`).
+#   by the last SUCCESSFUL sync in -StatePath (default `<data_dir>/state/venv-sync.json`). It is NOT
+#   "the manifests moved in this pull": that rule never retried a failed sync, so one bad deploy
+#   left a broken venv running for good. A failed sync records nothing, so the next tick tries
+#   again. A checkout carrying neither file has nothing to sync.
 # - `uv sync --locked`, never a bare `uv sync`. A bare sync may rewrite `uv.lock` here, and a
 #   modified tracked file blocks every later deploy (`blocked` above). `--locked` refuses a lock
 #   that does not match `pyproject.toml` and changes nothing, so the fix is a commit, made where
 #   commits are made. (`--frozen` was rejected: it installs a stale lock and reports success.)
-# - Success = exit 0 AND Test-DaemonImportReady passes for the new HEAD AND the two modules the
-#   wrapper launches import through the checked interpreter (`spirrow_mindwire.loop_runner`,
-#   `spirrow_mindwire.decision_request.cli`).
-# - Every failure of this step reports `status=failed` with `deps_hash`; the wrapper keys its alert
-#   dedup on that hash, not on uv's message text.
+# - Success = exit 0 AND the two modules the wrapper launches import from the venv
+#   (`spirrow_mindwire.loop_runner`, `spirrow_mindwire.decision_request.cli`). The check is on the
+#   modules actually launched, not on `.venv\Scripts\*.exe`, which nothing launches any more.
+# - Every failure of this step reports `status=failed` with `deps_hash`, and the wrapper keys its
+#   alert dedup on that hash, not on uv's message text: the same broken state alerts once, and a
+#   new commit (new hash) that still fails alerts again.
 #
-# **Lock, liveness and the update marker** (see deploy/DaemonPython.ps1 "THE RULES" 5 and 6):
-#
-# - The whole run holds the checkout lock. Busy -> `deferred`, nothing read or changed.
-# - `state\daemon-update.json` present -> `deferred` with `update_marker_present: true`. Nothing
-#   clears it on its own: a person follows "Update marker recovery" in deploy/DaemonPython.ps1 and
-#   runs this script with -ClearUpdateMarker.
-# - Before the first change (ff or `uv sync --locked`): a live daemon python/pythonw, or one that
-#   cannot be told apart, or a process list that cannot be read -> `deferred`, nothing changed.
-# - The marker is written right before that first change and removed only when the change, the
-#   readiness check, the import check and the records all succeeded. Any failure after it is
-#   written leaves it in place (a failed uv sync no longer retries on its own: a partly updated venv
-#   must not run). A run that changes nothing writes no marker.
-# - `state\deployed-sha.json` is written only when HEAD == the target, both 40 hex, after the
-#   checks passed. That record is the SHA Start-DaemonPython checks every launch against.
-#
-#   {"status":"deferred","branch":"main","reason":"daemon python still running (pids 123)"}
-#   {"status":"deferred","update_marker_present":true,"marker":{...},"reason":"..."}
-#
-# -ClearUpdateMarker (a person runs it, step 3 of the recovery): under the lock, requires the marker
-# to exist and be readable, no live daemon python, HEAD == the recorded deploy SHA or the local
-# `origin/main` (no fetch) and clean, `uv sync --locked` exit 0, Test-DaemonImportReady for HEAD and
-# the import check. Then records deps_hash, records the SHA only when HEAD == origin/main, and
-# removes the marker. Prints {"status":"cleared",...} and exits 0, or {"status":"refused",...} and
-# exits 1 having changed nothing it did not have to (a refused run after `uv sync` keeps the marker).
+#   {"status":"current","branch":"main","head":"b79a698","synced_deps":true}
+#   {"status":"failed","branch":"main","deps_hash":"3f2a...","reason":"'uv sync --locked' failed ..."}
 
 param(
     # Where the last successful sync's deps_hash is recorded. The wrapper passes its own
     # state\venv-sync.json; a hand-run falls back to the same file under the data root.
     [string]$StatePath = '',
     # The uv executable. A parameter only so tests/Test-SyncRepo.ps1 can substitute a stub.
-    [string]$Uv = 'uv',
-    # Data root (holds state\daemon-update.json, deployed-sha.json, pycache). Default: as the wrapper.
-    [string]$DataDir = '',
-    # Recovery step 3 — see the header.
-    [switch]$ClearUpdateMarker,
-    # Test seams. The mutex name lets the tests avoid the host's real lock; the process list file
-    # (JSON array of {Name, ProcessId, ExecutablePath, CommandLine}, or the word THROW) stands in
-    # for Win32_Process.
-    [string]$MutexName = '',
-    [string]$ProcessListPath = '',
-    [int]$LockTimeoutMs = 60000
+    [string]$Uv = 'uv'
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
 
-$script:ExitCode = 0
 function Write-Result {
     param([hashtable]$Result)
-    $Result | ConvertTo-Json -Compress -Depth 5
-    exit $script:ExitCode
+    $Result | ConvertTo-Json -Compress
+    exit 0
 }
 
 # `git -C` throughout: this script must not depend on, or change, the caller's working directory.
@@ -137,21 +107,72 @@ if (-not (Test-Path -LiteralPath (Join-Path $repoRoot ".git"))) {
     exit 2
 }
 
-if (-not $DataDir) {
-    $DataDir = if ($env:MINDWIRE_PATHS__DATA_DIR) { $env:MINDWIRE_PATHS__DATA_DIR } else { Join-Path $HOME "spirrow-mindwire-data" }
+$branchResult = Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD')
+if (-not $branchResult.Ok) {
+    Write-Result @{ status = "failed"; branch = $null; reason = "cannot read HEAD: $(Get-OneLine $branchResult.Output)" }
 }
-if (-not $StatePath) { $StatePath = Join-Path $DataDir "state/venv-sync.json" }
-if (-not $MutexName) { $MutexName = $DaemonCheckoutMutexName }
-$layout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $DataDir
+$branch = $branchResult.Output
 
-# uv must sync THIS checkout's .venv, whatever the caller's environment selected.
-Remove-DaemonVenvEnv -VenvRoot $layout.Venv
+if ($branch -ne 'main') {
+    Write-Result @{
+        status = "skipped"; branch = $branch
+        reason = "not on main - a human is working on this checkout"
+    }
+}
 
-$lister = if ($ProcessListPath) {
-    { $t = Get-Content -LiteralPath $ProcessListPath -Raw -Encoding utf8
-        if ($t.Trim() -eq 'THROW') { throw 'process list unavailable (test)' }
-        @($t | ConvertFrom-Json) }
-} else { { Get-DaemonProcessRows } }
+# Tracked modifications only. Untracked files are expected on the live host and cannot block a
+# fast-forward.
+$dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
+if (-not $dirty.Ok) {
+    Write-Result @{ status = "failed"; branch = $branch; reason = "cannot read status: $(Get-OneLine $dirty.Output)" }
+}
+if ($dirty.Output) {
+    Write-Result @{
+        status = "blocked"; branch = $branch
+        reason = "tracked files are modified locally: $(($dirty.Output -split "`n") -join '; ')"
+    }
+}
+
+$fetch = Invoke-Git @('fetch', 'origin', 'main', '--quiet')
+if (-not $fetch.Ok) {
+    Write-Result @{ status = "failed"; branch = $branch; reason = "fetch failed: $(Get-OneLine $fetch.Output)" }
+}
+
+$before = (Invoke-Git @('rev-parse', 'HEAD')).Output
+$target = Invoke-Git @('rev-parse', 'origin/main')
+if (-not $target.Ok) {
+    Write-Result @{ status = "failed"; branch = $branch; reason = "cannot resolve origin/main: $(Get-OneLine $target.Output)" }
+}
+if ($before -eq $target.Output) {
+    $gitResult = @{ status = "current"; branch = $branch; head = $before.Substring(0, 7) }
+}
+else {
+    # Refuse anything that is not a pure fast-forward. A diverged checkout means someone committed
+    # here; merging or resetting would be this script inventing a resolution nobody asked for.
+    $ff = Invoke-Git @('merge-base', '--is-ancestor', 'HEAD', 'origin/main')
+    if (-not $ff.Ok) {
+        Write-Result @{
+            status = "blocked"; branch = $branch
+            reason = "local main has diverged from origin/main - not a fast-forward"
+        }
+    }
+
+    $countResult = Invoke-Git @('rev-list', '--count', 'HEAD..origin/main')
+    $commits = if ($countResult.Ok) { [int]$countResult.Output } else { $null }
+
+    $merge = Invoke-Git @('merge', '--ff-only', 'origin/main')
+    if (-not $merge.Ok) {
+        Write-Result @{ status = "failed"; branch = $branch; reason = "ff-only merge failed: $(Get-OneLine $merge.Output)" }
+    }
+    $after = (Invoke-Git @('rev-parse', 'HEAD')).Output
+    $gitResult = @{
+        status  = "updated"; branch = $branch
+        from    = $before.Substring(0, 7); to = $after.Substring(0, 7)
+        commits = $commits
+    }
+}
+
+# --- venv sync (D-2', see the header) --------------------------------------------------------------
 
 # SHA-256 over pyproject.toml + uv.lock: each file's SHA-256, prefixed with its name, in a fixed
 # order, joined with newlines and hashed again. $null when neither file exists (nothing to sync).
@@ -173,7 +194,8 @@ function Get-DepsHash {
     finally { $sha.Dispose() }
 }
 
-# The deps_hash of the last successful sync, or $null ("sync again").
+# The deps_hash of the last successful sync, or $null. No record and an unreadable record get the
+# same answer, "sync again", which costs one no-op `uv sync --locked`.
 function Get-RecordedDepsHash {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
@@ -187,7 +209,12 @@ function Get-RecordedDepsHash {
 
 function Save-DepsHash {
     param([string]$Path, [string]$Hash)
-    Write-DaemonJsonAtomic -Path $Path -Object ([ordered]@{ deps_hash = $Hash; synced_at = (Get-Date).ToUniversalTime().ToString('o') })
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $json = @{ deps_hash = $Hash; synced_at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress
+    $tmp = "$Path.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 function Invoke-Uv {
@@ -201,201 +228,40 @@ function Invoke-Uv {
     return [pscustomobject]@{ Code = $code; Output = (Get-OneLine (($out | ForEach-Object { "$_" }) -join ' ')) }
 }
 
-# The modules the wrappers launch, imported through the checked interpreter with the shared args.
-function Test-LaunchedModulesImport {
-    param([string]$Sha)
-    $argv = @(Get-DaemonPythonArgs -Layout $layout -Sha $Sha) + @('-c', 'import spirrow_mindwire.loop_runner, spirrow_mindwire.decision_request.cli')
-    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments $argv -WorkingDirectory $repoRoot -TimeoutSeconds 300
-    if ($r.Ok) { return $null }
-    return "the launched modules do not import: $(Get-OneLine "$($r.Error)")"
+if (-not $StatePath) {
+    $dataRoot = if ($env:MINDWIRE_PATHS__DATA_DIR) { $env:MINDWIRE_PATHS__DATA_DIR } else { Join-Path $HOME "spirrow-mindwire-data" }
+    $StatePath = Join-Path $dataRoot "state/venv-sync.json"
 }
 
-# Readiness + import for $Sha. $null on success, else the reason.
-function Test-ReadyAndImport {
-    param([string]$Sha)
-    $check = Test-DaemonImportReady -Layout $layout -ExpectedSha $Sha
-    if (-not $check.Ok) { return "readiness check failed at the $($check.Stage) stage: $(Get-OneLine $check.Reason)" }
-    return Test-LaunchedModulesImport -Sha $Sha
-}
-
-# $null when nothing daemon-owned is alive and the list was readable; else the reason.
-function Get-LivenessBlock {
-    $live = Get-DaemonPythonLiveness -Layout $layout -Lister $lister
-    if (-not $live.Ok) { return "cannot read the process list ($(Get-OneLine "$($live.Error)")) - not changing the checkout" }
-    if (@($live.Daemon).Count) { return "daemon python still running (pids $(@($live.Daemon) -join ', '))" }
-    if (@($live.Unknown).Count) { return "python processes that cannot be told apart from the daemon's (pids $(@($live.Unknown) -join ', '); ExecutablePath or CommandLine unreadable)" }
-    return $null
-}
-
-$recovery = 'see "Update marker recovery" in deploy/DaemonPython.ps1'
-
-$lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName
-if ($null -eq $lock) {
-    if ($ClearUpdateMarker) { $script:ExitCode = 1; Write-Result @{ status = 'refused'; reason = 'the checkout lock is busy - try again' } }
-    Write-Result @{ status = 'deferred'; branch = $null; reason = 'the checkout lock is busy (a daemon python is starting or another sync runs)' }
-}
-try {
-
-# --- -ClearUpdateMarker (recovery step 3) ----------------------------------------------------------
-if ($ClearUpdateMarker) {
-    $script:ExitCode = 1
-    $marker = Get-DaemonUpdateMarker -Layout $layout
-    if (-not $marker.Present) { Write-Result @{ status = 'refused'; reason = 'no update marker; nothing to clear' } }
-    if (-not $marker.Readable) {
-        Write-Result @{ status = 'refused'; update_marker_present = $true
-            reason = "the update marker is unreadable (corrupt) - it is kept; stop the recovery steps and investigate by hand ($recovery)" }
-    }
-    $refuse = { param($why) Write-Result @{ status = 'refused'; update_marker_present = $true; marker = $marker.Content; reason = $why } }
-    $block = Get-LivenessBlock
-    if ($block) { & $refuse $block }
-    $branchR = Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD')
-    if (-not $branchR.Ok -or $branchR.Output -cne 'main') { & $refuse "checkout is not on main ($(Get-OneLine $branchR.Output))" }
-    $headR = Invoke-Git @('rev-parse', 'HEAD')
-    $head = $headR.Output
-    if (-not $headR.Ok -or -not (Test-DaemonSha $head)) { & $refuse "cannot read a 40-hex HEAD ($(Get-OneLine $head))" }
-    $originR = Invoke-Git @('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main')
-    $originMain = if ($originR.Ok) { $originR.Output } else { $null }
-    $recorded = Get-DeployedSha -Layout $layout
-    if ($head -cne $recorded -and $head -cne $originMain) {
-        & $refuse "HEAD $head is neither the recorded deploy SHA ($recorded) nor the local origin/main ($originMain)"
-    }
-    $dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
-    if (-not $dirty.Ok -or $dirty.Output) { & $refuse "the checkout is not clean: $(Get-OneLine $dirty.Output)" }
-    $depsHash = Get-DepsHash
-    $sync = Invoke-Uv @('sync', '--locked')
-    if ($sync.Code -ne 0) { & $refuse "'uv sync --locked' failed (exit $($sync.Code)): $($sync.Output)" }
-    $why = Test-ReadyAndImport -Sha $head
-    if ($why) { & $refuse $why }
-    if ($null -ne $depsHash) { Save-DepsHash -Path $StatePath -Hash $depsHash }
-    $recordedSha = Save-DeployedSha -Layout $layout -Head $head -Target $originMain
-    Clear-DaemonUpdateMarker -Layout $layout
-    $script:ExitCode = 0
-    Write-Result @{ status = 'cleared'; head = $head; recorded_sha = $recordedSha
-        reason = $(if ($recordedSha) { 'HEAD is origin/main; recorded as the deploy SHA' } else { 'HEAD is the recorded deploy SHA; the next sync fast-forwards' }) }
-}
-
-# --- normal run -----------------------------------------------------------------------------------
-$marker = Get-DaemonUpdateMarker -Layout $layout
-if ($marker.Present) {
-    Write-Result @{ status = 'deferred'; branch = $null; update_marker_present = $true; marker = $marker.Content
-        reason = "an earlier update did not finish (state/daemon-update.json is present); nothing starts or syncs until a person recovers - $recovery" }
-}
-
-$branchResult = Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD')
-if (-not $branchResult.Ok) {
-    Write-Result @{ status = "failed"; branch = $null; reason = "cannot read HEAD: $(Get-OneLine $branchResult.Output)" }
-}
-$branch = $branchResult.Output
-
-if ($branch -ne 'main') {
-    Write-Result @{
-        status = "skipped"; branch = $branch
-        reason = "not on main - a human is working on this checkout"
-    }
-}
-
-# Tracked modifications only. Untracked files are expected on the live host and cannot block a
-# fast-forward (untracked files under src/ do stop the readiness check, which says so).
-$dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
-if (-not $dirty.Ok) {
-    Write-Result @{ status = "failed"; branch = $branch; reason = "cannot read status: $(Get-OneLine $dirty.Output)" }
-}
-if ($dirty.Output) {
-    Write-Result @{
-        status = "blocked"; branch = $branch
-        reason = "tracked files are modified locally: $(($dirty.Output -split "`n") -join '; ')"
-    }
-}
-
-$fetch = Invoke-Git @('fetch', 'origin', 'main', '--quiet')
-if (-not $fetch.Ok) {
-    Write-Result @{ status = "failed"; branch = $branch; reason = "fetch failed: $(Get-OneLine $fetch.Output)" }
-}
-
-$before = (Invoke-Git @('rev-parse', 'HEAD')).Output
-$targetR = Invoke-Git @('rev-parse', 'origin/main')
-if (-not $targetR.Ok) {
-    Write-Result @{ status = "failed"; branch = $branch; reason = "cannot resolve origin/main: $(Get-OneLine $targetR.Output)" }
-}
-$target = $targetR.Output
-$needGit = ($before -ne $target)
-if ($needGit) {
-    # Refuse anything that is not a pure fast-forward. A diverged checkout means someone committed
-    # here; merging or resetting would be this script inventing a resolution nobody asked for.
-    $ff = Invoke-Git @('merge-base', '--is-ancestor', 'HEAD', 'origin/main')
-    if (-not $ff.Ok) {
-        Write-Result @{
-            status = "blocked"; branch = $branch
-            reason = "local main has diverged from origin/main - not a fast-forward"
-        }
-    }
-}
-$depsBefore = Get-DepsHash
-$needDeps = ($null -ne $depsBefore -and $depsBefore -ne (Get-RecordedDepsHash -Path $StatePath))
-
-if ($needGit -or $needDeps) {
-    $block = Get-LivenessBlock
-    if ($block) { Write-Result @{ status = 'deferred'; branch = $branch; reason = $block } }
-
-    # From here on every failure leaves the marker in place.
-    Set-DaemonUpdateMarker -Layout $layout -Target $target -Phase $(if ($needGit) { 'ff' } else { 'deps' })
-    $gitResult = @{ status = "current"; branch = $branch; head = $before.Substring(0, 7) }
-    if ($needGit) {
-        $countResult = Invoke-Git @('rev-list', '--count', 'HEAD..origin/main')
-        $commits = if ($countResult.Ok) { [int]$countResult.Output } else { $null }
-        $merge = Invoke-Git @('merge', '--ff-only', 'origin/main')
-        if (-not $merge.Ok) {
-            Write-Result @{ status = "failed"; branch = $branch; update_marker_present = $true
-                reason = "ff-only merge failed: $(Get-OneLine $merge.Output) - the update marker is kept; $recovery" }
-        }
-        $after = (Invoke-Git @('rev-parse', 'HEAD')).Output
-        $gitResult = @{ status = "updated"; branch = $branch; from = $before.Substring(0, 7); to = $after.Substring(0, 7); commits = $commits }
-    }
-    $head = (Invoke-Git @('rev-parse', 'HEAD')).Output
-    $depsHash = Get-DepsHash
-    $syncedDeps = $false
+# Computed ONCE, before the sync: `--locked` never writes a tracked file, so the value cannot move
+# under us, and the hash recorded on success is exactly the one that decided to sync.
+$depsHash = Get-DepsHash
+$syncedDeps = $false
+if ($null -ne $depsHash -and $depsHash -ne (Get-RecordedDepsHash -Path $StatePath)) {
     $failure = $null
-    if ($null -ne $depsHash -and $depsHash -ne (Get-RecordedDepsHash -Path $StatePath)) {
-        Set-DaemonUpdateMarker -Layout $layout -Target $target -Phase 'deps'
-        $sync = Invoke-Uv @('sync', '--locked')
-        if ($sync.Code -ne 0) { $failure = "'uv sync --locked' failed (exit $($sync.Code)): $($sync.Output)" }
-        else { $syncedDeps = $true }
+    $sync = Invoke-Uv @('sync', '--locked')
+    if ($sync.Code -ne 0) {
+        $failure = "'uv sync --locked' failed (exit $($sync.Code)): $($sync.Output)"
     }
-    if (-not $failure) {
-        $why = Test-ReadyAndImport -Sha $head
-        if ($why) { $failure = $(if ($syncedDeps) { "'uv sync --locked' exited 0 but $why" } else { $why }) }
+    else {
+        $import = Invoke-Uv @('run', '--no-sync', 'python', '-c',
+            'import spirrow_mindwire.loop_runner, spirrow_mindwire.decision_request.cli')
+        if ($import.Code -ne 0) {
+            $failure = "'uv sync --locked' exited 0 but the launched modules do not import (exit $($import.Code)): $($import.Output)"
+        }
     }
     if ($failure) {
-        $result = @{ status = "failed"; branch = $branch; update_marker_present = $true
-            reason = "$failure - the update marker is kept; $recovery" }
-        if ($null -ne $depsHash) { $result.deps_hash = $depsHash }
+        # Nothing recorded, so the next tick tries again. deps_hash is the wrapper's dedup key.
+        $result = @{ status = "failed"; branch = $branch; deps_hash = $depsHash; reason = $failure }
         if ($gitResult.status -eq 'updated') {
             $result.from = $gitResult.from; $result.to = $gitResult.to
-            $result.reason = "pulled, but $($result.reason)"
+            $result.reason = "pulled, but $failure"
         }
         Write-Result $result
     }
-    if ($syncedDeps) { Save-DepsHash -Path $StatePath -Hash $depsHash }
-    $null = Save-DeployedSha -Layout $layout -Head $head -Target $target
-    Clear-DaemonUpdateMarker -Layout $layout
-    $gitResult.synced_deps = $syncedDeps
-    Write-Result $gitResult
+    Save-DepsHash -Path $StatePath -Hash $depsHash
+    $syncedDeps = $true
 }
 
-# Nothing to change. Record the SHA once it has been checked (first run on this design, or after a
-# recovery that left HEAD at the old SHA and has since caught up). Changes nothing on disk but the
-# record, so no marker.
-$gitResult = @{ status = "current"; branch = $branch; head = $before.Substring(0, 7); synced_deps = $false }
-if ((Get-DeployedSha -Layout $layout) -cne $before) {
-    $why = Test-ReadyAndImport -Sha $before
-    if ($why) { Write-Result @{ status = 'failed'; branch = $branch; reason = "not recording $($before.Substring(0, 7)) as deployed: $why" } }
-    $null = Save-DeployedSha -Layout $layout -Head $before -Target $target
-    $gitResult.recorded_sha = $true
-}
-$usage = Get-DaemonPycacheUsage -Layout $layout
-$gitResult.pycache_bytes = $usage.Bytes
-$gitResult.pycache_sha_dirs = $usage.ShaDirs
+$gitResult.synced_deps = $syncedDeps
 Write-Result $gitResult
-
-}
-finally { Exit-DaemonCheckoutLock $lock }

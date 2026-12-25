@@ -118,6 +118,13 @@ try {
     Check "static: a .pth pointing at the slot stops" $false $r.Ok
     Set-Pth ($layout.Src + "`n" + (Join-Path $slot 'src') + "`n")
     Check "static: two lines (unknown format) stop" $false (Test-DaemonStaticPth -Layout $layout).Ok
+    # A lone CR is a line break to Python: 'C:\daemon' CR '\src' must not pass as '<daemon>\src'.
+    $cut = [Math]::Max(1, $layout.Src.Length - 4)
+    Set-Pth ($layout.Src.Substring(0, $cut) + "`r" + $layout.Src.Substring($cut) + "`n")
+    Check "static: a path split by a lone CR stops (gate r1 #4)" $false (Test-DaemonStaticPth -Layout $layout).Ok
+    Set-Pth ($layout.Src + "`r`n")
+    Check "static: the daemon's own src with CRLF passes" $true (Test-DaemonStaticPth -Layout $layout).Ok
+    Set-Pth ($layout.Src + "`n")
     Set-Pth ("import os; os.system('x')`n")
     Check "static: an import line stops" $false (Test-DaemonStaticPth -Layout $layout).Ok
     Remove-Item -LiteralPath $pth
@@ -281,11 +288,18 @@ try {
     $srcFile = Join-Path $checkout 'src/spirrow_mindwire/__init__.py'
     $fake = Join-Path $checkout 'src/spirrow_mindwire/__pycache__'
     $bc = "import importlib.util, py_compile, sys, os, shutil; s = r'$($srcFile -replace '\\','/')'; " +
-        "t = os.path.join(os.path.dirname(s), 'fake_src.py'); open(t, 'w').write('VALUE = \'BBBBBBBB\'\n'); " +
+        "t = os.path.join(os.path.dirname(s), 'fake_src.py'); open(t, 'wb').write(open(s, 'rb').read().replace(b'deployed', b'BBBBBBBB')); " +
         "st = os.stat(s); os.utime(t, (st.st_atime, st.st_mtime)); " +
         "out = importlib.util.cache_from_source(s); py_compile.compile(t, cfile=out); os.remove(t); print(out)"
     $fakeOut = & $basePython.Source -c $bc
-    CheckTrue "fixture: fake cache written in the checkout" (Test-Path -LiteralPath $fake)
+    $fakeCode = $LASTEXITCODE
+    Check "fixture: the fake-cache compile exited 0" 0 $fakeCode
+    $fakePyc = "$fakeOut".Trim()
+    CheckTrue "fixture: the fake .pyc exists at the cache path the compiler printed" ($fakePyc -and (Test-Path -LiteralPath $fakePyc -PathType Leaf)) $fakePyc
+    # An ordinary interpreter (no -B, no pycache prefix) does read the fake value, so the next check
+    # is a real regression test of the isolation and not of a missing fixture (gate r1 #9).
+    $plain = & $basePython.Source -c "import sys; sys.path.insert(0, r'$((Join-Path $checkout 'src') -replace '\\','/')'); import spirrow_mindwire; print(spirrow_mindwire.VALUE)"
+    Check "fixture: an ordinary interpreter reads the stale value" 'BBBBBBBB' "$plain".Trim()
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import spirrow_mindwire; print(spirrow_mindwire.VALUE)') -MutexName $mutexName -Lister { @() }
     $null = $sp.Process.WaitForExit(60000); $null = $sp.StdoutTask.Wait(10000)
     Check "start: a stale in-checkout .pyc is never read" 'deployed' $sp.StdoutTask.Result.Trim()

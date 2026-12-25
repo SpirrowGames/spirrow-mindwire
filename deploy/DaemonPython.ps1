@@ -1,8 +1,13 @@
 # deploy/DaemonPython.ps1 — the one place that decides whether, and how, the daemon's Python runs.
 #
 # Thread: T-daemon-venv-editable-install-points-at-slot (design r14, Bohr msg-12553; go: Einstein
-# msg-12554). Dot-sourced by deploy/run-conductor-scheduled.ps1, deploy/run-conductor.ps1,
-# deploy/run-stall-ledger-tick.ps1 and deploy/sync-repo.ps1. Nothing here runs on dot-source.
+# msg-12554). Nothing here runs on dot-source.
+#
+# STATUS: preparatory. No production entry point dot-sources this module yet: sync-repo.ps1,
+# run-conductor-scheduled.ps1, run-conductor.ps1 and run-stall-ledger-tick.ps1 still launch the
+# daemon as before, through `uv run`. Until the follow-up PR (PR-b) wires every entry point to it and
+# adds launcher-level tests, the rules below describe what this module enforces WHEN CALLED, not a
+# protection the daemon has today (gate r1 #1 / #5, fix_cut).
 #
 # WHY: on 2026-12-14 00:40:02Z an implementer turn ran `uv run --active` in its clone slot. The turn
 # had inherited the daemon venv's VIRTUAL_ENV from the conductor (which was started by `uv run`), so
@@ -15,8 +20,8 @@
 #   1. Environment. Remove-DaemonVenvEnv drops VIRTUAL_ENV, UV_PROJECT_ENVIRONMENT, PYTHONPATH,
 #      PYTHONHOME and every PATH entry under the daemon's `.venv` from THIS process, so nothing it
 #      starts (the conductor, and through it every agent turn) can reach the daemon venv by
-#      inheritance. Both entry wrappers call it first.
-#   2. Launch. Every daemon Python is started by Start-DaemonPython, in this order:
+#      inheritance. The entry wrappers are to call it first (PR-b).
+#   2. Launch. Every daemon Python is to be started by Start-DaemonPython (PR-b), in this order:
 #        lock -> no update marker -> Test-DaemonImportReady -> python.exe <Get-DaemonPythonArgs> ...
 #        -> stdout/stderr read asynchronously from the first moment -> the process is visible to
 #        the live-process scan OR has already exited -> unlock.
@@ -51,7 +56,8 @@
 #      exists nothing starts and nothing syncs, whoever wrote it and whether or not that process
 #      is still alive. Recovery is by a person — see "Update marker recovery" below.
 #
-# Update marker recovery
+# Update marker recovery (applies once PR-b lands: sync-repo.ps1 and its -ClearUpdateMarker switch
+# are wired in that PR; until then no production script writes the marker)
 #   The marker means a checkout/venv update started and did not finish. Nothing clears it on its
 #   own. Steps, in order:
 #   1. Make sure no `uv`, `git` or `python` process is still touching the daemon checkout or its
@@ -64,7 +70,8 @@
 #      and is readable, no daemon Python is alive, HEAD as in step 2 and clean, `uv sync --locked`
 #      exits 0, Test-DaemonImportReady passes for HEAD, and the launched modules import. Only then
 #      it records deps_hash (and the SHA, when HEAD == origin/main) and removes the marker. On any
-#      failure it changes nothing and says why.
+#      failure it keeps the marker and says why. It does not roll back: a `uv sync` that already
+#      changed the venv before a later check failed stays changed, behind the kept marker.
 #   If the marker file itself is unreadable (corrupt), step 3 refuses too: stop following these
 #   steps, keep the marker, and investigate by hand. There is no force option on purpose.
 
@@ -199,7 +206,9 @@ function Test-DaemonStaticPth {
     }
     try { $raw = [System.IO.File]::ReadAllText((Join-Path $sp $DaemonEditablePthName)) }
     catch { return New-DaemonCheck $false 'static' "cannot read ${DaemonEditablePthName}: $($_.Exception.Message)" }
-    $lines = @(($raw -replace "`r", '') -split "`n" | Where-Object { $_ -ne '' })
+    # Python's text reader ends a line at CRLF, CR or LF; split the same way so a lone CR cannot
+    # join two entries into one that matches (gate r1 #4).
+    $lines = @($raw -split "`r`n|`r|`n" | Where-Object { $_ -ne '' })
     if ($lines.Count -ne 1) {
         return New-DaemonCheck $false 'static' "$DaemonEditablePthName has $($lines.Count) non-empty lines, expected 1 (the editable backend's format may have changed)" ($lines -join ' | ')
     }
@@ -578,8 +587,16 @@ function Start-DaemonPython {
             if ($first) { $out.LockHeldWaiting = $true; $first = $false }
             if ([DateTime]::UtcNow -ge $deadline) {
                 try { $proc.Kill($true) } catch { }
-                $null = $proc.WaitForExit(10000)
+                $exited = $false
+                try { $exited = $proc.WaitForExit(10000) } catch { }
                 $out.KilledUnconfirmedVisibility = $true
+                if (-not ($exited -or $proc.HasExited)) {
+                    # Exit not confirmed: leave a fail-closed marker while the lock is still held, so
+                    # no sync or launch proceeds past a live interpreter the scan cannot see (gate r1 #3).
+                    try { Set-DaemonUpdateMarker -Layout $Layout -Phase 'launch-kill-unconfirmed' } catch { }
+                    $out.Status = 'kill-unconfirmed'
+                    $out.Error = "pid $($proc.Id) was not visible within ${VisibleTimeoutSeconds}s and its exit could not be confirmed; the update marker was written"
+                }
                 break
             }
             Start-Sleep -Milliseconds 200
