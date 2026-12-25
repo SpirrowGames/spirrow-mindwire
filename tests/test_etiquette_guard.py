@@ -130,8 +130,12 @@ def test_tier_vocabulary_matches_the_backend_table() -> None:
     assert set(typing.get_args(annotation)) - {""} == set(TIER_BACKENDS)
 
 
-# Only these mean "this host cannot make symlinks"; any other setup failure
-# (EIO, ENOSPC, ...) propagates so it fails the test instead of skipping it.
+# Errors treated as a symlink capability or permission limitation of the test
+# environment, so the test is skipped. EACCES/EPERM can also come from a
+# directory-specific permission on a symlink-capable host; that is accepted as a
+# restricted environment too. Any other setup failure (EIO, ENOSPC, ...)
+# propagates so it fails the test instead of skipping it
+# (tests/test_etiquette_guard.py::test_symlink_helper_propagates_unexpected_setup_errors).
 _SYMLINK_UNSUPPORTED_ERRNOS = frozenset({errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EOPNOTSUPP})
 # ERROR_PRIVILEGE_NOT_HELD: Windows without the symlink privilege.
 _SYMLINK_UNSUPPORTED_WINERRORS = frozenset({1314})
