@@ -81,14 +81,14 @@ RelayPost = Callable[[RelayTurn, str, str], Awaitable[dict[str, Any]]]
 """``post(turn, target, body)`` → the server's success payload, or raise :class:`RelayCallError`."""
 
 
-_CONFIRMED_MSG_ID_RE = re.compile(r"msg-\d+")
+_CONFIRMED_MSG_ID_RE = re.compile(r"msg-[0-9]+")
 
 
 def confirmed_msg_id(result: Any) -> str | None:
     """The stored message id a relay success carries, or ``None`` if it carries none.
 
     The one definition of a confirmed delivery, shared by the transport and the tool: a dict
-    whose ``msg_id`` is a Magickit message id (``msg-<digits>``, the form the relay header
+    whose ``msg_id`` is a Magickit message id (``msg-<ASCII digits>``, the form the relay header
     names). Missing, empty, whitespace-only, non-string or any other form is unconfirmed
     (tests/test_relay_wiring.py::test_transport_refuses_an_unconfirmed_success).
     """

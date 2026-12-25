@@ -210,6 +210,7 @@ async def test_transport_refuses_an_unconfirmed_success() -> None:
         {"msg_id": " msg-1"},
         {"msg_id": "msg-1\n"},
         {"msg_id": "msg-"},
+        {"msg_id": "msg-\uff11\uff12"},  # full-width digits: not a Magickit id
         {"msg_id": 7},
         "ok",
     ):
