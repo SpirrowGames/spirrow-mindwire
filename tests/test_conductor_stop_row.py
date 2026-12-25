@@ -454,3 +454,77 @@ async def test_cancel_during_reread_writes_row_and_reraises() -> None:
     (row,) = sink.lines
     assert row["observation_missing_reason"] == "stop_read_failed"
     assert conductor._pending_stop_row is None
+
+
+class _ShapedMcp(_CountingMcp):
+    """Answers the post-stop re-read with a fixed response shape (PR #758 gate round 1 Obj 2)."""
+
+    def __init__(self, response: Any) -> None:
+        super().__init__()
+        self.response = response
+        self.stopped = False
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == "chatroom_get_thread" and self.stopped:
+            self.reads += 1
+            return self.response
+        return await super().call_tool(name, arguments)
+
+
+_MALFORMED: list[Any] = [
+    None,
+    {},
+    {"messages": "invalid"},
+    {"messages": ["not-a-dict"]},
+    {"messages": [{"msg_id": "m1"}]},
+    {"messages": [{"msg_id": "m1", "content": 7}]},
+    {"messages": [{"content": "body"}]},
+]
+
+
+async def _run_with_reread(response: Any) -> tuple[_ShapedMcp, dict[str, Any]]:
+    mcp = _ShapedMcp(response)
+    mcp.seed(author="Bohr", content="design\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["ok\n\nNEXT: human"]})
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    real_finalize = conductor._finalize_stop_row
+
+    async def finalize() -> None:
+        mcp.stopped = True
+        await real_finalize()
+
+    conductor._finalize_stop_row = finalize  # type: ignore[method-assign]
+    outcome = await conductor.run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    return mcp, row
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("response", _MALFORMED)
+async def test_malformed_reread_response_is_stop_read_failed(response: Any) -> None:
+    mcp, row = await _run_with_reread(response)
+    assert mcp.reads >= 1
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None and row["common_exclusion_hit"] is None
+
+
+@pytest.mark.anyio
+async def test_empty_reread_list_is_a_good_read() -> None:
+    _, row = await _run_with_reread({"messages": []})
+    assert row["observation_missing_reason"] != "stop_read_failed"
+    assert row["inspected"] is not None and row["inspected"]["count"] == 0
+
+
+@pytest.mark.anyio
+async def test_unread_flush_uses_the_ledger_constant() -> None:
+    from spirrow_mindwire.secretary_shadow.stop_ledger import STOP_READ_FAILED
+
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    conductor._pending_stop_row = {"stop_row_v": 2}
+    conductor._flush_stop_row_unread()
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == STOP_READ_FAILED

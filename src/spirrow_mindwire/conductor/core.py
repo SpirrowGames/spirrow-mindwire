@@ -6447,7 +6447,13 @@ class Conductor:
         """One ``chatroom_get_thread`` read for the R-stop observation (msg-13890 §1).
 
         Unlike :meth:`_fetch_messages` it leaves the thread tags and owner alone, so the re-read
-        changes no conductor state.
+        changes no conductor state. A response whose shape cannot be established raises
+        :class:`ValueError`, so the caller records ``stop_read_failed`` rather than an inspection:
+        a non-dict envelope, ``messages`` missing or not a list, or any entry that is not a dict
+        with a string ``msg_id`` and a string ``content`` (PR #758 gate round 1 Obj 2, Einstein
+        Obj-29-2). A genuine empty list is a good read. Pinned by
+        tests/test_conductor_stop_row.py::test_malformed_reread_response_is_stop_read_failed /
+        ::test_empty_reread_list_is_a_good_read.
         """
         result = await self._mcp.call_tool(
             "chatroom_get_thread",
@@ -6458,9 +6464,19 @@ class Conductor:
             },
         )
         if not isinstance(result, dict):
-            return [], None, None
-        raw = result.get("messages", [])
-        messages = [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
+            raise ValueError("re-read response is not an object")
+        raw = result.get("messages")
+        if not isinstance(raw, list):
+            raise ValueError("re-read response has no message list")
+        messages: list[dict[str, Any]] = []
+        for entry in raw:
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("msg_id"), str)
+                and isinstance(entry.get("content"), str)
+            ):
+                raise ValueError("re-read response has a malformed message entry")
+            messages.append(entry)
         thread = result.get("thread")
         meta = thread if isinstance(thread, dict) else {}
         count = meta.get("msg_count")
@@ -6532,7 +6548,9 @@ class Conductor:
         row, self._pending_stop_row = self._pending_stop_row, None
         if row is None or self._stop_ledger is None:
             return
-        row["observation_missing_reason"] = "stop_read_failed"
+        from ..secretary_shadow.stop_ledger import STOP_READ_FAILED
+
+        row["observation_missing_reason"] = STOP_READ_FAILED
         self._append_stop_row(row)
 
     def _append_stop_row(self, row: dict[str, Any]) -> None:
