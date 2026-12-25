@@ -6265,8 +6265,20 @@ class Conductor:
         uuid4 string. The private token is never on the line (pinned by
         tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
         """
+        from .session_board import normalize_holder
+
         claim = refused.claim
-        holder = claim.holders[0] if claim.holders else None
+        # Round-4 gate (Obj-4-1): the first holder goes through the same normalization as
+        # ``claim_holders=``, so a whitespace or newline in it reads ``?`` and cannot split the
+        # stop line before the plural token (pinned by tests/test_conductor_session_board_wiring.py
+        # ::test_unsafe_first_holder_cannot_split_the_stop_line).
+        holder = (
+            normalize_holder(
+                claim.holders[0], claim.holder_classes[0] if claim.holder_classes else None
+            )[0]
+            if claim.holders
+            else None
+        )
         return self._stop(
             rounds,
             StopReason.CLAIM_REFUSED,
