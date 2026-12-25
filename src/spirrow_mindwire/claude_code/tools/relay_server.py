@@ -110,6 +110,14 @@ class RelayTool:
         self.turn = replace(self.turn, head_msg_id=head_msg_id)
         self.guard = RelaySendGuard()
 
+    def end_turn(self) -> None:
+        """Daemon side only: the turn's processing has exited (success, failure or cancellation).
+
+        Afterwards every call is refused until the next :meth:`begin_turn`
+        (tests/test_relay_wiring.py::test_relay_is_live_only_while_a_delivery_is_processing).
+        """
+        self.turn = replace(self.turn, head_msg_id="")
+
     async def call(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self.turn.head_msg_id:
             # No message delivered yet: there is no turn to relay from.
@@ -134,7 +142,11 @@ class RelayTool:
             _log_failure(exc)
             return _text(role_error_text(None), error=True)
         msg_id = result.get("msg_id") if isinstance(result, dict) else None
-        return _text(f"relayed to {target}" + (f" as {msg_id}" if msg_id else ""), error=False)
+        if not isinstance(msg_id, str) or not msg_id:
+            # An unconfirmed result is a failure, whatever transport produced it.
+            _log_failure(RelayCallError(None, "relay transport returned no msg_id"))
+            return _text(role_error_text(None), error=True)
+        return _text(f"relayed to {target} as {msg_id}", error=False)
 
 
 def build_relay_tools(relay: RelayTool) -> list[SdkMcpTool[Any]]:
@@ -194,7 +206,16 @@ def mcp_relay_post(mcp: McpToolCaller) -> RelayPost:
             )
         except MagickitMcpError as exc:
             raise RelayCallError(exc.error_type, str(exc)) from exc
-        return result if isinstance(result, dict) else {}
+        # A success must carry the stored message's id; anything else is unconfirmed and is
+        # reported to the role as RelayFailed, never as a delivery
+        # (tests/test_relay_wiring.py::test_transport_refuses_an_unconfirmed_success).
+        if not isinstance(result, dict):
+            raise RelayCallError(None, "chatroom_relay_post returned no msg_id")
+        confirmed: dict[str, Any] = result
+        msg_id = confirmed.get("msg_id")
+        if not isinstance(msg_id, str) or not msg_id:
+            raise RelayCallError(None, "chatroom_relay_post returned no msg_id")
+        return confirmed
 
     return post
 

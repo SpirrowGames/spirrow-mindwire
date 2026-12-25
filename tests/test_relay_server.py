@@ -98,7 +98,7 @@ async def test_guard_applies_before_transport() -> None:
     async def post(turn: RelayTurn, target: str, body: str) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return {}
+        return {"msg_id": "msg-1"}
 
     relay = RelayTool(TURN, post)
     assert (await relay.call({"target": "T-x", "body": "ok\nNEXT: Einstein"}))["is_error"]
@@ -136,7 +136,7 @@ async def test_transport_receives_redacted_body() -> None:
 
     async def post(turn: RelayTurn, target: str, body: str) -> dict[str, Any]:
         seen.append(body)
-        return {}
+        return {"msg_id": "msg-1"}
 
     raw = f"report: principal {SECRET}"
     result = await RelayTool(TURN, post).call({"target": "T-x", "body": raw})
@@ -155,7 +155,7 @@ async def test_redaction_failure_sends_nothing(monkeypatch: pytest.MonkeyPatch) 
     async def post(turn: RelayTurn, target: str, body: str) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return {}
+        return {"msg_id": "msg-1"}
 
     def boom(value: object) -> object:
         raise RedactionError("forced")

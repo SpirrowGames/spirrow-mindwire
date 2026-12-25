@@ -11,13 +11,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_claude_code_sdk_adapter import _event, _FakeClient, _thread_ref
+from mcp.types import CallToolRequest, CallToolRequestParams
+from test_claude_code_sdk_adapter import _assistant, _event, _FakeClient, _result, _thread_ref
 
-from spirrow_mindwire.adapters.claude_code_sdk import ClaudeCodeSdkAdapter, _PathScopeGuard
+from spirrow_mindwire.adapters.claude_code_sdk import (
+    ClaudeCodeSdkAdapter,
+    ClaudeCodeSdkDeliveryError,
+    _PathScopeGuard,
+)
 from spirrow_mindwire.claude_code.tools.relay_server import (
     RELAY_ALLOWED_TOOLS,
     RELAY_SERVER_NAME,
+    RELAY_TOOL,
     RelayCallError,
+    RelayTool,
     RelayTurn,
     mcp_relay_post,
 )
@@ -26,19 +33,22 @@ from spirrow_mindwire.loop_runner import build_proposer
 from spirrow_mindwire.magickit.client import MagickitMcpError
 from spirrow_mindwire.ports import SpawnContext
 from spirrow_mindwire.relay.core import role_error_text
-from spirrow_mindwire.value_objects import Role, SessionState
+from spirrow_mindwire.value_objects import Role
+
+_UNSET: Any = object()
 
 
 class _Mcp:
-    def __init__(self, *, error: Exception | None = None) -> None:
+    def __init__(self, *, error: Exception | None = None, result: Any = _UNSET) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.error = error
+        self.result = {"msg_id": "msg-77"} if result is _UNSET else result
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         self.calls.append((name, arguments))
         if self.error is not None:
             raise self.error
-        return {"msg_id": "msg-77"}
+        return self.result
 
 
 def _ctx(persona: str) -> SpawnContext:
@@ -90,21 +100,67 @@ async def test_spawn_attaches_relay_only_when_enabled_for_persona(tmp_path: Path
         assert not set(RELAY_ALLOWED_TOOLS) & set(options.allowed_tools)
 
 
+async def _call_registered(options: Any, target: str = "spirrow-docs/T-x") -> Any:
+    """Call ``relay_report`` through the MCP server registered in the spawn options."""
+    server = options.mcp_servers[RELAY_SERVER_NAME]["instance"]
+    handler = server.request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call",
+        params=CallToolRequestParams(name=RELAY_TOOL, arguments={"target": target, "body": "fyi"}),
+    )
+    return (await handler(request)).root
+
+
+class _RelayingClient(_FakeClient):
+    """A fake SDK client whose turn calls the registered relay tool ``calls`` times."""
+
+    def __init__(self, *, calls: int, fail: bool = False) -> None:
+        super().__init__([_assistant("done"), _result()])
+        self.options: Any = None
+        self.calls = calls
+        self.fail = fail
+        self.results: list[Any] = []
+
+    async def query(self, prompt: str) -> None:
+        await super().query(prompt)
+        for _ in range(self.calls):
+            self.results.append(await _call_registered(self.options))
+        if self.fail:
+            raise _TurnBoomError("turn failed after relaying")
+
+
+class _TurnBoomError(RuntimeError):
+    pass
+
+
+async def _spawn_relaying(
+    tmp_path: Path, client: _RelayingClient, mcp: _Mcp
+) -> tuple[ClaudeCodeSdkAdapter, Any]:
+    def factory(options: Any) -> _RelayingClient:
+        client.options = options
+        return client
+
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path, client_factory=factory, relay=TurnRelayConfig(enabled=True), relay_mcp=mcp
+    )
+    handle = await adapter.spawn(_thread_ref(), Role.PROPOSER, _ctx("Bohr"))
+    return adapter, handle
+
+
 @pytest.mark.anyio
-async def test_delivered_message_is_the_head_and_resets_the_guard(tmp_path: Path) -> None:
+async def test_relay_is_live_only_while_a_delivery_is_processing(tmp_path: Path) -> None:
     mcp = _Mcp()
-    adapter, handle, _ = await _spawn(tmp_path, relay=TurnRelayConfig(enabled=True), mcp=mcp)
-    relay = adapter._relay_tools[handle]
-    before = await relay.call({"target": "spirrow-docs/T-x", "body": "fyi"})
-    assert before["is_error"] is True  # nothing delivered yet: no turn to relay from
-    assert before["content"][0]["text"] == role_error_text("RelayStaleHead")
+    client = _RelayingClient(calls=4)
+    adapter, handle = await _spawn_relaying(tmp_path, client, mcp)
+
+    before = await _call_registered(client.options)  # nothing delivered yet
+    assert before.isError is True
+    assert before.content[0].text == role_error_text("RelayStaleHead")
     assert mcp.calls == []
 
-    with pytest.raises(Exception):  # noqa: B017 — the fake client yields no reply; only the head matters
-        await adapter.deliver_event(handle, _event(author="Fermi", msg_id="msg-7"))
-    for _ in range(3):
-        assert "is_error" not in await relay.call({"target": "spirrow-docs/T-x", "body": "fyi"})
-    assert (await relay.call({"target": "spirrow-docs/T-x", "body": "fyi"}))["is_error"]
+    await adapter.deliver_event(handle, _event(author="Fermi", msg_id="msg-7"))
+    assert [r.isError for r in client.results] == [False, False, False, True]  # 3 per turn
+    assert [a["head_msg_id"] for _, a in mcp.calls] == ["msg-7"] * 3
     name, args = mcp.calls[0]
     assert name == "chatroom_relay_post"
     assert args == {
@@ -115,11 +171,50 @@ async def test_delivered_message_is_the_head_and_resets_the_guard(tmp_path: Path
         "target": "spirrow-docs/T-x",
         "content": "fyi",
     }
-    adapter._sessions[handle].state = SessionState.IDLE  # the fake reply failed the session
-    with pytest.raises(Exception):  # noqa: B017
-        await adapter.deliver_event(handle, _event(author="Fermi", msg_id="msg-8"))
-    assert "is_error" not in await relay.call({"target": "spirrow-docs/T-x", "body": "fyi"})
-    assert mcp.calls[-1][1]["head_msg_id"] == "msg-8"
+    between = await _call_registered(client.options)  # the turn has ended
+    assert between.isError is True
+    assert between.content[0].text == role_error_text("RelayStaleHead")
+    assert len(mcp.calls) == 3
+
+    client.results.clear()
+    await adapter.deliver_event(handle, _event(author="Fermi", msg_id="msg-8"))
+    assert [r.isError for r in client.results] == [False, False, False, True]  # a fresh guard
+    assert [a["head_msg_id"] for _, a in mcp.calls[3:]] == ["msg-8"] * 3
+    assert (await _call_registered(client.options)).isError is True
+    assert len(mcp.calls) == 6
+
+
+@pytest.mark.anyio
+async def test_failed_delivery_ends_the_relay_turn(tmp_path: Path) -> None:
+    mcp = _Mcp()
+    client = _RelayingClient(calls=1, fail=True)
+    adapter, handle = await _spawn_relaying(tmp_path, client, mcp)
+    with pytest.raises(ClaudeCodeSdkDeliveryError) as info:
+        await adapter.deliver_event(handle, _event(author="Fermi", msg_id="msg-7"))
+    assert isinstance(info.value.__cause__, _TurnBoomError)
+    assert [r.isError for r in client.results] == [False]
+    after = await _call_registered(client.options)
+    assert after.isError is True
+    assert after.content[0].text == role_error_text("RelayStaleHead")
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_transport_refuses_an_unconfirmed_success() -> None:
+    turn = RelayTurn("p", "T-o", "msg-1", "Bohr")
+    for bad in (None, {}, {"msg_id": ""}, {"msg_id": 7}, "ok"):
+        post = mcp_relay_post(_Mcp(result=bad))
+        with pytest.raises(RelayCallError) as info:
+            await post(turn, "T-x", "b")
+        assert info.value.error_type is None
+    tool = RelayTool(turn, lambda *_: _ok_without_id())
+    out = await tool.call({"target": "T-x", "body": "b"})
+    assert out["is_error"] is True
+    assert out["content"][0]["text"] == role_error_text(None)
+
+
+async def _ok_without_id() -> dict[str, Any]:
+    return {}
 
 
 @pytest.mark.anyio

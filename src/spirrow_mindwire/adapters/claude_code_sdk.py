@@ -214,6 +214,9 @@ class _Session:
     # ``SystemMessage(subtype="init")``. Not ``session_id`` — that name belongs to
     # mindwire's per-spawn ULID on the handle (Bohr msg-4884 §2).
     cc_session_uuid: str | None = None
+    # T-role-sessions-cannot-post-to-related-threads W: the session's relay tool, or ``None``
+    # when relay is not attached. Lives on the session so it shares the session's lifetime.
+    relay: RelayTool | None = None
 
 
 class ClaudeCodeSdkSpawnError(AdapterSpawnError):
@@ -540,7 +543,6 @@ class ClaudeCodeSdkAdapter:
         # (tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona).
         self._relay = relay
         self._relay_mcp = relay_mcp
-        self._relay_tools: dict[SessionHandle, RelayTool] = {}
         # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
         # given, each session gets the in-process ``mindwire-deploy-facts`` server (three read-only
         # tools, fixed fields only) and its tool names in ``allowed_tools``. Only
@@ -699,9 +701,8 @@ class ClaudeCodeSdkAdapter:
             options=options,
             telemetry=telemetry,
             quota=quota_telemetry_from_env(cli_path=self._cli_path),
+            relay=None if relay_binding is None else relay_binding[1],
         )
-        if relay_binding is not None:
-            self._relay_tools[handle] = relay_binding[1]
         # T43: connect() has returned, so this handle is usable now.
         await _emit_observational(
             ctx, spawn_ready_event(handle, after_s=time.monotonic() - connect_started)
@@ -767,10 +768,12 @@ class ClaudeCodeSdkAdapter:
             )
             return
 
-        relay_tool = self._relay_tools.get(handle)
-        if relay_tool is not None:
-            # The delivered message is this turn's head; a new turn gets a fresh guard.
-            relay_tool.begin_turn(payload.msg_id)
+        if session.relay is not None:
+            # The delivered message is this turn's head; a new turn gets a fresh guard. The
+            # ``finally`` below ends the turn on every exit of processing, so the tool is live only
+            # while this delivery is being processed
+            # (tests/test_relay_wiring.py::test_relay_is_live_only_while_a_delivery_is_processing).
+            session.relay.begin_turn(payload.msg_id)
         session.state = SessionState.PROCESSING
         # Two separate try/excepts (T-sdk-is-error-loses-the-reason D-3(c)):
         # ``adapter.sdk_is_error`` (SDK returned an is_error ResultMessage),
@@ -816,6 +819,8 @@ class ClaudeCodeSdkAdapter:
         finally:
             # T45: recorded on success AND failure — a failed turn is the one whose
             # transcript someone will go looking for.
+            if session.relay is not None:
+                session.relay.end_turn()
             await _note_cc_session_uuid(session, handle, next(iter(observed_uuid), None))
             if session.quota is not None:
                 await session.quota.flush_after_turn()
