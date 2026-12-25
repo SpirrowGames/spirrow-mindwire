@@ -277,7 +277,7 @@ try {
     Check "start: exit 0" 0 $sp.Process.ExitCode
     CheckTrue "start: deployed code ran" ($sp.StdoutTask.Result.TrimEnd().EndsWith('deployed'))
     Check "start: all stderr collected" 300000 $sp.StderrTask.Result.Length
-    Check "start: the visibility wait did not time out" $false $sp.KilledUnconfirmedVisibility
+    Check "start: the visibility wait did not time out" $false $sp.KillAttempted
     $lockFree = Enter-DaemonCheckoutLock -TimeoutMs 1000 -Name $mutexName
     CheckTrue "start: the lock is free afterwards" ($null -ne $lockFree)
     Exit-DaemonCheckoutLock $lockFree
@@ -311,16 +311,49 @@ try {
         -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 3
     Check "start: invisible live process -> still 'started'" 'started' $sp.Status
     CheckTrue "start: ...the lock was held while waiting" $sp.LockHeldWaiting
-    CheckTrue "start: ...and the bounded wait killed it" $sp.KilledUnconfirmedVisibility
+    CheckTrue "start: ...and the bounded wait tried to kill it" $sp.KillAttempted
+    CheckTrue "timeout: ...its exit was confirmed" $sp.KillConfirmed
+    CheckTrue "timeout: ...and the child really is gone" $sp.Process.HasExited
+    Check "timeout: ...no marker on a confirmed kill" $false (Get-DaemonUpdateMarker -Layout $layout).Present
     $null = $sp.StdoutTask.Wait(10000)
     Check "start: ...its output was collected meanwhile" 300000 $sp.StdoutTask.Result.Length
+
+    # Unconfirmed kill, marker persisted: status kill-unconfirmed, the marker is on disk, and the next
+    # launch refuses (gate r2 #1-#3). The Terminator seam leaves the child alive and says "unconfirmed".
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') `
+        -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 1 -Terminator { param($p) $false }
+    Check "timeout: unconfirmed kill + marker written -> 'kill-unconfirmed'" 'kill-unconfirmed' $sp.Status
+    CheckTrue "timeout: ...the kill was attempted" $sp.KillAttempted
+    Check "timeout: ...but not confirmed" $false $sp.KillConfirmed
+    CheckTrue "timeout: ...MarkerWritten reports the real outcome" $sp.MarkerWritten
+    CheckTrue "timeout: ...the child is still alive and handed to the caller" (-not $sp.Process.HasExited)
+    $mk = Get-DaemonUpdateMarker -Layout $layout
+    CheckTrue "timeout: ...the marker is on disk" $mk.Present
+    $sp2 = Start-DaemonPython -Layout $layout -Arguments @('-c', 'print(1)') -MutexName $mutexName -Lister { @() }
+    Check "timeout: ...and the next launch refuses" 'update-marker-present' $sp2.Status
+    try { $sp.Process.Kill($true); $null = $sp.Process.WaitForExit(10000) } catch { }
+    Clear-DaemonUpdateMarker -Layout $layout
+
+    # Unconfirmed kill, marker write fails: the lock is NOT released until the child exits on its own
+    # (it sleeps ~5s); no marker, MarkerWritten false with the error, and a confirmed exit at the end.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(5)') `
+        -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 1 -Terminator { param($p) $false } `
+        -MarkerWriter { param($l) throw 'disk full (test)' } -RetryIntervalMs 200
+    $sw.Stop()
+    CheckTrue "timeout: marker write failed -> the lock was kept until the child exited" ($sw.Elapsed.TotalSeconds -ge 4 -and $sp.Process.HasExited) "$($sw.Elapsed.TotalSeconds)s"
+    Check "timeout: ...status is 'started' (the child is gone)" 'started' $sp.Status
+    Check "timeout: ...MarkerWritten is false" $false $sp.MarkerWritten
+    CheckTrue "timeout: ...MarkerError says why" ("$($sp.MarkerError)" -like '*disk full*') "$($sp.MarkerError)"
+    CheckTrue "timeout: ...the exit was confirmed" $sp.KillConfirmed
+    Check "timeout: ...and no marker was left" $false (Get-DaemonUpdateMarker -Layout $layout).Present
 
     # Visible: the lister reports the started pid as a daemon python -> lock released at once.
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(20)') -MutexName $mutexName -VisibleTimeoutSeconds 15 `
         -Lister { Get-Process -Name python* -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Name = 'python.exe'; ProcessId = $_.Id; ExecutablePath = $null; CommandLine = "x -X pycache_prefix=$($layout.PycacheRoot)" } } }.GetNewClosure()
     $sw.Stop()
-    CheckTrue "start: a visible process releases the lock without waiting for its exit" ($sw.Elapsed.TotalSeconds -lt 15 -and -not $sp.KilledUnconfirmedVisibility) "$($sw.Elapsed.TotalSeconds)s"
+    CheckTrue "start: a visible process releases the lock without waiting for its exit" ($sw.Elapsed.TotalSeconds -lt 15 -and -not $sp.KillAttempted) "$($sw.Elapsed.TotalSeconds)s"
     try { $sp.Process.Kill($true) } catch { }
 }
 finally {

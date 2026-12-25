@@ -507,18 +507,30 @@ function Get-DaemonPythonLiveness {
 
 # Status is one of:
 #   started               — Process, StdoutTask, StderrTask are set; the caller waits and reads.
+#   kill-unconfirmed      — a process WAS started (Process, StdoutTask, StderrTask are set), never
+#                           became visible within VisibleTimeoutSeconds, was sent a tree kill, and
+#                           its exit could not be confirmed. The fail-closed update marker (phase
+#                           `launch-kill-unconfirmed`) was written and read back under the lock
+#                           (MarkerWritten = $true), so every later Start-DaemonPython refuses with
+#                           `update-marker-present` until an operator clears it. The caller still
+#                           owns the process and both stream tasks: it must not assume the child is
+#                           gone, should report the pid, and must keep draining or disposing them.
 #   lock-busy             — the checkout lock was not had within LockTimeoutMs (sync in progress).
 #   update-marker-present — an unfinished update; see "Update marker recovery".
 #   not-ready             — Test-DaemonImportReady failed; Check says which stage and why.
 #   start-failed          — the process could not be created.
-# Nothing but `started` starts a process. The lock is always released before returning.
+# Only `started` and `kill-unconfirmed` have started a process. The lock is always released
+# before returning.
 #
 # Lock release after start: as soon as the new pid shows in the liveness scan, or the process has
 # already exited (a finished process reads nothing). If it is alive but not visible, the lock is
 # kept and we wait — up to VisibleTimeoutSeconds — for either; the output is already being read, so
-# a chatty child cannot block on a full pipe meanwhile. On that timeout the tree is killed (the
-# caller's normal timeout path would kill it anyway) and the status stays `started` with
-# KilledUnconfirmedVisibility = $true so the caller reports it.
+# a chatty child cannot block on a full pipe meanwhile. On that timeout the tree is killed
+# (KillAttempted = $true). If its exit is then confirmed (KillConfirmed = $true) the status stays
+# `started`. If not, the marker above is written and verified; if writing or verifying it fails
+# (MarkerWritten = $false, MarkerError says why), the lock is NOT released: we keep it, retrying the
+# kill and the marker, until the process becomes visible, exits, or the marker lands (gate r2 #1).
+# Pinned by tests/Test-DaemonPython.ps1 ("timeout:" checks).
 function Start-DaemonPython {
     param(
         [Parameter(Mandatory)]$Layout,
@@ -530,12 +542,24 @@ function Start-DaemonPython {
         [int]$VisibleTimeoutSeconds = 120,
         [int]$OriginTimeoutSeconds = 120,
         [string]$MutexName = $DaemonCheckoutMutexName,
-        [scriptblock]$Lister = { Get-DaemonProcessRows }
+        [scriptblock]$Lister = { Get-DaemonProcessRows },
+        # Test seams for the timeout path. Terminator kills the tree and returns $true only when the
+        # exit is confirmed; MarkerWriter persists the fail-closed marker (throws on failure).
+        [scriptblock]$Terminator = {
+            param($p)
+            try { $p.Kill($true) } catch { }
+            $ok = $false
+            try { $ok = $p.WaitForExit(10000) } catch { }
+            return [bool]($ok -or $p.HasExited)
+        },
+        [scriptblock]$MarkerWriter = { param($l) Set-DaemonUpdateMarker -Layout $l -Phase 'launch-kill-unconfirmed' },
+        [int]$RetryIntervalMs = 1000
     )
     $out = [pscustomobject]@{
         Status = 'lock-busy'; Sha = $null; Check = $null; Marker = $null; Process = $null
         StdoutTask = $null; StderrTask = $null; Argv = $null; LockHeldWaiting = $false
-        KilledUnconfirmedVisibility = $false; Error = $null
+        KillAttempted = $false; KillConfirmed = $false; MarkerWritten = $false; MarkerError = $null
+        Error = $null
     }
     $abandoned = $false
     $lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName -Abandoned ([ref]$abandoned)
@@ -580,24 +604,31 @@ function Start-DaemonPython {
         $deadline = [DateTime]::UtcNow.AddSeconds($VisibleTimeoutSeconds)
         $first = $true
         while ($true) {
-            if ($proc.HasExited) { break }
+            if ($proc.HasExited) { if ($out.KillAttempted) { $out.KillConfirmed = $true }; break }
             $live = Get-DaemonPythonLiveness -Layout $Layout -Lister $Lister
             if ($live.Ok -and (@($live.Daemon) -contains $proc.Id)) { break }
-            if ($proc.HasExited) { break }
+            if ($proc.HasExited) { if ($out.KillAttempted) { $out.KillConfirmed = $true }; break }
             if ($first) { $out.LockHeldWaiting = $true; $first = $false }
             if ([DateTime]::UtcNow -ge $deadline) {
-                try { $proc.Kill($true) } catch { }
-                $exited = $false
-                try { $exited = $proc.WaitForExit(10000) } catch { }
-                $out.KilledUnconfirmedVisibility = $true
-                if (-not ($exited -or $proc.HasExited)) {
-                    # Exit not confirmed: leave a fail-closed marker while the lock is still held, so
-                    # no sync or launch proceeds past a live interpreter the scan cannot see (gate r1 #3).
-                    try { Set-DaemonUpdateMarker -Layout $Layout -Phase 'launch-kill-unconfirmed' } catch { }
-                    $out.Status = 'kill-unconfirmed'
-                    $out.Error = "pid $($proc.Id) was not visible within ${VisibleTimeoutSeconds}s and its exit could not be confirmed; the update marker was written"
+                $out.KillAttempted = $true
+                $confirmed = $false
+                try { $confirmed = [bool](& $Terminator $proc) } catch { }
+                if ($confirmed -or $proc.HasExited) { $out.KillConfirmed = $true; break }
+                # Exit not confirmed: the marker must land, and be read back, while the lock is still
+                # held, so no sync or launch proceeds past a live interpreter the scan cannot see.
+                try {
+                    & $MarkerWriter $Layout
+                    if (-not (Get-DaemonUpdateMarker -Layout $Layout).Present) { throw 'the marker is not present after writing it' }
+                    $out.MarkerWritten = $true; $out.MarkerError = $null
                 }
-                break
+                catch { $out.MarkerWritten = $false; $out.MarkerError = "$_" }
+                if ($out.MarkerWritten) {
+                    $out.Status = 'kill-unconfirmed'
+                    $out.Error = "pid $($proc.Id) was not visible within ${VisibleTimeoutSeconds}s and its exit could not be confirmed; the update marker was written and verified"
+                    break
+                }
+                # Neither exit nor marker: keep the lock and retry (loop exits on visibility or exit).
+                $deadline = [DateTime]::UtcNow.AddMilliseconds($RetryIntervalMs)
             }
             Start-Sleep -Milliseconds 200
         }
