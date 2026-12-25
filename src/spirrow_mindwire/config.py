@@ -674,6 +674,16 @@ class DeciderTierCConfig(_StrictModel):
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
     source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
+    etiquette_tier: Literal["", "light", "heavy"] = ""
+    """The Lexora tier the question-etiquette second stage runs on (T-question-etiquette-
+    obligations-and-jev, Bohr msg-12903 D-3a', msg-12907 D-3a''). Empty (the default) means the
+    second stage neither calibrates nor runs. Calibration and production read this one key; two
+    processes can still load different snapshots of it, and what keeps a calibration on one tier
+    from enabling production on another is the pass-record equality check in
+    :func:`spirrow_mindwire.decider.etiquette_guard.check_before_send` (pinned by
+    ``tests/test_etiquette_guard.py::test_each_condition_refuses``). The backend name is not
+    configurable: it is looked up in
+    :data:`spirrow_mindwire.decider.etiquette_backend.TIER_BACKENDS`."""
 
     @field_validator("rules_path")
     @classmethod
@@ -843,11 +853,28 @@ class TurnIsolationConfig(_StrictModel):
     user: str | None = Field(default=None, min_length=1)
 
 
+class TurnRelayConfig(_StrictModel):
+    """``[turn.relay]`` — design W's relay report tool (T-role-sessions-relay-w).
+
+    ``enabled = false`` (the default) means the tool is not attached to any session
+    (``tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona``).
+    There is no relay credential: the tool posts over the daemon's existing Magickit connection
+    (design v0.12, msg-13933). Turning it on is the enablement HUMAN-TASK of design v0.12 (X's
+    deploy, C5, ``relay_reference_authorizers``, the two remaining checks). ``personas`` is the
+    closed set of personas the tool is offered to; widening it is a human decision (msg-13559
+    DECIDED).
+    """
+
+    enabled: bool = False
+    personas: tuple[str, ...] = ("Bohr",)
+
+
 class TurnConfig(_StrictModel):
-    """``[turn]`` — per-turn hooks: ``[turn.git]`` and ``[turn.isolation]``."""
+    """``[turn]`` — per-turn hooks: ``[turn.git]``, ``[turn.isolation]`` and ``[turn.relay]``."""
 
     git: TurnGitConfig = Field(default_factory=TurnGitConfig)
     isolation: TurnIsolationConfig = Field(default_factory=TurnIsolationConfig)
+    relay: TurnRelayConfig = Field(default_factory=TurnRelayConfig)
 
 
 EXECUTOR_CAPABILITY_WILDCARD = "*"

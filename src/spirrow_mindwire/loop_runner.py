@@ -91,6 +91,7 @@ from .claude_code.tools.deploy_facts_server import (
     daemon_checkout_dir,
 )
 from .claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
+from .claude_code.tools.relay_server import RELAY_ALLOWED_TOOLS
 from .clone_guard import (
     DIRTY_CLONE_EXIT_CODE,
     CloneGuard,
@@ -133,6 +134,7 @@ from .config import (
     MindwireSettings,
     NaysayerGatingConfig,
     Stage3LoopConfig,
+    TurnRelayConfig,
     load_settings,
     resolve_clone_retreat_log_path,
     resolve_continuation_ledger_path,
@@ -461,6 +463,7 @@ def build_proposer(
     deploy_facts: DeployFactsSources | None = None,
     obligations: ObligationsManifest | None = None,
     etiquette: QuestionEtiquette | None = None,
+    relay: TurnRelayConfig | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -501,6 +504,11 @@ def build_proposer(
         mcp_tools |= frozenset(READONLY_ALLOWED_TOOLS)
     if deploy_facts is not None:
         mcp_tools |= frozenset(DEPLOY_FACTS_ALLOWED_TOOLS)
+    # Design W (msg-13726 Obj-1): the relay tool name is admitted only when the flag is on and the
+    # Magickit connection is given; the adapter still attaches it per persona at spawn.
+    relay_on = relay is not None and relay.enabled and readonly_mcp is not None
+    if relay_on:
+        mcp_tools |= frozenset(RELAY_ALLOWED_TOOLS)
     return Stage3ProposerAdapter(
         cwd=repo_dir,
         builtin_tools=_BOHR_BUILTIN_TOOLS,
@@ -516,6 +524,8 @@ def build_proposer(
         deploy_facts=deploy_facts,
         obligations=obligations,
         etiquette=etiquette,
+        relay=relay if relay_on else None,
+        relay_mcp=readonly_mcp if relay_on else None,
     )
 
 
@@ -903,6 +913,7 @@ def _build_dispatcher(
                 ),
                 obligations=obligations,
                 etiquette=etiquette,
+                relay=settings.turn.relay,
             )
         if implementer is None:
             implementer = build_implementer(
