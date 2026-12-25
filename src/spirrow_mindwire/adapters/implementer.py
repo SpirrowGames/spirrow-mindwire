@@ -126,6 +126,7 @@ from ._cli_selection import cli_selection_kwargs
 from ._command_line import check_command_line, system_prompt_file
 from ._connect_budget import DEFAULT_CONNECT_TIMEOUT_SECONDS
 from ._env_scrub import scrubbed_secret_env
+from ._job_launcher import resolve_launcher_entry
 from ._sdk_job_hook import (
     _JOB_HANDLE_CTX,
     JobState,
@@ -555,8 +556,17 @@ class ImplementerSdkAdapter:
         ledger_journal: LedgerJournal | None = None,
         turn_launch_factory: Any = None,
         readonly_mcp: McpToolCaller | None = None,
+        job_launcher: str | None = None,
+        job_launcher_path: str | Path | None = None,
     ) -> None:
         self._cwd = Path(cwd)
+        # M-9i (T-agent-context-redaction-and-post-chokepoint msg-12505/12507): default ``None``
+        # = off, options unchanged (pinned by ``tests/test_m9i_job_launcher_entry.py::
+        # test_implementer_off_keeps_cli_path``). An unusable explicit ``"on"`` raises from
+        # ``_make_options``, which ``spawn`` calls before any client is built (pinned by
+        # ``tests/test_m9i_job_launcher_entry.py::test_implementer_on_unusable_refuses``).
+        self._job_launcher = job_launcher
+        self._job_launcher_path = job_launcher_path
         # ADR-2026-12-06-26: when a Magickit client is given, each session also gets the
         # in-process ``mindwire-readonly`` server (read-only allowlist, results redacted). ``None``
         # attaches nothing.
@@ -695,6 +705,10 @@ class ImplementerSdkAdapter:
             # As for the ledger: the bound is that the server exposes only the read allowlist.
             mcp_servers[READONLY_SERVER_NAME] = readonly_server
             allowed_tools.extend(READONLY_ALLOWED_TOOLS)
+        entry = resolve_launcher_entry(
+            self._job_launcher, launcher=self._job_launcher_path, target_cli=self._cli_path
+        )
+        cli_path = self._cli_path if entry is None else entry.cli_path
         env = {
             # I-4 (T-gate-records-submitted-review-id msg-9923): blank the daemon's
             # MINDWIRE_*_TOKEN secrets first, so the explicit values below still win. The
@@ -710,6 +724,7 @@ class ImplementerSdkAdapter:
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             **self._extra_env,
+            **({} if entry is None else entry.env),
         }
         kwargs: dict[str, Any] = {
             "cwd": self._cwd,
@@ -733,7 +748,7 @@ class ImplementerSdkAdapter:
             "env": env,
             # Model / CLI binary, omitted entirely when neither was chosen
             # (see ``_cli_selection``).
-            **cli_selection_kwargs(model=self._model, cli_path=self._cli_path),
+            **cli_selection_kwargs(model=self._model, cli_path=cli_path),
         }
         # L-p (T-real-infra-values-egress-from-agent-context msg-9299 §5): every Bash call goes
         # through the gh-write guard before it runs. Attached on every path, not only the primary

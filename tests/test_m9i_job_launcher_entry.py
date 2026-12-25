@@ -137,3 +137,49 @@ def test_adapter_on_missing_launcher_starts_nothing(tmp_path: Path, which: str) 
         _spawn(adapter)
     assert info.value.reason == which
     assert factory.options == []
+
+
+def _implementer(tmp_path: Path, **kw: Any) -> Any:
+    from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
+    from spirrow_mindwire.obligations import load_manifest
+
+    return ImplementerSdkAdapter(
+        cwd=tmp_path,
+        obligations=load_manifest(),
+        inference_base_url="https://api.anthropic.com",
+        **kw,
+    )
+
+
+def test_implementer_off_keeps_cli_path(tmp_path: Path) -> None:
+    launcher, cli = _files(tmp_path)
+    options = _implementer(tmp_path, cli_path=cli, job_launcher_path=launcher)._make_options()
+    assert options.cli_path == str(cli)
+    assert "M9H_TARGET" not in options.env
+
+
+def test_implementer_on_routes_cli_path_through_launcher(tmp_path: Path) -> None:
+    launcher, cli = _files(tmp_path)
+    adapter = _implementer(tmp_path, cli_path=cli, job_launcher="on", job_launcher_path=launcher)
+    options = adapter._make_options()
+    assert options.cli_path == str(launcher)
+    assert options.env["M9H_TARGET"] == str(cli)
+
+
+@pytest.mark.parametrize("which", ["launcher_missing", "invalid_setting", "target_missing"])
+def test_implementer_on_unusable_refuses(tmp_path: Path, which: str) -> None:
+    """F: no options are produced, so ``spawn`` never reaches ``_build_client``."""
+    launcher, cli = _files(tmp_path)
+    if which == "launcher_missing":
+        launcher.unlink()
+    if which == "target_missing":
+        cli.unlink()
+    adapter = _implementer(
+        tmp_path,
+        cli_path=cli,
+        job_launcher="yes" if which == "invalid_setting" else "on",
+        job_launcher_path=launcher,
+    )
+    with pytest.raises(LauncherEntryError) as info:
+        adapter._make_options()
+    assert info.value.reason == which
