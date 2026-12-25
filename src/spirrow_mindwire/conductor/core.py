@@ -6261,8 +6261,11 @@ class Conductor:
         row an operator would look at. T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955
         item 3): a duplicate also carries every holder with its class (``claim_holders=``, see
         :func:`_claim_holders_token`), which the sweep records in ``head_skip.json`` for the stop
-        board's reason. Both are closed-vocabulary tokens: an enum value and a
-        uuid4 string. The private token is never on the line (pinned by
+        board's reason. The verdict is a :class:`ClaimVerdict` value; the holder is the
+        identifier as :func:`session_board.normalize_holder` leaves it (``[0-9A-Za-z-]{1,64}``,
+        or ``?`` for an unsafe one, pinned by
+        tests/test_conductor_session_board_wiring.py::test_unsafe_first_holder_cannot_split_the_stop_line).
+        The private token is never on the line (pinned by
         tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
         """
         from .session_board import normalize_holder
