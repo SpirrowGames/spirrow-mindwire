@@ -61,7 +61,16 @@ from ..claude_code.tools.readonly_server import (
     READONLY_SERVER_NAME,
     build_readonly_mcp_server,
 )
+from ..claude_code.tools.relay_server import (
+    RELAY_ALLOWED_TOOLS,
+    RELAY_SERVER_NAME,
+    RelayTool,
+    RelayTurn,
+    build_relay_binding,
+    mcp_relay_post,
+)
 from ..conductor.handoff import build_handoff_protocol_block
+from ..config import TurnRelayConfig
 from ..dispatcher.event_log import cc_session_uuid_event, spawn_ready_event
 from ..exceptions import (
     AdapterDeliveryError,
@@ -521,8 +530,17 @@ class ClaudeCodeSdkAdapter:
         deploy_facts: DeployFactsSources | None = None,
         obligations: ObligationsManifest | None = None,
         etiquette: QuestionEtiquette | None = None,
+        relay: TurnRelayConfig | None = None,
+        relay_mcp: McpToolCaller | None = None,
     ) -> None:
         self._cwd = cwd
+        # T-role-sessions-cannot-post-to-related-threads W (msg-13726 Obj-1): the relay tool is
+        # attached only when ``relay.enabled`` and the spawned persona is in ``relay.personas``,
+        # and ``relay_mcp`` (the daemon's existing Magickit connection) is given. Default: none
+        # (tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona).
+        self._relay = relay
+        self._relay_mcp = relay_mcp
+        self._relay_tools: dict[SessionHandle, RelayTool] = {}
         # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
         # given, each session gets the in-process ``mindwire-deploy-facts`` server (three read-only
         # tools, fixed fields only) and its tool names in ``allowed_tools``. Only
@@ -591,6 +609,19 @@ class ClaudeCodeSdkAdapter:
                 self._deploy_facts, role=role, on_event=ctx.on_event_log
             )
             allowed_tools.extend(DEPLOY_FACTS_ALLOWED_TOOLS)
+        relay_binding = None
+        if self._relay is not None and self._relay_mcp is not None:
+            relay_binding = build_relay_binding(
+                enabled=self._relay.enabled,
+                personas=self._relay.personas,
+                turn=RelayTurn(
+                    thread_ref.project_id, thread_ref.thread_id, "", ctx.own_instance_id
+                ),
+                post=mcp_relay_post(self._relay_mcp),
+            )
+        if relay_binding is not None:
+            mcp_servers[RELAY_SERVER_NAME] = relay_binding[0]
+            allowed_tools.extend(RELAY_ALLOWED_TOOLS)
         options = ClaudeAgentOptions(
             cwd=self._cwd,
             # Through a file, as the other two roles do (see ``_command_line``).
@@ -669,6 +700,8 @@ class ClaudeCodeSdkAdapter:
             telemetry=telemetry,
             quota=quota_telemetry_from_env(cli_path=self._cli_path),
         )
+        if relay_binding is not None:
+            self._relay_tools[handle] = relay_binding[1]
         # T43: connect() has returned, so this handle is usable now.
         await _emit_observational(
             ctx, spawn_ready_event(handle, after_s=time.monotonic() - connect_started)
@@ -734,6 +767,10 @@ class ClaudeCodeSdkAdapter:
             )
             return
 
+        relay_tool = self._relay_tools.get(handle)
+        if relay_tool is not None:
+            # The delivered message is this turn's head; a new turn gets a fresh guard.
+            relay_tool.begin_turn(payload.msg_id)
         session.state = SessionState.PROCESSING
         # Two separate try/excepts (T-sdk-is-error-loses-the-reason D-3(c)):
         # ``adapter.sdk_is_error`` (SDK returned an is_error ResultMessage),

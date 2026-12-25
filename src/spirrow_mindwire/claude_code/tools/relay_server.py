@@ -22,8 +22,14 @@ target thread. Fallback surface when the target is resolved: (3) fail loudly to 
 the server refuses it, the role is told with a fixed sentence and reports it in its own thread
 (its own turn's reply is the durable surface). No successor thread is opened.
 
-The transport (``chatroom_relay_post`` on the OAuth instance with the relay Bearer token) is
-injected as :data:`RelayPost`; this module reads no credential.
+The transport is injected as :data:`RelayPost`. Design v0.12 (msg-13778, msg-13933): no relay
+credential exists; :func:`mcp_relay_post` calls ``chatroom_relay_post`` on the daemon's existing
+Magickit connection, with ``author`` = the dispatched persona. This module reads no credential.
+
+Wiring (msg-13726 Obj-1): the proposer adapter builds one :class:`RelayTool` per session with
+:func:`build_relay_binding` and calls :meth:`RelayTool.begin_turn` on every delivered message, so
+``head_msg_id`` is the message that started the turn and the three-attempt guard restarts per
+turn (``tests/test_relay_wiring.py``).
 """
 
 from __future__ import annotations
@@ -31,11 +37,12 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from claude_agent_sdk import McpSdkServerConfig, SdkMcpTool, create_sdk_mcp_server, tool
 
+from ...magickit.client import MagickitMcpError, McpToolCaller
 from ...magickit.readonly_redact import RedactionError, redact_result
 from ...relay.core import RelaySendGuard, role_error_text
 
@@ -98,7 +105,15 @@ class RelayTool:
     post: RelayPost
     guard: RelaySendGuard = field(default_factory=RelaySendGuard)
 
+    def begin_turn(self, head_msg_id: str) -> None:
+        """Daemon side only: a new delivered message starts a turn with a fresh guard."""
+        self.turn = replace(self.turn, head_msg_id=head_msg_id)
+        self.guard = RelaySendGuard()
+
     async def call(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.turn.head_msg_id:
+            # No message delivered yet: there is no turn to relay from.
+            return _text(role_error_text("RelayStaleHead"), error=True)
         target = args.get("target")
         body = args.get("body")
         if not isinstance(target, str) or not isinstance(body, str) or not target or not body:
@@ -136,15 +151,52 @@ def build_relay_tools(relay: RelayTool) -> list[SdkMcpTool[Any]]:
     return [relay_report]
 
 
+def build_relay_binding(
+    *, enabled: bool, personas: tuple[str, ...], turn: RelayTurn, post: RelayPost
+) -> tuple[McpSdkServerConfig, RelayTool] | None:
+    """The server config and its tool, or ``None`` when off or the persona is not admitted."""
+    if not enabled or turn.persona not in personas:
+        return None
+    relay = RelayTool(turn, post)
+    server = create_sdk_mcp_server(
+        name=RELAY_SERVER_NAME, version="0.1.0", tools=build_relay_tools(relay)
+    )
+    return server, relay
+
+
 def build_relay_mcp_server(
     *, enabled: bool, personas: tuple[str, ...], turn: RelayTurn, post: RelayPost
 ) -> McpSdkServerConfig | None:
     """The server config, or ``None`` when the flag is off or the persona is not admitted."""
-    if not enabled or turn.persona not in personas:
-        return None
-    return create_sdk_mcp_server(
-        name=RELAY_SERVER_NAME, version="0.1.0", tools=build_relay_tools(RelayTool(turn, post))
-    )
+    binding = build_relay_binding(enabled=enabled, personas=personas, turn=turn, post=post)
+    return None if binding is None else binding[0]
+
+
+def mcp_relay_post(mcp: McpToolCaller) -> RelayPost:
+    """The transport: ``chatroom_relay_post`` on the daemon's existing Magickit connection.
+
+    Every Magickit refusal becomes :class:`RelayCallError` carrying only the envelope's own
+    ``error_type`` (``None`` for a transport fault, which the role sees as ``RelayFailed``).
+    """
+
+    async def post(turn: RelayTurn, target: str, body: str) -> dict[str, Any]:
+        try:
+            result = await mcp.call_tool(
+                "chatroom_relay_post",
+                {
+                    "origin_project": turn.origin_project,
+                    "origin_thread": turn.origin_thread,
+                    "head_msg_id": turn.head_msg_id,
+                    "author": turn.persona,
+                    "target": target,
+                    "content": body,
+                },
+            )
+        except MagickitMcpError as exc:
+            raise RelayCallError(exc.error_type, str(exc)) from exc
+        return result if isinstance(result, dict) else {}
+
+    return post
 
 
 __all__ = [
@@ -156,6 +208,8 @@ __all__ = [
     "RelayPost",
     "RelayTool",
     "RelayTurn",
+    "build_relay_binding",
     "build_relay_mcp_server",
     "build_relay_tools",
+    "mcp_relay_post",
 ]
