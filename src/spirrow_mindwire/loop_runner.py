@@ -178,6 +178,7 @@ from .github.client import (
     ReviewInfo,
     naysayer_github_token,
 )
+from .identity.claim_gate import IdentityClaimGate, IdentityClaimStore
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -1639,10 +1640,27 @@ def build_conductor(
             session_board=build_session_board(
                 settings, mcp, project=thread_ref.project_id, isolation_checked=isolation_checked
             ),
+            # T48 identity exclusive claim (design v6, msg-13874): built only when
+            # ``[conductor] identity_claim_enabled`` is set; ``None`` keeps the pre-T48 spawn.
+            identity_claim_gate=build_identity_claim_gate(settings, mcp),
         )
     except ValueError as exc:
         raise SystemExit(f"conductor misconfigured ([conductor] in mindwire.toml): {exc}") from exc
     return Stage3Conductor(mcp=mcp, registry=registry, dispatcher=dispatcher, conductor=conductor)
+
+
+def build_identity_claim_gate(
+    settings: MindwireSettings, mcp: McpToolCaller
+) -> IdentityClaimGate | None:
+    """The T48 identity claim gate, or ``None`` while the switch is off (design v6, msg-13874).
+
+    ``None`` when ``identity_claim_enabled`` is False: no claim tool is ever called. Pinned by
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_while_switch_off``.
+    """
+    if not settings.conductor.identity_claim_enabled:
+        return None
+    store = IdentityClaimStore(settings.paths.data_dir / "state")
+    return IdentityClaimGate(enabled=True, store=store, call_tool=mcp.call_tool)
 
 
 #: The stdout prefix of one duplicate holder a person should look at (D-4). The sweep turns each

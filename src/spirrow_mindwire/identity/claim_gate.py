@@ -96,6 +96,10 @@ class ClaimRequest:
     executor: str
     phase: Phase = Phase.PENDING
     claim_id: str | None = None
+    # The identity as given, which is what Magickit's ``identity_claim`` takes and normalises
+    # itself (spirrow-magickit T-T48-stage1 msg-2371 / msg-2373 §2). Empty only for a row
+    # written before this field existed; such a row resends ``identity_key``.
+    identity: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -112,6 +116,7 @@ class ClaimRequest:
             "executor": self.executor,
             "phase": self.phase.value,
             "claim_id": self.claim_id,
+            "identity": self.identity,
         }
 
     @classmethod
@@ -127,13 +132,14 @@ class ClaimRequest:
             executor=str(raw["executor"]),
             phase=Phase(raw["phase"]),
             claim_id=None if claim_id is None else str(claim_id),
+            identity=str(raw.get("identity") or ""),
         )
 
     def tool_args(self) -> dict[str, Any]:
         return {
             "request_id": self.request_id,
             "project": self.project,
-            "identity_key": self.identity_key,
+            "identity": self.identity or self.identity_key,
             "thread_id": self.thread_id,
             "executor": self.executor,
         }
@@ -291,6 +297,7 @@ class IdentityClaimGate:
             request_id=self._new_id(),
             project=project,
             identity_key=normalize_identity_key(identity),
+            identity=identity,
             thread_id=thread_id,
             executor=executor,
         )

@@ -101,7 +101,7 @@ def test_active_records_spawned_before_spawn(tmp_path: Path) -> None:
             {
                 "request_id": "req1",
                 "project": "p",
-                "identity_key": "heisenberg",
+                "identity": "Heisenberg",
                 "thread_id": "T-x",
                 "executor": "local",
             },
@@ -301,3 +301,27 @@ def test_config_switch_defaults_off() -> None:
 
     assert ConductorConfig().identity_claim_enabled is False
     assert ConductorConfig(identity_claim_enabled=True).identity_claim_enabled is True
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_loop_builds_no_gate_while_switch_off(tmp_path: Path, enabled: bool) -> None:
+    from spirrow_mindwire.config import MindwireSettings
+    from spirrow_mindwire.loop_runner import build_identity_claim_gate
+
+    settings = MindwireSettings.model_validate(
+        {
+            "paths": {"data_dir": str(tmp_path)},
+            "loop": {"repo_dir": str(tmp_path / "clone")},
+            "conductor": {"identity_claim_enabled": enabled},
+        }
+    )
+
+    class _Mcp:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError("no call expected at build time")
+
+    gate = build_identity_claim_gate(settings, _Mcp())
+    if enabled:
+        assert gate is not None and gate.enabled
+    else:
+        assert gate is None
