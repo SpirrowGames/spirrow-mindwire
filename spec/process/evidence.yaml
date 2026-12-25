@@ -200,7 +200,9 @@ kinds:
 s0_checks:
   # Turn B (2026-12-24) findings. `status` is one of: open (not investigated), partial
   # (investigated, not concluded), absent_confirmed (looked and the structured input is not
-  # there: carries basis + request_thread), present.
+  # there: carries basis + request_thread), present, concluded_no_contention (no common
+  # exclusion exists and none is needed because the paths share no protected operation;
+  # carries basis).
   # Ready condition for `verified: false` (msg-13774, Einstein msg-13713 advisory 2): it may
   # remain only on an item that was investigated and whose structured input was confirmed
   # absent; such an item carries basis (file:line) and request_thread. The same holds for
@@ -227,28 +229,30 @@ s0_checks:
     request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
   - id: SC-2
     question: Do both the conductor and the sweep pass the same exclusion? (msg-12141 §3)
-    status: partial
+    status: concluded_no_contention  # turn C3; see the vocabulary note above
     basis: >-
-      The sweep takes its own locks on its state_dir: pr_review_sweep/scheduled_cli.py L107
-      StateLock (used L226) and L115 LedgerLock(state_dir / LOCK_FILE). No use of either was
-      found under conductor/. The shared primitive is stall_ledger/lock.py L108 LedgerLock, also
-      used per slot by clone_slot_lease.py L254 and naysayer/final_check_store.py L24. Not yet
-      shown: whether conductor and sweep ever serialise on one common lock for the same thread
-      / PR. Preliminary reading: they do not.
-      Turn C trace (2026-12-25, msg-13712 Obj-7-2), stopped part-way:
-      (a) sweep path: pr_review_sweep/scheduled_cli.py L226 / L462 hold StateLock(state_dir)
-      for the whole run; per its module docstring (L1-L60) the sweep closes ledger threads
-      whose PR is merged and executes no merge itself. Lock object: <state_dir>/lock, scope:
-      the whole run.
-      (b) normal path: no merge-executing function was found under src/spirrow_mindwire
-      (grep for merge-executing defs: only conductor/core.py L327 / gate_records.py L650 /
-      gate_resume.py L132 MERGE enum values and gate_resume.py L404 _verify_merge, which
-      verifies, not executes). The merge is carried out by the implementer's agent turn after
-      the MERGE-SELF relay; the per-PR lock naysayer/final_check_store.py L72 covers the
-      gate's final check only. Not yet traced: the dispatch from the MERGE-SELF relay to that
-      turn (conductor core / gate_resume.py L404 callers) and whether the clone slot lease
-      (clone_slot_lease.py L254, per slot, not per PR) is the only exclusion on it.
-      Conclusion pending; reported to Bohr per msg-13712 (stop where the trace ends).
+      (1) No common exclusion. Sweep: pr_review_sweep/scheduled_cli.py L226 / L462 hold
+      StateLock(<state_dir>/lock) (L107 / L115, a LedgerLock) for the whole run; that lock
+      file is under the sweep's own state_dir and nothing under conductor/ takes it. Normal
+      path: the MERGE-SELF relay is picked up by conductor/core.py L6073 (ResumeKind.MERGE,
+      needs the merge source) and checked by conductor/gate_resume.py L316-317 _verify_merge;
+      the merge itself is executed inside the implementer turn that core.py dispatches
+      (_dispatch_implementer, L1648 / L1733 / L1818), whose only exclusion found is the
+      per-slot clone lease (clone_slot_lease.py L254; per slot, not per PR). The per-PR lock
+      naysayer/final_check_store.py L72 covers the gate's final check only.
+      (2) The two paths do not act on the same object in the same phase. The sweep's write
+      is chatroom_close_thread on the pr-review ledger thread (pr_review_sweep/phase2.py
+      L421), and only for PRs in Phase 1 class TERMINAL_MERGED (phase2.py L125-126), i.e.
+      after the merge. The merge path acts on a PR that is still open: _verify_merge reads
+      the PR first and returns ALREADY_MERGED for a merged one (gate_resume.py L404 docstring
+      step 1; L436-438), and the merge procedure re-reads state=OPEN before merging (msg-11992
+      step 1). So there is no operation both paths perform on one protected object, and per
+      Einstein's advisory 4 on msg-13774 no common exclusion is requested: request 3 is not
+      raised.
+      Not traced (stated, not concluded): a conductor relay posted into a ledger thread the
+      sweep has just closed. That is a chatroom write refused on a resolved thread
+      (ThreadResolvedError), outside the merge exclusion this check asks about.
+    request_thread: none  # no request raised (advisory 4); request 3 of msg-13774 stays unused
   - id: SC-3
     question: >-
       Is there a restart-durable record that can hold merge-attempt facts? (msg-12141 §4,
