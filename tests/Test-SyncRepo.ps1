@@ -128,7 +128,10 @@ function Invoke-KilledMidSync {
     $argList = @('-NoProfile', '-File', (Join-Path $work 'deploy/sync-repo.ps1'), '-StatePath', $script:venvStatePath,
         '-Uv', $script:uvStub, '-DataDir', $script:dataDir, '-MutexName', $script:mutexName,
         '-ProcessListPath', $script:procList, '-LockTimeoutMs', '2000') + $Extra
-    $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -PassThru -WindowStyle Hidden
+    # -WindowStyle exists only on Windows PowerShell hosts; Linux pwsh (CI) rejects the parameter.
+    $startArgs = @{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = $argList; PassThru = $true }
+    if ($IsWindows) { $startArgs['WindowStyle'] = 'Hidden' }
+    $p = Start-Process @startArgs
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline -and -not ((Get-UvCalls).Count -gt 0)) { Start-Sleep -Milliseconds 200 }
     $sawUv = (Get-UvCalls).Count -gt 0
