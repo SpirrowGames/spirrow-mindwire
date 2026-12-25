@@ -1081,6 +1081,8 @@ wrong acknowledgement. Clear rows only inside this stop → check → edit → r
    ```
 4. **Resume.** Re-enable the task: `$t | Enable-ScheduledTask | Out-Null`.
 
+With `[executor_pool].executor_recover = true` (ADR-2026-10-09-23 4c-3b), every launch — local or remote, every project — stops until the row or `*` marker is removed (log line `executor-recover-stop reason=...`).
+
 Do not delete the file while a project might have an orphaned conductor: a missing file is
 re-created with the `*` sentinel, so deleting it clears nothing and only discards the rows.
 

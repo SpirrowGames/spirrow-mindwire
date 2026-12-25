@@ -44,5 +44,51 @@ Check 'AND: recover stops -> no launch' (-not (Join-LaunchPermission -ExistingAl
 Check 'AND: existing refuses -> no launch' (-not (Join-LaunchPermission -ExistingAllowed $false -Verdict $ok))
 Check 'AND: both refuse -> no launch' (-not (Join-LaunchPermission -ExistingAllowed $false -Verdict $stop))
 
+# --- Invoke-ExecutorRecoverGate: PS reads off/on; off never runs the CLI (msg-13988) -----------
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("erg-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+    $cfg = Join-Path $tmp 'mindwire.toml'
+    $calls = [System.Collections.ArrayList]::new()
+    $fake = { param($code, $stdout) { param($a, $t, $l) $null = $calls.Add(@($a)); @{ code = $code; stdout = $stdout; timedOut = $false; error = $null } }.GetNewClosure() }
+
+    foreach ($case in @(
+            @{ n = 'no config file'; body = $null },
+            @{ n = 'no key'; body = "[executor_pool]`nmagickit_url = `"http://x`"`n" },
+            @{ n = 'key false'; body = "[executor_pool]`nexecutor_recover = false # off`n" })) {
+        if ($null -eq $case.body) { Remove-Item -LiteralPath $cfg -ErrorAction SilentlyContinue } else { Set-Content -LiteralPath $cfg -Value $case.body -NoNewline }
+        $calls.Clear()
+        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
+        Check "OFF ($($case.n)): CLI not called" ($calls.Count -eq 0 -and -not $g.Called)
+        Check "OFF ($($case.n)): launch allowed" ($g.Allowed -and (Join-LaunchPermission -ExistingAllowed $true -Verdict $g))
+    }
+
+    Set-Content -LiteralPath $cfg -Value "[executor_pool]`nexecutor_recover = true`n" -NoNewline
+    $calls.Clear()
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '')
+    Check 'ON exit 0: CLI called once, launch allowed' ($calls.Count -eq 1 -and $g.Called -and $g.Allowed)
+    $argv = $calls[0] -join ' '
+    Check 'ON: CLI reads the same config file' ($argv -like "*executor-recover --state-dir $tmp --config $cfg*") $argv
+
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=inflight-row executor=sg-proof-dev-01 run_id=run-1')
+    Check 'ON exit 10: no launch' ((-not (Join-LaunchPermission -ExistingAllowed $true -Verdict $g)) -and $g.LogLine -eq 'executor-recover-stop reason=inflight-row executor=sg-proof-dev-01 run_id=run-1') $g.LogLine
+    foreach ($code in @(1, 2, -1)) {
+        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake $code 'boom')
+        Check "ON exit ${code}: no launch" (-not (Join-LaunchPermission -ExistingAllowed $true -Verdict $g)) $g.LogLine
+    }
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke { param($a, $t, $l) @{ code = $null; stdout = ''; timedOut = $true; error = $null } }
+    Check 'ON timed out: no launch' ((-not $g.Allowed) -and $g.Reason -eq 'probe-failed')
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
+    Check 'ON but CLI reads off (not_configured): no launch' ((-not $g.Allowed) -and $g.Reason -eq 'config-mismatch') $g.LogLine
+
+    foreach ($bad in @("[executor_pool]`nexecutor_recover = `"true`"`n", "[executor_pool]`nexecutor_recover = True`n", "executor_pool.executor_recover = true`n")) {
+        Set-Content -LiteralPath $cfg -Value $bad -NoNewline
+        $calls.Clear()
+        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '')
+        Check "unreadable setting is a stop, not off: $($bad.Trim() -replace "`n", ' / ')" ((-not $g.Allowed) -and $g.Reason -eq 'config-unreadable' -and $calls.Count -eq 0)
+    }
+}
+finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
 if ($script:failures -gt 0) { Write-Host "FAILED: $($script:failures)"; exit 1 }
 Write-Host "Test-ExecutorRecoverGate: all passed"

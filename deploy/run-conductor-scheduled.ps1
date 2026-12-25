@@ -437,6 +437,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # A7: TOML basic-string escaping for Set-TomlValue (and Get-SlotModeConfig, via CloneSlot.ps1).
 . (Join-Path $PSScriptRoot 'lib/TomlString.ps1')
 . (Join-Path $PSScriptRoot 'lib/CloneSlot.ps1')
+# ADR-23 4c-3b: the executor-recover gate (off by default; see the library header).
+. (Join-Path $PSScriptRoot 'lib/ExecutorRecoverGate.ps1')
 # T-transient-naysayer-502-should-not-quarantine D-3/D-4: the naysayer hold episodes (pure).
 . (Join-Path $PSScriptRoot 'lib/NaysayerHold.ps1')
 
@@ -8803,7 +8805,17 @@ try {
     if ($null -ne $slotMode) { Invoke-QuarantineGc -SlotsRoot $slotMode.slots_root -StateDir $slotStateDir }
     Invoke-PrecedentsHealth -StateDir $slotStateDir
 
+    # ADR-23 4c-3b: with [executor_pool].executor_recover on, `mindwire executor-recover` runs once
+    # per tick and any non-zero exit launches nothing this tick (AND with the existing permission).
+    # Off (the default) the CLI is not run at all (INV-0). Pinned by tests/Test-ExecutorRecoverGate.ps1.
+    $executorRecover = Invoke-ExecutorRecoverGate -ConfigPath $configPath -StateDir $slotStateDir `
+        -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
+        -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }
+    $executorRecoverAllowed = Join-LaunchPermission -ExistingAllowed $true -Verdict $executorRecover
+    if (-not $executorRecoverAllowed) { Write-Log "$($executorRecover.LogLine) (no launch this tick)" }
+
     foreach ($cand in $candidates) {
+        if (-not $executorRecoverAllowed) { continue }
         $attempt++
         $thread = $cand.thread_id
 

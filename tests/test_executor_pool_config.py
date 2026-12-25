@@ -242,3 +242,22 @@ def test_executor_local_name_must_fit_the_url_with_a_magickit_url(name: str) -> 
         ExecutorLocalConfig(name=name, projects={"p": "p"}, magickit_url="http://mk:8000")
     # Without a URL the name never becomes a path segment: stdout reporting is unchanged (INV-0).
     assert ExecutorLocalConfig(name=name, projects={"p": "p"}).name == name
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("true", True), ("false", False), ('"true"', None), ("True", None)],
+)
+def test_executor_recover_reads_like_the_sweep(
+    tmp_path: Path, value: str, expected: bool | None
+) -> None:
+    """Thread msg-13988 Einstein advisory 1: the same examples tests/Test-ExecutorRecoverGate.ps1
+    feeds Get-ExecutorRecoverEnabled read the same way here — the literals true/false as bools,
+    anything else refused (``None``), so neither side reads "off" where the other reads "on"."""
+    body = '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL + f"executor_recover = {value}\n"
+    if expected is None:
+        # A TOML parse error (True) or a ValidationError ("true").
+        with pytest.raises(ValueError):
+            _load(tmp_path, body)
+    else:
+        assert _load(tmp_path, body).executor_pool.executor_recover is expected

@@ -25,6 +25,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationError,
     field_validator,
     model_validator,
@@ -1000,12 +1001,15 @@ class ExecutorPoolConfig(_StrictModel):
     """Magickit's HTTP root (the part before ``/v1``), where the Conductor reads the remote
     executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
     unused otherwise (INV-0)."""
-    executor_recover: bool = False
+    executor_recover: StrictBool = False
     """Whether the sweep runs ``mindwire executor-recover`` before any launch (4c-3b; msg-12681
     §3a, msg-12683 Obj-24-1). A ledger with a ``transport = "remote"`` row is refused at load
     unless this is ``true``, so a run whose exit was never confirmed cannot be followed by a
     launch on another machine. Pinned by tests/test_executor_pool_config.py::
-    test_remote_row_without_executor_recover_is_refused. Default off (INV-0)."""
+    test_remote_row_without_executor_recover_is_refused. Default off (INV-0). Strict: only the TOML
+    literals true/false, the same reading as deploy/lib/ExecutorRecoverGate.ps1 (thread msg-13988
+    advisory 1); pinned by tests/test_executor_pool_config.py::
+    test_executor_recover_reads_like_the_sweep."""
 
     @field_validator("magickit_url")
     @classmethod
