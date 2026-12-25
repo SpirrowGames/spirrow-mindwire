@@ -429,8 +429,9 @@ cases:
     source: msg-11992 (replay only; not a success example for automatic retry, msg-12145)
     input: the record of the time
     expect: >-
-      T-MERGE-FAIL-NOT-SENT if msg-11992 proves not_sent, otherwise T-MERGE-FAIL-UNKNOWN
-      (awaiting_human(unknown_evidence)). Decided by S0 check SC-4 (open).
+      T-MERGE-FAIL-NOT-SENT. S0 check SC-4 is `present` with classification not_sent (Bohr
+      msg-13774 DECIDED; evidence.yaml SC-4): msg-11992 stopped at step 2b (`git fetch` TLS
+      failure), before any merge operation. Free-text history used for replay only, not a row input.
   - id: CASE-690-REGRESSION
     source: msg-12145 (S1 regression test)
     input: >-
@@ -442,4 +443,84 @@ cases:
 #  - EV-PROPOSER-VERSION and EV-WAIT-DECLARATION have no structured issuing path yet (see
 #    evidence.yaml); rows reading them cannot be automatic until one exists (D-5).
 #  - every `pending` entry in old_rule_map.
-#  - ADR bodies: only ADR-16 lines 31/46/73 read so far; no other ADR checked.
+#  - ADR bodies: see `adr_check` below (turn C4). ADR-13 has a chatroom locator
+#    (T-implementer-spec-readback-checklist#msg-326) and was NOT read; it is not checked.
+
+# ADR body check (S0 turn C4, msg-13775 scope). Bodies read from docs/adr/ in this repository at
+# the base of this branch. `finding` is one of: consistent / gap (the table omits something the
+# ADR states) / conflict (the table contradicts the ADR text). Rows are NOT changed here: every
+# gap / conflict is reported to the proposer, who decides the row change.
+adr_check:
+  - adr: ADR-2026-06-03-16
+    where: docs/adr/ADR-2026-06-03-16-naysayer-ci-gate.md:31 (D-1), :46 (D-3), :73 (D-7)
+    rows: [T-GATE-APPROVE, T-MERGE-INELIG-CI, T-MERGE-INELIG-CI-UNKNOWN, T-GATE-SAME-HEAD]
+    finding: consistent
+    note: >-
+      D-1/D-3 (content-APPROVE and CI green are two independent conditions; failure, pending and
+      unreadable all block, fail-closed) and D-7 (head-SHA pin) match the rows.
+  - adr: ADR-2026-06-03-16
+    where: docs/adr/ADR-2026-06-03-16-naysayer-ci-gate.md:59-61 (D-5), :83-85 (N-2)
+    rows: [T-MERGE-INELIG-CI-UNKNOWN]
+    finding: gap
+    note: >-
+      D-5 puts the re-fire after a PENDING CI in the orchestration layer ("人間 or loop が CI
+      完了を観測して再投入"). The row sends pending and unreadable alike to
+      awaiting_human(unknown_evidence); no row waits on CI completion (waiting kinds have no
+      `ci`). Not unsafe (fail-closed), but pending would reach a person on every slow CI.
+      Proposer to decide: split pending into a waiting arm, or keep and record why.
+  - adr: ADR-2026-06-03-17
+    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:76-80 (D-5)
+    rows: [T-DESIGN-RULING, T-DESIGN-OBJECTIONS]
+    finding: consistent
+    note: naysayer is advisory, not a veto; non-convergence goes to the human (T-DESIGN-RULING).
+  - adr: ADR-2026-06-03-17
+    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:127 (追記 2026-11-06, 変えないもの)
+    rows: [T-DESIGN-GO]
+    finding: conflict
+    note: >-
+      The addendum states "コードへ進めるかを決めるのは今までどおり naysayer の `NEXT:` だけで、
+      conductor は objections JSON を読んでルーティングしない". This thread's D-2/D-3 (msg-12037,
+      Takahito approved 2026-12-14) make the structured verdict the input and `NEXT:` not an
+      input. The later human ruling governs the design; the ADR text must be amended (or
+      superseded) before S1 switches routing, otherwise the ADR and the code disagree.
+  - adr: ADR-2026-06-03-17
+    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:128 (追記, conditional proceed)
+    rows: [T-DESIGN-GO]
+    finding: gap
+    note: >-
+      The conditional go (`Conditions (k):` + `Cond-<r>-<n>`, at most one per thread,
+      `Conditions-aborted:`) is a third naysayer exit. T-DESIGN-GO lists {go, go_with_unresolved}
+      only; the table does not say which verdict value the conditional go is, nor how an abort
+      returns the thread. Relates to SC-1 (no structured final-verdict field).
+  - adr: ADR-2026-06-04-19
+    where: docs/adr/ADR-2026-06-04-19-naysayer-agentization-and-summon-rule.md:65-68 (D-5)
+    rows: [T-POST-MERGE-DONE]
+    finding: gap
+    note: >-
+      Thread close for `gate:naysayer` threads passes the Magickit close-precondition gate (fresh
+      review, verdict, human override). The `done` transition must not assume the close
+      succeeds; a refused close has no row (today it falls to T-UNKNOWN, which is safe). Ties to
+      the TODO(S0) on T-POST-MERGE-DONE.
+  - adr: ADR-2026-10-09-23
+    where: docs/adr/ADR-2026-10-09-23-executor-pool-under-one-conductor.md:41 (D5), :45 + :65-66 (D7), :58 (D16)
+    rows: [T-RESOURCE-STALL]
+    finding: consistent
+    note: >-
+      Executor loss mid-turn -> park without automatic retry (D5), dirty / ahead / diverged ->
+      park (D7, §2.1), one Heisenberg per project (D16) are all resource / execution stops that
+      use `stalled`, not new stages. D7's clone-unit stop (exit 8) does not park a thread and so
+      has no row, which matches §2.1.
+  - adr: ADR-2026-10-09-23
+    where: docs/adr/ADR-2026-10-09-23-executor-pool-under-one-conductor.md:42 (D6)
+    rows: []
+    finding: consistent
+    note: >-
+      D6 allows Conductor-local state and forbids a new Conclair dependency in that design; a
+      state store for this table must respect it if Conclair is chosen (design decision, S1).
+  - adr: ADR-2026-12-06-26
+    where: docs/adr/ADR-2026-12-06-26-role-readonly-magickit-tools.md:20-50 (D-1..D-3)
+    rows: []
+    finding: consistent
+    note: >-
+      Role sessions get read-only Magickit tools only; they cannot open threads. Matches the
+      decision to track requests ①②③ on this thread (msg-13712 Obj-7-1). No row reads these tools.
