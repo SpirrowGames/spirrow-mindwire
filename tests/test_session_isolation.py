@@ -45,6 +45,7 @@ _NOT_SDK_BACKED: dict[str, str] = {
     "__init__.py": "package marker; defines no adapter",
     "_sdk_result.py": "parses an SDK result object; spawns nothing",
     "_session_isolation.py": "this module IS the policy",
+    "_job_launcher.py": "resolves the launcher setting into cli_path/env; spawns nothing",
     "_env_scrub.py": (
         "builds the env-override dict an adapter splats into its options.env; constructs no "
         "ClaudeAgentOptions and spawns nothing — isolation is applied by that adapter"
