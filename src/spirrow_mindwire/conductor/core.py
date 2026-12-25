@@ -71,6 +71,7 @@ structurally out of the loop.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -116,6 +117,7 @@ from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
+from ..lexora.hold import NaysayerBackendHeld
 from ..magickit.client import McpToolCaller, ThreadResolvedError
 from ..naysayer.review_rounds import render_review_round_line
 from ..precedents import (
@@ -300,6 +302,7 @@ from .tierc_gate import (
 
 if TYPE_CHECKING:
     from ..naysayer.pr_review import PrReviewOutcome
+    from ..secretary_shadow.stop_ledger import G3Result, StopLedger
     from ..secretary_shadow.turn_ledger import TurnLedger
 
 logger = logging.getLogger(__name__)
@@ -756,6 +759,11 @@ class ConductorStopSlot:
     # :mod:`.spawn_refused`); never written together with ``snapshot`` (a snapshot needs a
     # dispatch, a dispatch needs a spawned role).
     spawn_refused: SpawnRefusedRecord | None = None
+    # T-transient-naysayer-502-should-not-quarantine D-2 (v2.1): the ``NaysayerBackendHeld`` object
+    # a naysayer spawn, dispatch or PR-gate raised, recorded before it propagates unchanged.
+    # ``loop_runner.main`` exits 16 only when the exception ending the run IS this object
+    # (identity, no ``__cause__`` / ``__context__`` walk); anything else stays exit 1.
+    naysayer_held: NaysayerBackendHeld | None = None
 
 
 def adapter_error_code(exc: BaseException) -> str:
@@ -848,6 +856,7 @@ class Conductor:
         decisions_log_path: Path | None = None,
         run_phase: RunPhase | None = None,
         turn_ledger: TurnLedger | None = None,
+        stop_ledger: StopLedger | None = None,
         gate_only: bool = False,
         summon_owner_project: str | None = None,
         summon_owner_control: SummonOwnerSource | None = None,
@@ -1068,6 +1077,20 @@ class Conductor:
         # Stage S turn ledger (T-secretary-guard-carveout round 17-18): when wired, a role turn is
         # dispatched only after its ``launch_attempt`` row was saved. ``None`` = not wired.
         self._turn_ledger = turn_ledger
+        # Stage S stop ledger (msg-13483 / msg-13522): one R-stop row per ``_stop``. Observation
+        # only — a failed row never changes the stop. ``None`` = not wired.
+        self._stop_ledger = stop_ledger
+        # ``(msg_id, content)`` of the head fetched in the current round (msg-13483 §2), kept only
+        # when a stop ledger is wired and cleared at every round start (``_begin_round``). It is
+        # hashed inside ``_record_stop_row``'s exception boundary, never on the routing path. A
+        # stop uses it as the origin when its ``last_msg_id`` is that head (case 1) or a post the
+        # conductor made in this round (case 2, the post is the stop post).
+        self._stop_origin: tuple[str, str] | None = None
+        # Ids of the posts the conductor made in the current round (its own relays and the PR
+        # gate's relay), cleared at every round start. Ids only, never a hash of the sent body
+        # (msg-13621 §1 (c)): a stop whose ``last_msg_id`` is one of them records it as the stop
+        # post and the saved head as the origin.
+        self._round_posts: set[str] = set()
         # Per-project loop control (Part C). ``None`` means no control plane was wired — NOT that
         # one was consulted and answered; the conductor then holds the pre-inversion
         # ``supervised`` baseline, so a bare Conductor never self-authorises code. The state is
@@ -1123,6 +1146,19 @@ class Conductor:
         # Why G3 closed carve-out ③ on the last ``_route`` (``None`` = G3 did not close it); read
         # by the guard-(i) redirect notice so the human can tell a Jev veto from an internal fault.
         self._g3_close_reason: str | None = None
+        # Head id for which the last ``_prefetch_proceed_veto`` passed its own target test (the
+        # point where G3 is consulted), ``None`` when that test did not pass. Recorded only, for
+        # the R-stop ``g3`` field (msg-13474 §2, Obj-20-2): it does not change routing.
+        self._g3_on_path_head: str | None = None
+        # Head id ``_g3_close_reason`` was set for by :meth:`_proceed_vetoed_for` (``None`` when
+        # it is unset). Recorded only, so the R-stop ``g3`` field never pairs one head's cached
+        # result with another head's close reason (PR #744 gate, Obj 1); cleared with
+        # ``_proceed_veto`` at every prefetch and with ``_g3_close_reason`` at every ``_route``.
+        self._g3_close_head: str | None = None
+        # ``True`` once ``_prefetch_proceed_veto`` ran in the current round; cleared at every round
+        # start, so a stop before this round's prefetch never reads an earlier round's G3 state
+        # (Obj-21-1).
+        self._g3_prefetched_this_round = False
         # Every OFFLINE condition that closed carve-out ③ on the last guard-(i) REDIRECT, plus the
         # G1 scan behind it (Bohr msg-7202 §2 (b) / msg-7204 B1); ``None`` when ``_route`` did not
         # redirect. Read by the redirect notice so it names what closed instead of "あるいは".
@@ -1372,6 +1408,7 @@ class Conductor:
         for round_index in range(self._max_rounds):
             if self._run_phase is not None:
                 self._run_phase.rounds_started = round_index + 1
+            self._begin_round()
             # Control first: a `hold` then costs one MCP read and no thread fetch, and reading it
             # per round rather than per run is what bounds an operator's HOLD to one round of
             # latency. Unreadable ⇒ `hold` (control.FAILSAFE_CONTROL_STATE) — never fail open.
@@ -1403,11 +1440,18 @@ class Conductor:
                 )
             latest = messages[-1]
             latest_msg_id = _msg_id(latest)
+            if self._stop_ledger is not None:
+                self._stop_origin = (latest_msg_id, _content(latest))
             # No-progress guard: the role dispatched last round posted nothing new (empty reply /
             # self-filtered / handed to itself). Do not spin — flag a human (Obj3 spirit).
             if processed_msg_id is not None and latest_msg_id == processed_msg_id:
-                return self._stop(
-                    round_index, StopReason.NO_PROGRESS, latest_msg_id, forced, forced_saveable
+                return await self._new_notice_stop(
+                    round_index,
+                    StopReason.NO_PROGRESS,
+                    latest,
+                    forced,
+                    forced_saveable,
+                    why="起動した role が新しい投稿をしなかった (dispatched_silent)",
                 )
             # §2.6 decision log (U4a): record the ``DECIDED:`` / ``DEFERRED:`` lines of every
             # message in the thread, not only the head — a decision message can be buried under a
@@ -1485,8 +1529,21 @@ class Conductor:
                 # (Tier B PR #103 round 4/5).
                 parsed_ref = parse_pr_ref(handoff.token) if handoff.token else None
                 if self._orchestrator is None or parsed_ref is None:
-                    return self._stop(
-                        round_index, StopReason.HUMAN, latest_msg_id, forced, forced_saveable
+                    return await self._pr_gate_stop(
+                        round_index,
+                        StopReason.HUMAN,
+                        latest_msg_id,
+                        forced,
+                        forced_saveable,
+                        detail="pr_gate_unrouted",
+                        pr_token=handoff.token,
+                        why=(
+                            "orchestrator が無い"
+                            if self._orchestrator is None
+                            else "PR ref を解釈できない"
+                        )
+                        + "ため PR-gate を起動できませんでした。gate は走っておらず、"
+                        "この PR のレビューはまだ始まっていません",
                     )
                 # Settled PR (msg-7560 v0.4 (b)). Before admission, and so before R0-OVERRIDE: a
                 # merged / closed PR is never re-gated (§F.1.1), whoever wrote the nomination.
@@ -1549,26 +1606,40 @@ class Conductor:
                         note_id = _msg_id(note)
                         implementer_identity = self._implementer_identity
                         if note_route is not _R6Route.MERGE:
-                            return self._stop(
+                            note_reason = self._gate_stop_reason(
+                                StopReason.MERGE_WAIT
+                                if note_route is _R6Route.MERGE_WAIT
+                                else StopReason.HUMAN
+                            )
+                            return await self._pr_gate_stop(
                                 round_index,
-                                self._gate_stop_reason(
-                                    StopReason.MERGE_WAIT
-                                    if note_route is _R6Route.MERGE_WAIT
-                                    else StopReason.HUMAN
-                                ),
+                                note_reason,
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail="pr_gate_escalated" if note_id else "pr_gate_unrouted",
+                                pr_token=parsed_ref.slug,
+                                why="既にレビュー済みであることの注記を投稿できませんでした",
                             )
                         # MERGE: the same two fail-safes and the same dispatch as the verdict
                         # relay's MERGE route below.
                         if not note_id or not implementer_identity:
-                            return self._stop(
+                            failsafe_reason = self._gate_stop_reason(StopReason.HUMAN)
+                            return await self._pr_gate_stop(
                                 round_index,
-                                self._gate_stop_reason(StopReason.HUMAN),
+                                failsafe_reason,
                                 note_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail="pr_gate_unrouted",
+                                pr_token=parsed_ref.slug,
+                                why=(
+                                    "既にレビュー済みの注記の msg_id を取得できず、"
+                                    "投稿を確認できなかった"
+                                    if not note_id
+                                    else "implementer が居ない"
+                                )
+                                + "ため、merge を implementer に渡せませんでした",
                             )
                         if self._slices_before_implementer(note):
                             return self._stop(
@@ -1597,12 +1668,23 @@ class Conductor:
                         escalation = await self._post_admission_escalation(
                             parsed_ref.slug, decision
                         )
-                        return self._stop(
+                        escalation_reason = self._gate_stop_reason(StopReason.HUMAN)
+                        return await self._pr_gate_stop(
                             round_index,
-                            self._gate_stop_reason(StopReason.HUMAN),
+                            escalation_reason,
                             _msg_id(escalation) or latest_msg_id,
                             forced,
                             forced_saveable,
+                            detail=(
+                                "pr_gate_escalated" if _msg_id(escalation) else "pr_gate_unrouted"
+                            ),
+                            pr_token=parsed_ref.slug,
+                            why=(
+                                "PR-gate が人に渡すと判断しましたが、"
+                                "その理由の投稿結果の msg_id を取得できず、"
+                                "投稿を確認できませんでした: "
+                                f"{decision.reason}"
+                            ),
                         )
                     if decision.admission is GateAdmission.ROUTE_IMPLEMENTER:
                         # R4: first red on this head (E-CI-RED — the CI-fix edge, NOT carve-out
@@ -1617,12 +1699,21 @@ class Conductor:
                             # Same two fail-safes as the REQUEST_CHANGES path: without a msg_id
                             # the no-progress guard cannot track the continue path, and without
                             # exactly one implementer persona there is nobody to dispatch.
-                            return self._stop(
+                            route_reason = self._gate_stop_reason(StopReason.HUMAN)
+                            return await self._pr_gate_stop(
                                 round_index,
-                                self._gate_stop_reason(StopReason.HUMAN),
+                                route_reason,
                                 route_msg_id or latest_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail="pr_gate_unrouted",
+                                pr_token=parsed_ref.slug,
+                                why=(
+                                    "CI の差し戻しの msg_id を取得できず、投稿を確認できなかった"
+                                    if not route_msg_id
+                                    else "implementer が居ない"
+                                )
+                                + "ため、CI の修正を implementer に渡せませんでした",
                             )
                         # Gate-only slice (msg-6313 §1'): the ci-route post is written (its marker
                         # keys the next R5) and stays the head; the implementer is resumed from it
@@ -1665,6 +1756,7 @@ class Conductor:
                 )
                 relay_route, relay_msg = await self._fire_pr_gate(parsed_ref.slug)
                 relay_msg_id = _msg_id(relay_msg)
+                self._note_round_post(relay_msg_id)
                 implementer_identity = self._implementer_identity
                 # U3' (T-tier-c-admission-gate msg-4776): WHERE to go is decided once, by the relay
                 # writer (``gate_records.decide_relay_route``), and read here off the relay — this
@@ -1690,7 +1782,28 @@ class Conductor:
                     # once it was posted: a relay that failed to post still stops at the human.
                     if relay_msg_id:
                         reason = self._gate_stop_reason(reason)
-                    return self._stop(round_index, reason, last, forced, forced_saveable)
+                    # The relay explains the stop only when it was posted and routes to nobody
+                    # the conductor dispatches; any other fail-safe here is unrouted (msg-13200).
+                    relay_explains = (
+                        bool(relay_msg_id) and relay_route not in _IMPLEMENTER_DISPATCH_ROUTES
+                    )
+                    return await self._pr_gate_stop(
+                        round_index,
+                        reason,
+                        last,
+                        forced,
+                        forced_saveable,
+                        detail="pr_gate_escalated" if relay_explains else "pr_gate_unrouted",
+                        pr_token=parsed_ref.slug,
+                        why=(
+                            "PR-gate の結果の msg_id を取得できず、投稿を確認できなかった"
+                            if not relay_msg_id
+                            else "implementer が居ない"
+                            if not implementer_identity
+                            else "PR-gate の結果の route を dispatch できない"
+                        )
+                        + "ため、PR-gate の後を誰にも渡せませんでした",
+                    )
                 # Gate-only slice (msg-6313 §1'): the relay is posted and stays the head; the
                 # implementer is resumed from it on a later tick, in the role lane. An advisory
                 # APPROVE that routes to the implementer (U3') is not resumable and is not sliced.
@@ -1861,6 +1974,7 @@ class Conductor:
                                 spawned.notice_msg_id,
                                 forced,
                                 forced_saveable,
+                                detail="spawn_gave_up",
                             )
                         handle = spawned
                         sessions[author_identity] = handle
@@ -1876,7 +1990,12 @@ class Conductor:
                     )
                     if parked is not None:
                         return self._stop(
-                            round_index, StopReason.HUMAN, parked, forced, forced_saveable
+                            round_index,
+                            StopReason.HUMAN,
+                            parked,
+                            forced,
+                            forced_saveable,
+                            detail="dispatch_parked",
                         )
                     # A silent author leaves the notice as the next latest → NO_PROGRESS.
                     processed_msg_id = _msg_id(bounce_msg)
@@ -1910,6 +2029,9 @@ class Conductor:
                 # treatment the R3/R5 admission escalation gets — so the sweep records the stop
                 # against the message a human will actually open.
                 notice = self._terminal_notice(handoff, _author(latest), stop_reason)
+                guard_i_redirected = False
+                redirect_msg_id = ""
+                head_msg_id = _msg_id(latest)
                 # T44 (Bohr msg-4569 異議 1): an identity that did not resolve is a stand-down, and
                 # the thread HAS resolved, so the report goes to this thread — never elsewhere. The
                 # decision is the one ``_route`` already made (``spawn_blocked`` / NO_HANDOFF on a
@@ -1943,20 +2065,61 @@ class Conductor:
                         handoff, latest, messages, stop_reason
                     )
                     if redirect_body is not None:
+                        guard_i_redirected = True
                         posted = await self._post_as_conductor_relay(redirect_body)
-                        latest_msg_id = _msg_id(posted) or latest_msg_id
+                        redirect_msg_id = _msg_id(posted)
+                        latest_msg_id = redirect_msg_id or latest_msg_id
                     else:
                         latest_msg_id = await self._post_field_stop_notice(
                             handoff, latest, stop_reason, latest_msg_id
                         )
+                # D5/D6 (msg-13034 §3, msg-13114): a guard-(i) redirect whose head the Decider
+                # evaluated and sent to a person (G3 veto) is the design go awaiting approval, so
+                # it stops on GO_GATE. Every other redirect (G1, prefetch-missing, not a
+                # naysayer) keeps its HUMAN reason. Pinned by tests/test_conductor_core.py::
+                # test_g3_veto_redirect_stops_on_go_gate and
+                # ::test_guard_i_redirect_without_decider_keeps_human_reason.
+                final_reason = stop_reason
+                if (
+                    guard_i_redirected
+                    and stop_reason is StopReason.HUMAN
+                    and self._g3_vetoed_by_decider(head_msg_id)
+                ):
+                    final_reason = StopReason.GO_GATE
+                final_detail = (
+                    _human_detail(
+                        final_reason,
+                        "guard_i_redirect" if guard_i_redirected else "explicit_human",
+                    )
+                    if final_reason is not StopReason.GO_GATE
+                    else None
+                )
+                if guard_i_redirected and not redirect_msg_id:
+                    # EXISTING_POST (msg-11626 D3): the redirect is the stop's explanation; one
+                    # that came back without a msg_id cannot be confirmed, so the run exits
+                    # non-zero with relay_post_failed=1. Pinned by tests/test_conductor_core.py::
+                    # test_guard_i_redirect_without_msg_id_exits_with_relay_post_failed.
+                    self._stop(
+                        round_index,
+                        final_reason,
+                        latest_msg_id,
+                        forced,
+                        forced_saveable,
+                        stop_class=self._none_stop_class(handoff, latest, stop_reason),
+                        blocked_target=self._blocked_target(handoff, stop_reason),
+                        detail=final_detail,
+                        relay_post_failed=True,
+                    )
+                    raise RelayPostFailedError(detail=final_detail or final_reason.value)
                 return self._stop(
                     round_index,
-                    stop_reason,
+                    final_reason,
                     latest_msg_id,
                     forced,
                     forced_saveable,
                     stop_class=self._none_stop_class(handoff, latest, stop_reason),
                     blocked_target=self._blocked_target(handoff, stop_reason),
+                    detail=final_detail,
                 )
             # T42 stall watchdog (:mod:`.stall`). Only on the first round, because the sweep's
             # count describes the head this launch started on; a later round is on a head this
@@ -1988,6 +2151,7 @@ class Conductor:
                         spawned.notice_msg_id,
                         forced,
                         forced_saveable,
+                        detail="spawn_gave_up",
                     )
                 handle = spawned
                 sessions[target_identity] = handle
@@ -2009,10 +2173,28 @@ class Conductor:
                 identity=target_identity,
             )
             if parked is not None:
-                return self._stop(round_index, StopReason.HUMAN, parked, forced, forced_saveable)
+                return self._stop(
+                    round_index,
+                    StopReason.HUMAN,
+                    parked,
+                    forced,
+                    forced_saveable,
+                    detail="dispatch_parked",
+                )
             processed_msg_id = latest_msg_id
-        return self._stop(
-            self._max_rounds, StopReason.ROUND_CAP, processed_msg_id, forced, forced_saveable
+        cap_messages = await self._fetch_messages()
+        if not cap_messages:
+            return self._stop(
+                self._max_rounds, StopReason.ROUND_CAP, processed_msg_id, forced, forced_saveable
+            )
+        return await self._new_notice_stop(
+            self._max_rounds,
+            StopReason.ROUND_CAP,
+            cap_messages[-1],
+            forced,
+            forced_saveable,
+            why=f"1 回の run の上限 ({self._max_rounds} round) に達した (round_cap)",
+            last_msg_id=processed_msg_id,
         )
 
     async def _decider_hook(
@@ -2639,6 +2821,7 @@ class Conductor:
                 )
             head_id = _msg_id(messages[-1])
             self._g3_close_reason = None
+            self._g3_close_head = None
             self._guard_i_closures = None
             self._guard_i_scan = None
             # One G1 scan per route, shared by the verdict thunk and the redirect diagnosis
@@ -3159,7 +3342,14 @@ class Conductor:
             posted = await self._post_as_conductor_relay(body)
             stop_at = _msg_id(posted) or latest_msg_id
             reason = StopReason.HUMAN if _msg_id(posted) else StopReason.SELF_HANDOFF
-            return self._stop(round_index, reason, stop_at, forced, forced_saveable)
+            return self._stop(
+                round_index,
+                reason,
+                stop_at,
+                forced,
+                forced_saveable,
+                detail=_human_detail(reason, "explicit_human"),
+            )
         if verdict is ContinueVerdict.CAP:
             proposer = self._proposer_identity() or HUMAN_TOKEN
             body = (
@@ -3699,6 +3889,53 @@ class Conductor:
             ",".join(f"{m}:{a}={r}" for m, a, r in scan.recorder_holds_loop_role) or "-",
         )
 
+    def _g3_stop_inputs(self, origin_msg_id: str | None) -> tuple[bool, G3Result | None]:
+        """``(g3_on_path, result)`` for the R-stop ``g3`` field of a stop on ``origin_msg_id``.
+
+        ``g3_on_path`` comes from the target test ``_prefetch_proceed_veto`` itself ran for this
+        head (Obj-20-2), not from a second copy of it. ``result`` is ``_proceed_veto`` and
+        ``_g3_close_reason`` taken together (Obj-20-1); the close reason is copied only when
+        :meth:`_proceed_vetoed_for` set it for that same head since the last prefetch, and is
+        ``None`` otherwise (e.g. a stop between prefetch and ``_route``). ``matched_rule`` and
+        ``should_ask_human`` stay ``None``: :func:`run_proceed_veto` returns only
+        ``(vetoed, ask_score)`` (msg-13474 §3).
+        (``tests/test_conductor_core.py::test_g3_stop_inputs_after_prefetch`` /
+        ``::test_g3_stop_inputs_without_prefetch_is_off_path`` /
+        ``::test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head``.)
+        """
+        from ..secretary_shadow.stop_ledger import G3Result
+
+        if not self._g3_prefetched_this_round:
+            return False, None
+        on_path = bool(origin_msg_id) and self._g3_on_path_head == origin_msg_id
+        cached = self._proceed_veto
+        if cached is None:
+            return on_path, None
+        head_id, vetoed, ask_score = cached
+        return on_path, G3Result(
+            head_msg_id=head_id,
+            vetoed=vetoed,
+            ask_score=ask_score,
+            close_reason=self._g3_close_reason if self._g3_close_head == head_id else None,
+        )
+
+    def _g3_vetoed_by_decider(self, head_msg_id: str) -> bool:
+        """True only when the Decider was consulted for exactly this head and vetoed it (G3).
+
+        ``prefetch-missing`` (the Decider was never shown this head) is not an evaluated go and
+        returns False, so that stop keeps its HUMAN reason (D5, msg-13034 §3). Pinned by
+        tests/test_conductor_core.py::test_g3_veto_redirect_stops_on_go_gate and
+        ::test_guard_i_redirect_without_decider_keeps_human_reason.
+        """
+        cached = self._proceed_veto
+        return bool(
+            head_msg_id
+            and cached is not None
+            and cached[0] == head_msg_id
+            and cached[1]
+            and self._g3_close_head == head_msg_id
+        )
+
     def _proceed_vetoed_for(self, head_msg_id: str) -> bool:
         """G3 read-back (veto form), three states (Bohr msg-5229 R3', Einstein msg-5230):
 
@@ -3713,11 +3950,13 @@ class Conductor:
         if not head_msg_id or cached is None or cached[0] != head_msg_id:
             logger.error("G3 prefetch missing for head=%s; carve-out ③ closed", head_msg_id)
             self._g3_close_reason = "prefetch-missing"
+            self._g3_close_head = head_msg_id or None
             return True
         _, vetoed, ask_score = cached
         if vetoed:
             score = "?" if ask_score is None else f"{ask_score:.2f}"
             self._g3_close_reason = f"veto:{score}"
+            self._g3_close_head = head_msg_id
         return vetoed
 
     async def _prefetch_proceed_veto(
@@ -3733,6 +3972,9 @@ class Conductor:
         back via :meth:`_proceed_vetoed_for`, where a missing entry closes the door (R3').
         """
         self._proceed_veto = None
+        self._g3_on_path_head = None
+        self._g3_close_head = None
+        self._g3_prefetched_this_round = True
         if not messages or handoff.kind is not HandoffKind.ROLE:
             return
         if handoff.role is not self._implementer_role:
@@ -3749,6 +3991,7 @@ class Conductor:
             naysayer_declared_no_tier_c=lambda: declares_no_tier_c(_content(head)),
         ):
             return
+        self._g3_on_path_head = _msg_id(head) or None
         vetoed, ask_score = await run_proceed_veto(
             self._decider,
             thread_id=self._thread_ref.thread_id,
@@ -4048,12 +4291,18 @@ class Conductor:
             else None
         )
         with enter_phase(self._run_phase, PHASE_PR_GATE):
-            _thread_ref, _outcome, relay_msg = await self._orchestrator.fire_pr_review(
-                project=self._thread_ref.project_id,
-                pr_ref=pr_ref,
-                design_thread=self._thread_ref.thread_id,
-                implementer=self._implementer_identity,
-            )
+            try:
+                _thread_ref, _outcome, relay_msg = await self._orchestrator.fire_pr_review(
+                    project=self._thread_ref.project_id,
+                    pr_ref=pr_ref,
+                    design_thread=self._thread_ref.thread_id,
+                    implementer=self._implementer_identity,
+                )
+            except NaysayerBackendHeld as held:
+                # D-2: the gate's pass 1 met a transient Lexora hold before any post/submit.
+                if self._stop_slot is not None:
+                    self._stop_slot.naysayer_held = held
+                raise
         if turn is not None and self._run_phase is not None:
             self._run_phase.end_turn(turn)
         # The route the relay writer decided (U3'). A relay dict without one — a caller that
@@ -4139,11 +4388,161 @@ class Conductor:
             }
         msg = result.get("msg") if isinstance(result, dict) else None
         msg_id = str(msg.get("msg_id") or "") if isinstance(msg, dict) else ""
+        self._note_round_post(msg_id)
         return {
             "msg_id": msg_id,
             "author": author,
             "content": body,
         }
+
+    async def _pr_gate_stop(
+        self,
+        rounds: int,
+        reason: StopReason,
+        last_msg_id: str | None,
+        forced: int,
+        forced_saveable: int,
+        *,
+        detail: str,
+        pr_token: str | None,
+        why: str,
+    ) -> ConductorOutcome:
+        """The one exit of every PR-gate stop that may end on the human (msg-13237 Obj-18-1 cut).
+
+        ``detail`` is the human detail the site would carry. When the final reason is not
+        :attr:`StopReason.HUMAN` (``SETTLED`` in a receiving thread, ``MERGE_WAIT``) it is dropped
+        and nothing is posted. When the stop is HUMAN with ``pr_gate_unrouted`` — nothing this
+        tick confirmably explains the stop; NOTICE_POLICY maps it to NEW_NOTICE — the notice is
+        posted here, once, and becomes the last msg.
+        A notice that comes back without a msg_id writes the stop line with
+        ``relay_post_failed=1`` and raises :class:`RelayPostFailedError` (non-zero exit, the
+        StandDownError precedent of msg-11624 D3). Pinned by ``tests/test_conductor_core.py::
+        test_failed_admission_escalation_posts_one_unrouted_notice``,
+        ``::test_failed_escalation_and_failed_notice_exit_nonzero_with_relay_post_failed``,
+        ``::test_merge_wait_gate_stop_posts_no_unrouted_notice`` and
+        ``tests/test_gate_request_receiving.py::test_receiving_thread_verdict_dispatches_nobody_and_settles``.
+        """
+        from .stop_detail import NOTICE_POLICY, NoticePolicy, StopDetail
+
+        human_detail = _human_detail(reason, detail)
+        if (
+            human_detail is None
+            or NOTICE_POLICY.get(StopDetail(human_detail)) is not NoticePolicy.NEW_NOTICE
+        ):
+            return self._stop(
+                rounds, reason, last_msg_id, forced, forced_saveable, detail=human_detail
+            )
+        notice_id = await self._post_pr_gate_unrouted_notice(pr_token, why)
+        if not notice_id:
+            self._stop(
+                rounds,
+                reason,
+                last_msg_id,
+                forced,
+                forced_saveable,
+                detail=human_detail,
+                relay_post_failed=True,
+            )
+            raise RelayPostFailedError(detail=human_detail)
+        return self._stop(rounds, reason, notice_id, forced, forced_saveable, detail=human_detail)
+
+    async def _new_notice_stop(
+        self,
+        rounds: int,
+        reason: StopReason,
+        head: dict[str, Any],
+        forced: int,
+        forced_saveable: int,
+        *,
+        why: str,
+        last_msg_id: str | None = None,
+    ) -> ConductorOutcome:
+        """NEW_NOTICE stop for ``dispatched_silent`` / ``round_cap`` (msg-11626 D3, D2).
+
+        When the head the run stops on is still a ROLE handoff, nobody would act on it and
+        head_skip would not SKIP it, so a ``conductor-relay`` notice ending in ``NEXT: human`` is
+        posted and becomes the stop's last msg. Any other head explains the stop itself and
+        nothing is posted. A notice without a msg_id writes ``relay_post_failed=1`` and raises
+        :class:`RelayPostFailedError`. Pinned by tests/test_conductor_core.py::
+        test_dispatched_silent_posts_one_new_notice, ::test_round_cap_posts_one_new_notice and
+        ::test_dispatched_silent_notice_without_msg_id_exits_with_relay_post_failed.
+
+        Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE):
+
+        - Intended reader: the human who owns the thread (the ROLE handoff was not carried out
+          and the run cannot retry it safely), and head_skip on the next tick, which SKIPs the
+          final ``NEXT: human``.
+        - Fallback when the thread is gone: :meth:`_post_as_conductor_relay` turns a
+          :class:`ThreadResolvedError` into an empty msg_id, and this method then writes the stop
+          line with ``relay_post_failed=1`` and raises :class:`RelayPostFailedError`
+          (disposition (3), fail loudly; pinned by ::test_dispatched_silent_notice_without_msg_id_
+          exits_with_relay_post_failed).
+        """
+        from .handoff import resolve_handoff
+
+        head_id = _msg_id(head)
+        # The stop's last msg when nothing is posted: the head itself, unless the caller names
+        # the msg the run last processed (ROUND_CAP keeps its pre-notice ``processed_msg_id``).
+        prior = head_id if last_msg_id is None else last_msg_id
+        if resolve_handoff(_content(head), self._roster).kind is not HandoffKind.ROLE:
+            return self._stop(rounds, reason, prior, forced, forced_saveable)
+        body = (
+            f"Conductor stop — {reason.value}\n\n"
+            f"{head_id} の handoff を受けましたが、{why}ため、この run は止まりました。"
+            "この run ではこれ以上 role を起動しません。\n\n"
+            "NEXT: human"
+        )
+        notice_id = _msg_id(await self._post_as_conductor_relay(body))
+        if not notice_id:
+            logger.error(
+                "%s notice returned no msg_id (publication unconfirmed); stop keeps prior head",
+                reason.value,
+            )
+            self._stop(rounds, reason, prior, forced, forced_saveable, relay_post_failed=True)
+            raise RelayPostFailedError(detail=reason.value)
+        return self._stop(rounds, reason, notice_id, forced, forced_saveable)
+
+    async def _post_pr_gate_unrouted_notice(self, pr_token: str | None, why: str) -> str:
+        """Post the NEW_NOTICE for a PR-gate stop with no confirmed explanation (msg-13200).
+
+        "No confirmed explanation" means no post this tick whose msg_id came back explaining the
+        failed handoff: the gate may have fired, and an earlier post (e.g. the CI-route post with
+        no implementer, or a post whose response lacked a msg_id) may stand in the thread.
+
+        The ``pr_gate_unrouted`` detail (msg-13200 / msg-13209): without this post the head stays
+        the implementer's ``NEXT: pr-review ...`` and the stop is visible only as a
+        ``conductor.stop_record`` event. Pinned by
+        ``tests/test_conductor_core.py::test_pr_review_without_orchestrator_posts_unrouted_notice``
+        and ``::test_pr_review_with_unparseable_ref_posts_unrouted_notice``.
+
+        Returns the posted notice's msg_id, or ``""`` when the post came back without one.
+
+        Producer declaration (OBL-CHATROOM-PRODUCER-READER-SURFACE):
+
+        - Intended reader: the human who owns the thread — the conductor could not safely continue
+          the PR-gate handoff, so a person has to pick it up — and head_skip on the next tick,
+          which SKIPs the final ``NEXT: human``.
+        - Fallback when the thread is gone: :meth:`_post_as_conductor_relay` turns a
+          :class:`ThreadResolvedError` into an empty msg_id, and :meth:`_pr_gate_stop` then writes
+          the stop line with ``relay_post_failed=1`` and raises :class:`RelayPostFailedError`
+          (disposition (3), fail loudly; pinned by ``tests/test_conductor_core.py::
+          test_w3_pr_gate_relay_thread_resolved_does_not_crash_and_routes_to_human`` and
+          ``::test_failed_escalation_and_failed_notice_exit_nonzero_with_relay_post_failed``).
+        """
+        ref = f"`{pr_token}`" if pr_token else "(PR ref なし)"
+        body = (
+            "Conductor stop — PR-gate unrouted\n\n"
+            f"`NEXT: pr-review` を受けましたが、{why}。対象: {ref}。\n\n"
+            "NEXT: human"
+        )
+        result = await self._post_as_conductor_relay(body)
+        msg_id = _msg_id(result)
+        if not msg_id:
+            logger.error(
+                "pr_gate_unrouted notice returned no msg_id (publication unconfirmed); "
+                "stop keeps prior head"
+            )
+        return msg_id
 
     async def _post_as_conductor_relay(self, body: str) -> dict[str, Any]:
         """Post ``body`` into the design thread under :data:`CONDUCTOR_RELAY_AUTHOR`.
@@ -4200,6 +4599,7 @@ class Conductor:
             }
         msg = result.get("msg") if isinstance(result, dict) else None
         msg_id = str(msg.get("msg_id") or "") if isinstance(msg, dict) else ""
+        self._note_round_post(msg_id)
         return {
             "msg_id": msg_id,
             "author": CONDUCTOR_RELAY_AUTHOR,
@@ -5193,6 +5593,10 @@ class Conductor:
                     )
                 self._any_role_spawned = True
                 return handle
+            except NaysayerBackendHeld as held:
+                if self._stop_slot is not None:
+                    self._stop_slot.naysayer_held = held
+                raise
             except SpawnRefusedBeforeStart as refused:
                 if attempt == 1 and identity in self._board_claims:
                     # No earlier attempt of this claim timed out, so no process exists under it.
@@ -5477,6 +5881,12 @@ class Conductor:
             raise
         except GitSyncParkError as park:
             return await self._post_git_sync_park(park)
+        except NaysayerBackendHeld as held:
+            # D-2: recorded for the exit-16 identity check; no adapter-error snapshot, so the
+            # run does not print an ``adapter_error`` stop line for a hold.
+            if self._stop_slot is not None:
+                self._stop_slot.naysayer_held = held
+            raise
         except BaseException as exc:
             if self._stop_slot is not None:
                 self._stop_slot.snapshot = ConductorStopSnapshot(
@@ -5707,7 +6117,12 @@ class Conductor:
                 )
             if isinstance(spawned, SpawnGaveUp):
                 return self._stop(
-                    round_index, StopReason.HUMAN, spawned.notice_msg_id, forced, forced_saveable
+                    round_index,
+                    StopReason.HUMAN,
+                    spawned.notice_msg_id,
+                    forced,
+                    forced_saveable,
+                    detail="spawn_gave_up",
                 )
             handle = spawned
             sessions[implementer_identity] = handle
@@ -5722,7 +6137,14 @@ class Conductor:
             identity=implementer_identity,
         )
         if parked is not None:
-            return self._stop(round_index, StopReason.HUMAN, parked, forced, forced_saveable)
+            return self._stop(
+                round_index,
+                StopReason.HUMAN,
+                parked,
+                forced,
+                forced_saveable,
+                detail="dispatch_parked",
+            )
         return None
 
     def _check_budget(
@@ -5861,7 +6283,28 @@ class Conductor:
         blocked_target: str | None = None,
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
+        detail: str | None = None,
+        relay_post_failed: bool = False,
     ) -> ConductorOutcome:
+        # ``detail=`` (T-naysayer-go-to-implementer-stalls-without-stop-record, PR-A2): the
+        # stop_detail token for ``reason``. Omitted by the caller, it is the reason's only detail
+        # (``default_detail``); a reason with several details and no explicit one writes no
+        # ``detail=``, except ``HUMAN``, where an omitted detail raises ValueError (pinned by
+        # tests/test_stop_detail.py::test_stop_without_detail_on_human_raises). A detail outside
+        # ``DETAILS_BY_REASON[reason]`` raises ValueError
+        # (pinned by tests/test_stop_detail.py::test_stop_rejects_detail_of_another_reason).
+        # It goes after ``claim_holder=`` and before ``stop_class=``, so the existing adjacency pins
+        # (``last_msg=`` then ``blocked_target=`` / ``claim_verdict=``; ``endswith`` on the trailing
+        # fields) are unchanged.
+        from .stop_detail import DETAILS_BY_REASON, RELAY_POST_FAILED, default_detail
+
+        if detail is None and reason is StopReason.HUMAN:
+            raise ValueError("a human stop must name its detail")
+        if detail is None:
+            resolved = default_detail(reason)
+            detail = resolved.value if resolved is not None else None
+        elif detail not in {d.value for d in DETAILS_BY_REASON[reason]}:
+            raise ValueError(f"detail {detail!r} is not a detail of reason {reason.value!r}")
         # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
         # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
@@ -5874,7 +6317,7 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
@@ -5883,10 +6326,13 @@ class Conductor:
             f" blocked_target={blocked_target}" if blocked_target else "",
             f" claim_verdict={claim_verdict}" if claim_verdict else "",
             f" claim_holder={claim_holder}" if claim_holder else "",
+            f" detail={detail}" if detail else "",
+            f" {RELAY_POST_FAILED}=1" if relay_post_failed else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
             f" yield_to={yield_to}" if yield_to else "",
             " resume_notice=delivered" if self._resume_notice_delivered else "",
         )
+        self._record_stop_row(reason, last_msg_id)
         return ConductorOutcome(
             rounds=rounds,
             stop_reason=reason,
@@ -5894,6 +6340,108 @@ class Conductor:
             forced_naysayer_turns=forced,
             forced_naysayer_turns_saveable=forced_saveable,
         )
+
+    def _begin_round(self) -> None:
+        """Reset the round-local stop provenance: the saved head, this round's post ids and the
+        G3 prefetch flag. Pinned by
+        tests/test_conductor_stop_row.py::test_begin_round_clears_round_local_provenance.
+        """
+        self._g3_prefetched_this_round = False
+        self._round_posts = set()
+        self._stop_origin = None
+
+    def _note_round_post(self, msg_id: str | None) -> None:
+        """Remember that the conductor posted ``msg_id`` in this round (msg-13621 §1 (c))."""
+        if msg_id:
+            self._round_posts.add(msg_id)
+
+    def _record_stop_row(self, reason: StopReason, last_msg_id: str | None) -> None:
+        """Append the R-stop row for this stop (msg-13483 §2-3); observation, never gating.
+
+        Three cases (msg-13621 §1 (c)): ``last_msg_id`` is the head saved this round → that head
+        is the origin and ``stop_msg_id`` is ``None``; ``last_msg_id`` is a post the conductor made
+        in this round → the saved head is the origin and ``last_msg_id`` is ``stop_msg_id``;
+        otherwise → ``origin_sha256`` is ``None`` with ``origin_unavailable``. ``s2_applied`` /
+        ``common_exclusion_hit`` / ``inspected`` are ``None``: the conductor does not compute them
+        (msg-13483 §3). A failure here is logged and swallowed. Pinned by
+        tests/test_conductor_stop_row.py::test_stop_writes_row_with_origin_hash /
+        ::test_stop_on_unsaved_head_is_origin_unavailable /
+        ::test_failing_stop_ledger_does_not_change_the_stop /
+        ::test_pr_gate_relay_is_the_stop_post_and_writes_no_launch_row /
+        ::test_post_of_an_earlier_round_is_not_a_stop_post /
+        ::test_g3_on_origin_survives_a_distinct_stop_post /
+        ::test_unencodable_head_is_origin_unavailable.
+        """
+        ledger = self._stop_ledger
+        if ledger is None:
+            return
+        try:
+            from ..secretary_shadow.stop_ledger import (
+                ORIGIN_UNAVAILABLE,
+                build_stop_row,
+                g3_reference,
+            )
+
+            saved = self._stop_origin
+            origin_id: str | None
+            origin_sha: str | None
+            stop_post: str | None = None
+            missing: str | None = None
+            if last_msg_id and saved is not None and saved[0] == last_msg_id:
+                origin_id = saved[0]
+            elif last_msg_id and saved is not None and last_msg_id in self._round_posts:
+                origin_id = saved[0]
+                stop_post = last_msg_id
+            else:
+                origin_id, saved = last_msg_id, None
+            origin_sha = None
+            if saved is not None:
+                try:
+                    origin_sha = hashlib.sha256(saved[1].encode("utf-8")).hexdigest()
+                except UnicodeEncodeError:  # e.g. an unpaired surrogate from JSON
+                    origin_sha = None
+            if origin_sha is None:
+                missing = ORIGIN_UNAVAILABLE
+            # G3 is matched on the origin, not on the stop post (Obj-23-1).
+            on_path, result = self._g3_stop_inputs(origin_id)
+            row = build_stop_row(
+                project=self._thread_ref.project_id,
+                thread=self._thread_ref.thread_id,
+                origin_msg_id=origin_id,
+                origin_sha256=origin_sha,
+                origin_missing_reason=missing,
+                stop_msg_id=stop_post,
+                observed_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                stop_reason=reason.value,
+                boundary=ledger.boundary(),
+                control=self._control_state.value,
+                s2_applied=None,
+                common_exclusion_hit=None,
+                inspected=None,
+                g3=g3_reference(g3_on_path=on_path, origin_msg_id=origin_id or "", result=result),
+            )
+            ledger.append(row)
+        except Exception as exc:  # observation never gates (msg-13471 §2.3)
+            logger.warning("stop ledger: row not built: %s", exc)
+
+
+class RelayPostFailedError(SystemExit):
+    """Exit :data:`~.stop_detail.RELAY_POST_FAILED_EXIT_CODE`: a relay post got no msg_id.
+
+    A missing ``msg_id`` means the post could not be confirmed, not that it was never stored:
+    the chatroom may hold it (``_NoMsgIdForAuthorsMcp`` in ``tests/test_conductor_core.py``
+    fakes exactly that). The conductor stops fail-safe either way.
+
+    The stop line (with ``relay_post_failed=1``) is already written when this is raised. A
+    ``SystemExit`` subclass like ``StandDownError``, so ``loop_runner.main`` re-raises it without
+    a traceback and the wrapper takes its non-zero exit path (msg-11624 D3).
+    """
+
+    def __init__(self, *, detail: str) -> None:
+        from .stop_detail import RELAY_POST_FAILED_EXIT_CODE
+
+        super().__init__(RELAY_POST_FAILED_EXIT_CODE)
+        self.detail = detail
 
 
 class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an error
@@ -5911,6 +6459,16 @@ class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an e
         self.last_msg_id = last_msg_id
         self.forced = forced
         self.forced_saveable = forced_saveable
+
+
+def _human_detail(reason: StopReason, detail: str) -> str | None:
+    """``detail`` when the stop is on :attr:`StopReason.HUMAN`, else ``None`` (the default).
+
+    A gate stop can turn into SETTLED (receiving thread) or MERGE_WAIT, whose single detail
+    ``_stop`` fills in itself; passing a human detail there would raise (pinned by
+    tests/test_stop_detail.py::test_stop_rejects_detail_of_another_reason).
+    """
+    return detail if reason is StopReason.HUMAN else None
 
 
 class _LedgerYield(Exception):  # noqa: N818 — a control-flow signal, not an error

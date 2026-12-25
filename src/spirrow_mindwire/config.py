@@ -725,6 +725,13 @@ class TierCGateConfig(_StrictModel):
 
     mode: Literal["off", "enforce"] = "off"
 
+    send_tier_c: bool = False
+    """Send the structured ``tier_c`` field built from the body's control block with every post
+    (T-tierc-declaration-structured-field PR-A, Bohr msg-12094 §C). Default off: switch it on only
+    after Magickit's deploy is confirmed to accept the field and to identify the conductor's route
+    (msg-12096 Obj-2-1 (b)). Routing does not read the field in PR-A; the body stays authoritative.
+    Send records go to :func:`resolve_tier_c_send_log_path`."""
+
 
 class NaysayerGatingConfig(_StrictModel):
     """PR-review debounce knobs (cost lever) for the Tier B naysayer gate.
@@ -749,6 +756,15 @@ class NaysayerGatingConfig(_StrictModel):
     COMMENT — which routes the conductor to the human Tier-C (not back into the implementer fix
     loop) — instead of spending another Gemini review. Bounds the long re-review tail. Env:
     ``MINDWIRE_NAYSAYER_GATING__MAX_REVIEW_ROUNDS=4``."""
+
+    final_check: bool = True
+    """The post-cap final check (T-pr-gate-cap-final-closure-check, Takahito msg-12644 D-1..D-4).
+    When the cap is reached and the author pushed a new head, the naysayer judges once whether
+    the open blocking objections are fixed as their fix_min / fix_cut proposed: APPROVE, or a
+    COMMENT that hands the PR to the human (Tier-C dispute). Acts only when
+    ``max_review_rounds > 0``, ``shadow`` is false and the review outbox is wired; otherwise, and
+    when false, the cap escalation is exactly as before. Env:
+    ``MINDWIRE_NAYSAYER_GATING__FINAL_CHECK=false``."""
 
     review_max_tokens: int | None = Field(default=None, ge=1)
     """Output-token budget for the pass-1 review call (critique + VERDICT). ``None`` (the default)
@@ -1181,6 +1197,16 @@ def resolve_tier_c_decisions_log_path(settings: MindwireSettings) -> Path:
     """``<data_dir>/state/tier_c_decisions_log.jsonl`` — the enforced gate's log and RETRY store,
     and the §2.6 decision log the conductor writes ``DECIDED:`` / ``DEFERRED:`` lines to (U4a)."""
     return settings.paths.data_dir / "state" / TIER_C_DECISIONS_LOG_FILENAME
+
+
+TIER_C_SEND_LOG_FILENAME = "tier_c_send_log.jsonl"
+"""The gateway's msg_id-keyed ``tier_c`` send records (T-tierc-declaration-structured-field)."""
+
+
+def resolve_tier_c_send_log_path(settings: MindwireSettings) -> Path:
+    """``<data_dir>/state/tier_c_send_log.jsonl`` — one row per successful post whose control
+    block said something about Tier-C: ``sent`` / ``flag_off`` / ``field_skipped:<reason>``."""
+    return settings.paths.data_dir / "state" / TIER_C_SEND_LOG_FILENAME
 
 
 CONTINUATION_LEDGER_FILENAME = "continuation_ledger.jsonl"

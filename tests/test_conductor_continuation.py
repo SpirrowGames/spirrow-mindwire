@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_conductor_core import _FakeChatroomMcp, _ScriptedDispatcher, _thread_ref
+from test_conductor_core import (
+    _FakeChatroomMcp,
+    _is_new_notice,
+    _ScriptedDispatcher,
+    _thread_ref,
+)
 
 from spirrow_mindwire.clone_guard import CloneGuard, DirtyCloneError, DirtyCloneReason
 from spirrow_mindwire.conductor.continuation import (
@@ -70,7 +75,16 @@ def _conductor(
 
 
 def _relays(mcp: _FakeChatroomMcp) -> list[dict[str, Any]]:
-    return [p for p in mcp.posts if p.get("author") == CONDUCTOR_RELAY_AUTHOR]
+    return [
+        p for p in mcp.posts if p.get("author") == CONDUCTOR_RELAY_AUTHOR and not _is_d3_notice(p)
+    ]
+
+
+def _is_d3_notice(post: dict[str, Any]) -> bool:
+    # D3 NEW_NOTICE (msg-11626): posted when a scripted role stays silent or the run hits its
+    # cap. Not what these tests are about, so their relay counts leave them out; the heading
+    # itself is encoded once, in test_conductor_core._is_new_notice.
+    return _is_new_notice(post, StopReason.NO_PROGRESS, StopReason.ROUND_CAP)
 
 
 # ------------------------------------------------------------------ 1. relay routes to implementer
@@ -94,6 +108,26 @@ async def test_1_relay_ends_on_next_implementer_and_dispatches_it() -> None:
     # The implementer is dispatched on the relay (the adapter's self-filter never sees its own
     # report as the trigger).
     assert disp.dispatches[0] == (Role.IMPLEMENTER, "m3")
+
+
+@pytest.mark.anyio
+async def test_an_earlier_relay_in_the_run_does_not_hide_a_later_silent_stop() -> None:
+    # PR-B reproduction (msg-13114 / msg-13538): a continue relay earlier in the same run must not
+    # stand in for the record of a later stop. The implementer the relay dispatched stays silent,
+    # so the run still posts its own dispatched_silent notice after the relay, and that notice is
+    # the stop head.
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Einstein", content=_ENTRY)
+    mcp.seed(author="Heisenberg", content=_report("write tests"))
+    disp = _ScriptedDispatcher(mcp, {})
+
+    outcome = await _conductor(mcp, disp).run()
+
+    assert outcome.stop_reason is StopReason.NO_PROGRESS
+    conductor_posts = [p for p in mcp.posts if p.get("author") == CONDUCTOR_RELAY_AUTHOR]
+    assert [_is_d3_notice(p) for p in conductor_posts] == [False, True]
+    assert conductor_posts[1]["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    assert outcome.last_msg_id == mcp._messages[-1]["msg_id"]
 
 
 @pytest.mark.anyio

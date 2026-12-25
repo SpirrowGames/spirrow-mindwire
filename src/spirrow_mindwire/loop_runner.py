@@ -138,6 +138,7 @@ from .config import (
     resolve_continuation_ledger_path,
     resolve_thread_references_index_path,
     resolve_tier_c_decisions_log_path,
+    resolve_tier_c_send_log_path,
     resolve_tierc_annotations_path,
     resolve_tierc_docs_clone,
     resolve_tierc_rules_snapshot_dir,
@@ -177,6 +178,13 @@ from .github.client import (
     ReviewInfo,
     naysayer_github_token,
 )
+from .lexora.hold import (
+    NAYSAYER_BACKEND_HELD_EXIT_CODE,
+    NaysayerBackendHeld,
+    lexora_failure_for_display,
+    lexora_failure_line,
+    naysayer_held_payload_line,
+)
 from .magickit.client import McpToolCaller, StreamableHttpChatroomMcp
 from .magickit.gateway import MagickitChatroomGateway
 from .magickit.ledger_notes import JOURNAL_DIR_NAME, LedgerJournal
@@ -205,6 +213,7 @@ from .preflight import (
 )
 from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
 from .repo_projects import load_repo_project_map
+from .secretary_shadow.stop_ledger import STOP_LEDGER_FILENAME, StopLedger
 from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
 from .slot_continuation import (
     SLOT_CONTINUE_REFUSED_EXIT_CODE,
@@ -744,6 +753,7 @@ def build_pr_review_driver(
         max_review_rounds=g.max_review_rounds,
         review_login=g.review_login,
         shadow=g.shadow,
+        final_check=g.final_check,
     )
     # The driver owns its default output budget; pass one only when the deployment sets it.
     if g.review_max_tokens is None:
@@ -912,7 +922,12 @@ def _build_dispatcher(
             naysayer = build_naysayer(repo_dir, obligations=obligations, etiquette=etiquette)
 
     registry = build_registry(proposer=proposer, implementer=implementer, naysayer=naysayer)
-    gateway = MagickitChatroomGateway(mcp, roster=roster)
+    gateway = MagickitChatroomGateway(
+        mcp,
+        roster=roster,
+        send_tier_c=settings.tierc_gate.send_tier_c,
+        tier_c_send_log=resolve_tier_c_send_log_path(settings),
+    )
     # SPEC-2026-09-20-pin-hardening-and-id-audit §2.1 D-32 / D-39: the
     # dispatcher writes `.mindwire/pin` before every implementer / naysayer
     # dispatch. The pin lives at ``<repo_root>/.mindwire/pin``, so the writer
@@ -1600,7 +1615,14 @@ def build_conductor(
             # Stage S turn ledger (T-secretary-guard-carveout msg-13432 §1 / msg-13435 §1): one
             # epoch per conductor process; a role turn whose launch_attempt is not saved stops
             # the run on ``ledger_yield``. No off switch (msg-13432 Obj-16-1).
-            turn_ledger=TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME),
+            turn_ledger=(
+                turn_ledger := TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME)
+            ),
+            # Stage S stop ledger (msg-13483 / msg-13522): one R-stop row per stop, paired with
+            # the same turn ledger for its end boundary. Observation only.
+            stop_ledger=StopLedger(
+                turn_ledger, settings.paths.data_dir / "state" / STOP_LEDGER_FILENAME
+            ),
             # Gate-only slice (T-sweep-starves-deep-candidates PR-B, msg-6313 §1'): ``--gate-only``
             # from the sweep's gate-lane launch. ``False`` for a hand run and a role-lane launch.
             gate_only=gate_only,
@@ -2360,6 +2382,30 @@ def main() -> None:
         # ``EnvironmentTerminalError`` are handled above and never reach here, so exit=2 and the
         # clean interrupt stay line-free. No snapshot (a failure outside the dispatch) keeps the
         # pre-change behaviour exactly.
+        # T-transient-naysayer-502-should-not-quarantine D-2 (v2.1): exit 16 ONLY when the exception
+        # ending the run is the very ``NaysayerBackendHeld`` object the conductor recorded — no
+        # ``__cause__`` / ``__context__`` walk, so a wrapper of it or a failure raised while
+        # handling it stays on the exit-1 path below. Pinned by
+        # ``tests/test_naysayer_backend_held_exit.py``. The wrapper waits for the hold (D-3/D-4).
+        held = stop_slot.naysayer_held
+        if isinstance(exc, NaysayerBackendHeld) and held is exc:
+            import traceback
+
+            traceback.print_exception(exc, file=sys.stdout)
+            print(lexora_failure_line(exc.failure), file=sys.stdout)
+            print(naysayer_held_payload_line(exc), file=sys.stdout)
+            sys.stdout.flush()
+            logger.warning(
+                "naysayer backend held exit=%d role=%s lexora_reason=%s",
+                NAYSAYER_BACKEND_HELD_EXIT_CODE,
+                exc.role,
+                exc.failure.reason,
+            )
+            sys.exit(NAYSAYER_BACKEND_HELD_EXIT_CODE)
+        # D-5: a run that ends on any other failure still names a recognised Lexora reason
+        # (``codex_failed`` included) in one fixed line, so the quarantine record is not
+        # ``unknown``. Display only: this walk decides no exit code.
+        lexora_failure = lexora_failure_for_display(exc)
         sig = find_sdk_error_signal(exc)
         snapshot = stop_slot.snapshot
         # T-naysayer-attestation-preflight-counts-toward-stall (Bohr msg-10333 v2.1 D-2''): the
@@ -2389,12 +2435,15 @@ def main() -> None:
                 spawn_refused.detail,
             )
             sys.exit(SPAWN_REFUSED_BEFORE_START_EXIT_CODE)
-        if sig is None and snapshot is None:
+        if sig is None and snapshot is None and lexora_failure is None:
             raise
         import traceback
 
         traceback.print_exception(exc, file=sys.stdout)
         sys.stdout.flush()
+        if lexora_failure is not None:
+            print(lexora_failure_line(lexora_failure), file=sys.stdout)
+            sys.stdout.flush()
         if snapshot is not None:
             print(format_adapter_error_stop_line(snapshot), file=sys.stdout)
             sys.stdout.flush()

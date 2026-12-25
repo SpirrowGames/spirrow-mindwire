@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.conductor import core as core_mod
+from spirrow_mindwire.conductor.control import ControlState
 from spirrow_mindwire.conductor.core import Conductor, StopReason
 from spirrow_mindwire.conductor.head_skip import (
     TERMINAL_STOP_REASONS,
@@ -201,6 +202,7 @@ def _conductor(
     disp: Any,
     board_mcp: _BoardMcp | None,
     sink: list[RowOpenNotice] | None = None,
+    control: Any = None,
 ) -> Conductor:
     board = (
         SessionBoard(
@@ -220,6 +222,7 @@ def _conductor(
         roster=_ROSTER,
         naysayer_identity="Einstein",
         session_board=board,
+        control=control,
     )
 
 
@@ -681,7 +684,8 @@ def test_stale_read_stops_claim_refused_with_its_verdict_and_no_holder(
     assert outcome.stop_reason is StopReason.CLAIM_REFUSED
     assert disp.spawns == [] and chat.posts == []
     (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
-    assert line.endswith(" claim_verdict=stale_read")
+    assert " claim_verdict=stale_read" in line.split(" last_msg=m1")[1]
+    assert line.endswith(" detail=claim_refused")  # PR-A2: the stop_detail token follows
     assert "claim_holder=" not in line
 
 
@@ -1186,3 +1190,29 @@ def test_cleanup_cancelled_before_start_records_cancelled(
     assert disp.halted == []  # the body never ran
     assert _cleanup_reasons(caplog) == [(_UUID_A, "cancelled"), (_UUID_B, "cancelled")]
     assert [n.cause for n in sink] == [ROW_OPEN_CLEANUP_INCOMPLETE] * 2
+
+
+def test_claim_refused_after_a_naysayer_go_leaves_its_stop_line_and_posts_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """PR-B reproduction (msg-13114 / msg-13538, A4 msg-13119): a naysayer go handing to the
+    implementer whose claim is refused stops on ``claim_refused``. The record is the stop line that
+    was actually written (RETRY_EVENT_ONLY): nobody is dispatched and nothing is relayed."""
+    import asyncio
+
+    from test_conductor_core import _PROCEED, _FakeControl
+
+    chat = _Chatroom()
+    chat.add("Einstein", _PROCEED)  # attested, TIER-C-CHECK: none, NEXT: Heisenberg
+    disp = _Dispatcher(chat, _REPLIES)
+    board = _BoardMcp(others=[dict(_OPEN_LOOP_ROW)])
+    conductor = _conductor(chat, disp, board, control=_FakeControl(ControlState.RUN))
+    with caplog.at_level(logging.INFO):
+        outcome = asyncio.run(conductor.run())
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+    assert disp.spawns == [] and chat.posts == []
+    (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    assert line.startswith("conductor stopped: reason=claim_refused rounds=0 ")
+    assert " last_msg=m1 " in line
+    assert line.endswith(" detail=claim_refused")
+    assert "go_gate_to_human" not in line
