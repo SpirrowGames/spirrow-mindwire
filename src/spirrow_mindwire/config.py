@@ -508,6 +508,13 @@ class ConductorConfig(_StrictModel):
     spawnable: the roster is already the operator's statement that a persona is driven from
     here."""
 
+    identity_claim_enabled: bool = False
+    """T48 identity exclusive claim (design v6, thread T48-identity-exclusive-claim msg-13874):
+    when True the conductor takes the Magickit ``identity_claim`` before a spawn through
+    :class:`~spirrow_mindwire.identity.claim_gate.IdentityClaimGate`. Default False: no claim
+    tool is called. Turning it on in production is a separate decision outside T48's wiring.
+    Pinned by ``tests/test_identity_claim_gate.py::test_config_switch_defaults_off``."""
+
     force_naysayer_only_on_explicit_human: bool = False
     """Cost lever: when True, the conductor forces an Obj2 naysayer consult ONLY on an explicit
     ``NEXT: human`` (the genuine Tier-C handoff) — not on a guard-(i) design→implement redirect

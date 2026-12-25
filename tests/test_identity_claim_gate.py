@@ -294,3 +294,10 @@ def test_claim_id_absent_from_repr_and_logs(
     assert CLAIM_ID not in repr(decision.request) and "req1" not in repr(decision.request)
     assert CLAIM_ID not in repr(decision)
     assert CLAIM_ID not in caplog.text
+
+
+def test_config_switch_defaults_off() -> None:
+    from spirrow_mindwire.config import ConductorConfig
+
+    assert ConductorConfig().identity_claim_enabled is False
+    assert ConductorConfig(identity_claim_enabled=True).identity_claim_enabled is True
