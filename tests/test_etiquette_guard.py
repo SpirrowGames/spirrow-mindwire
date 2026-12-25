@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 from typing import Any
 
@@ -129,11 +130,25 @@ def test_tier_vocabulary_matches_the_backend_table() -> None:
     assert set(typing.get_args(annotation)) - {""} == set(TIER_BACKENDS)
 
 
+# Only these mean "this host cannot make symlinks"; any other setup failure
+# (EIO, ENOSPC, ...) propagates so it fails the test instead of skipping it.
+_SYMLINK_UNSUPPORTED_ERRNOS = frozenset({errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EOPNOTSUPP})
+# ERROR_PRIVILEGE_NOT_HELD: Windows without the symlink privilege.
+_SYMLINK_UNSUPPORTED_WINERRORS = frozenset({1314})
+
+
 def _symlink_or_skip(link: Path, target: Path, *, is_dir: bool) -> None:
     try:
         link.symlink_to(target, target_is_directory=is_dir)
-    except (OSError, NotImplementedError) as exc:
+    except NotImplementedError as exc:
         pytest.skip(f"symlinks unavailable here: {exc}")
+    except OSError as exc:
+        if (
+            getattr(exc, "winerror", None) in _SYMLINK_UNSUPPORTED_WINERRORS
+            or exc.errno in _SYMLINK_UNSUPPORTED_ERRNOS
+        ):
+            pytest.skip(f"symlinks unavailable here: {exc}")
+        raise
 
 
 def test_dangling_state_symlink_is_halted(tmp_path: Path) -> None:
@@ -157,3 +172,15 @@ def test_resolvable_state_symlink_is_supported(tmp_path: Path) -> None:
     assert not fresh.flag_present()
     assert fresh.trip("mismatch") is True
     assert EtiquetteHalt(fresh.flag_path).flag_present()
+
+
+def test_symlink_helper_propagates_unexpected_setup_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _eio(self: Path, target: Path, target_is_directory: bool = False) -> None:
+        raise OSError(errno.EIO, "injected I/O error")
+
+    monkeypatch.setattr(Path, "symlink_to", _eio)
+    with pytest.raises(OSError) as info:
+        _symlink_or_skip(tmp_path / "state", tmp_path / "missing-dir", is_dir=True)
+    assert info.value.errno == errno.EIO
