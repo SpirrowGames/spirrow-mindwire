@@ -39,8 +39,8 @@ states:
   - {id: done,             target: none}
   # Holding states (msg-12137 §3 B1/B6): each records prior_stage, reason, awaited input + target.
   # Resuming re-evaluates the ORIGINAL row's condition (no generic resume row).
-  - {id: awaiting_human,   target: inherited, kinds: [tier_c, approval, unknown_evidence, merge_human, pr_closed]}
-  - {id: waiting,          target: inherited, kinds: [thread, pr, deploy, queue_empty]}
+  - {id: awaiting_human,   target: inherited, kinds: [tier_c, approval, unknown_evidence, merge_human, pr_closed, close_refused]}
+  - {id: waiting,          target: inherited, kinds: [thread, pr, deploy, queue_empty, ci_pending]}   # ci_pending: msg-13909 2(a)
   - {id: stalled,          target: inherited, kinds: [resource_cap, execution_failure]}
 
 rows:
@@ -67,13 +67,58 @@ rows:
     from: design_review
     input: EV-NAYSAYER-VERDICT
     condition: >-
-      guard (i) (D-2): final verdict in {go, go_with_unresolved}, attest valid, target == current
-      design version. The only row into implementing from design.
+      guard (i) (D-2): final verdict in {go, go_with_unresolved, go_conditional}, attest valid,
+      target == current design version. The only row into implementing from design.
+      go_conditional (ADR-17 追記 2026-11-06, msg-13909 2(b)) passes only when the conditional-go
+      table of src/spirrow_mindwire/design_conditions.py::evaluate_thread, evaluated over the
+      thread history INCLUDING this verdict, gives row 6 (one conditional go, nothing after it)
+      (msg-13911 Obj-10-1). Rows 1-3 / 5, or a table that cannot be evaluated, go to
+      T-DESIGN-CONDITIONAL-HOLD.
     to: implementing
     next: implementer
     side_effect: dispatch
     needs_human: false
     verified: false
+    note: >-
+      D-3 gap (Einstein msg-13911 advice 1, checked turn C5): evaluate_thread today reads free
+      body text and author names — has_conditions_heading(m.content) and policy.is_naysayer(
+      m.author) over ThreadMessage{msg_id, author, content} (design_conditions.py L150-153,
+      L231-236); the `Conditions-aborted:` line is found in the body too. So the shared judgement
+      is not yet a structured input. Until request ① (SC-1, now including go_conditional) gives
+      a structured final verdict, go_conditional stays non-automatic: verified: false, tracked on
+      this thread (msg-13710 request ①, msg-13909). Only a structured verdict may drive this row.
+  - id: T-DESIGN-CONDITIONAL-HOLD
+    from: design_review
+    input: EV-NAYSAYER-VERDICT
+    condition: >-
+      final verdict == go_conditional and the conditional-go table gives row 1, 2, 3 or 5 (two or
+      more conditional gos, an invalid abort, an abort with no later go, a go after the
+      conditional go), or the table cannot be evaluated (D-5; msg-13911 Obj-10-1)
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-CONDITIONS-RETURN
+    from: implementing
+    input: EV-NAYSAYER-VERDICT
+    condition: >-
+      the thread entered implementing through go_conditional, and after that go no structured,
+      valid next verdict can be confirmed (D-5; msg-13911 Obj-10-2 cut). The condition is the
+      ABSENCE of a structured next verdict, never a body-text search (Einstein msg-13911 advice 2).
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+    note: >-
+      Case descriptions only (not detection rules): an implementer `Cond-<r>-<n>: not applied`
+      (including `split`) and a naysayer `Conditions-aborted: <msg-id>` are the situations this
+      row covers. Neither has a structured issuing path today, so neither returns automatically
+      to naysayer or proposer. Decide whether to make the return automatic once a structured
+      input is confirmed — tracked on this thread, msg-13911.
   - id: T-DESIGN-RULING
     from: design_review
     input: EV-HUMAN-RULING
@@ -246,9 +291,58 @@ rows:
     from: [merge_eligibility, merge_ready_auto, merge_retry]
     input: EV-GH-FACT
     condition: >-
-      required CI on the current head is pending or unreadable (ADR-16 §UNKNOWN: not green)
+      required CI on the current head is unreadable (ADR-16 §UNKNOWN: not green). Pending is
+      T-MERGE-CI-PENDING (msg-13909 2(a)).
     to: awaiting_human
     hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-MERGE-CI-PENDING
+    from: [merge_eligibility, merge_ready_auto, merge_retry]
+    input: EV-GH-FACT
+    condition: required CI on the current head is readable and pending (ADR-16 D-5)
+    to: waiting
+    hold_kind: ci_pending
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+    current: awaiting_human(unknown_evidence), next human — today pending reaches a person
+    after_switch: waiting(ci_pending), woken when CI completes (wake mechanism decided in S1)
+    note: >-
+      Until S1 provides a wake arm for CI, keep the current behaviour (hand to the human). The
+      two fields let the D-6 replay sort a difference into "table gap" or "old behaviour".
+  - id: T-CI-PENDING-DONE-SAME-HEAD
+    from: waiting
+    hold_kind: ci_pending
+    input: EV-GH-FACT
+    condition: >-
+      CI completed and the PR head == the held target's head. Re-evaluates merge eligibility:
+      both content-APPROVE and CI green are still required (ADR-16 D-1)
+    to: merge_eligibility
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-CI-PENDING-HEAD-MOVED
+    from: waiting
+    hold_kind: ci_pending
+    input: EV-GH-FACT
+    condition: the PR head != the held target's head; the old APPROVE is not used (ADR-16 D-7)
+    to: gate_pending
+    next: pr_gate
+    side_effect: dispatch
+    needs_human: false
+    verified: false
+  - id: T-CI-PENDING-UNREADABLE
+    from: waiting
+    hold_kind: ci_pending
+    input: EV-GH-FACT
+    condition: CI state becomes unreadable while waiting — same as T-MERGE-INELIG-CI-UNKNOWN
+    to: awaiting_human
+    hold_kind_to: unknown_evidence
     next: human
     side_effect: decision_card
     needs_human: true
@@ -319,13 +413,31 @@ rows:
     verified: false
   - id: T-POST-MERGE-DONE
     from: post_merge
-    input: EV-PROPOSER-VERSION
-    condition: TODO(S0) — the structured record that closes post-merge checks is not identified yet
+    input: EV-GH-FACT
+    condition: >-
+      the thread close returned success (Magickit chatroom_close_thread result). Done is reached
+      only on a confirmed close; a refused close is T-CLOSE-REFUSED (ADR-19 D-5, msg-13909 2(c)).
     to: done
     next: none
     side_effect: none
     needs_human: false
     verified: false
+  - id: T-CLOSE-REFUSED
+    from: post_merge
+    input: EV-GH-FACT
+    condition: >-
+      the thread close was refused (Magickit close-precondition gate, ADR-19 D-5: fresh review /
+      verdict / owner). Named reason instead of falling to T-UNKNOWN (msg-13909 2(c)).
+    to: awaiting_human
+    hold_kind: close_refused
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+    note: >-
+      The close result is a Magickit tool result, not a GitHub fact; EV-GH-FACT is used as the
+      nearest external-fact kind in this draft. Whether a separate evidence kind is needed is
+      left to the C6 pending pass.
 
   # ---- holds and resumes ----------------------------------------------------------------------
   - id: T-HUMAN-RULING-RESUME
@@ -443,8 +555,8 @@ cases:
 #  - EV-PROPOSER-VERSION and EV-WAIT-DECLARATION have no structured issuing path yet (see
 #    evidence.yaml); rows reading them cannot be automatic until one exists (D-5).
 #  - every `pending` entry in old_rule_map.
-#  - ADR bodies: see `adr_check` below (turn C4). ADR-13 has a chatroom locator
-#    (T-implementer-spec-readback-checklist#msg-326) and was NOT read; it is not checked.
+#  - ADR bodies: see `adr_check` below (turns C4, C5). ADR-13 read in turn C5 from its chatroom
+#    locator (T-implementer-spec-readback-checklist#msg-326).
 
 # ADR body check (S0 turn C4, msg-13775 scope). Bodies read from docs/adr/ in this repository at
 # the base of this branch. `finding` is one of: consistent / gap (the table omits something the
@@ -468,15 +580,23 @@ adr_check:
       awaiting_human(unknown_evidence); no row waits on CI completion (waiting kinds have no
       `ci`). Not unsafe (fail-closed), but pending would reach a person on every slow CI.
       Proposer to decide: split pending into a waiting arm, or keep and record why.
+    status: rows_added_turn_c5  # T-MERGE-CI-PENDING + three exits (msg-13909 2(a), msg-13911 advice 3)
   - adr: ADR-2026-06-03-17
     where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:76-80 (D-5)
     rows: [T-DESIGN-RULING, T-DESIGN-OBJECTIONS]
     finding: consistent
     note: naysayer is advisory, not a veto; non-convergence goes to the human (T-DESIGN-RULING).
   - adr: ADR-2026-06-03-17
-    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:127 (追記 2026-11-06, 変えないもの)
+    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md, 追記 2026-11-06, 「変えないもの」 (L128 for reference; turn C4 wrote L127 by mistake)
+    quoted: ["コードへ進めるかを決めるのは今までどおり naysayer の `NEXT:` だけ", "conductor は objections JSON を読んでルーティングしない"]
     rows: [T-DESIGN-GO]
     finding: conflict
+    status: conflict_resolved_by_ruling
+    resolution: >-
+      msg-12037 D-2/D-3 (Takahito approved 2026-12-14) is the later human ruling and governs; the
+      2026-11-06 addendum was an agent-level scope note (L153). Only the two quoted phrases are
+      replaced; L129 onward stays. A new ADR-17 addendum goes into the S1 PR that switches the
+      routing, not into S0 (msg-13909 §1). Tracked: T-conductor-owns-thread-state-machine msg-13909.
     note: >-
       The addendum states "コードへ進めるかを決めるのは今までどおり naysayer の `NEXT:` だけで、
       conductor は objections JSON を読んでルーティングしない". This thread's D-2/D-3 (msg-12037,
@@ -484,9 +604,10 @@ adr_check:
       input. The later human ruling governs the design; the ADR text must be amended (or
       superseded) before S1 switches routing, otherwise the ADR and the code disagree.
   - adr: ADR-2026-06-03-17
-    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:128 (追記, conditional proceed)
-    rows: [T-DESIGN-GO]
+    where: docs/adr/ADR-2026-06-03-17-naysayer-design-participation.md:129 (追記 2026-11-06, conditional proceed)
+    rows: [T-DESIGN-GO, T-DESIGN-CONDITIONAL-HOLD, T-CONDITIONS-RETURN]
     finding: gap
+    status: rows_added_turn_c5  # msg-13909 2(b), msg-13911 Obj-10-1/10-2
     note: >-
       The conditional go (`Conditions (k):` + `Cond-<r>-<n>`, at most one per thread,
       `Conditions-aborted:`) is a third naysayer exit. T-DESIGN-GO lists {go, go_with_unresolved}
@@ -501,6 +622,7 @@ adr_check:
       review, verdict, human override). The `done` transition must not assume the close
       succeeds; a refused close has no row (today it falls to T-UNKNOWN, which is safe). Ties to
       the TODO(S0) on T-POST-MERGE-DONE.
+    status: rows_added_turn_c5  # T-CLOSE-REFUSED; T-POST-MERGE-DONE TODO(S0) resolved (msg-13909 2(c))
   - adr: ADR-2026-10-09-23
     where: docs/adr/ADR-2026-10-09-23-executor-pool-under-one-conductor.md:41 (D5), :45 + :65-66 (D7), :58 (D16)
     rows: [T-RESOURCE-STALL]
@@ -524,3 +646,11 @@ adr_check:
     note: >-
       Role sessions get read-only Magickit tools only; they cannot open threads. Matches the
       decision to track requests ①②③ on this thread (msg-13712 Obj-7-1). No row reads these tools.
+  - adr: ADR-2026-05-29-13
+    where: chatroom spirrow-mindwire/T-implementer-spec-readback-checklist#msg-326 (D-1..D-4)
+    rows: []
+    finding: consistent
+    note: >-
+      An implementer process rule (read-back at entry and exit, triggers, ledger). It defines no
+      thread stage and no handoff, so no row reads it; it is carried by OBL-READBACK-ENTRY /
+      OBL-READBACK-EXIT in spec/process/obligations.yaml, outside this table.

@@ -218,6 +218,12 @@ s0_checks:
       hold / ...): "unresolved" occurs in src/spirrow_mindwire/naysayer/ only in
       adr_reverse_check.py, and an empty `[]` cannot tell go from go-with-unresolved. So `[]`
       alone does not distinguish the four verdicts of msg-12143 §1.
+      Turn C5 (msg-13909 2(b)): request ① also covers `go_conditional`. The conditional-go
+      table that already exists (design_conditions.py::evaluate_thread) reads free body text
+      and author names (L150-153, L231-236: has_conditions_heading(m.content),
+      policy.is_naysayer(m.author)), so it is not a structured verdict either. The return paths
+      (implementer `not applied`, naysayer `Conditions-aborted:`) are NOT added to request ①:
+      they go to the human (T-CONDITIONS-RETURN, msg-13911 Obj-10-2 cut).
     request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
   - id: SC-1b
     question: Is there a structured record of an advisory disposition (address / waive)? (#683)
