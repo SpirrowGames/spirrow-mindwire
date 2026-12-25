@@ -114,6 +114,9 @@ Set by `deploy/run-conductor.ps1`; secrets must be supplied externally.
 | `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` | **YES** | Discord webhook the sweep posts human-handoff alerts to (see *Human-handoff notifications*). Read from the **User** env scope by the wrapper, so set it with `[Environment]::SetEnvironmentVariable(...,'User')`, not a session variable. Unset = notifications silently skipped |
 | `MINDWIRE_NOTIFY_PROXY` | no | proxy used for the webhook POST (default `http://127.0.0.1:3128`) |
 | `MINDWIRE_WIP_GC` | no | WIP leftover cleanup mode: `off` / `shadow` / `on`. Unset or any other value is `shadow`. Read by `scripts/wip_gc.py` from the sweep's environment: set it with `[Environment]::SetEnvironmentVariable('MINDWIRE_WIP_GC','on','User')`; each scheduled tick is a new process and picks it up. See *WIP leftover cleanup (wip_gc)* |
+| `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK` | no | `on` makes the sweep send the decision-material PUT on an `operator_work_to_human` stop (`head_msg_id`, `parked_lane=operator_work`, the `HUMAN-TASK:` text as `operator_task`), and send `precedents_hash` on every material PUT when the head's marker carries one in magickit's `pv1:` form. Unset or any other value is off, and off sends exactly what was sent before (T-discretion-precedents-inject-into-role-turns PR-3). Turn it on only after magickit's A-6 / B-6 receiving side is deployed; check `deploy_history` first. The marker carries a `pv1:` set hash only on turns whose precedents were read from magickit (`MINDWIRE_PRECEDENTS_FETCH=on`, PR-4); those are sent (`precedents_hash=sent`). An older marker with mindwire's bare 64-hex hash is still read but logs `precedents_hash=withheld (local: ...)` and stays off the PUT (pinned by `tests/test_operator_material.py::test_real_pv1_marker_end_to_end_both_paths_sent` and `::test_old_bare_marker_end_to_end_both_paths_withheld_locally`). Set it in the User scope like `MINDWIRE_WIP_GC` |
+| `MINDWIRE_PRECEDENTS_FETCH` | no | `on` makes the conductor read the project's active precedents from magickit's `precedents_active` (over the daemon's own magickit MCP client, never a role's) at the start of every dispatched turn and inject them (T-discretion-precedents-inject-into-role-turns PR-4). Unset or any other value is off: every turn logs `state=no_source` and the prompt carries no precedents block, exactly as before. A read that fails, times out (15 s), fails the check, or whose `pv1:` hash differs from the one mindwire recomputes with magickit's B-5 formula drops the whole set for that turn (`unavailable` / `invalid` / `hash_mismatch` in `precedents_fetch_log.jsonl`); the previous turn's set is never reused. Turn it on only after checking in `deploy_history` that magickit production contains B1 (#172) and B2 (#176). It does not by itself send `precedents_hash` on the decision-material PUT (requirement 8): that also needs `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on` above. |
+| `MINDWIRE_PRECEDENT_USAGES_SEND` | no | `on` makes every conductor run, after the run and inside its budget, send the `PRECEDENT: <id>@v<n>` citations of proposer and implementer decision lines from `tier_c_decisions_log.jsonl` to magickit's `POST /v1/precedents/usages` (B-7) at `MINDWIRE_DECISION_DASHBOARD_URL` (T-discretion-precedents-inject-into-role-turns PR-4, requirement 5). Unset or any other value is off and nothing is read or sent. How far the log has been sent is kept in `precedent_usages_cursor.json` next to the log; a 2xx (`replayed` included) moves past a record, a 400 / 409 skips only that record, and 401 / 403 / 429 / 5xx or a transport error leaves it to be sent next run. Rows written before PR-4 carry no `project` and are never sent. Turn it on only after checking in `deploy_history` that magickit production contains B2 (#176). |
 
 ## Config
 
@@ -220,6 +223,8 @@ unset preserves the prior behavior. See `deploy/mindwire.toml.example` for the i
   `skip_if_head_unchanged` reuses the prior verdict when the head SHA has not moved since the
   naysayer's last review; `max_review_rounds` (0 = off) caps re-reviews per PR and escalates to the
   human (a `COMMENT`) instead of re-billing a full Gemini review.
+  `final_check` (default `true`) runs the post-cap final check before that escalation — see
+  [PR gate final check](pr-gate-final-check.md).
 
 Enable in a dev run first and compare `forced_naysayer_turns` (logged at conductor finish) and the
 per-PR naysayer review counts against the baseline before flipping them on for the standing daemon.
@@ -460,7 +465,18 @@ How the conductor reads it, for **every** Jev judgement (no restart needed after
    log has `ERROR tierc rules unavailable: …`. There is no fallback to an earlier version.
 
 At startup the clone must exist and resolve `origin/main` **even when Magickit answers**, and one
-valid version must load; otherwise the conductor refuses to start. A `rules_path` left in
+valid version must load; otherwise the conductor refuses to start. A failed fetch does not by itself
+stop it: when the clone's last fetched `origin/main` still holds a valid rules file, the conductor
+runs on that cached version and every judgement says `fetch 失敗、コミット <sha> で判定`
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_fetch_failure_reads_stale_with_note`).
+If that line shows up, check the executor's SSH setup (the `Host` entry, the key, the proxy) as the
+user the conductor runs as. Startup is refused, among other cases, when the clone is missing
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_missing_clone_refuses_even_when_magickit_answers`)
+or its `origin/main` holds an unparsable rules file
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_broken_main_at_start_refuses`). An
+`origin/main` with no rules file at all is a read error of the clone
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_missing_file_on_main_raises`), so an
+existing clone is not on its own a usable cached version. A `rules_path` left in
 `mindwire.toml` also refuses startup (the settings do not load). A leftover
 `<data_dir>/config/tierc_rules.toml` is not read; the conductor says so once at startup.
 
@@ -474,7 +490,41 @@ its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
 **Setup on each executor** (once; D-5):
 
 1. Register a **read-only** deploy key for spirrow-docs and place its private key on the executor
-   (no write access). Point the clone's SSH at it.
+   (no write access). Point the clone's SSH at it with a `Host` entry in the executor user's
+   `~/.ssh/config`.
+   - **Egress through the proxy.** Where the executor reaches the internet only through Squid,
+     `github.com:22` is refused (firewall and Squid alike; observed on {{HOST_LOOP}}, msg-12485 §3; see [[platform:infra-registry]]).
+     Use GitHub's SSH-over-HTTPS-port route through Squid instead, which Squid already allows
+     (`CONNECT ssh.github.com:443`); nothing is added to the allow-list and Squid is not bypassed:
+
+     ```
+     Host github-spirrow-docs-ro
+       HostName ssh.github.com
+       Port 443
+       HostKeyAlias github.com
+       User git
+       IdentityFile ~/.ssh/<read-only key>
+       IdentitiesOnly yes
+       ProxyCommand "C:/Program Files/Git/mingw64/bin/connect.exe" -H <squid host:port> %h %p
+     ```
+
+     `HostKeyAlias github.com` makes `known_hosts` record the key under `github.com`. The clone URL
+     is then `git@github-spirrow-docs-ro:SpirrowGames/spirrow-docs.git`.
+   - **Check the host key before trusting it**, and collect it without authenticating
+     (`ssh-keyscan` cannot use the proxy):
+     1. `ssh -o BatchMode=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o UserKnownHostsFile=<tmp> -o StrictHostKeyChecking=accept-new -T github-spirrow-docs-ro`
+        — the authentication failure here is expected; only the host key is wanted. Every
+        authentication method is off and `BatchMode=yes` forbids any prompt, so nothing (no key
+        signature, no password, no keyboard-interactive answer) is offered to a host whose key has
+        not been checked yet.
+     2. `ssh-keygen -lf <tmp>` and compare the ED25519 fingerprint with GitHub's published one
+        (docs.github.com "GitHub's SSH key fingerprints" and `ssh_key_fingerprints.SHA256_ED25519`
+        in `https://api.github.com/meta`). If they differ, stop and report.
+     3. Only when they match, append the line to `~/.ssh/known_hosts`, delete `<tmp>`, then
+        authenticate normally: `ssh -o BatchMode=yes -T github-spirrow-docs-ro` answers
+        `Hi SpirrowGames/spirrow-docs! You've successfully authenticated, …`. That command exits
+        with status 1 even on success, because GitHub offers no shell; the greeting, not the exit
+        status, is the success signal.
 2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
 3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present. Also check
    `[decider.tierc.source].docs_path`: if it is set to the earlier default
@@ -769,6 +819,29 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   their own posts still show as moved heads in the same tick. A post whose msg id is unknown removes
   the thread from the heads, so it is treated as unknown and launched. If a step returns nothing
   usable (timeout, crash), it may have posted somewhere, so the heads are read once more.
+
+#### Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick)
+
+decide puts `turn_class` on every verdict: `short` only for a LAUNCH whose head is a MERGE-SELF
+relay (the column-zero `MERGE-SELF:` line) naming a persona, `normal` for everything else
+(`src/spirrow_mindwire/conductor/turn_class.py`). On a head-cache hit the class comes from the
+head_skip record's `last_observed_merge_self` for that same head. Inside the role lane only, the
+order alternates on one saved value, `last_served_role_class` in `state\role-class.json`:
+`short` → normal first, `normal` → short first, missing or unreadable → the order as before. A
+role-lane run that did work (`rounds > 0`) rewrites it to its class. A zero-round role-lane run of
+the class that went first this tick also rewrites it to its class, so that class yields first place
+on the next tick (otherwise a preferred candidate that spends the budget for zero rounds every tick
+would keep first place forever). Nothing else rewrites it. Admission, the gate-before-role rule, the
+post-run break and the one worked role turn per tick are unchanged. There is no unconditional
+alternation: the same class may go first on two ticks in a row (for example when the first-going
+class yields and a run of the other class then works in the same tick, `tests/Test-SweepFairness.ps1`
+"(iii'')"). Worked ticks alternate only while saves succeed and are read back, both classes keep a
+workable candidate and no first-going run ends with zero rounds; a zero-round yield of one class may
+sit between two worked ticks of the other, and the yield is what keeps a budget-spending zero-round
+candidate from holding first place forever (`tests/Test-SweepFairness.ps1` "starvation"). A failed save is logged as
+`sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
+alternation is not guaranteed. Every tick logs one line:
+`role-class: state=… worked=… short_launched=… short_duration_gt_600s=… oldest_wait short=… normal=…`.
 
 ### Why the sweep is cheap enough to run on a short interval
 

@@ -230,6 +230,15 @@ $SpawnRefusedBeforeStartExitCode = 15
 # tick: 5 min, 10 min, then every 15 min (Takahito 2026-12-02: "上限は 15 分程度").
 $SpawnRefusedRetryBase = [TimeSpan]::FromMinutes(5)
 $SpawnRefusedRetryCap = [TimeSpan]::FromMinutes(15)
+# 16: NAYSAYER_BACKEND_HELD_EXIT_CODE (src/spirrow_mindwire/lexora/hold.py; pytest
+# tests/test_naysayer_hold_pins.py pins the two). T-transient-naysayer-502-should-not-quarantine
+# design v2.1: the run was ended by the naysayer's Lexora backend answering 502 with a transient hold
+# (quota_hold / failure_hold), raised before the held naysayer call posted anything. A launch deferral: the LAUNCH is
+# reverted, retry-pending is untouched, NO quarantine; the thread waits in one episode
+# (state\naysayer-hold.json, deploy/lib/NaysayerHold.ps1) until 6 h from its first hold or 30 holds,
+# then it is quarantined with failure_class=lexora_<reason>. If the LAUNCH cannot be reverted the
+# run keeps the generic exit-1 path (retry, then quarantine).
+$NaysayerBackendHeldExitCode = 16
 # A preflight-deferral episode alerts again, once, when it has lasted this long (design v2 D-5b):
 # a permanent failure misclassified as transient must not stay silent.
 $PreflightDeferredEscalateAfter = [TimeSpan]::FromHours(2)
@@ -293,6 +302,9 @@ $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
 # its backoff. Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py),
 # which notifies once per cause after an hour.
 $spawnRefusedStatePath = Join-Path $dataDir "state\spawn-refused.json"
+# Threads waiting out a naysayer backend hold (exit $NaysayerBackendHeldExitCode), one episode each
+# (deploy/lib/NaysayerHold.ps1). Written by this sweep only.
+$naysayerHoldStatePath = Join-Path $dataDir "state\naysayer-hold.json"
 # Launches the sweep holds back, by thread and for the whole sweep (Update-LaunchDeferredThreads).
 # Written by this sweep only; read by the stall-ledger tick (stall_ledger/standing.py).
 $launchDeferredStatePath = Join-Path $dataDir "state\launch-deferred.json"
@@ -315,6 +327,9 @@ $quarantineHistoryPath = Join-Path $dataDir "state\quarantine-history.json"
 # NOT folded into quarantine.json — see the retry-pending block below the quarantine block.
 $retryPendingStatePath = Join-Path $dataDir "state\retry-pending.json"
 $evaluatedStatePath = Join-Path $dataDir "state\evaluated.json"
+# T-role-lane-starves-under-one-launch-per-tick (design v4): `last_served_role_class`, the one value
+# the role-lane alternation keeps (deploy/lib/SweepFairness.ps1). Single writer: this sweep.
+$roleClassStatePath = Join-Path $dataDir "state\role-class.json"
 $digestStatePath = Join-Path $dataDir "state\digest.json"
 # T-D8-codex-backend-adr14-15-amendment (Bohr msg-6582 gap 1, endorsed Einstein msg-6587): per-repo
 # count of `n3-routing-unresolved` tokens seen in conductor output since the last FULL digest. The
@@ -422,6 +437,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # A7: TOML basic-string escaping for Set-TomlValue (and Get-SlotModeConfig, via CloneSlot.ps1).
 . (Join-Path $PSScriptRoot 'lib/TomlString.ps1')
 . (Join-Path $PSScriptRoot 'lib/CloneSlot.ps1')
+# T-transient-naysayer-502-should-not-quarantine D-3/D-4: the naysayer hold episodes (pure).
+. (Join-Path $PSScriptRoot 'lib/NaysayerHold.ps1')
 
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 
@@ -936,6 +953,10 @@ $ParkedHumansProbeTimeoutSeconds = 120
 # scripts/jev_material.py (2e-2b-2): a local file read, no network. Same bound as its siblings; on a
 # timeout the PUT goes out without `jev` (display only, fail-open).
 $JevMaterialProbeTimeoutSeconds = 120
+# spirrow_mindwire.decision_request.operator_material (T-discretion-precedents-inject-into-role-turns
+# PR-3): one chatroom_get_thread read of the parked head. Same bound as its siblings; on a timeout
+# the operator-work PUT is skipped (logged as local) and the raw ping still fires.
+$OperatorMaterialProbeTimeoutSeconds = 120
 # scripts/unregistered_threads.py: one paged chatroom_list_threads walk per project (msg-5889 D-2).
 $UnregisteredThreadsProbeTimeoutSeconds = 120
 # scripts/open_prs_by_project.py (T-digest-lacks-project-liveness-view): one GitHub listing per
@@ -1710,9 +1731,15 @@ function Register-CandidateSuccess {
     param(
         [hashtable]$RetryState,
         [string]$Key,
-        [datetime]$Now
+        [datetime]$Now,
+        [string]$StopReason = ''
     )
     if (-not $RetryState.pending.ContainsKey($Key)) { return $false }
+    # T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr msg-13117 A3, go in msg-13120):
+    # an exit-0 `reason=claim_refused` spawned no role, so it has not shown that the failure is
+    # gone. Keep retry-pending and log no `retry-recovered` (pinned by tests/Test-SweepRetry.ps1,
+    # "claim_refused exit 0 keeps pending").
+    if ($StopReason -eq 'claim_refused') { return $false }
     [void]$RetryState.pending.Remove($Key)
     $at = $Now.ToUniversalTime().ToString('o')
     Add-RetryEvent -RetryState $RetryState -At $at -Key $Key -Kind 'retry-recovered'
@@ -3318,7 +3345,7 @@ function Get-ConductorVerdict {
 
     $line = $Output | Where-Object { $_ -match 'conductor stopped:' } | Select-Object -Last 1
     $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null
-                  claim_verdict = $null; claim_holder = $null }
+                  claim_verdict = $null; claim_holder = $null; detail = $null }
     if (-not $line) { return $verdict }
     if ($line -match 'reason=(\S+)') { $verdict.reason = $Matches[1] }
     if ($line -match 'error_code=(\S+)') { $verdict.error_code = $Matches[1] }
@@ -3331,6 +3358,10 @@ function Get-ConductorVerdict {
     if ($line -match '(^|\s)blocked_target=(\S+)') { $verdict.blocked_target = $Matches[2] }
     if ($line -match '(^|\s)claim_verdict=(\S+)') { $verdict.claim_verdict = $Matches[2] }
     if ($line -match '(^|\s)claim_holder=(\S+)') { $verdict.claim_holder = $Matches[2] }
+    # `detail=` (msg-11624 D1, PR-A receiving side): copied only when the token matches the same
+    # rule as stop_detail.DETAIL_TOKEN_RE (`^[a-z_]{1,40}$`); anything else leaves it $null, so a
+    # malformed value never reaches a card or a log key. Pinned by tests/Test-SweepHeadCache.ps1.
+    if ($line -match '(^|\s)detail=(\S+)') { $d = $Matches[2]; if ($d -cmatch '^[a-z_]{1,40}$') { $verdict.detail = $d } }
     return $verdict
 }
 
@@ -3597,7 +3628,8 @@ function Get-LaunchDeferredCause {
         'slot-waiting'               { return 'slot_wait' }
     }
     $keep = @('not-reached', 'held', 'head-deferred', 'quarantined-skipped', 'dirty-clone-skip',
-              'dirty-clone-parked', 'spawn-refused', 'spawn-refused-wait')
+              'dirty-clone-parked', 'spawn-refused', 'spawn-refused-wait', 'naysayer-held',
+              'naysayer-hold-wait')
     if ($keep -contains $Disposition) { return $null }
     return ''
 }
@@ -5506,7 +5538,7 @@ function Get-JevMaterial {
     catch { return @{ jev = $null; error = "invocation failed: $($_.Exception.Message)" } }
     if (-not $r.ok) {
         $why = if ($r.timedOut) { 'timed out' } elseif ($r.error) { "$($r.error)" } else { "exit $($r.code)" }
-        $tail = "$($r.stderr)".Trim()
+        $tail = (ConvertTo-SingleLogLine "$($r.stderr)").Trim()
         if ($tail.Length -gt 120) { $tail = $tail.Substring(0, 120) + '…' }
         if ($tail) { $why = "$why — $tail" }
         return @{ jev = $null; error = $why }
@@ -5802,6 +5834,221 @@ function Get-RulesRejectionCode {
 # Log lines (DM-5, msg-1445 §3): every branch produces exactly one line and calls Confirm-
 # LogWorthKeeping so nothing gets dropped by the idle-tick collapse. Textually pinned so an
 # operator grep can tell success from a skip from a failure.
+# The switch for PR-3 of T-discretion-precedents-inject-into-role-turns (design rev.3 Obj-2-2,
+# Bohr msg-11555; Einstein go msg-11983): `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on` turns on both
+#   * the decision-material PUT on an `operator_work_to_human` stop (Push-OperatorWorkMaterial), and
+#   * `precedents_hash` on every decision-material PUT (Get-PrecedentsHashField).
+# Any other value (unset included) is OFF, and OFF sends exactly what was sent before this change:
+# no operator-work PUT, no precedents key, and the same push log lines. Pinned in
+# tests/Test-DecisionComposerWiring.ps1 ('(f) ... switch off' and '(p) ... switch off').
+# Turn it on only after magickit's A-6 (operator_task) and B-6 (precedents_hash) receiving contract
+# is merged AND deployed; check deploy_history first (msg-11555).
+function Test-MaterialPutOperatorWork {
+    return ("$env:MINDWIRE_MATERIAL_PUT_OPERATOR_WORK".Trim().ToLowerInvariant() -eq 'on')
+}
+
+# `precedents_hash` for a material PUT body, read from the precedents keys the Python side copied
+# off the head's marker (cli.py `_precedents_extras`, operator_material.py). Returns @{ hash; note }:
+#   hash -- the value to send, or $null to leave the key out (never sent as null).
+#   note -- the push-log token: `precedents_hash=sent`, `precedents_hash=absent (state=<s>)` (the
+#           head's marker had no hash; `no_marker` when it had no marker), or
+#           `precedents_hash=withheld (local: ...)` when the marker's hash is not the form magickit
+#           B-6 accepts (`^pv1:[0-9a-f]{64}$`, a 400 otherwise, which would drop the whole material).
+#           Since PR-4 a turn whose precedents came from magickit carries magickit's B-5 `pv1:`
+#           set hash and it is sent; an older marker's bare 64-hex hash is withheld. The note says
+#           `local` because the refusal is ours, not magickit's (Einstein msg-11983).
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('(p) Get-PrecedentsHashField').
+function Get-PrecedentsHashField {
+    param($Fields)
+    $state = Get-EnvelopeField -Object $Fields -Name 'precedents_state'
+    $hash = Get-EnvelopeField -Object $Fields -Name 'precedents_hash'
+    if ([string]::IsNullOrEmpty($hash)) {
+        $s = if ([string]::IsNullOrEmpty($state)) { 'no_marker' } else { "$state" }
+        return @{ hash = $null; note = "precedents_hash=absent (state=$s)" }
+    }
+    if ("$hash" -cmatch '\Apv1:[0-9a-f]{64}\z') { return @{ hash = "$hash"; note = 'precedents_hash=sent' } }
+    return @{ hash = $null; note = 'precedents_hash=withheld (local: not the pv1 form magickit B-6 accepts)' }
+}
+
+# The operator-material lookup's stdout, read as the narrow protocol operator_material.py emits
+# (PR #730 gate round 1 Obj-1-2, round 2 Obj-2-3): one JSON object carrying `fields` (an object
+# whose values are strings or null) or `skip` (a string). A non-null `fields` wins and `skip` is
+# then not read; with no usable `fields`, `skip` must be a string. Other top-level keys are
+# ignored (round 3, Obj-3-3). No other value kinds are converted, so the wrapper maintains no
+# general deserializer. System.Text.Json is used because pwsh's
+# ConvertFrom-Json turns an ISO-8601-looking string into a [datetime] (-DateKind String exists only
+# from pwsh 7.5); GetString() returns every value exactly as written. Returns
+# @{ fields = <PSCustomObject>|$null; skip = $string|$null; error = $string|$null }. Never throws.
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: ...', incl. 'ISO timestamp task kept
+# verbatim' and 'non-string field -> error') and
+# tests/test_operator_material.py::test_iso_timestamp_task_reaches_the_wrapper_verbatim.
+function ConvertFrom-OperatorMaterialJson {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @{ fields = $null; skip = $null; error = 'output empty' } }
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($Text) }
+    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne 'Object') { return @{ fields = $null; skip = $null; error = 'output is not a JSON object' } }
+        $f = [System.Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('fields', [ref]$f) -and $f.ValueKind -ne 'Null') {
+            if ($f.ValueKind -ne 'Object') { return @{ fields = $null; skip = $null; error = 'fields is not a JSON object' } }
+            $o = [ordered]@{}
+            foreach ($p in $f.EnumerateObject()) {
+                switch ($p.Value.ValueKind) {
+                    'String' { $o[$p.Name] = $p.Value.GetString() }
+                    'Null' { $o[$p.Name] = $null }
+                    default { return @{ fields = $null; skip = $null; error = "fields.$($p.Name) is not a string" } }
+                }
+            }
+            return @{ fields = [PSCustomObject]$o; skip = $null; error = $null }
+        }
+        $k = [System.Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('skip', [ref]$k)) {
+            if ($k.ValueKind -ne 'String') { return @{ fields = $null; skip = $null; error = 'skip is not a string' } }
+            return @{ fields = $null; skip = $k.GetString(); error = $null }
+        }
+        return @{ fields = $null; skip = $null; error = 'output has neither fields nor skip' }
+    }
+    # A value can pass Parse and still fail to decode (an escaped unpaired surrogate such as
+    # "\uD800" throws in GetString()); that is unparseable output too (PR #730 gate round 3,
+    # Obj-3-2). Pinned in tests/Test-DecisionComposerWiring.ps1 ('real op: unpaired surrogate').
+    catch { return @{ fields = $null; skip = $null; error = 'output unparseable' } }
+    finally { $doc.Dispose() }
+}
+
+# One physical log line from text that may carry line breaks (a probe's stderr traceback, an
+# exception message, a transport error): CR, LF, NEL, LS and PS runs become one space, so each
+# outcome of Push-OperatorWorkMaterial stays ONE line (PR #730 gate round 2, Obj-2-1). Pinned in
+# tests/Test-DecisionComposerWiring.ps1 ('one line: ...').
+function ConvertTo-SingleLogLine {
+    param([string]$Text)
+    return ($Text -replace "[\r\n\u0085\u2028\u2029]+", ' ')
+}
+
+# The fields of an operator-work material PUT for the thread's current head. A SEAM, like
+# Get-JevMaterial: the tests override it so Push-OperatorWorkMaterial never shells out.
+# Asks spirrow_mindwire.decision_request.operator_material (its docstring is the contract). Returns
+# @{ fields = <object>|$null; skip = $string|$null; error = $string|$null }. Never throws.
+function Get-OperatorWorkMaterial {
+    param([string]$Project, [string]$ThreadId)
+    try {
+        $r = Invoke-BoundedUvProbe -Label "operator-material-$Project" -TimeoutSeconds $OperatorMaterialProbeTimeoutSeconds `
+            -Arguments @('-m', 'spirrow_mindwire.decision_request.operator_material',
+                '--project', $Project, '--thread-id', $ThreadId)
+    }
+    catch { return @{ fields = $null; skip = $null; error = "invocation failed: $($_.Exception.Message)" } }
+    if (-not $r.ok) {
+        $why = if ($r.timedOut) { 'timed out' } elseif ($r.error) { "$($r.error)" } else { "exit $($r.code)" }
+        $tail = (ConvertTo-SingleLogLine "$($r.stderr)").Trim()
+        if ($tail.Length -gt 120) { $tail = $tail.Substring(0, 120) + '…' }
+        if ($tail) { $why = "$why — $tail" }
+        return @{ fields = $null; skip = $null; error = $why }
+    }
+    return ConvertFrom-OperatorMaterialJson -Text "$($r.stdout)"
+}
+
+# The decision-material PUT of an `operator_work_to_human` stop (PR-3, design rev.1 D-6 / rev.3
+# Obj-2-2; magickit A-6). Called by Send-HumanParkAlert only while Test-MaterialPutOperatorWork is
+# on. No composer: the body is `head_msg_id`, `parked_lane=operator_work`, `operator_task` (the
+# HUMAN-TASK text exactly as the head carries it -- never cut, never excerpted) and, when
+# Get-PrecedentsHashField allows it, `precedents_hash`. D2' (msg-5934) is amended for this PUT only:
+# the Discord ping stays the raw fallback and the parked index keeps its 5 keys (W6).
+#
+# Same dedup predicate as the notification (DM-3). Fail-open like Push-DecisionMaterial: nothing
+# here can stop the ping. Every outcome writes ONE log line, and the line says WHO stopped the PUT,
+# so a refusal is only ever reported as magickit's when magickit answered (Einstein msg-11983):
+#   outcome 'skipped'      -- `operator material push skipped (local): ...` -- we did not send: the
+#                             head could not be read, the head now read is not work by hand, or
+#                             it is not the head the stop is on ($ExpectedHeadId).
+#   outcome 'put_error'    -- `operator material push FAILED (transport, no magickit response): ...`
+#                             -- sent, but no HTTP answer came back (DNS, refused, timeout, TLS).
+#   outcome 'rejected'     -- `operator material push REJECTED by magickit (HTTP 4xx): ...` --
+#                             magickit answered 4xx. A task over A-6's 500 characters lands here: it
+#                             is sent whole and magickit's 400 is the record; the line carries
+#                             `operator_task_chars=<n>` (code points, as Python counts them).
+#   outcome 'server_error' -- `operator material push FAILED (magickit answered HTTP 5xx): ...`.
+#   outcome 'pushed'       -- `operator material push: ...`.
+# No retry: the next signature (a new head) sends again; the same signature is deduped like the ping.
+# Pinned in tests/Test-DecisionComposerWiring.ps1 ('(f2) ... switch on').
+function Push-OperatorWorkMaterial {
+    param(
+        [hashtable]$NotifyState,
+        [string]$Key,
+        [string]$Signature,
+        [string]$Project,
+        [string]$ThreadId,
+        # The head the stop (and so the ping and $Signature) describes. The lookup reads the head
+        # again; if that is a different message, even another work-by-hand one, the PUT is skipped
+        # locally so the card can never describe a different head from the ping (PR #730 gate
+        # round 1, Obj-1-1). Pinned in tests/Test-DecisionComposerWiring.ps1 ('head moved').
+        [string]$ExpectedHeadId
+    )
+    if (Test-NotificationSuppressed -State $NotifyState -Key $Key -Signature $Signature) {
+        return @{ outcome = 'suppressed'; reason = $null; put = $null }
+    }
+    $lookup = $null
+    try { $lookup = Get-OperatorWorkMaterial -Project $Project -ThreadId $ThreadId }
+    catch { $lookup = @{ fields = $null; skip = $null; error = "unhandled from Get-OperatorWorkMaterial: $($_.Exception.Message)" } }
+    $fields = if ($null -ne $lookup) { $lookup.fields } else { $null }
+    $head = Get-EnvelopeField -Object $fields -Name 'head_msg_id'
+    $task = Get-EnvelopeField -Object $fields -Name 'operator_task'
+    $lane = Get-EnvelopeField -Object $fields -Name 'parked_lane'
+    $why = $null
+    if ($null -eq $lookup) { $why = 'no lookup result' }
+    elseif ($null -eq $fields) {
+        $why = if (-not [string]::IsNullOrEmpty($lookup.skip)) { "$($lookup.skip)" } else { "head unreadable: $($lookup.error)" }
+    }
+    elseif ([string]::IsNullOrEmpty($head)) { $why = 'fields carry no head_msg_id' }
+    elseif ([string]::IsNullOrEmpty($ExpectedHeadId)) { $why = "no expected head to compare with (read $head)" }
+    elseif ("$head" -cne $ExpectedHeadId) { $why = "head moved: the stop is on $ExpectedHeadId, the lookup read $head" }
+    elseif ("$lane" -cne 'operator_work') { $why = "fields carry parked_lane=$lane, not operator_work" }
+    elseif ([string]::IsNullOrEmpty($task)) { $why = 'fields carry no operator_task' }
+    if ($null -ne $why) {
+        Confirm-LogWorthKeeping
+        Write-Log (ConvertTo-SingleLogLine "operator material push skipped (local): $Key — $why")
+        return @{ outcome = 'skipped'; reason = "local: $why"; put = $null }
+    }
+
+    $body = [ordered]@{
+        head_msg_id   = "$head"
+        parked_lane   = "$lane"
+        operator_task = "$task"
+    }
+    $prec = Get-PrecedentsHashField -Fields $fields
+    if ($null -ne $prec.hash) { $body['precedents_hash'] = $prec.hash }
+    $bodyJson = $body | ConvertTo-Json -Depth 4 -Compress
+    $url = New-MaterialUrl -Project $Project -ThreadId $ThreadId
+    try { $result = Invoke-MaterialPut -Url $url -BodyJson $bodyJson }
+    catch {
+        $result = @{
+            ok = $false; status = $null; body = $null; elapsed_ms = 0
+            error = "unhandled from Invoke-MaterialPut: $($_.Exception.GetType().Name): $($_.Exception.Message)"
+        }
+    }
+    $taskNote = "operator_task_chars=$(@("$task".EnumerateRunes()).Count)"
+    Confirm-LogWorthKeeping
+    if ($result.ok) {
+        Write-Log (ConvertTo-SingleLogLine "operator material push: $Key head=$head $taskNote $($prec.note) ($($result.elapsed_ms) ms) url=$url")
+        return @{ outcome = 'pushed'; reason = $null; put = $result }
+    }
+    if ($result.status) {
+        $snippet = if ($result.body) {
+            $flat = ($result.body -replace "\s+", ' ').Trim()
+            if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
+        } else { '<no body>' }
+        $code = [int]$result.status
+        if ($code -ge 400 -and $code -lt 500) {
+            Write-Log (ConvertTo-SingleLogLine "operator material push REJECTED by magickit (HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続")
+            return @{ outcome = 'rejected'; reason = "magickit_http_$code"; put = $result }
+        }
+        Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (magickit answered HTTP $code): $Key head=$head $taskNote $($prec.note) — $snippet — 通知は継続")
+        return @{ outcome = 'server_error'; reason = "magickit_http_$code"; put = $result }
+    }
+    Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (transport, no magickit response): $Key head=$head $taskNote $($prec.note) — $($result.error) — 通知は継続")
+    return @{ outcome = 'put_error'; reason = 'transport'; put = $result }
+}
+
 function Push-DecisionMaterial {
     param(
         [hashtable]$NotifyState,
@@ -5810,8 +6057,13 @@ function Push-DecisionMaterial {
         [string]$Project,
         [string]$ThreadId,
         [string]$StopReason,
-        $Envelope
+        $Envelope,
+        # The stop line's detail= (T-naysayer-go-to-implementer-stalls-without-stop-record PR-A2
+        # item 5). Written with stop_reason= right after the key on every `material push` line;
+        # '-' when the stop line carried none (a line written before PR-A1).
+        [string]$Detail = ''
     )
+    $stopNote = "stop_reason=$(if ($StopReason) { $StopReason } else { '-' }) detail=$(if ($Detail) { $Detail } else { '-' })"
 
     # DM-3: same dedup predicate as the notification. A same-signature repeat tick must not
     # re-fire the PUT any more than it re-fires the notification. Without this gate the tick-
@@ -5828,7 +6080,7 @@ function Push-DecisionMaterial {
         # No composer output at all — the wrapper will fire the raw ping. Do not PUT; there is
         # nothing to PUT. Still a decision with no material on the board (D-3).
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — composer が envelope を返さなかった ∴ 材料を送らない"
+        Write-Log "material push skipped: $Key $stopNote — composer が envelope を返さなかった ∴ 材料を送らない"
         return @{ outcome = 'missing'; reason = 'composer_failed'; put = $null }
     }
 
@@ -5843,7 +6095,7 @@ function Push-DecisionMaterial {
     # no partial save. Sending it produces a guaranteed 400 that does nothing useful. Skip cleanly.
     if ($status -and $status -ne 'ok') {
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — composer_status=$status ∴ 材料なし"
+        Write-Log "material push skipped: $Key $stopNote — composer_status=$status ∴ 材料なし"
         return @{ outcome = 'missing'; reason = "composer_status=$status"; put = $null }
     }
 
@@ -5853,7 +6105,7 @@ function Push-DecisionMaterial {
     $head = Get-ComposerReadHead -Envelope $Envelope
     if (-not $head) {
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — composer が読んだ head が不明 (extras.head_msg_id_read 無し) ∴ 材料を送らない (ページは J-absent)"
+        Write-Log "material push skipped: $Key $stopNote — composer が読んだ head が不明 (extras.head_msg_id_read 無し) ∴ 材料を送らない (ページは J-absent)"
         # The composer records why it has no head (2026-10-04: `tail_fetch_error: ModuleNotFoundError:
         # No module named 'ulid'`). Carrying it into the reason is what makes the ⚠ line and the
         # digest row say what broke instead of only that something did.
@@ -5878,7 +6130,7 @@ function Push-DecisionMaterial {
     # just the composer_status half.
     if ($null -eq $output) {
         Confirm-LogWorthKeeping
-        Write-Log "material push skipped: $Key — envelope に output が無い (composer_status=ok だが output=null) ∴ 材料を送らない"
+        Write-Log "material push skipped: $Key $stopNote — envelope に output が無い (composer_status=ok だが output=null) ∴ 材料を送らない"
         return @{ outcome = 'missing'; reason = 'no_output'; put = $null }
     }
 
@@ -5932,6 +6184,13 @@ function Push-DecisionMaterial {
     $spawnBlocked = Get-SpawnBlockedField -Envelope $Envelope
     if ($null -ne $spawnBlocked.map) { $body['spawn_blocked'] = $spawnBlocked.map }
     $spawnNote = $spawnBlocked.note
+    # PR-3 (T-discretion-precedents-inject-into-role-turns): `precedents_hash`, only while the
+    # switch is on. Off, neither the body nor the log line changes (Test-MaterialPutOperatorWork).
+    if (Test-MaterialPutOperatorWork) {
+        $prec = Get-PrecedentsHashField -Fields (Get-EnvelopeField -Object $Envelope -Name 'extras')
+        if ($null -ne $prec.hash) { $body['precedents_hash'] = $prec.hash }
+        $spawnNote = "$spawnNote $($prec.note)"
+    }
     # PR #171 pre-merge review round 2: the guard here must NOT use `if ($x)`. PowerShell
     # evaluates the string literal `"0"` as $false under implicit boolean cast, so a composer
     # output where `question` or `recommendation` or `recommendation_reason` equals "0"
@@ -6016,7 +6275,7 @@ function Push-DecisionMaterial {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; retrying without rules): $Key head=$head $jevNote $($rulesHash.note) $rulesNote $spawnNote — $firstSnippet"
+        Write-Log "material push FAILED (rules rejected: HTTP $firstStatus $rejectCode; retrying without rules): $Key $stopNote head=$head $jevNote $($rulesHash.note) $rulesNote $spawnNote — $firstSnippet"
         $body.Remove('rules')
         $bodyJson = $body | ConvertTo-Json -Depth 6 -Compress
         $rulesNote = "rules=dropped (first_put=http_$firstStatus/$rejectCode)"
@@ -6043,17 +6302,17 @@ function Push-DecisionMaterial {
             }
             catch { }
         }
-        Write-Log "material push: $Key head=$head replaced=$replaced $jevNote $($rulesHash.note) $rulesLog $spawnNote ($($result.elapsed_ms) ms) url=$url link=$link"
+        Write-Log "material push: $Key $stopNote head=$head replaced=$replaced $jevNote $($rulesHash.note) $rulesLog $spawnNote ($($result.elapsed_ms) ms) url=$url link=$link"
     }
     elseif ($result.status) {
         $bodySnippet = if ($result.body) {
             $flat = ($result.body -replace "\s+", ' ').Trim()
             if ($flat.Length -gt 120) { $flat.Substring(0, 120) + '…' } else { $flat }
         } else { '<no body>' }
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — HTTP $($result.status) $bodySnippet — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key $stopNote head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — HTTP $($result.status) $bodySnippet — 通知は継続"
     }
     else {
-        Write-Log "material push FAILED (non-fatal): $Key head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — $($result.error) — 通知は継続"
+        Write-Log "material push FAILED (non-fatal): $Key $stopNote head=$head $jevNote $($rulesHash.note) $rulesLog $spawnNote — $($result.error) — 通知は継続"
     }
     if ($result.ok) { return @{ outcome = 'pushed'; reason = $null; put = $result } }
     $why = if ($result.status) { "put_http_$($result.status)" } else { 'put_error' }
@@ -6437,7 +6696,9 @@ function Set-MaterialMissing {
     param(
         [hashtable]$State, [string]$Key, [string]$Signature, [string]$Reason,
         [string]$Project, [string]$ThreadId, [string]$LastMsgId, [string]$StopReason, [int]$Rounds,
-        [datetime]$Now = (Get-Date).ToUniversalTime()
+        [datetime]$Now = (Get-Date).ToUniversalTime(),
+        # The stop line's detail= (PR-A2 item 5); $null in the record when the stop line had none.
+        [string]$Detail = ''
     )
     $nowIso = $Now.ToUniversalTime().ToString('o')
     $prev = if ($State.ContainsKey($Key)) { $State[$Key] } else { $null }
@@ -6454,7 +6715,7 @@ function Set-MaterialMissing {
         signature = $Signature; reason = $Reason
         first_seen = $firstSeen; last_attempt = $nowIso; attempts = $attempts
         project = $Project; thread_id = $ThreadId; last_msg_id = $LastMsgId
-        stop_reason = $StopReason; rounds = $Rounds
+        stop_reason = $StopReason; detail = $(if ($Detail) { $Detail } else { $null }); rounds = $Rounds
     }
 }
 
@@ -6502,6 +6763,7 @@ function Invoke-MaterialMissingRetry {
         $thread = "$(Get-EnvelopeField -Object $rec -Name 'thread_id')"
         $lastMsg = "$(Get-EnvelopeField -Object $rec -Name 'last_msg_id')"
         $stopReason = "$(Get-EnvelopeField -Object $rec -Name 'stop_reason')"
+        $stopDetail = "$(Get-EnvelopeField -Object $rec -Name 'detail')"
         $rounds = [int](Get-EnvelopeField -Object $rec -Name 'rounds')
 
         Confirm-LogWorthKeeping
@@ -6512,7 +6774,8 @@ function Invoke-MaterialMissingRetry {
         # An empty NotifyState: the retry bypasses the notification dedup on purpose. The
         # notification for this signature already went out, with its ⚠ line.
         $push = Push-DecisionMaterial -NotifyState @{} -Key $key -Signature $sig `
-            -Project $project -ThreadId $thread -StopReason $stopReason -Envelope $envelope
+            -Project $project -ThreadId $thread -StopReason $stopReason -Envelope $envelope `
+            -Detail $stopDetail
         $retried++
         if ($push.outcome -eq 'pushed') {
             Write-Log "material-missing recovered: $key — material pushed on retry"
@@ -6521,7 +6784,7 @@ function Invoke-MaterialMissingRetry {
         else {
             Set-MaterialMissing -State $MissingState -Key $key -Signature $sig -Reason "$($push.reason)" `
                 -Project $project -ThreadId $thread -LastMsgId $lastMsg -StopReason $stopReason `
-                -Rounds $rounds -Now $Now
+                -Rounds $rounds -Now $Now -Detail $stopDetail
         }
     }
     return $retried
@@ -6586,18 +6849,35 @@ function Send-HumanParkAlert {
         # line is added either way, because it depends only on this tick's outcome.
         [hashtable]$MaterialMissingState = $null,
         # The stop line's blocked_target= (T-next-names-unspawnable-identity D2), for the header.
-        [string]$BlockedTarget = ''
+        [string]$BlockedTarget = '',
+        # The stop line's detail= (PR-A2 item 5), carried into the material push line and the
+        # material-missing record.
+        [string]$StopDetail = ''
     )
 
     # T-next-operator-is-silent D4' (Bohr msg-5932 / msg-5934): operator work is not a decision,
-    # so there is no question for the composer to write and no decision material to push. The
-    # notification is the raw ping alone — the phrase and last_msg, never the task text (the
-    # author's free text stays off every machine-read surface, D2'); the task itself is on the
-    # digest's operator-work lane.
+    # so there is no question for the composer to write. The notification is the raw ping alone —
+    # the phrase and last_msg, never the task text; the task itself is on the digest's
+    # operator-work lane. D2' is amended for the decision-material PUT only
+    # (T-discretion-precedents-inject-into-role-turns PR-3, D-6): while
+    # MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on, Push-OperatorWorkMaterial sends the task text to
+    # magickit's card BEFORE the ping, fail-open. Off (the default), nothing is pushed.
     # T-session-board-recover-without-claim-store D-1: a refused session board claim is not a
     # decision either. Nobody has to choose anything; the blocking row has to end, and the next
     # backoff launch resumes on its own once it has. Same raw ping, no composer, no card.
     if ($StopReason -in @('operator_work_to_human', 'claim_refused')) {
+        if ($StopReason -eq 'operator_work_to_human' -and (Test-MaterialPutOperatorWork)) {
+            try {
+                Push-OperatorWorkMaterial -NotifyState $NotifyState -Key $Key -Signature $Signature `
+                    -Project $Project -ThreadId $ThreadId -ExpectedHeadId $LastMsgId | Out-Null
+            }
+            catch {
+                Confirm-LogWorthKeeping
+                # One line like every other operator-material outcome (PR #730 gate round 3, Obj-3-1).
+                # Pinned in tests/Test-DecisionComposerWiring.ps1 ('one line: wrapper error ...').
+                Write-Log (ConvertTo-SingleLogLine "operator material push FAILED (local, wrapper error): $Key — $($_.Exception.Message) — 通知は継続")
+            }
+        }
         Send-NotificationIfChanged -State $NotifyState -Key $Key `
             -Signature $Signature -Message $RawFallback
         return
@@ -6612,7 +6892,8 @@ function Send-HumanParkAlert {
     # suppresses the notification. The body below branches on it in exactly one way (D-3, which
     # amends D-34): a 'missing' outcome prepends the ⚠ line; the rest of the body is unchanged.
     $push = Push-DecisionMaterial -NotifyState $NotifyState -Key $Key -Signature $Signature `
-        -Project $Project -ThreadId $ThreadId -StopReason $StopReason -Envelope $envelope
+        -Project $Project -ThreadId $ThreadId -StopReason $StopReason -Envelope $envelope `
+        -Detail $StopDetail
 
     # D-3: record the outcome, and on 'missing' put a ⚠ line at the top of this notification. On
     # 2026-10-04 the notifications reached a person while the skips did not, so this is the
@@ -6624,7 +6905,7 @@ function Send-HumanParkAlert {
         if ($null -ne $MaterialMissingState) {
             Set-MaterialMissing -State $MaterialMissingState -Key $Key -Signature $Signature `
                 -Reason "$($push.reason)" -Project $Project -ThreadId $ThreadId -LastMsgId $LastMsgId `
-                -StopReason $StopReason -Rounds $Rounds
+                -StopReason $StopReason -Rounds $Rounds -Detail $StopDetail
         }
     }
     elseif ($push.outcome -eq 'pushed' -and $null -ne $MaterialMissingState -and $MaterialMissingState.ContainsKey($Key)) {
@@ -8348,8 +8629,18 @@ try {
         }
     }
     $sweepOrderCandidates = $candidates
-    $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
+    # Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick): the saved class orders
+    # the role lane; missing / bad state keeps the old order. Read once, at the start of the tick.
+    $roleClassState = ConvertTo-RoleClassState (Get-JsonState -Path $roleClassStatePath)
+    # The value as of the current run: moves only when a save this tick succeeds.
+    $roleClassCurrent = $roleClassState
+    $roleClassOldest = Get-RoleClassOldestWait -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
         -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey
+    $shortLaunched = 0
+    $shortOver600 = 0
+    $roleClassWorked = '-'
+    $candidates = Get-OrderedSweepCandidates -Candidates $sweepOrderCandidates -Verdicts $decideVerdicts `
+        -EvaluatedState $evaluatedState -Now $nowUtc -SummonByKey $summonByKey -LastServedRoleClass $roleClassState
     $gateCandidateCount = @($candidates | Where-Object {
         $decideVerdicts.ContainsKey($_.key) -and
         (Get-SweepLane -Verdict $decideVerdicts[$_.key] -Summon $summonByKey[$_.key]) -eq 'gate' }).Count
@@ -8430,6 +8721,15 @@ try {
     if ($spawnRefusedPruned.Count -gt 0) {
         Save-JsonState -Path $spawnRefusedStatePath -State $spawnRefusedState
         Write-Log "spawn-refused: dropped $($spawnRefusedPruned.Count) entr(ies) no longer in the sweep: $($spawnRefusedPruned -join ', ')"
+    }
+    # D-3b: an episode ends when its thread leaves the sweep or is quarantined (an episode never
+    # outlives a quarantine record, so a Clear-Quarantine always starts the thread afresh).
+    $naysayerHoldState = ConvertTo-NaysayerHoldState -State (Get-JsonState -Path $naysayerHoldStatePath)
+    $naysayerHoldPruned = Remove-NaysayerHoldNotCandidates -State $naysayerHoldState -CandidateKeys @(
+        $candidates | Where-Object { -not $quarantineState.ContainsKey($_.key) } | ForEach-Object { $_.key })
+    if ($naysayerHoldPruned.Count -gt 0) {
+        Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+        Write-Log "naysayer-hold: ended $($naysayerHoldPruned.Count) episode(s) whose thread left the sweep or is quarantined: $($naysayerHoldPruned -join ', ')"
     }
     # PR-B: projects whose unacknowledged HOLD met a parked clone this tick, and the projects a launch
     # Projects whose HOLD is not (freshly) acknowledged, each mapped to the `--why` the sweep's own
@@ -8567,6 +8867,36 @@ try {
             continue
         }
 
+        # Naysayer backend hold (T-transient-naysayer-502-should-not-quarantine D-3/D-4). The cap is
+        # judged here on every tick, before every other candidate-level wait (dirty clone, preflight
+        # deferred, spawn refused) that can coexist with an open episode (Obj-1-1, PR-gate r1 #2): past the deadline or at 30 holds the
+        # thread is quarantined WITHOUT launching (no Lexora call); inside its wait it is skipped.
+        $nhDisposition = Get-NaysayerHoldDisposition -State $naysayerHoldState -Key $cand.key -NowUtc $nowUtc
+        if ($nhDisposition -eq 'cap') {
+            $nhRec = $naysayerHoldState[$cand.key]
+            $dispositions[$cand.key] = 'naysayer-hold-cap'
+            $nhNowIso = $nowUtc.ToString('o')
+            $quarantineState[$cand.key] = New-QuarantineRecord `
+                -FirstFailureAt "$($nhRec.first_at)" -ExitCode $NaysayerBackendHeldExitCode `
+                -StopReason 'naysayer_backend_held' -FailureHead $null -FailureControl $null `
+                -SessionLogPath '' -SessionLogTail @("naysayer hold cap: lexora_reason=$($nhRec.last_reason) attempts=$($nhRec.attempts) deadline=$($nhRec.deadline)") `
+                -FailureClass (Get-NaysayerHoldFailureClass -Record $nhRec) `
+                -LastFailureAt "$($nhRec.last_at)" -ConsecutiveFailures ([int]$nhRec.attempts)
+            $newlyQuarantined++
+            [void]$naysayerHoldState.Remove($cand.key)
+            # The cap is the quarantine (no retry-once: the holds were the retries, D-4); a stale
+            # pending retry must not shorten the thread's next run after Clear-Quarantine.
+            [void]$retryState.pending.Remove($cand.key)
+            Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+            # Same key as every quarantine notice; built apart so it reads as this site's own call.
+            $nhQuarantineKey = '__quarantine__/' + $cand.key
+            Send-StopNotificationIfChanged -State $notifyState -Key $nhQuarantineKey `
+                -Signature "${nhNowIso}:$($NaysayerBackendHeldExitCode):naysayer_backend_held" `
+                -Message (Get-NaysayerHoldCapMessage -Key $cand.key -Record $nhRec -NowUtc $nowUtc)
+            Save-JsonState -Path $notifyStatePath -State $notifyState
+            Write-Log "naysayer-hold-cap→quarantined $($cand.key): lexora_reason=$($nhRec.last_reason) attempts=$($nhRec.attempts) first_at=$($nhRec.first_at) deadline=$($nhRec.deadline) — not launched"
+            continue
+        }
         # Dirty shared clone (design v4 D-2): an earlier candidate this tick was refused on this
         # same repo_dir. Launching would only be refused again. Not quarantined, not retry-pending.
         if (Test-DirtyCloneSkip -RepoDir $cand.repo_dir -DirtyRepoDirs $dirtyRepoDirs) {
@@ -8598,6 +8928,12 @@ try {
             $srRec = $spawnRefusedState[$cand.key]
             $dispositions[$cand.key] = 'spawn-refused-wait'
             Write-Log "spawn-refused-wait $($cand.key): $($srRec.attempts) refusal(s) before start since $($srRec.first_at); next attempt at $($srRec.next_at), not launching"
+            continue
+        }
+        if ($nhDisposition -eq 'wait') {
+            $nhRec = $naysayerHoldState[$cand.key]
+            $dispositions[$cand.key] = 'naysayer-hold-wait'
+            Write-Log "naysayer-hold-wait $($cand.key): $($nhRec.attempts) hold(s) since $($nhRec.first_at), lexora_reason=$($nhRec.last_reason); next attempt at $($nhRec.next_at) (deadline $($nhRec.deadline)), not launching"
             continue
         }
 
@@ -8808,6 +9144,10 @@ try {
             # Past commit-launch, so this IS a launch: G counts it, and the wait clock clears.
             Complete-LaunchAttempt -Scheduler $launchScheduler -Lane $lane -Outcome 'launched'
             Clear-LaunchWait -EvaluatedState $evaluatedState -Key $cand.key
+            # Role-lane alternation: this run's class, and when it started (short_duration_gt_600s).
+            $turnClass = Get-SweepTurnClass -Verdict $v
+            $runStartedUtc = Get-SweepNowUtc
+            if ($lane -eq 'role' -and $turnClass -eq 'short') { $shortLaunched++ }
             # T42 stall watchdog: hand the conductor the same-head launch count the commit above just
             # recorded, pinned to the head it was counted on. The conductor stands down (posts STALLED,
             # `NEXT: human`, exit 0) at the threshold; the sweep only counts (it never posts).
@@ -8934,6 +9274,12 @@ try {
             elseif ($code -ne $SpawnRefusedBeforeStartExitCode) {
                 Write-Log "spawn-refused $($cand.key): episode kept (exit=$code rounds=$srRounds) — no proof that a role was spawned"
             }
+        }
+        # D-3b: exit 0 / 2 of this candidate ends its naysayer-hold episode; any other exit keeps it.
+        if ($naysayerHoldState.ContainsKey($cand.key) -and (Test-NaysayerHoldEpisodeOver -ExitCode $code)) {
+            [void]$naysayerHoldState.Remove($cand.key)
+            Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+            Write-Log "naysayer-hold $($cand.key): episode over (exit=$code)"
         }
         # Same for the ref-snapshot episode (see Test-RefSnapshotEpisodeOver).
         if ((Test-RefSnapshotEpisodeOver -ExitCode $code) -and
@@ -9326,6 +9672,63 @@ try {
             $spawnRefusedNote = Get-SpawnRefusedBeforeStartNote -Output $output -RevertError "$($revert.error)"
         }
 
+        # EXIT CODE $NaysayerBackendHeldExitCode — the naysayer's Lexora backend answered a transient
+        # hold before the held naysayer call posted anything (T-transient-naysayer-502-should-not-quarantine D-3a).
+        # MUST stay above the generic non-zero branch. The LAUNCH is reverted (so holds never build
+        # launches_same_head up to STALLED), retry-pending is untouched, NO quarantine: the thread
+        # waits in its episode (Update-NaysayerHoldEpisode). The cap (6 h / 30 holds) quarantines it
+        # with failure_class=lexora_<reason> (D-4). The episode survives any exit but 0 / 2 (D-3b).
+        # Only when the revert FAILED does the run keep the generic exit-1 path below.
+        if ($code -eq $NaysayerBackendHeldExitCode) {
+            $revert = Invoke-HeadSkipRevertLaunch -CommitOutput $commitResult.commit_output -StateFilePath $headSkipStatePath
+            # The state transition itself lives in Invoke-NaysayerHeldTransition (deploy/lib/
+            # NaysayerHold.ps1), exercised by tests/Test-NaysayerHold.ps1; only the sweep-owned side
+            # effects (counters, quarantine record, notices, logs) stay here.
+            $nhNow = (Get-Date).ToUniversalTime()
+            $nhT = Invoke-NaysayerHeldTransition -RevertOk ([bool]$revert.ok) -HoldState $naysayerHoldState `
+                -PendingRetries $retryState.pending -Key $cand.key -Project $cand.project -ThreadId $cand.thread_id `
+                -Payload (Get-NaysayerHeldPayload -Output $output) -NowUtc $nhNow `
+                -EndedKeys @($quarantineState.Keys)
+            if ($nhT.handled) {
+                $dispositions[$cand.key] = 'naysayer-held'
+                if ($nhT.retry_was_pending) {
+                    $retryLaunched--
+                    if ($nhT.retry_kept) {
+                        Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — retry-pending kept, retry not consumed"
+                    }
+                    else {
+                        Write-Log "retry-launch $($cand.key): naysayer backend held (exit $code) — launch not counted; retry-pending dropped by the hold cap"
+                    }
+                }
+                $nhRec = $nhT.record
+                if ($nhT.cap) {
+                    # The hold that used up the cap: quarantine now (D-4); the helper already ended
+                    # the episode and dropped the pending retry.
+                    $dispositions[$cand.key] = 'naysayer-hold-cap'
+                    $nhNowIso = $nhNow.ToString('o')
+                    $quarantineState[$cand.key] = New-QuarantineRecord `
+                        -FirstFailureAt "$($nhRec.first_at)" -ExitCode $code -StopReason 'naysayer_backend_held' `
+                        -FailureHead $probeHead -FailureControl $currentControl -SessionLogPath $logPath `
+                        -SessionLogTail @($output | Select-Object -Last $SessionLogTailLines) `
+                        -FailureClass (Get-NaysayerHoldFailureClass -Record $nhRec) `
+                        -LastFailureAt $nhNowIso -ConsecutiveFailures ([int]$nhRec.attempts)
+                    $newlyQuarantined++
+                    $nhQuarantineKey = '__quarantine__/' + $cand.key
+                    Send-StopNotificationIfChanged -State $notifyState -Key $nhQuarantineKey `
+                        -Signature "${nhNowIso}:${code}:naysayer_backend_held" `
+                        -Message (Get-NaysayerHoldCapMessage -Key $cand.key -Record $nhRec -NowUtc $nhNow)
+                    Save-JsonState -Path $notifyStatePath -State $notifyState
+                    Write-Log "naysayer-hold-cap→quarantined $($cand.key): exit=$code lexora_reason=$($nhRec.last_reason) attempts=$($nhRec.attempts) first_at=$($nhRec.first_at)"
+                }
+                else {
+                    Write-Log "naysayer-held $($cand.key): exit=$code role=$($nhRec.role) lexora_reason=$($nhRec.last_reason) — LAUNCH reverted (not counted), no quarantine, retry-pending untouched; hold $($nhRec.attempts) since $($nhRec.first_at), next attempt at $($nhRec.next_at), deadline $($nhRec.deadline); sweep CONTINUES"
+                }
+                Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+                continue
+            }
+            Write-Log "WARN naysayer-held $($cand.key): LAUNCH commit NOT reverted — $($revert.error); the run WAS counted, so it takes the generic exit-1 path (retry, then quarantine)"
+        }
+
         # NON-ZERO EXIT — retry once, then quarantine; notify; keep going. (T-retry-once-before-
         # quarantine, msg-5424: the FIRST failure goes to retry-pending and is relaunched on a later
         # tick; only a failed retry reaches the quarantine below.) The old wrapper broke the sweep here
@@ -9460,7 +9863,7 @@ try {
         }
         # Exit 0 — the ONLY thing that clears a pending retry (D-3). Exit 2 already `continue`d
         # above without touching retry-pending, so it neither consumes nor clears a retry.
-        if (Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc) {
+        if (Register-CandidateSuccess -RetryState $retryState -Key $cand.key -Now $nowUtc -StopReason $verdict.reason) {
             $retryRecovered++
             Write-Log "retry-recovered $($cand.key): exit=0 reason=$($verdict.reason) rounds=$($verdict.rounds) last_msg=$($verdict.last_msg) — retry-pending cleared"
         }
@@ -9524,12 +9927,25 @@ try {
                 -Project $cand.project -ThreadId $thread `
                 -Signature $sig -LastMsgId $verdict.last_msg `
                 -StopReason $verdict.reason -Rounds $verdict.rounds `
-                -RawFallback $rawFallback -BlockedTarget $phraseDetail
+                -RawFallback $rawFallback -BlockedTarget $phraseDetail -StopDetail $verdict.detail
         }
 
+        if (Test-ShortDurationOver -Lane $lane -TurnClass $turnClass `
+                -ElapsedSeconds (Get-SweepElapsedSeconds -Since $runStartedUtc -Now (Get-SweepNowUtc))) { $shortOver600++ }
+        # Role-lane alternation: the lib decides the transition for every launched run (a worked role
+        # run, or a zero-round run of the class that went first this tick, which then yields).
+        $roleClassStep = Get-RoleClassTransition -Current $roleClassCurrent -TickStart $roleClassState `
+            -Lane $lane -Rounds ([int]$verdict.rounds) -TurnClass $turnClass
+        if ($roleClassStep.Save) {
+            $roleClassSaved = Save-RoleClassState -Value $roleClassStep.Value `
+                -Write { param($st) Save-JsonState -Path $roleClassStatePath -State $st } `
+                -Log { param($m) Confirm-LogWorthKeeping; Write-Log "WARN $m" }
+            if ($roleClassSaved) { $roleClassCurrent = $roleClassStep.Value }
+        }
         if ($verdict.rounds -gt 0) {
             $dispositions[$cand.key] = 'worked'
             $didWork = $true
+            if ($lane -eq 'role') { $roleClassWorked = $turnClass }
             # Gate lane: work does not end the sweep (msg-5586 §2). Role lane: it does, as before.
             if ((Get-PostRunAction -Lane $lane -Rounds $verdict.rounds) -eq 'break') {
                 Write-Log "thread did work (rounds=$($verdict.rounds), reason=$($verdict.reason)) — sweep done"
@@ -9570,6 +9986,11 @@ try {
         }
     }
 
+    # Role-lane alternation observation (design v3 §3): one line per tick. Grep-stable keys.
+    $fmtAge = { param($a) if ($null -eq $a) { '-' } else { '{0:N0}s' -f $a.TotalSeconds } }
+    Write-Log ("role-class: state={0} worked={1} short_launched={2} short_duration_gt_600s={3} oldest_wait short={4} normal={5}" -f `
+        $(if ($roleClassState) { $roleClassState } else { 'missing' }), $roleClassWorked, $shortLaunched, $shortOver600,
+        (& $fmtAge $roleClassOldest.short), (& $fmtAge $roleClassOldest.normal))
     # Tick timing (msg-5590): one line every tick, so the budgets can be tuned against measurements.
     $tickEndUtc = Get-SweepNowUtc
     $tickSeconds = Get-SweepElapsedSeconds -Since $tickStartUtc -Now $tickEndUtc
@@ -9590,6 +10011,23 @@ try {
         Write-Log "WARN gate admission invariant violated: $invariantViolation"
     }
     Write-Log ("dispositions: " + (($dispositions.Keys | Sort-Object | ForEach-Object { "$($_)=$($dispositions[$_])" }) -join ', '))
+
+    # Naysayer hold, once per sweep after the candidate loop (PR-gate r1 #3/#4). (1) Every quarantine
+    # record this sweep holds — the generic exit-1 path and a failed revert included, not only the
+    # cap — ends that thread's episode here, before quarantine.json is flushed, so a Clear-Quarantine
+    # run between two sweeps never meets the old deadline (D-3b). (2) The host-wide one-hour notice is
+    # evaluated here, whatever each candidate's disposition was (D-4).
+    $nhQuarantined = @($naysayerHoldState.Keys | Where-Object { $quarantineState.ContainsKey($_) })
+    foreach ($k in $nhQuarantined) { [void]$naysayerHoldState.Remove($k) }
+    if ($nhQuarantined.Count -gt 0) {
+        Save-JsonState -Path $naysayerHoldStatePath -State $naysayerHoldState
+        Write-Log "naysayer-hold: ended $($nhQuarantined.Count) episode(s) on quarantine: $($nhQuarantined -join ', ')"
+    }
+    $nhNotice = Get-NaysayerHoldNotice -State $naysayerHoldState -NowUtc ((Get-Date).ToUniversalTime())
+    if ($null -ne $nhNotice) {
+        Send-NotificationIfChanged -State $notifyState -Key $nhNotice.key -Signature $nhNotice.signature -Message $nhNotice.message
+        Save-JsonState -Path $notifyStatePath -State $notifyState
+    }
 
     # Merge-on-write for quarantine.json — the one state file an operator may edit concurrently
     # with the sweep (via Clear-Quarantine). The merge re-reads disk right before writing, so a
