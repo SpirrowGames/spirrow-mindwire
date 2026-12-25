@@ -226,6 +226,15 @@ $vu = Get-ConductorVerdict -Output @('conductor stopped: reason=unspawnable_targ
 Check "other reasons keep their blocked_target" 'fermi' (Get-StopPhraseDetail -Verdict $vu)
 Check "other reasons keep reason:last_msg" 'unspawnable_target_to_human:msg-8' (Get-StopNotificationSignature -Verdict $vu)
 Check "an ordinary line has no claim_verdict" $null (Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9')).claim_verdict
+Write-Host ""
+Write-Host "Get-ConductorVerdict / detail= (msg-11624 D1, PR-A)"
+$vd = Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9 detail=explicit_human')
+Check "a well-formed detail is read" 'explicit_human' $vd.detail
+Check "no detail field: null" $null (Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9')).detail
+Check "uppercase detail is refused" $null (Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9 detail=Explicit_Human')).detail
+Check "detail with a digit or dash is refused" $null (Get-ConductorVerdict -Output @('conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9 detail=a-1')).detail
+Check "a 41-char detail is refused" $null (Get-ConductorVerdict -Output @("conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9 detail=$('a' * 41)")).detail
+Check "a 40-char detail is read" ('a' * 40) (Get-ConductorVerdict -Output @("conductor stopped: reason=human rounds=1 forced_naysayer=0 last_msg=msg-9 detail=$('a' * 40)")).detail
 
 Write-Host ""
 Write-Host "Get-ConductorVerdict / quarantine wording — adapter_error line (msg-4440 D-3)"

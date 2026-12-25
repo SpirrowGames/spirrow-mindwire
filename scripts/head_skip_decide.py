@@ -178,6 +178,13 @@ from spirrow_mindwire.conductor.head_skip import (
     sanitize_release_reason,
     verdict_to_json,
 )
+from spirrow_mindwire.conductor.session_board import (
+    HOLDER_LOCAL_ALIVE,
+    HOLDER_LOCAL_DEAD,
+    HOLDER_UNKNOWN,
+    ClaimVerdict,
+)
+from spirrow_mindwire.conductor.turn_class import classify_turn, head_is_merge_self
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 
 # Windows stdout defaults to a legacy codepage (e.g. cp932). The machine-read
@@ -306,6 +313,7 @@ def _build_commit_launch_payload(
     control_state: str,
     head_fetched: bool,
     thread_status: str = "",
+    merge_self: bool = False,
 ) -> dict[str, Any]:
     """The self-describing blob the sweep feeds back to ``commit-launch`` for one thread.
 
@@ -323,6 +331,7 @@ def _build_commit_launch_payload(
         "control_state": control_state,
         "head_fetched": bool(head_fetched),
         "thread_status": thread_status,
+        "merge_self": bool(merge_self),
     }
 
 
@@ -388,6 +397,8 @@ async def _decide_all(
             assert rec is not None
             head_body = f"NEXT: {rec.last_observed_nomination}"
             head_fetched = False
+            # The synthesised body has no MERGE-SELF line; the same head's observation does.
+            merge_self = rec.last_observed_merge_self
             actual_msg_id = head_msg_id
             thread_status = rec.last_observed_status
             posted_at = CACHED_TOKEN_POSTED_AT
@@ -399,6 +410,8 @@ async def _decide_all(
                 # still routes through the two-stage judgment on the empty token.
                 head_body = ""
                 head_fetched = False
+                # Unread head: no class evidence, so ``normal`` (turn_class module docstring).
+                merge_self = False
                 actual_msg_id = head_msg_id
                 # PR #364 gate: the body is unknown, but a status we already observed on THIS
                 # head is still evidence — without it a known-resolved thread whose re-fetch
@@ -416,6 +429,7 @@ async def _decide_all(
             else:
                 actual_msg_id, head_body, thread_status, posted_at = fetched
                 head_fetched = True
+                merge_self = head_is_merge_self(head_body)
 
         v: Verdict = decide(
             now=now,
@@ -447,6 +461,7 @@ async def _decide_all(
                 token=parse_head_token(head_body, posted_at=posted_at),
                 record=rec,
                 thread_status=thread_status,
+                merge_self=merge_self,
             )
 
         payload = verdict_to_json(v)
@@ -455,6 +470,11 @@ async def _decide_all(
         payload["head_fetched"] = head_fetched
         # Carried so the wrapper can name the status in its STALE SWEEP ENTRY line.
         payload["thread_status"] = thread_status
+        # T-role-lane-starves-under-one-launch-per-tick: the role-lane ORDER class the sweep reads
+        # (deploy/lib/SweepFairness.ps1 Get-SweepTurnClass). Order only; see turn_class.py.
+        payload["turn_class"] = classify_turn(
+            decision=v.decision, token=v.token, merge_self=merge_self
+        )
         # LAUNCH decisions carry a self-describing commit-launch payload for the sweep to
         # feed back to ``commit-launch`` if it decides to actually start this thread.
         if v.decision is Decision.LAUNCH:
@@ -465,6 +485,7 @@ async def _decide_all(
                 control_state=control_state,
                 head_fetched=head_fetched,
                 thread_status=thread_status,
+                merge_self=merge_self,
             )
         verdicts.append(payload)
 
@@ -528,6 +549,7 @@ def _apply_commit_launch(
         head_fetched=bool(payload.get("head_fetched", True)),
         prior_record=prior,
         thread_status=str(payload.get("thread_status") or ""),
+        merge_self=payload.get("merge_self") is True,
     )
     state[thread_id] = new_record
     _save_state(state_path, state)
@@ -565,32 +587,43 @@ def _apply_revert_launch(*, state_path: Path, payload: dict[str, Any]) -> Record
     return prior
 
 
-#: A claim verdict token (``ClaimVerdict`` values) and a holder uuid as the stop line carries them.
-_CLAIM_VERDICT_RE = re.compile(r"^[a-z_]{1,32}$")
+#: The refusal verdicts of ``conductor.session_board.ClaimVerdict`` (every member but ``clear``),
+#: and a holder uuid as the stop line carries it.
+_REFUSAL_VERDICTS = frozenset(v.value for v in ClaimVerdict if v is not ClaimVerdict.CLEAR)
 _HOLDER_UUID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
 #: The holder classes of ``conductor.session_board``; anything else is recorded as ``unknown``.
-_HOLDER_CLASSES = frozenset({"local_alive", "local_dead", "unknown"})
+_HOLDER_CLASSES = frozenset({HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD, HOLDER_UNKNOWN})
+#: The uuid recorded for a holder whose identifier did not validate: the holder is kept, so its
+#: class still counts towards the next step, but its malformed identifier is not stored.
+_HOLDER_UUID_INVALID = "?"
 
 
 def _claim_refusal_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     """The refusal a ``claim_refused`` run named: ``claim_verdict`` and ``claim_holders``.
 
     T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3). ``claim_holders`` is the stop
-    line's ``<uuid>:<class>,...`` token as the wrapper read it. Only closed-vocabulary values are
-    kept: a verdict that is not a lowercase token makes the whole refusal ``None``; a holder whose
-    uuid is not a uuid-like token is dropped; a class outside the three holder classes reads
-    ``unknown``. Pinned by
-    tests/test_claim_refusal_reason.py::test_commit_terminal_payload_keeps_only_closed_vocabulary.
+    line's ``<uuid>:<class>,...`` token as the wrapper read it. A verdict outside the refusal
+    members of ``ClaimVerdict`` makes the whole refusal ``None`` (pinned by
+    tests/test_claim_refusal_reason.py::test_commit_terminal_payload_keeps_only_closed_vocabulary).
+    No holder is ever dropped, so uncertainty is never lost: a holder whose uuid is not a
+    uuid-like token is kept as ``?`` with its class, and a class outside the three holder classes
+    reads ``unknown`` (pinned by
+    tests/test_claim_refusal_reason.py::test_malformed_holder_keeps_its_class_in_the_diagnosis).
     """
     verdict = str(payload.get("claim_verdict") or "")
-    if not _CLAIM_VERDICT_RE.match(verdict):
+    if verdict not in _REFUSAL_VERDICTS:
         return None
     holders: list[dict[str, str]] = []
     for part in str(payload.get("claim_holders") or "").split(","):
-        uuid, _, klass = part.strip().partition(":")
-        if not _HOLDER_UUID_RE.match(uuid):
+        part = part.strip()
+        if not part:
             continue
-        holders.append({"uuid": uuid, "class": klass if klass in _HOLDER_CLASSES else "unknown"})
+        uuid, _, klass = part.partition(":")
+        if not _HOLDER_UUID_RE.match(uuid):
+            uuid = _HOLDER_UUID_INVALID
+        holders.append(
+            {"uuid": uuid, "class": klass if klass in _HOLDER_CLASSES else HOLDER_UNKNOWN}
+        )
     return {"verdict": verdict, "holders": holders}
 
 

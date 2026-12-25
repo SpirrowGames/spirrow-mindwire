@@ -33,6 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from spirrow_mindwire.conductor.session_board import HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD
 from spirrow_mindwire.stall_ledger.playbook import (
     PLAYBOOK,
     UNKNOWN_REASON,
@@ -225,9 +226,9 @@ def explain_thread(
     return diagnose(found, unknown_facts=facts)
 
 
-#: The holder classes of ``conductor.session_board`` (``HOLDER_LOCAL_*`` / ``HOLDER_UNKNOWN``).
-_HOLDER_ALIVE = "local_alive"
-_HOLDER_DEAD = "local_dead"
+#: The holder classes of ``conductor.session_board``, reused rather than restated.
+_HOLDER_ALIVE = HOLDER_LOCAL_ALIVE
+_HOLDER_DEAD = HOLDER_LOCAL_DEAD
 
 
 def claim_refusal_finding(refusal: object, head: Mapping[str, Any] | None) -> Finding | None:

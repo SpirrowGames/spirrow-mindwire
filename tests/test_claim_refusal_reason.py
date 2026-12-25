@@ -153,8 +153,19 @@ def test_commit_terminal_payload_keeps_only_closed_vocabulary(tmp_path: Path) ->
     assert parse({"claim_verdict": "stale_read"}) == {"verdict": "stale_read", "holders": []}
     assert parse({"claim_verdict": "Dup licate"}) is None
     assert parse({}) is None
-    dropped = parse({"claim_verdict": "duplicate", "claim_holders": "bad uuid:local_dead, :x"})
-    assert dropped == {"verdict": "duplicate", "holders": []}
+    # Only the refusal members of ClaimVerdict: a well-formed but unknown token, a bare
+    # underscore, and ``clear`` (not a refusal) are all rejected.
+    assert parse({"claim_verdict": "made_up"}) is None
+    assert parse({"claim_verdict": "_"}) is None
+    assert parse({"claim_verdict": "clear"}) is None
+    for verdict in ("duplicate", "stale_read", "undeclared", "unreadable"):
+        assert parse({"claim_verdict": verdict}) == {"verdict": verdict, "holders": []}
+    # A malformed identifier never drops the holder: it is kept as ``?`` with its class.
+    kept = parse({"claim_verdict": "duplicate", "claim_holders": "bad uuid:local_dead, :x"})
+    assert kept == {
+        "verdict": "duplicate",
+        "holders": [{"uuid": "?", "class": "local_dead"}, {"uuid": "?", "class": "unknown"}],
+    }
     # Through the CLI's own apply path.
     state = tmp_path / "head_skip.json"
     record = cli._apply_commit_terminal(
@@ -281,3 +292,32 @@ def test_an_old_no_progress_park_without_the_field_stays_park_no_progress() -> N
     )
     got = explain_thread("p", "T-x", head={"last_msg_id": "m"}, files=files, scope=SCOPE, now=NOW)
     assert got.causes == ("park_no_progress",)
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        # A live holder behind a malformed id must still block the all-dead recovery step.
+        (f"{A}:local_dead,bad/id:local_alive", "park_claim_dup_alive"),
+        (f"bad/id:local_alive,{A}:local_dead", "park_claim_dup_alive"),
+        # An unknown class behind a malformed id keeps the check-liveness step.
+        (f"{A}:local_dead,bad/id:weird", "park_claim_dup_unknown"),
+        (f"{A}:local_dead,bad/id", "park_claim_dup_unknown"),
+        # A malformed id with a dead class is still a dead holder.
+        (f"{A}:local_dead,bad/id:local_dead", "park_claim_dup_dead"),
+    ],
+)
+def test_malformed_holder_keeps_its_class_in_the_diagnosis(raw: str, code: str) -> None:
+    cli = _cli()
+    parsed = cli._claim_refusal_from_payload({"claim_verdict": "duplicate", "claim_holders": raw})
+    assert parsed is not None
+    got = claim_refusal_finding({**parsed, "head_msg_id": "msg-7"}, {"last_msg_id": "msg-7"})
+    assert got is not None and got.code == code
+
+
+def test_claim_wording_is_dated_to_the_refusal() -> None:
+    from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK
+
+    for code in ("park_claim_dup_alive", "park_claim_dup_unknown", "park_claim_dup_dead"):
+        assert "起動を拒否された時点で" in PLAYBOOK[code].reason
+    assert "3 条件をすべて" in PLAYBOOK["park_claim_dup_unknown"].action

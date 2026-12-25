@@ -251,7 +251,12 @@ async def test_verified_rc_relay_dispatches_the_implementer_not_the_naysayer() -
     # ``NEXT: pr-review``, which this test has no gate for, so the run stops at the human.
     assert disp.dispatches[0] == (Role.IMPLEMENTER, "m2")
     assert Role.NAYSAYER not in [role for role, _ in disp.dispatches]
-    assert all(post["author"] == "Heisenberg" for post in mcp.posts)
+    # The one conductor-relay post is the pr_gate_unrouted notice for that un-gated head
+    # (msg-13209), not a guard-(i) write-back; every other post is the implementer's.
+    *rest, last = mcp.posts
+    assert all(post["author"] == "Heisenberg" for post in rest)
+    assert last["author"] == "conductor-relay"
+    assert last["content"].startswith("Conductor stop — PR-gate unrouted")
     assert outcome.stop_reason is StopReason.HUMAN
 
 
@@ -688,33 +693,28 @@ async def test_the_stall_launch_stands_down_on_every_outcome_and_names_it(
 
 
 @pytest.mark.anyio
-async def test_a_silent_implementer_after_verified_is_still_bounded_by_the_watchdog() -> None:
+async def test_a_silent_implementer_after_verified_stops_with_a_dispatched_silent_notice() -> None:
     # The regression msg-7565 names: had the watchdog been consulted only on retry outcomes, a
-    # VERIFIED head whose implementer never posts would be resumed forever.
+    # VERIFIED head whose implementer never posts would be resumed forever. Since D3 (msg-11626,
+    # NEW_NOTICE for dispatched_silent) the first silent launch already ends it: the conductor
+    # posts one notice ending in ``NEXT: human``, which moves the head, so a second launch on the
+    # same head does not happen (head_skip SKIPs the notice's ``NEXT: human``).
     mcp = _thread(RELAY_AUTHOR, _rc_relay())
-    for launch in (1, 2):
-        disp = _ScriptedDispatcher(mcp, {})  # the implementer runs and posts nothing
-        outcome = await _conductor(
-            mcp,
-            disp,
-            reviews=_Reviews(_RC_REVIEWS),
-            launches_same_head=launch,
-            launch_head_msg_id="m2",
-        ).run()
-        assert disp.dispatches == [(Role.IMPLEMENTER, "m2")]
-        assert outcome.stop_reason is StopReason.NO_PROGRESS
-        assert mcp.posts == []
-    disp = _ScriptedDispatcher(mcp, {})
+    disp = _ScriptedDispatcher(mcp, {})  # the implementer runs and posts nothing
     outcome = await _conductor(
         mcp,
         disp,
         reviews=_Reviews(_RC_REVIEWS),
-        launches_same_head=3,
+        launches_same_head=1,
         launch_head_msg_id="m2",
     ).run()
-    assert outcome.stop_reason is StopReason.STALLED
-    assert disp.dispatches == []
-    assert "outcome=verified" in mcp.posts[-1]["content"]
+    assert disp.dispatches == [(Role.IMPLEMENTER, "m2")]
+    assert outcome.stop_reason is StopReason.NO_PROGRESS
+    assert len(mcp.posts) == 1
+    assert mcp.posts[0]["author"] == "conductor-relay"
+    assert mcp.posts[0]["content"].rstrip().splitlines()[-1] == "NEXT: human"
+    # The stop head is the notice, so head_skip SKIPs it on the next tick (Stage 1 token human).
+    assert outcome.last_msg_id == "m3"
 
 
 # ---------- R1c conflict route (T-ci-wait-misreads-conflicting-pr-as-no-ci v0.2) -------------- #

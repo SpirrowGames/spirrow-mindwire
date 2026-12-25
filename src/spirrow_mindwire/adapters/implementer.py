@@ -116,6 +116,7 @@ from ..magickit.ledger_notes import (
 from ..naysayer.adr_index import load_adr_entries
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
+from ..question_etiquette import QuestionEtiquette, join_prompt
 from ..thread_context import build_turn_prompt
 from ..turn_isolation.errors import TURN_LAUNCH_ROUTE_FAILED, TurnIsolationStop
 from ..ulid_util import new_ulid
@@ -136,6 +137,7 @@ from ._cli_selection import cli_selection_kwargs
 from ._command_line import check_command_line, system_prompt_file
 from ._connect_budget import DEFAULT_CONNECT_TIMEOUT_SECONDS
 from ._env_scrub import scrubbed_secret_env
+from ._quota_telemetry import QuotaTelemetry, quota_telemetry_from_env
 from ._sdk_job_hook import (
     _JOB_HANDLE_CTX,
     JobState,
@@ -350,10 +352,14 @@ async def _drain_reply_bounded(
     on_init: Callable[[str], None],
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
+    on_rate_limit: Callable[[Any], None] | None = None,
 ) -> str:
-    """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``."""
+    """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``.
+
+    ``on_rate_limit`` is passed through to :func:`_drain_reply` (C1, T-quota-aware-backend-swap-
+    claude-codex W3); ``None`` leaves the drain as before."""
     result: str = await _run_bounded(
-        lambda: _drain_reply(client, on_init=on_init),
+        lambda: _drain_reply(client, on_init=on_init, on_rate_limit=on_rate_limit),
         deadline=deadline,
         on_unconfirmed=on_unconfirmed,
         on_expired=on_expired,
@@ -722,6 +728,8 @@ class _Session:
     # D-1' turn telemetry (T-implementer-context-drop-unexplained): the in-flight trigger id the
     # PreCompact hook reads, and the session's cumulative prompt bytes.
     telemetry: TurnTelemetryState = field(default_factory=TurnTelemetryState)
+    # C1 (T-quota-aware-backend-swap-claude-codex W3): ``None`` when C1 is off (INV-0).
+    quota: QuotaTelemetry | None = None
 
 
 def _build_prompt(event: ChatroomEvent, own_role: Role) -> str:
@@ -840,6 +848,7 @@ class ImplementerSdkAdapter:
         ledger_journal: LedgerJournal | None = None,
         turn_launch_factory: Any = None,
         readonly_mcp: McpToolCaller | None = None,
+        etiquette: QuestionEtiquette | None = None,
     ) -> None:
         self._cwd = Path(cwd)
         # ADR-2026-12-06-26: when a Magickit client is given, each session also gets the
@@ -892,6 +901,12 @@ class ImplementerSdkAdapter:
             f"{obligations.render_role_obligations(Role.IMPLEMENTER)}\n\n"
             f"{_adr_index_block()}"
         )
+        # T-question-etiquette-obligations-and-jev PR-1: the QUESTION ETIQUETTE block is read at
+        # every spawn (= every turn), from the latest revision the docs clone has fetched, and
+        # appended to ``_system_prompt`` for that session only, so a revised canonical text
+        # reaches the loop without a restart once the clone has fetched it. ``None`` appends
+        # nothing.
+        self._etiquette = etiquette
         self._extra_env = dict(extra_env or {})
         self._client_factory = client_factory or _default_client_factory
         self._sessions: dict[SessionHandle, _Session] = {}
@@ -976,6 +991,7 @@ class ImplementerSdkAdapter:
         readonly_server: Any = None,
         telemetry: TurnTelemetryState | None = None,
         cc_session_uuid: str | None = None,
+        etiquette_block: str = "",
     ) -> ClaudeAgentOptions:
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
@@ -1009,7 +1025,7 @@ class ImplementerSdkAdapter:
             "cwd": self._cwd,
             # Through a file, not ``--system-prompt``: this prompt carries the ADR index and
             # outgrew the Windows command-line limit on 2026-10-24 (see ``_command_line``).
-            "system_prompt": system_prompt_file(self._system_prompt),
+            "system_prompt": system_prompt_file(join_prompt(self._system_prompt, etiquette_block)),
             # Expose the implementer's built-in toolset. ``tools=[]`` DISABLES all
             # built-ins (SDK 0.1.77 → ``--tools ""``), so this list is what the
             # session can call — and, with no per-call guard, the only limit on it.
@@ -1105,11 +1121,15 @@ class ImplementerSdkAdapter:
                     f"cc_session_uuid {chosen_uuid!r} is not a UUID (role {role.value} on "
                     f"thread {thread_ref.thread_id})"
                 ) from exc
+        etiquette_block = (
+            "" if self._etiquette is None else await asyncio.to_thread(self._etiquette.render)
+        )
         options = self._make_options(
             ledger_server=None if ledger is None else ledger[1],
             readonly_server=self._readonly_for(role, ctx),
             telemetry=telemetry,
             cc_session_uuid=chosen_uuid,
+            etiquette_block=etiquette_block,
         )
         try:
             check_command_line(options)
@@ -1129,6 +1149,7 @@ class ImplementerSdkAdapter:
             options=options,
             ledger_head=None if ledger is None else ledger[0],
             telemetry=telemetry,
+            quota=quota_telemetry_from_env(cli_path=self._cli_path),
         )
         session_registered = False
         client: _SdkClient | None = None
@@ -1356,6 +1377,7 @@ class ImplementerSdkAdapter:
                     on_init=observed_uuid.append,
                     on_unconfirmed=_unconfirmed,
                     on_expired=lambda: _finalize(False),
+                    on_rate_limit=None if session.quota is None else session.quota.on_rate_limit,
                 )
             except BaseException:
                 _finalize(False)
@@ -1397,6 +1419,8 @@ class ImplementerSdkAdapter:
             # T45: recorded on success AND failure (a timed-out turn is the one whose
             # transcript is wanted).
             await _note_cc_session_uuid(session, handle, next(iter(observed_uuid), None))
+            if session.quota is not None:
+                await session.quota.flush_after_turn()
 
         session.last_active_at = datetime.now(UTC)
         session.state = SessionState.IDLE

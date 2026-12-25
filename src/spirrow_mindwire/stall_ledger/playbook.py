@@ -150,23 +150,24 @@ PLAYBOOK: dict[str, Play] = {
     # orphan (ADR-2026-12-08-27 keeps liveness and recovery out of it).
     "park_claim_dup_alive": Play(
         "前の起動の session board 行が残っていて、起動が duplicate で止められた"
-        " (holder がまだ動いている: {holders})",
+        " (起動を拒否された時点で holder は動いていた: {holders})",
         Who.DIRECT,
-        "行を閉じない。state/conductor-inflight.json とその holder のプロセスが"
-        "固まっていないかを確かめる。終われば次の backoff で自動的に再開する",
+        "行を閉じない。今も動いているかを含め、state/conductor-inflight.json と"
+        "その holder のプロセスが固まっていないかを確かめる。"
+        "終われば次の backoff で自動的に再開する",
     ),
     "park_claim_dup_unknown": Play(
         "前の起動の session board 行が残っていて、起動が duplicate で止められた"
-        " (holder が生きているか分からない: {holders})",
+        " (起動を拒否された時点で holder の生死が分からなかった: {holders})",
         Who.DIRECT,
         "holder の生存を確かめる (T-close-orphan-board-rows-2026-12-20b msg-12948 の"
         "条件 2・3: プロセスが無いこと、1800s を過ぎたこと。mindwire session-board-audit で"
-        "行の一覧と分類を見る)。満たした行だけ、Takahito の裁定を得て (msg-12108) "
-        "msg-12948 の手順で閉じる",
+        "行の一覧と分類を見る)。そのうえで msg-12948 の 3 条件をすべて 1 行ずつ確かめ、"
+        "満たした行だけ、Takahito の裁定を得て (msg-12108) その手順で閉じる",
     ),
     "park_claim_dup_dead": Play(
         "前の起動の session board 行が残っていて、起動が duplicate で止められた"
-        " (holder のプロセスが無い: {holders})",
+        " (起動を拒否された時点で holder のプロセスは無かった: {holders})",
         Who.TAKAHITO,
         "表示した各行について T-close-orphan-board-rows-2026-12-20b msg-12948 の 3 条件を"
         "1 行ずつ確かめる。満たした行だけ、Takahito の裁定を得て (msg-12108) その手順で閉じる。"

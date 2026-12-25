@@ -83,6 +83,11 @@ _NOT_SDK_BACKED: dict[str, str] = {
         "isolation is applied by the adapter that USES the hook "
         "(implementer.py) via session_isolation_kwargs()"
     ),
+    "_quota_telemetry.py": (
+        "reduces RateLimitEvents an adapter's drain already received to log lines; "
+        "constructs no ClaudeAgentOptions and spawns nothing — isolation is applied "
+        "by the adapter whose drain feeds it"
+    ),
     "naysayer_lexora.py": "reaches Lexora over HTTP; builds no SDK session",
     "decider_lexora.py": "reaches Lexora /v1/decide over HTTP; builds no SDK session",
 }
