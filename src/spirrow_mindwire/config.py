@@ -667,6 +667,16 @@ class DeciderTierCConfig(_StrictModel):
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
     source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
+    etiquette_tier: Literal["", "light", "heavy"] = ""
+    """The Lexora tier the question-etiquette second stage runs on (T-question-etiquette-
+    obligations-and-jev, Bohr msg-12903 D-3a', msg-12907 D-3a''). Empty (the default) means the
+    second stage neither calibrates nor runs. Calibration and production read this one key; two
+    processes can still load different snapshots of it, and what keeps a calibration on one tier
+    from enabling production on another is the pass-record equality check in
+    :func:`spirrow_mindwire.decider.etiquette_guard.check_before_send` (pinned by
+    ``tests/test_etiquette_guard.py::test_each_condition_refuses``). The backend name is not
+    configurable: it is looked up in
+    :data:`spirrow_mindwire.decider.etiquette_backend.TIER_BACKENDS`."""
 
     @field_validator("rules_path")
     @classmethod
