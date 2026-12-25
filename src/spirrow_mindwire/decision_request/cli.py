@@ -935,7 +935,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_PROMPT_VERSION,
         choices=RUNNABLE_PROMPT_VERSIONS,
         help=(
-            "Composer prompt version (default %(default)s). '4' turns on the question-etiquette "
+            "Composer prompt version (default %(default)s). '5' turns on the question-etiquette "
             "path (refer-back, required recommendation); it stays off until the recovery path "
             "and the board contract are deployed. Ignored unless --backend claude-code."
         ),

@@ -1,3 +1,5 @@
+import re
+
 from spirrow_mindwire.decision_request.etiquette_source_check import (
     PINNED_SOURCE_SHA256,
     check_source,
@@ -32,6 +34,12 @@ def test_unpinned_is_unreadable_not_match() -> None:
         assert result.verdict == "unreadable" and not result.ok
 
 
-def test_pin_is_unset_until_someone_computes_the_blob_digest() -> None:
-    # Changing this pins the rule map to a source revision: update the rows with it.
-    assert PINNED_SOURCE_SHA256 is None
+def test_pin_is_a_digest_and_a_different_digest_is_drift() -> None:
+    # msg-13947 Obj-2-2: a valid digest other than the pin never passes. The pin's value
+    # itself is not restated here (it moves with the source, together with the rule map).
+    assert PINNED_SOURCE_SHA256 is not None
+    assert re.fullmatch(r"[0-9a-f]{64}", PINNED_SOURCE_SHA256)
+    other = ("0" if PINNED_SOURCE_SHA256[0] != "0" else "1") + PINNED_SOURCE_SHA256[1:]
+    result = check_source(_doc(other), PINNED_SOURCE_SHA256)
+    assert result.verdict == "drift" and not result.ok
+    assert check_source(_doc(PINNED_SOURCE_SHA256), PINNED_SOURCE_SHA256).ok

@@ -24,10 +24,13 @@ from typing import Literal
 
 from ..question_etiquette import DocUnavailable, LoadedDoc
 
-PINNED_SOURCE_SHA256: str | None = None
-"""sha256 of the bytes of ``docs/platform/question-etiquette.md`` the rule map was checked
-against. Unset: the implementer could not compute the blob digest from inside this repository
-(see the PR-E report in the thread), so the check reports ``unreadable`` until it is set."""
+PINNED_SOURCE_SHA256: str | None = (
+    "d779e4a0211a2059320239d8055850aeab499a1b14c51580fa403b6d374ae233"
+)
+"""sha256 of the bytes of ``docs/platform/question-etiquette.md`` (v1.2, spirrow-docs
+@ ``66bdf9beb369``) the rule map was checked against. The value is Fermi's pin, confirmed
+``match`` through the loop's own read path (``CanonicalDocSource``) in msg-13949. Moving
+it means re-checking every :mod:`.etiquette_norms` row against the new source."""
 
 Verdict = Literal["match", "drift", "unreadable"]
 

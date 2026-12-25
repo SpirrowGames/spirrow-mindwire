@@ -6,6 +6,7 @@ rev.5 §2 msg-12869 for the flag).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -14,7 +15,11 @@ import pytest
 from spirrow_mindwire.decision_request.claude_code import (
     _SYSTEM_PROMPT_V3,
     _SYSTEM_PROMPT_V4,
+    _SYSTEM_PROMPT_V5,
     DEFAULT_PROMPT_VERSION,
+    PROMPT_DIGESTS,
+    PROMPT_VERSION,
+    RUNNABLE_PROMPT_VERSIONS,
     ClaudeCodeComposer,
     SubprocessResult,
 )
@@ -105,29 +110,52 @@ def test_v4_is_off_by_default() -> None:
     composer = ClaudeCodeComposer(runner=runner, cwd=".")
     env = compose_once(composer, _request())
     assert _SYSTEM_PROMPT_V3 in runner.argv
-    assert _SYSTEM_PROMPT_V4 not in runner.argv
+    assert _SYSTEM_PROMPT_V5 not in runner.argv
     assert env.extras["prompt_version"] == "3"
     assert "composer_route" not in env.extras
 
 
-def test_v4_flag_sends_the_v4_prompt() -> None:
+def test_v5_flag_sends_the_v5_prompt() -> None:
     runner = _Runner(HUMAN)
-    composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="4")
+    composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="5")
     env = compose_once(composer, _request())
-    assert _SYSTEM_PROMPT_V4 in runner.argv
+    assert _SYSTEM_PROMPT_V5 in runner.argv
+    assert _SYSTEM_PROMPT_V4 not in runner.argv
     assert env.composer_status is ComposerStatus.OK
-    assert env.extras["prompt_version"] == "4"
+    assert env.extras["prompt_version"] == "5"
     assert env.extras["composer_route"] == "human"
 
 
-def test_unknown_prompt_version_is_refused() -> None:
+@pytest.mark.parametrize("version", ["4", "999", "", "6"])
+def test_retired_or_unknown_prompt_version_is_refused_before_any_call(version: str) -> None:
+    # msg-13955 / msg-13956 Obj-5-1: "4" is retired and refused like an unregistered value,
+    # and neither reaches the model.
+    runner = _Runner(HUMAN)
     with pytest.raises(ValueError):
-        ClaudeCodeComposer(runner=_Runner(HUMAN), cwd=".", prompt_version="5")
+        ClaudeCodeComposer(runner=runner, cwd=".", prompt_version=version)
+    assert runner.calls == 0
+
+
+def test_runnable_versions_are_3_and_5_and_the_v4_digest_row_is_kept() -> None:
+    # D-54: the "4" row stays as history, unedited; it is no longer runnable.
+    assert RUNNABLE_PROMPT_VERSIONS == ("3", "5")
+    assert PROMPT_VERSION == "5"
+    assert PROMPT_DIGESTS["4"] == (
+        "21b8e9f218f3e16fb7b4f9d3484c9671235fb8d842005cbdf2fc101a1156f6bb"
+    )
+    assert hashlib.sha256(_SYSTEM_PROMPT_V4.encode("utf-8")).hexdigest() == PROMPT_DIGESTS["4"]
+    assert hashlib.sha256(_SYSTEM_PROMPT_V5.encode("utf-8")).hexdigest() == PROMPT_DIGESTS["5"]
+
+
+def test_v5_prompt_tells_the_model_about_tier_c_and_recommendation_absent() -> None:
+    for phrase in ("tier_c: true", "tier_c_unwritable", "not_needed", "recommendation_absent"):
+        assert phrase in _SYSTEM_PROMPT_V5
+        assert phrase not in _SYSTEM_PROMPT_V4
 
 
 def test_v4_card_without_recommendation_is_an_error_not_a_card() -> None:
     answer = dict(HUMAN, recommendation=None, recommendation_reason=None)
-    env = _envelope(answer, "4")
+    env = _envelope(answer, "5")
     assert env.composer_status is ComposerStatus.ERROR
     assert env.output is None
 
@@ -140,7 +168,7 @@ def test_v3_still_accepts_a_null_recommendation() -> None:
 
 
 def test_refer_back_answer_becomes_referred_envelope() -> None:
-    env = _envelope(REFER, "4")
+    env = _envelope(REFER, "5")
     assert env.composer_status is ComposerStatus.REFERRED
     assert env.output is None
     assert env.error
@@ -153,7 +181,7 @@ def test_refer_back_answer_becomes_referred_envelope() -> None:
 
 
 def test_invalid_refer_back_is_an_error() -> None:
-    env = _envelope(dict(REFER, goal_msg_id="msg-404"), "4")
+    env = _envelope(dict(REFER, goal_msg_id="msg-404"), "5")
     assert env.composer_status is ComposerStatus.ERROR
 
 
@@ -179,8 +207,8 @@ class TestHeadTierC:
     @pytest.mark.parametrize("kind", ["means_only", "needs_supplement"])
     def test_tier_c_head_turns_both_refer_back_kinds_into_error(self, kind: str) -> None:
         answer = dict(REFER, kind=kind)
-        assert _envelope(answer, "4").composer_status is ComposerStatus.REFERRED
-        env = _envelope(answer, "4", tier_c=True)
+        assert _envelope(answer, "5").composer_status is ComposerStatus.REFERRED
+        env = _envelope(answer, "5", tier_c=True)
         # Was REFERRED (means_only -> needs_supplement) before msg-13958; now ERROR.
         assert env.composer_status is ComposerStatus.ERROR
         assert env.output is None
@@ -188,7 +216,7 @@ class TestHeadTierC:
 
     @pytest.mark.parametrize("kind", ["means_only", "needs_supplement"])
     def test_referred_envelope_on_a_tier_c_head_becomes_error(self, kind: str) -> None:
-        env = _envelope(dict(REFER, kind=kind), "4")
+        env = _envelope(dict(REFER, kind=kind), "5")
         out = _refuse_refer_back_on_tier_c(env, tier_c=True)
         assert out.composer_status is ComposerStatus.ERROR
         assert out.output is None
@@ -199,13 +227,13 @@ class TestHeadTierC:
         assert _refuse_refer_back_on_tier_c(env, tier_c=False) == env
 
     def test_non_referred_envelopes_are_untouched(self) -> None:
-        ok = _envelope(HUMAN, "4")
+        ok = _envelope(HUMAN, "5")
         assert _refuse_refer_back_on_tier_c(ok, tier_c=True) == ok
-        bad = _envelope(dict(REFER, goal_msg_id="msg-404"), "4")
+        bad = _envelope(dict(REFER, goal_msg_id="msg-404"), "5")
         assert _refuse_refer_back_on_tier_c(bad, tier_c=True) == bad
 
     def test_tier_c_card_without_recommendation_reaches_the_person_flagged(self) -> None:
-        env = _envelope(NO_REC_TIER_C, "4", tier_c=True)
+        env = _envelope(NO_REC_TIER_C, "5", tier_c=True)
         assert env.composer_status is ComposerStatus.OK
         assert env.output is not None and env.output.recommendation is None
         assert env.extras["recommendation_absent_kind"] == "tier_c_unwritable"
@@ -218,19 +246,19 @@ class TestHeadTierC:
             NO_REC_TIER_C,
             recommendation_absent={"kind": "not_needed", "reason": "asks only for a token"},
         )
-        env = _envelope(answer, "4")
+        env = _envelope(answer, "5")
         assert env.composer_status is ComposerStatus.OK
         assert env.extras["recommendation_absent_kind"] == "not_needed"
         assert env.extras["recommendation_shortfall"] == "false"
 
     def test_plain_head_without_recommendation_is_still_an_error(self) -> None:
-        env = _envelope(NO_REC_TIER_C, "4")
+        env = _envelope(NO_REC_TIER_C, "5")
         assert env.composer_status is ComposerStatus.ERROR
 
     @pytest.mark.parametrize("tier_c", [True, False])
     def test_tier_c_reaches_the_v4_user_prompt(self, tier_c: bool) -> None:
         runner = _Runner(HUMAN)
-        composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="4")
+        composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="5")
         composer.head_tier_c = tier_c
         compose_once(composer, _request())
         assert f"tier_c: {'true' if tier_c else 'false'}".encode() in runner.input_bytes
@@ -284,7 +312,7 @@ def test_cli_capped_head_without_raw_body_is_treated_as_tier_c(
     }
     monkeypatch.setattr("sys.stdin", StringIO(json.dumps(payload)))
     rc = main(
-        ["--backend", "claude-code", "--prompt-version", "4", "--tail", "2", "--body-cap", "100"]
+        ["--backend", "claude-code", "--prompt-version", "5", "--tail", "2", "--body-cap", "100"]
     )
     assert rc == 0
     row = json.loads(capsys.readouterr().out)
