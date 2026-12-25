@@ -112,7 +112,7 @@ HOLDER_UNKNOWN = "unknown"
 HOLDER_CLASSES = frozenset({HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD, HOLDER_UNKNOWN})
 #: The identifier written for a holder whose own identifier cannot be carried safely.
 HOLDER_UUID_INVALID = "?"
-_HOLDER_UUID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
+_HOLDER_UUID_RE = re.compile(r"[0-9A-Za-z-]{1,64}")
 
 
 def normalize_holder(uuid: object, klass: object) -> tuple[str, str]:
@@ -125,7 +125,9 @@ def normalize_holder(uuid: object, klass: object) -> tuple[str, str]:
     the stop line and the head-skip CLI and stall ledger apply it again on reading. Pinned by
     tests/test_claim_refusal_reason.py::test_holder_survives_the_transport_boundary.
     """
-    uuid_s = uuid if isinstance(uuid, str) and _HOLDER_UUID_RE.match(uuid) else HOLDER_UUID_INVALID
+    # ``fullmatch``, not ``match`` with ``$``: ``$`` accepts a final newline (gate round 3).
+    ok = isinstance(uuid, str) and _HOLDER_UUID_RE.fullmatch(uuid) is not None
+    uuid_s = uuid if ok and isinstance(uuid, str) else HOLDER_UUID_INVALID
     klass_s = klass if isinstance(klass, str) and klass in HOLDER_CLASSES else HOLDER_UNKNOWN
     return uuid_s, klass_s
 

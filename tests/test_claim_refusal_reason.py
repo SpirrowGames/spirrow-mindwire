@@ -339,6 +339,9 @@ _WRAPPER_CAPTURE = re.compile(r"(^|\s)claim_holders=(\S+)")
         ((A, "b:local_dead"), ("local_dead", "local_alive"), "park_claim_dup_alive"),
         ((A, "b,c"), ("local_dead", "weird"), "park_claim_dup_unknown"),
         ((A, "\tq"), ("local_dead", "local_dead"), "park_claim_dup_dead"),
+        # A trailing newline must not slip past the identifier check (``$`` accepts it).
+        ((A, "b\n"), ("local_dead", "local_alive"), "park_claim_dup_alive"),
+        (("b\n", A), ("local_alive", "local_dead"), "park_claim_dup_alive"),
         # A class carrying a delimiter or whitespace reads unknown.
         ((A, B), ("local_dead", "local_dead x"), "park_claim_dup_unknown"),
     ],
