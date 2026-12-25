@@ -180,7 +180,7 @@ from .github.client import (
     ReviewInfo,
     naysayer_github_token,
 )
-from .identity.claim_gate import IdentityClaimGate, IdentityClaimStore
+from .identity.claim_gate import IdentityClaimGate
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -1663,15 +1663,20 @@ def build_conductor(
 def build_identity_claim_gate(
     settings: MindwireSettings, mcp: McpToolCaller
 ) -> IdentityClaimGate | None:
-    """The T48 identity claim gate, or ``None`` while the switch is off (design v6, msg-13874).
+    """The T48 identity claim gate. Always ``None`` for now (design v6, msg-13874).
 
-    ``None`` when ``identity_claim_enabled`` is False: no claim tool is ever called. Pinned by
+    Gate #759 objections 1-3 and 5 (fix_cut): lost-answer recovery, heartbeat tracking, the
+    held-claim notices and per-dispatch executor attribution are not wired into the conductor
+    yet, so the switch cannot enable the gate in production: with it on, a warning is logged and
+    no claim tool is ever called. Pinned by
     ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_while_switch_off``.
     """
-    if not settings.conductor.identity_claim_enabled:
-        return None
-    store = IdentityClaimStore(settings.paths.data_dir / "state")
-    return IdentityClaimGate(enabled=True, store=store, call_tool=mcp.call_tool)
+    if settings.conductor.identity_claim_enabled:
+        logger.warning(
+            "identity_claim_enabled is set, but the conductor wiring is incomplete; "
+            "identity claims stay off"
+        )
+    return None
 
 
 #: The stdout prefix of one duplicate holder a person should look at (D-4). The sweep turns each

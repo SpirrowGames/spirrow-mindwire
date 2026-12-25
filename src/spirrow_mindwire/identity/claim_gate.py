@@ -201,7 +201,7 @@ class IdentityClaimStore:
         try:
             fd = os.open(tmp, flags, 0o600)
             try:
-                os.write(fd, data)
+                _write_all(fd, data)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -247,7 +247,7 @@ class IdentityClaimStore:
 
 ToolCall = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
-Verdict = Literal["spawn", "refused", "unknown", "error"]
+Verdict = Literal["spawn", "refused", "unknown", "error", "held"]
 
 
 @dataclass(frozen=True)
@@ -263,6 +263,20 @@ class ClaimDecision:
     def may_spawn(self) -> bool:
         return self.verdict == "spawn"
 
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte of ``data`` or raise; a zero-progress write is a failure (gate #759
+    obj 6). Pinned by ``tests/test_identity_claim_gate.py::test_short_write_is_completed``."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("no progress writing the claim request")
+        view = view[n:]
+
+
+#: Notice de-duplication shared by every gate in this process (gate #759 obj 10).
+_NOTICED: set[tuple[str, str, str, str, str]] = set()
 
 _REFUSING_STATES = frozenset({"refused", "released", "released_by_human"})
 
@@ -282,7 +296,7 @@ class IdentityClaimGate:
         self._store = store
         self._call = call_tool
         self._new_id = new_request_id
-        self._noticed: set[tuple[str, str, str, str, str]] = set()
+        self._noticed = _NOTICED
 
     @property
     def enabled(self) -> bool:
@@ -315,19 +329,21 @@ class IdentityClaimGate:
             rows = self._store.pending()
         except ClaimStoreRefused as exc:
             return [ClaimDecision("error", None, f"claim store refused: {exc}")]
-        return [await self._send(r) for r in rows]
+        # A resend never authorises a spawn (gate #759 obj 4, fix_cut): an ``active`` answer is
+        # recorded as held, for a person to recover. Pinned by
+        # ``tests/test_identity_claim_gate.py::test_lost_answer_is_resent_with_same_args``.
+        return [await self._send(r, authorize_spawn=False) for r in rows]
 
-    async def _send(self, record: ClaimRequest) -> ClaimDecision:
+    async def _send(self, record: ClaimRequest, *, authorize_spawn: bool = True) -> ClaimDecision:
         try:
             raw = await self._call(TOOL_CLAIM, record.tool_args())
-        except (TimeoutError, ConnectionError) as exc:
-            return ClaimDecision("unknown", record, f"answer lost ({type(exc).__name__})")
         except Exception as exc:
-            # Missing tool, disabled on the Magickit side, any other error: fail closed. The
-            # row stays pending only for a lost answer; here the answer is known to be no claim.
-            self._settle(record)
-            return ClaimDecision("error", record, f"identity_claim failed ({type(exc).__name__})")
+            # The exception type cannot prove Magickit took no claim (gate #759 obj 7): no spawn,
+            # and the row stays pending. Only an explicit terminal answer settles it.
+            return ClaimDecision("unknown", record, f"identity_claim failed ({type(exc).__name__})")
         state = raw.get("state") if isinstance(raw, dict) else None
+        if not isinstance(state, str):
+            state = None
         error = raw.get("error") if isinstance(raw, dict) else None
         if error == "request_id_mismatch":
             self._settle(record)
@@ -336,6 +352,13 @@ class IdentityClaimGate:
             self._settle(record)
             return ClaimDecision("refused", record, f"state={state}")
         claim_id = raw.get("claim_id") if isinstance(raw, dict) else None
+        if state == "active" and isinstance(claim_id, str) and claim_id and not authorize_spawn:
+            held = replace(record, phase=Phase.SETTLED, claim_id=claim_id)
+            try:
+                self._store.write(held)
+            except ClaimStoreRefused:
+                log.warning("identity claim: could not record a recovered claim as held")
+            return ClaimDecision("held", held, "recovered claim held for a person to release")
         if state == "active" and isinstance(claim_id, str) and claim_id:
             spawned = replace(record, phase=Phase.SPAWNED, claim_id=claim_id)
             try:
@@ -343,8 +366,7 @@ class IdentityClaimGate:
             except ClaimStoreRefused as exc:
                 return ClaimDecision("refused", record, f"spawned not recorded: {exc}")
             return ClaimDecision("spawn", spawned)
-        self._settle(record)
-        return ClaimDecision("error", record, "unrecognised identity_claim answer")
+        return ClaimDecision("unknown", record, "unrecognised identity_claim answer")
 
     def _settle(self, record: ClaimRequest) -> None:
         try:
@@ -364,11 +386,18 @@ class IdentityClaimGate:
         if stored is None or stored.phase is not Phase.SPAWNED or not stored.claim_id:
             return False
         try:
-            await self._call(TOOL_HEARTBEAT, {"claim_id": stored.claim_id})
+            raw = await self._call(TOOL_HEARTBEAT, {"claim_id": stored.claim_id})
         except Exception as exc:
             log.warning("identity claim: heartbeat failed (%s)", type(exc).__name__)
             return False
-        return True
+        # An explicit rejection or an empty/malformed answer is not a success (gate #759 obj 9).
+        # Pinned by ``tests/test_identity_claim_gate.py::test_heartbeat_rejection_is_false``.
+        return (
+            isinstance(raw, dict)
+            and bool(raw)
+            and not raw.get("error")
+            and raw.get("ok") is not False
+        )
 
     def notice_once(self, request: ClaimRequest, kind: NoticeKind) -> str | None:
         """The notice text the first time for this request in this process, else ``None``.

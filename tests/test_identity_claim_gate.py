@@ -161,8 +161,43 @@ def test_tool_error_does_not_spawn(tmp_path: Path, exc: Exception) -> None:
     mk = _Magickit([exc])
     gate, store = _gate(tmp_path, mk)
     decision = _acquire(gate)
-    assert decision.verdict == "error" and not decision.may_spawn
-    assert store.pending() == []
+    assert decision.verdict == "unknown" and not decision.may_spawn
+    # gate #759 obj 7: an error cannot prove no claim was taken, so the row stays pending.
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+
+
+@pytest.mark.parametrize("answer", [{"state": []}, {"state": {}}, {"state": "active"}, None])
+def test_malformed_answer_stays_pending_and_never_spawns(tmp_path: Path, answer: Any) -> None:
+    mk = _Magickit([answer])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.verdict == "unknown" and not decision.may_spawn
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+
+
+def test_short_write_is_completed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os as _os
+
+    real = _os.write
+
+    def short(fd: int, data: Any) -> int:
+        return real(fd, bytes(data)[:3])
+
+    monkeypatch.setattr(_os, "write", short)
+    store = IdentityClaimStore(tmp_path / "state")
+    rec = ClaimRequest("r1", "p", "h", "T-x", "local")
+    store.write(rec)
+    monkeypatch.setattr(_os, "write", real)
+    assert store.load("r1") == rec
+
+
+def test_zero_progress_write_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os as _os
+
+    monkeypatch.setattr(_os, "write", lambda fd, data: 0)
+    store = IdentityClaimStore(tmp_path / "state")
+    with pytest.raises(ClaimStoreRefused):
+        store.write(ClaimRequest("r1", "p", "h", "T-x", "local"))
 
 
 def test_unrecognised_answer_does_not_spawn(tmp_path: Path) -> None:
@@ -174,7 +209,7 @@ def test_unrecognised_answer_does_not_spawn(tmp_path: Path) -> None:
 # 24
 @pytest.mark.parametrize(
     ("second", "spawns"),
-    [(_active(), True), ({"state": "released"}, False), ({"state": "refused"}, False)],
+    [(_active(), False), ({"state": "released"}, False), ({"state": "refused"}, False)],
 )
 def test_lost_answer_is_resent_with_same_args(
     tmp_path: Path, second: dict[str, Any], spawns: bool
@@ -185,7 +220,10 @@ def test_lost_answer_is_resent_with_same_args(
     assert first.verdict == "unknown" and not first.may_spawn
     assert [r.phase for r in store.pending()] == [Phase.PENDING]
     (decision,) = asyncio.run(gate.resend_pending())
+    # gate #759 obj 4 (fix_cut): a resend never authorises a spawn; active is held.
     assert decision.may_spawn is spawns
+    if second.get("state") == "active":
+        assert decision.verdict == "held" and store.pending() == []
     assert mk.calls[0] == mk.calls[1]
     assert all(name == TOOL_CLAIM for name, _ in mk.calls)  # never lookup
 
@@ -275,10 +313,21 @@ def test_unconfirmed_exit_notice_has_no_release_guidance() -> None:
 
 
 def test_notice_once_per_process(tmp_path: Path) -> None:
-    req = ClaimRequest("r", "p", "h", "T-x", "local", Phase.SPAWNED, CLAIM_ID)
+    req = ClaimRequest(f"r-{tmp_path.name}", "p", "h", "T-x", "local", Phase.SPAWNED, CLAIM_ID)
     gate, _ = _gate(tmp_path, _Magickit([]))
     assert gate.notice_once(req, NoticeKind.EXIT_CONFIRMED) is not None
     assert gate.notice_once(req, NoticeKind.EXIT_CONFIRMED) is None
+    # gate #759 obj 10: a second gate in the same process shares the de-duplication.
+    other, _ = _gate(tmp_path / "other", _Magickit([]))
+    assert other.notice_once(req, NoticeKind.EXIT_CONFIRMED) is None
+
+
+@pytest.mark.parametrize("answer", [{"ok": False, "error": "owner_unknown"}, {}, None])
+def test_heartbeat_rejection_is_false(tmp_path: Path, answer: Any) -> None:
+    mk = _Magickit([_active(), answer])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert not asyncio.run(gate.heartbeat(decision.request))
 
 
 # 28
@@ -320,8 +369,5 @@ def test_loop_builds_no_gate_while_switch_off(tmp_path: Path, enabled: bool) -> 
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
             raise AssertionError("no call expected at build time")
 
-    gate = build_identity_claim_gate(settings, _Mcp())
-    if enabled:
-        assert gate is not None and gate.enabled
-    else:
-        assert gate is None
+    # gate #759 obj 1-3/5 (fix_cut): the switch cannot enable the incomplete wiring.
+    assert build_identity_claim_gate(settings, _Mcp()) is None
