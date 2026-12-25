@@ -213,6 +213,7 @@ from .preflight import (
 )
 from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
 from .repo_projects import load_repo_project_map
+from .secretary_shadow.stop_ledger import STOP_LEDGER_FILENAME, StopLedger
 from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
 from .slot_continuation import (
     SLOT_CONTINUE_REFUSED_EXIT_CODE,
@@ -1614,7 +1615,14 @@ def build_conductor(
             # Stage S turn ledger (T-secretary-guard-carveout msg-13432 §1 / msg-13435 §1): one
             # epoch per conductor process; a role turn whose launch_attempt is not saved stops
             # the run on ``ledger_yield``. No off switch (msg-13432 Obj-16-1).
-            turn_ledger=TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME),
+            turn_ledger=(
+                turn_ledger := TurnLedger(settings.paths.data_dir / "state" / TURN_LEDGER_FILENAME)
+            ),
+            # Stage S stop ledger (msg-13483 / msg-13522): one R-stop row per stop, paired with
+            # the same turn ledger for its end boundary. Observation only.
+            stop_ledger=StopLedger(
+                turn_ledger, settings.paths.data_dir / "state" / STOP_LEDGER_FILENAME
+            ),
             # Gate-only slice (T-sweep-starves-deep-candidates PR-B, msg-6313 §1'): ``--gate-only``
             # from the sweep's gate-lane launch. ``False`` for a hand run and a role-lane launch.
             gate_only=gate_only,
