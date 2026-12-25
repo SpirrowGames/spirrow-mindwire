@@ -1,0 +1,296 @@
+"""T48 identity exclusive claim, mindwire side (design v6 msg-13874)."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spirrow_mindwire.conductor.session_claim_store import ClaimStoreRefused
+from spirrow_mindwire.identity.claim_gate import (
+    RECOVER_LIST_COMMAND,
+    TOOL_CLAIM,
+    TOOL_HEARTBEAT,
+    ClaimRequest,
+    IdentityClaimGate,
+    IdentityClaimStore,
+    NoticeKind,
+    Phase,
+    release_notice,
+)
+
+CLAIM_ID = "claim-7f3a9c0d11"
+
+
+class _OpenGuard:
+    def __init__(self) -> None:
+        self.refuse = False
+
+    def secure_dir(self, path: Path) -> None:
+        if self.refuse:
+            raise ClaimStoreRefused("no")
+        path.mkdir(parents=True, exist_ok=True)
+
+    def verify_dir(self, path: Path) -> None:
+        pass
+
+    def verify_file(self, path: Path) -> None:
+        pass
+
+
+class _Magickit:
+    def __init__(self, answers: list[Any]) -> None:
+        self.answers = list(answers)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def __call__(self, name: str, args: dict[str, Any]) -> Any:
+        self.calls.append((name, dict(args)))
+        answer = self.answers.pop(0) if self.answers else {"ok": True}
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def _ids() -> Any:
+    counter = itertools.count(1)
+    return lambda: f"req{next(counter)}"
+
+
+def _gate(
+    tmp_path: Path, mk: _Magickit, *, enabled: bool = True, guard: _OpenGuard | None = None
+) -> tuple[IdentityClaimGate, IdentityClaimStore]:
+    store = IdentityClaimStore(tmp_path, guard=guard or _OpenGuard(), sync_dir=lambda p: None)
+    return IdentityClaimGate(
+        enabled=enabled, store=store, call_tool=mk, new_request_id=_ids()
+    ), store
+
+
+def _acquire(gate: IdentityClaimGate) -> Any:
+    return asyncio.run(
+        gate.acquire(project="p", identity="Heisenberg", thread_id="T-x", executor="local")
+    )
+
+
+def _active() -> dict[str, Any]:
+    return {"state": "active", "claim_id": CLAIM_ID}
+
+
+# 25
+def test_disabled_calls_nothing(tmp_path: Path) -> None:
+    mk = _Magickit([])
+    gate, store = _gate(tmp_path, mk, enabled=False)
+    decision = _acquire(gate)
+    assert decision.may_spawn
+    assert asyncio.run(gate.resend_pending()) == []
+    assert mk.calls == []
+    assert store.records() == []
+
+
+def test_active_records_spawned_before_spawn(tmp_path: Path) -> None:
+    mk = _Magickit([_active()])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.may_spawn
+    assert mk.calls == [
+        (
+            TOOL_CLAIM,
+            {
+                "request_id": "req1",
+                "project": "p",
+                "identity_key": "heisenberg",
+                "thread_id": "T-x",
+                "executor": "local",
+            },
+        )
+    ]
+    (row,) = store.records()
+    assert row.phase is Phase.SPAWNED and row.claim_id == CLAIM_ID
+
+
+def test_pending_written_before_the_call(tmp_path: Path) -> None:
+    seen: list[list[ClaimRequest]] = []
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        seen.append(store.records())
+        return _active()
+
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    assert _acquire(gate).may_spawn
+    assert [r.phase for r in seen[0]] == [Phase.PENDING]
+
+
+def test_unwritable_store_refuses_without_calling(tmp_path: Path) -> None:
+    guard = _OpenGuard()
+    guard.refuse = True
+    mk = _Magickit([_active()])
+    gate, _ = _gate(tmp_path, mk, guard=guard)
+    decision = _acquire(gate)
+    assert not decision.may_spawn and decision.verdict == "refused"
+    assert mk.calls == []
+
+
+# 7 + go advisory 1
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"state": "refused"},
+        {"state": "released"},
+        {"state": "released_by_human"},
+        {"error": "request_id_mismatch"},
+    ],
+)
+def test_refusals_settle_the_row(tmp_path: Path, answer: dict[str, Any]) -> None:
+    mk = _Magickit([answer])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.verdict == "refused" and not decision.may_spawn
+    assert [r.phase for r in store.records()] == [Phase.SETTLED]
+    assert store.pending() == []
+    assert asyncio.run(gate.resend_pending()) == []
+    assert len(mk.calls) == 1
+
+
+# 26
+@pytest.mark.parametrize("exc", [RuntimeError("unknown tool"), ValueError("bad")])
+def test_tool_error_does_not_spawn(tmp_path: Path, exc: Exception) -> None:
+    mk = _Magickit([exc])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.verdict == "error" and not decision.may_spawn
+    assert store.pending() == []
+
+
+def test_unrecognised_answer_does_not_spawn(tmp_path: Path) -> None:
+    mk = _Magickit([{"state": "active"}])  # no claim_id
+    gate, _ = _gate(tmp_path, mk)
+    assert not _acquire(gate).may_spawn
+
+
+# 24
+@pytest.mark.parametrize(
+    ("second", "spawns"),
+    [(_active(), True), ({"state": "released"}, False), ({"state": "refused"}, False)],
+)
+def test_lost_answer_is_resent_with_same_args(
+    tmp_path: Path, second: dict[str, Any], spawns: bool
+) -> None:
+    mk = _Magickit([TimeoutError(), second])
+    gate, store = _gate(tmp_path, mk)
+    first = _acquire(gate)
+    assert first.verdict == "unknown" and not first.may_spawn
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+    (decision,) = asyncio.run(gate.resend_pending())
+    assert decision.may_spawn is spawns
+    assert mk.calls[0] == mk.calls[1]
+    assert all(name == TOOL_CLAIM for name, _ in mk.calls)  # never lookup
+
+
+# 24 (restart) + go advisory 1
+def test_spawned_row_is_never_resent(tmp_path: Path) -> None:
+    mk = _Magickit([_active()])
+    gate, store = _gate(tmp_path, mk)
+    assert _acquire(gate).may_spawn
+    # A new process over the same store: nothing to resend, no second spawn.
+    restarted = IdentityClaimGate(enabled=True, store=store, call_tool=mk, new_request_id=_ids())
+    assert asyncio.run(restarted.resend_pending()) == []
+    assert len(mk.calls) == 1
+
+
+def test_failed_spawned_write_refuses(tmp_path: Path) -> None:
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    writes = {"n": 0}
+    real_write = store.write
+
+    def flaky(record: ClaimRequest) -> None:
+        writes["n"] += 1
+        if record.phase is Phase.SPAWNED:
+            raise ClaimStoreRefused("disk full")
+        real_write(record)
+
+    store.write = flaky  # type: ignore[method-assign]
+    gate = IdentityClaimGate(
+        enabled=True, store=store, call_tool=_Magickit([_active()]), new_request_id=_ids()
+    )
+    decision = _acquire(gate)
+    assert decision.verdict == "refused" and not decision.may_spawn
+
+
+# 6' and the no-release rule
+def test_release_is_never_called(tmp_path: Path) -> None:
+    mk = _Magickit([_active(), {"ok": True}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert asyncio.run(gate.heartbeat(decision.request))
+    for kind in NoticeKind:
+        gate.notice_once(decision.request, kind)
+    assert [name for name, _ in mk.calls] == [TOOL_CLAIM, TOOL_HEARTBEAT]
+
+
+# 27 (local side: the conductor's heartbeat reaches the stored claim)
+def test_heartbeat_reads_claim_id_from_the_store(tmp_path: Path) -> None:
+    mk = _Magickit([_active(), {"ok": True}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert asyncio.run(gate.heartbeat(decision.request))
+    assert mk.calls[-1] == (TOOL_HEARTBEAT, {"claim_id": CLAIM_ID})
+
+
+def test_heartbeat_skips_non_spawned(tmp_path: Path) -> None:
+    mk = _Magickit([TimeoutError()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert not asyncio.run(gate.heartbeat(decision.request))
+    assert len(mk.calls) == 1
+
+
+# 6' / 8a / Obj-5-1 / Obj-5-2
+def test_notice_carries_no_identifiers(tmp_path: Path) -> None:
+    mk = _Magickit([_active()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    for kind in NoticeKind:
+        text = release_notice(decision.request, kind)
+        assert CLAIM_ID not in text and "req1" not in text
+        for field in ("project=p", "identity=heisenberg", "thread=T-x", "executor=local"):
+            assert field in text
+
+
+def test_unconfirmed_exit_notice_has_no_release_guidance() -> None:
+    req = ClaimRequest("r", "p", "h", "T-x", "local", Phase.SPAWNED, CLAIM_ID)
+    text = release_notice(req, NoticeKind.EXIT_UNCONFIRMED)
+    assert "終了未確認" in text and "解放しないでください" in text
+    assert RECOVER_LIST_COMMAND not in text and "解放待ち" not in text
+    for kind in (NoticeKind.NOT_STARTED, NoticeKind.EXIT_CONFIRMED):
+        assert RECOVER_LIST_COMMAND in release_notice(req, kind)
+    assert "未起動" in release_notice(req, NoticeKind.NOT_STARTED)
+
+
+def test_notice_once_per_process(tmp_path: Path) -> None:
+    req = ClaimRequest("r", "p", "h", "T-x", "local", Phase.SPAWNED, CLAIM_ID)
+    gate, _ = _gate(tmp_path, _Magickit([]))
+    assert gate.notice_once(req, NoticeKind.EXIT_CONFIRMED) is not None
+    assert gate.notice_once(req, NoticeKind.EXIT_CONFIRMED) is None
+
+
+# 28
+def test_claim_id_absent_from_repr_and_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    mk = _Magickit([_active(), RuntimeError(CLAIM_ID)])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert not asyncio.run(gate.heartbeat(decision.request))
+    assert CLAIM_ID not in repr(decision.request) and "req1" not in repr(decision.request)
+    assert CLAIM_ID not in repr(decision)
+    assert CLAIM_ID not in caplog.text
