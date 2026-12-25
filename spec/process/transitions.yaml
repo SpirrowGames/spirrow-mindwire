@@ -454,7 +454,7 @@ rows:
   - id: T-WAIT-ARM
     from: any_active
     input: EV-WAIT-DECLARATION
-    condition: a structured BLOCKED-ON arm (thread / pr / deploy / queue-empty) — TODO(S0) source
+    condition: a structured BLOCKED-ON arm (thread / pr / deploy / queue-empty); source = EV-WAIT-DECLARATION, which has no structured issuing path yet (evidence.yaml; turn C6), so the row stays verified:false and non-automatic (D-5)
     to: waiting
     next: none
     side_effect: none
@@ -550,6 +550,17 @@ cases:
       merge attempt failed, explicitly not_sent; current head fb7ded43-type APPROVE still valid;
       eligibility check passes; attempt number within the cap
     expect: {row: T-MERGE-FAIL-NOT-SENT, state: merge_retry, next: merger, side_effect_allowed: true}
+
+  - id: CASE-CONDITIONAL-REISSUE
+    source: Einstein msg-13910 Obj-10-1, Bohr msg-13911 (turn C6)
+    input: >-
+      conditional go -> implementer `not applied` -> human ruling -> a second conditional go
+      on the same thread
+    expect: {row: T-DESIGN-CONDITIONAL-HOLD, state: awaiting_human, next: human, side_effect_allowed: true}  # decision_card only; no implementer dispatch
+    note: >-
+      the count comes from the design_conditions.py table (row 1: two or more conditional gos),
+      not from a second counter. The `not applied` step is a description of the situation only;
+      T-CONDITIONS-RETURN stops on "no valid structured next verdict", not on the body string.
 
 # Open in this draft:
 #  - EV-PROPOSER-VERSION and EV-WAIT-DECLARATION have no structured issuing path yet (see
