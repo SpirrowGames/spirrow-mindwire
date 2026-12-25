@@ -76,3 +76,69 @@ def test_on_with_a_row_stops_inflight_row(
     assert capsys.readouterr().out.strip() == (
         "stop-reason=inflight-row executor=local run_id=run-1"
     )
+
+
+class _DoneClient:
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    async def status(self, request_id: str) -> object:
+        from spirrow_mindwire.executor_pool.remote import RequestRow
+
+        self.asked.append(request_id)
+        return RequestRow(request_id, "completed", state="done", completion_auth="token")
+
+
+def _remote_state(tmp_path: Path) -> Path:
+    from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
+        RemoteDispatch,
+        RemoteDispatchLedger,
+    )
+
+    state = tmp_path / "s"
+    state.mkdir()
+    RemoteDispatchLedger(state).add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-1"))
+    (state / "conductor-inflight.json").write_text(
+        json.dumps({"run-1": {"project": "p", "executor": "sg-proof-dev-01"}}), encoding="utf-8"
+    )
+    return state
+
+
+def test_on_recovers_a_completed_remote_run_then_exits_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoneClient()
+    seen: list[str] = []
+
+    def _factory(url: str) -> _DoneClient:
+        seen.append(url)
+        return client
+
+    monkeypatch.setattr(executor_recover_cli, "_client_for", _factory)
+    cfg = _config(tmp_path, recover=True)
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8") + 'magickit_url = "http://magickit.invalid:8000"\n',
+        encoding="utf-8",
+    )
+    state = _remote_state(tmp_path)
+    code = _main(["executor-recover", "--config", str(cfg), "--state-dir", str(state)])
+    assert code == 0
+    assert capsys.readouterr().out == ""
+    assert seen == ["http://magickit.invalid:8000"]
+    assert client.asked == ["req-1"]
+
+
+def test_on_without_magickit_url_runs_no_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _no_client(url: str) -> None:
+        raise AssertionError("no Magickit client without magickit_url")
+
+    monkeypatch.setattr(executor_recover_cli, "_client_for", _no_client)
+    cfg = _config(tmp_path, recover=True)
+    state = _remote_state(tmp_path)
+    code = _main(["executor-recover", "--config", str(cfg), "--state-dir", str(state)])
+    assert code == 10
+    assert capsys.readouterr().out.strip() == (
+        "stop-reason=inflight-row executor=sg-proof-dev-01 run_id=run-1"
+    )
