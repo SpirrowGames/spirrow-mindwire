@@ -6455,18 +6455,22 @@ def _claim_holders_token(claim: SessionClaim) -> str | None:
 
     T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957 Obj-2-5): the stop
     board names each holder with its class (``local_alive`` / ``local_dead`` / ``unknown``), and a
-    holder whose class is missing reads ``unknown``. Board order is kept here; the reader sorts.
-    ``None`` when there is no holder. A uuid and a class carry no ``:``, ``,`` or whitespace, so
-    the value reads as one token. The private token is never part of it. Pinned by
-    tests/test_claim_refusal_reason.py::test_stop_line_carries_every_holder_with_its_class.
+    holder is first passed through :func:`~.session_board.normalize_holder`, so a missing or
+    unknown class reads ``unknown`` and an identifier that cannot be carried safely reads ``?``
+    with its class kept. Board order is kept here; the reader sorts. ``None`` when there is no
+    holder. The value therefore reads as one token. The private token is never part of it.
+    Pinned by tests/test_claim_refusal_reason.py::test_stop_line_carries_every_holder_with_its_class
+    and ::test_holder_survives_the_transport_boundary.
     """
+    from .session_board import normalize_holder
+
     if not claim.holders:
         return None
     classes = claim.holder_classes
-    parts = [
-        f"{uuid}:{classes[i] if i < len(classes) and classes[i] else 'unknown'}"
-        for i, uuid in enumerate(claim.holders)
-    ]
+    parts = []
+    for i, holder in enumerate(claim.holders):
+        safe_uuid, klass = normalize_holder(holder, classes[i] if i < len(classes) else None)
+        parts.append(f"{safe_uuid}:{klass}")
     return ",".join(parts)
 
 

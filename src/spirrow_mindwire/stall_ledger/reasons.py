@@ -33,7 +33,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from spirrow_mindwire.conductor.session_board import HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD
+from spirrow_mindwire.conductor.session_board import (
+    HOLDER_LOCAL_ALIVE,
+    HOLDER_LOCAL_DEAD,
+    normalize_holder,
+)
 from spirrow_mindwire.stall_ledger.playbook import (
     PLAYBOOK,
     UNKNOWN_REASON,
@@ -226,11 +230,6 @@ def explain_thread(
     return diagnose(found, unknown_facts=facts)
 
 
-#: The holder classes of ``conductor.session_board``, reused rather than restated.
-_HOLDER_ALIVE = HOLDER_LOCAL_ALIVE
-_HOLDER_DEAD = HOLDER_LOCAL_DEAD
-
-
 def claim_refusal_finding(refusal: object, head: Mapping[str, Any] | None) -> Finding | None:
     """The finding of a ``head_skip.json`` ``terminal_claim_refusal``, or ``None``.
 
@@ -256,16 +255,20 @@ def claim_refusal_finding(refusal: object, head: Mapping[str, Any] | None) -> Fi
     if verdict != "duplicate":
         return Finding("park_claim_other", {"verdict": detail_words(verdict)})
     raw = refusal.get("holders")
+    # Every entry counts, a malformed one included: a non-object entry is an unidentified
+    # ``unknown`` holder, so it can never be lost and leave an all-dead set behind (PR-gate #722
+    # round 2; pinned by ::test_malformed_persisted_holder_is_never_lost).
     holders = [
-        (str(h.get("uuid") or "?"), str(h.get("class") or "unknown"))
-        for h in (raw if isinstance(raw, list) else [])
+        normalize_holder(h.get("uuid"), h.get("class"))
         if isinstance(h, dict)
+        else normalize_holder(None, None)
+        for h in (raw if isinstance(raw, list) else [])
     ]
     holders.sort()
     classes = {klass for _, klass in holders}
-    if _HOLDER_ALIVE in classes:
+    if HOLDER_LOCAL_ALIVE in classes:
         code = "park_claim_dup_alive"
-    elif not holders or classes != {_HOLDER_DEAD}:
+    elif not holders or classes != {HOLDER_LOCAL_DEAD}:
         code = "park_claim_dup_unknown"
     else:
         code = "park_claim_dup_dead"

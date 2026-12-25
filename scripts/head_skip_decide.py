@@ -178,12 +178,7 @@ from spirrow_mindwire.conductor.head_skip import (
     sanitize_release_reason,
     verdict_to_json,
 )
-from spirrow_mindwire.conductor.session_board import (
-    HOLDER_LOCAL_ALIVE,
-    HOLDER_LOCAL_DEAD,
-    HOLDER_UNKNOWN,
-    ClaimVerdict,
-)
+from spirrow_mindwire.conductor.session_board import ClaimVerdict, normalize_holder
 from spirrow_mindwire.conductor.turn_class import classify_turn, head_is_merge_self
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 
@@ -587,15 +582,8 @@ def _apply_revert_launch(*, state_path: Path, payload: dict[str, Any]) -> Record
     return prior
 
 
-#: The refusal verdicts of ``conductor.session_board.ClaimVerdict`` (every member but ``clear``),
-#: and a holder uuid as the stop line carries it.
+#: The refusal verdicts of ``conductor.session_board.ClaimVerdict`` (every member but ``clear``).
 _REFUSAL_VERDICTS = frozenset(v.value for v in ClaimVerdict if v is not ClaimVerdict.CLEAR)
-_HOLDER_UUID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
-#: The holder classes of ``conductor.session_board``; anything else is recorded as ``unknown``.
-_HOLDER_CLASSES = frozenset({HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD, HOLDER_UNKNOWN})
-#: The uuid recorded for a holder whose identifier did not validate: the holder is kept, so its
-#: class still counts towards the next step, but its malformed identifier is not stored.
-_HOLDER_UUID_INVALID = "?"
 
 
 def _claim_refusal_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -619,11 +607,8 @@ def _claim_refusal_from_payload(payload: dict[str, Any]) -> dict[str, Any] | Non
         if not part:
             continue
         uuid, _, klass = part.partition(":")
-        if not _HOLDER_UUID_RE.match(uuid):
-            uuid = _HOLDER_UUID_INVALID
-        holders.append(
-            {"uuid": uuid, "class": klass if klass in _HOLDER_CLASSES else HOLDER_UNKNOWN}
-        )
+        safe_uuid, safe_class = normalize_holder(uuid, klass)
+        holders.append({"uuid": safe_uuid, "class": safe_class})
     return {"verdict": verdict, "holders": holders}
 
 

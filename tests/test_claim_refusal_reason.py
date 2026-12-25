@@ -10,6 +10,7 @@ describes and is only read while it is on the thread's current head.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -321,3 +322,64 @@ def test_claim_wording_is_dated_to_the_refusal() -> None:
     for code in ("park_claim_dup_alive", "park_claim_dup_unknown", "park_claim_dup_dead"):
         assert "起動を拒否された時点で" in PLAYBOOK[code].reason
     assert "3 条件をすべて" in PLAYBOOK["park_claim_dup_unknown"].action
+
+
+#: The wrapper's own capture of the stop line field (deploy/run-conductor-scheduled.ps1,
+#: Get-ConductorVerdict): the first non-whitespace run after ``claim_holders=``.
+_WRAPPER_CAPTURE = re.compile(r"(^|\s)claim_holders=(\S+)")
+
+
+@pytest.mark.parametrize(
+    ("holders", "classes", "code"),
+    [
+        # Whitespace in an identifier must not cut the live holder off the token.
+        ((A, " bad"), ("local_dead", "local_alive"), "park_claim_dup_alive"),
+        ((A, "x y"), ("local_dead", "local_alive"), "park_claim_dup_alive"),
+        # Delimiters inside an identifier must not split or merge holders.
+        ((A, "b:local_dead"), ("local_dead", "local_alive"), "park_claim_dup_alive"),
+        ((A, "b,c"), ("local_dead", "weird"), "park_claim_dup_unknown"),
+        ((A, "\tq"), ("local_dead", "local_dead"), "park_claim_dup_dead"),
+        # A class carrying a delimiter or whitespace reads unknown.
+        ((A, B), ("local_dead", "local_dead x"), "park_claim_dup_unknown"),
+    ],
+)
+def test_holder_survives_the_transport_boundary(
+    holders: tuple[str, ...], classes: tuple[str, ...], code: str
+) -> None:
+    token = _claim_holders_token(_claim(holders, classes))
+    assert token is not None
+    line = f"conductor stopped: reason=claim_refused claim_holders={token} stop_class=x"
+    match = _WRAPPER_CAPTURE.search(line)
+    assert match is not None and match.group(2) == token
+    parsed = _cli()._claim_refusal_from_payload(
+        {"claim_verdict": "duplicate", "claim_holders": match.group(2)}
+    )
+    assert parsed is not None and len(parsed["holders"]) == len(holders)
+    got = claim_refusal_finding({**parsed, "head_msg_id": "msg-7"}, {"last_msg_id": "msg-7"})
+    assert got is not None and got.code == code
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ([{"uuid": A, "class": "local_dead"}, None], "park_claim_dup_unknown"),
+        ([{"uuid": A, "class": "local_dead"}, "x"], "park_claim_dup_unknown"),
+        (
+            [{"uuid": A, "class": "local_dead"}, 3, {"uuid": B, "class": "local_alive"}],
+            "park_claim_dup_alive",
+        ),
+        ([None, {"uuid": B, "class": "local_alive"}], "park_claim_dup_alive"),
+        (
+            [{"uuid": A, "class": "local_dead"}, {"uuid": 7, "class": "local_dead"}],
+            "park_claim_dup_dead",
+        ),
+        (
+            [{"uuid": A, "class": "local_dead"}, {"uuid": B, "class": None}],
+            "park_claim_dup_unknown",
+        ),
+    ],
+)
+def test_malformed_persisted_holder_is_never_lost(raw: list[Any], code: str) -> None:
+    refusal = {"verdict": "duplicate", "holders": raw, "head_msg_id": "msg-7"}
+    got = claim_refusal_finding(refusal, {"last_msg_id": "msg-7"})
+    assert got is not None and got.code == code
