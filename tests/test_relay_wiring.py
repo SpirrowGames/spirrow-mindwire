@@ -202,19 +202,30 @@ async def test_failed_delivery_ends_the_relay_turn(tmp_path: Path) -> None:
 @pytest.mark.anyio
 async def test_transport_refuses_an_unconfirmed_success() -> None:
     turn = RelayTurn("p", "T-o", "msg-1", "Bohr")
-    for bad in (None, {}, {"msg_id": ""}, {"msg_id": 7}, "ok"):
+    for bad in (
+        None,
+        {},
+        {"msg_id": ""},
+        {"msg_id": "   "},
+        {"msg_id": " msg-1"},
+        {"msg_id": "msg-1\n"},
+        {"msg_id": "msg-"},
+        {"msg_id": 7},
+        "ok",
+    ):
         post = mcp_relay_post(_Mcp(result=bad))
         with pytest.raises(RelayCallError) as info:
             await post(turn, "T-x", "b")
         assert info.value.error_type is None
-    tool = RelayTool(turn, lambda *_: _ok_without_id())
-    out = await tool.call({"target": "T-x", "body": "b"})
-    assert out["is_error"] is True
-    assert out["content"][0]["text"] == role_error_text(None)
+    for unconfirmed in ({}, {"msg_id": "   "}):
+        tool = RelayTool(turn, lambda *_, r=unconfirmed: _returning(r))
+        out = await tool.call({"target": "T-x", "body": "b"})
+        assert out["is_error"] is True
+        assert out["content"][0]["text"] == role_error_text(None)
 
 
-async def _ok_without_id() -> dict[str, Any]:
-    return {}
+async def _returning(result: dict[str, Any]) -> dict[str, Any]:
+    return result
 
 
 @pytest.mark.anyio

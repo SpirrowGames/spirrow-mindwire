@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -78,6 +79,23 @@ class RelayTurn:
 
 RelayPost = Callable[[RelayTurn, str, str], Awaitable[dict[str, Any]]]
 """``post(turn, target, body)`` → the server's success payload, or raise :class:`RelayCallError`."""
+
+
+_CONFIRMED_MSG_ID_RE = re.compile(r"msg-\d+")
+
+
+def confirmed_msg_id(result: Any) -> str | None:
+    """The stored message id a relay success carries, or ``None`` if it carries none.
+
+    The one definition of a confirmed delivery, shared by the transport and the tool: a dict
+    whose ``msg_id`` is a Magickit message id (``msg-<digits>``, the form the relay header
+    names). Missing, empty, whitespace-only, non-string or any other form is unconfirmed
+    (tests/test_relay_wiring.py::test_transport_refuses_an_unconfirmed_success).
+    """
+    msg_id = result.get("msg_id") if isinstance(result, dict) else None
+    if isinstance(msg_id, str) and _CONFIRMED_MSG_ID_RE.fullmatch(msg_id):
+        return msg_id
+    return None
 
 
 def _text(text: str, *, error: bool) -> dict[str, Any]:
@@ -141,8 +159,8 @@ class RelayTool:
         except Exception as exc:  # any transport fault is RelayFailed, never its text
             _log_failure(exc)
             return _text(role_error_text(None), error=True)
-        msg_id = result.get("msg_id") if isinstance(result, dict) else None
-        if not isinstance(msg_id, str) or not msg_id:
+        msg_id = confirmed_msg_id(result)
+        if msg_id is None:
             # An unconfirmed result is a failure, whatever transport produced it.
             _log_failure(RelayCallError(None, "relay transport returned no msg_id"))
             return _text(role_error_text(None), error=True)
@@ -209,12 +227,9 @@ def mcp_relay_post(mcp: McpToolCaller) -> RelayPost:
         # A success must carry the stored message's id; anything else is unconfirmed and is
         # reported to the role as RelayFailed, never as a delivery
         # (tests/test_relay_wiring.py::test_transport_refuses_an_unconfirmed_success).
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or confirmed_msg_id(result) is None:
             raise RelayCallError(None, "chatroom_relay_post returned no msg_id")
         confirmed: dict[str, Any] = result
-        msg_id = confirmed.get("msg_id")
-        if not isinstance(msg_id, str) or not msg_id:
-            raise RelayCallError(None, "chatroom_relay_post returned no msg_id")
         return confirmed
 
     return post
@@ -232,5 +247,6 @@ __all__ = [
     "build_relay_binding",
     "build_relay_mcp_server",
     "build_relay_tools",
+    "confirmed_msg_id",
     "mcp_relay_post",
 ]
