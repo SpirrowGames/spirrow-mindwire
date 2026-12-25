@@ -26,6 +26,11 @@ _log = logging.getLogger(__name__)
 
 #: Version of the R-stop row layout.
 STOP_ROW_V = 1
+STOP_LEDGER_FILENAME = "stop_ledger.jsonl"
+#: ``origin_missing_reason`` when the stop's ``last_msg_id`` is neither the head saved this round
+#: nor a post the conductor made in this round, or that head cannot be hashed (msg-13483 §2,
+#: msg-13621 §1 (c)): ``origin_sha256`` is then ``None``, never a guess.
+ORIGIN_UNAVAILABLE = "origin_unavailable"
 
 
 class G3State(StrEnum):
@@ -122,19 +127,25 @@ def build_stop_row(
     *,
     project: str,
     thread: str,
-    origin_msg_id: str,
-    origin_sha256: str,
+    origin_msg_id: str | None,
+    origin_sha256: str | None,
     stop_msg_id: str | None,
     observed_at: str,
     stop_reason: str,
     boundary: LedgerSnapshot,
     control: str,
-    s2_applied: bool,
-    common_exclusion_hit: bool,
-    inspected: InspectedRange,
+    s2_applied: bool | None,
+    common_exclusion_hit: bool | None,
+    inspected: InspectedRange | None,
     g3: dict[str, Any],
+    origin_missing_reason: str | None = None,
 ) -> dict[str, Any]:
     """One R-stop row. ``boundary`` is the R-turn end boundary taken at the stop (msg-12855 §1).
+
+    ``None`` is written for a value the writer does not hold, never a made-up one (msg-13474 §3):
+    the conductor passes ``None`` for ``s2_applied`` / ``common_exclusion_hit`` / ``inspected``,
+    which it does not compute (msg-13483 §3), and ``origin_sha256=None`` with
+    ``origin_missing_reason=ORIGIN_UNAVAILABLE`` when it has no matching head (§2).
 
     (``tests/test_secretary_shadow_stop_ledger.py::test_build_stop_row_fields``.)
     """
@@ -145,6 +156,7 @@ def build_stop_row(
         "thread": thread,
         "origin_msg_id": origin_msg_id,
         "origin_sha256": origin_sha256,
+        "origin_missing_reason": origin_missing_reason,
         "stop_msg_id": stop_msg_id,
         "observed_at": observed_at,
         "order": ["origin", "stop"],
@@ -155,7 +167,9 @@ def build_stop_row(
         "control": control,
         "s2_applied": s2_applied,
         "common_exclusion_hit": common_exclusion_hit,
-        "inspected": {
+        "inspected": None
+        if inspected is None
+        else {
             "first_msg_id": inspected.first_msg_id,
             "last_msg_id": inspected.last_msg_id,
             "count": inspected.count,
@@ -190,6 +204,10 @@ class StopLedger:
             writer = file_writer(path, lock_wait_s)
         self._write = writer
         self._turn_ledger = turn_ledger
+
+    def boundary(self) -> LedgerSnapshot:
+        """The R-turn end boundary at this moment (msg-12855 §1), from the paired turn ledger."""
+        return self._turn_ledger.snapshot()
 
     def append(self, row: dict[str, Any]) -> bool:
         """Write one R-stop row; ``True`` only when the writer returned normally for it."""

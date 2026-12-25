@@ -91,7 +91,7 @@ def test_pr_gate_details_and_policy() -> None:
 
 
 def _stop_line(caplog: pytest.LogCaptureFixture, reason: StopReason, **kw: object) -> str:
-    stub = SimpleNamespace(_resume_notice_delivered=False)
+    stub = SimpleNamespace(_resume_notice_delivered=False, _record_stop_row=lambda *_a: None)
     with caplog.at_level(logging.INFO):
         Conductor._stop(stub, 1, reason, "m-1", 0, 0, **kw)  # type: ignore[arg-type]
     (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
