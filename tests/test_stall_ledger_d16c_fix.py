@@ -212,7 +212,9 @@ def test_wrapper_passes_the_stall_ledger_token_as_mindwire_github_token() -> Non
     # which a stray "& uv" elsewhere would silently satisfy (msg-6425 advisory, D-16d-0).
     drop = _line_of(r"^\s*Remove-Item\s+Env:MINDWIRE_GITHUB_TOKEN\b", code)
     assign = _line_of(r"^\s*\$env:MINDWIRE_GITHUB_TOKEN\s*=", code)
-    run = _line_of(r"^\s*&\s*uv\s+@tickArgs\b", code)
+    # The tick runs through Start-DaemonPython (T-daemon-venv-editable-install-points-at-slot r14),
+    # which starts the child with this process's environment as it stands at that line.
+    run = _line_of(r"^\s*\$r\s*=\s*Invoke-DaemonPythonBounded\b.*-Arguments\s+\$tickArgs\b", code)
     assert drop < assign < run
     # A blank value is not copied over (it would read as a token-shaped nothing).
     assert ".Trim()" in code

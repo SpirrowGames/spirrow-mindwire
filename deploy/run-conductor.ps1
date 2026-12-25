@@ -64,7 +64,7 @@ if (-not $env:MINDWIRE_PATHS__DATA_DIR) {
         "~/spirrow-mindwire-data/config/mindwire.toml. Set it to your data root if config lives elsewhere.")
 }
 
-# --- run from the repo root so `uv run` resolves the project venv ------------------------------
+# --- run from the repo root ---------------------------------------------------------------------
 $repoRoot = Split-Path -Parent $PSScriptRoot   # deploy/.. == repo root
 Set-Location $repoRoot
 Write-Host "[adr18] starting Stage 3 conductor daemon (project + thread from mindwire.toml [conductor])"
@@ -82,15 +82,17 @@ Write-Host "[adr18] starting Stage 3 conductor daemon (project + thread from min
 $dataDir = if ($env:MINDWIRE_PATHS__DATA_DIR) { $env:MINDWIRE_PATHS__DATA_DIR } else { Join-Path $HOME "spirrow-mindwire-data" }
 $hardBudget = Get-ConductorHardBudgetSeconds -ConfigPath (Join-Path $dataDir "config/mindwire.toml")
 #
-# Launched as `uv run --no-sync python -m spirrow_mindwire.loop_runner`, not `uv run mindwire-loop`
-# (T-composer-entrypoint-missing-drops-decision-cards D-1'):
-#   * `python -m` runs the venv's python.exe, so nothing depends on `.venv\Scripts\mindwire-loop.exe`
-#     existing, and a running conductor does not lock that exe — a deploy's
-#     `uv sync --reinstall-package spirrow-mindwire` no longer dies on `os error 32` against it.
-#   * `--no-sync` keeps `uv run` from re-syncing (and possibly rewriting uv.lock) in the middle of a
-#     tick. The venv is synced in exactly one place: deploy/sync-repo.ps1 (`uv sync --locked`).
-$run = Invoke-ConductorBounded -FilePath 'uv' `
-    -Arguments (@('run', '--no-sync', 'python', '-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor') + @($args)) `
+# The daemon's Python (T-daemon-venv-editable-install-points-at-slot r14): the venv-selecting
+# variables are removed from this process first (nothing the conductor starts — every agent turn in a
+# clone slot included — may inherit the daemon venv), then `python -m spirrow_mindwire.loop_runner`
+# runs from the checked `.venv` python.exe through Start-DaemonPython, never through `uv run`. A
+# refused start (update marker, readiness check, busy lock) exits 15, a launch deferral for the sweep.
+# See deploy/DaemonPython.ps1.
+. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
+$daemonLayout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $dataDir
+Remove-DaemonVenvEnv -VenvRoot $daemonLayout.Venv
+$run = Invoke-ConductorBounded -FilePath $daemonLayout.Python -DaemonLayout $daemonLayout `
+    -Arguments (@('-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor') + @($args)) `
     -HardBudgetSeconds $hardBudget -WorkingDirectory $repoRoot `
     -TempDirectory (Join-Path $dataDir "tmp/conductor")
 foreach ($line in $run.lines) { Write-Output $line }

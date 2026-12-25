@@ -308,10 +308,71 @@ try {
     $sw.Stop()
     CheckTrue "start: a visible process releases the lock without waiting for its exit" ($sw.Elapsed.TotalSeconds -lt 15 -and -not $sp.KilledUnconfirmedVisibility) "$($sw.Elapsed.TotalSeconds)s"
     try { $sp.Process.Kill($true) } catch { }
+
+    Write-Host "Invoke-DaemonPythonBounded"
+    $noList = { @() }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(b"<" + d + b">"); sys.stderr.write("e")') `
+        -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList -StdinBytes $utf8.GetBytes('abc日本')
+    Check "bounded: ran to completion" $true $r.ok
+    Check "bounded: stdin delivered whole, as UTF-8, after the readers started" '<abc日本>' $r.stdout
+    Check "bounded: stderr collected" 'e' $r.stderr
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys; sys.exit(4)') -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList
+    Check "bounded: exit code passes through" 4 $r.code
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
+    Check "bounded: a hung process times out" $true $r.timedOut
+    Check "bounded: the kill is confirmed" $true $r.killConfirmed
+    Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 30 -MutexName $mutexName -Lister $noList
+    Check "bounded: the update marker refuses (nothing started)" 'update-marker-present|False|' "$($r.status)|$($r.ok)|$($r.pid)"
+    CheckTrue "bounded: the refusal says why" ($r.error -like '*Update marker recovery*') $r.error
+    Clear-DaemonUpdateMarker -Layout $layout
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# --- grep test: nothing under deploy/ runs `uv run`, `uv sync` or `uv pip` (r14) --------------------
+# The daemon venv is synced in one place, sync-repo's `uv sync --locked`, and every daemon Python is
+# started by Start-DaemonPython. Token-based, so comments and log strings that mention uv do not
+# count: a violation is a `uv` (or `...uv.exe`) token directly followed by run / sync / pip, or a
+# process whose FileName / -FilePath is uv.
+Write-Host "grep: no uv run / sync / pip under deploy/"
+function Get-UvViolations {
+    param([string]$Path)
+    $tokens = $null; $errs = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
+    $code = @($tokens | Where-Object { $_.Kind -ne 'Comment' -and $_.Kind -ne 'NewLine' -and $_.Kind -ne 'LineContinuation' })
+    $isUv = { param($t) $v = if ($t.PSObject.Properties.Name -contains 'Value') { "$($t.Value)" } else { $t.Text }; ($v -split '[\\/]')[-1] -imatch '^uv(\.exe)?$' }
+    $hits = @()
+    for ($i = 0; $i -lt $code.Count; $i++) {
+        if (-not (& $isUv $code[$i])) { continue }
+        $j = $i + 1
+        while ($j -lt $code.Count -and $code[$j].Kind -in @('Comma', 'LParen', 'AtParen')) { $j++ }
+        $next = if ($j -lt $code.Count) { if ($code[$j].PSObject.Properties.Name -contains 'Value') { "$($code[$j].Value)" } else { $code[$j].Text } } else { '' }
+        $prev = @($code[[Math]::Max(0, $i - 3)..[Math]::Max(0, $i - 1)] | ForEach-Object { $_.Text }) -join ' '
+        if ($next -imatch '^(run|sync|pip)$' -or $prev -imatch '(FileName\s*=|-FilePath)\s*$') {
+            $hits += "$([System.IO.Path]::GetFileName($Path)):$($code[$i].Extent.StartLineNumber)"
+        }
+    }
+    return , $hits
+}
+$planted = Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-uvgrep-" + [guid]::NewGuid().ToString('N') + '.ps1')
+try {
+    [System.IO.File]::WriteAllText($planted, "# uv run in a comment is fine`n`$x = 'uv sync is fine in a sentence'`n& uv run python -c 1`n`$a = @('uv', 'pip', 'list')`n`$psi.FileName = 'uv'`n")
+    Check "grep: the self-test finds exactly the three planted launches" 3 (Get-UvViolations $planted).Count
+}
+finally { Remove-Item -LiteralPath $planted -Force -ErrorAction SilentlyContinue }
+$deployDir = Join-Path $repoRoot 'deploy'
+$all = @(Get-ChildItem -LiteralPath $deployDir -Recurse -Filter '*.ps1' | ForEach-Object { Get-UvViolations $_.FullName } | ForEach-Object { $_ })
+Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
+# sync-repo reaches uv only through Invoke-Uv, and only as `sync --locked`.
+$syncAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $deployDir 'sync-repo.ps1'), [ref]$null, [ref]$null)
+$uvCalls = @($syncAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Uv' }, $true))
+CheckTrue "grep: sync-repo calls Invoke-Uv at least once" ($uvCalls.Count -ge 1)
+foreach ($c in $uvCalls) { Check "grep: sync-repo's uv call is sync --locked" "Invoke-Uv @('sync', '--locked')" $c.Extent.Text }
+$uvInvocations = @($syncAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.CommandElements[0].Extent.Text -eq '$Uv' }, $true))
+Check "grep: sync-repo runs `$Uv in one place (Invoke-Uv)" 1 $uvInvocations.Count
 
 if ($script:failures -gt 0) { Write-Host "$script:failures check(s) FAILED"; exit 1 }
 Write-Host "all checks passed"

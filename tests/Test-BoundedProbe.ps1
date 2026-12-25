@@ -368,6 +368,11 @@ exit 3
     Remove-Item function:script:Invoke-BoundedUvProbe -ErrorAction SilentlyContinue
     Remove-Item function:Invoke-BoundedUvProbe -ErrorAction SilentlyContinue
     Import-SweepFunction 'Invoke-BoundedUvProbe'
+    # r14 (T-daemon-venv-editable-install-points-at-slot): Invoke-BoundedUvProbe's default is now the
+    # daemon's checked python (Start-DaemonPython), which needs a deployed daemon checkout. This real run
+    # executes the scripts of THIS tree, so it passes the pre-r14 `uv run python` launcher explicitly.
+    $realR2 = (Get-Item function:Invoke-BoundedUvProbe).ScriptBlock
+    Set-Item -Path function:script:Invoke-BoundedUvProbe -Value ({ & $realR2 -Launcher @('uv', 'run', 'python') @args }.GetNewClosure())
     $PredictedResourceProbeTimeoutSeconds = 120
     $script:logLines.Clear()
     $map = Invoke-PredictedResourceProbe -RepoDirs @('not-absolute', 'also-not-absolute')
@@ -377,6 +382,7 @@ exit 3
         CheckTrue 'relative path yields an empty resource with a reason' ($map['not-absolute'].predicted_resource -eq '' -and $map['not-absolute'].reason -ne '')
     }
     Check 'temp file removed (real run)' 0 (Get-ProbeInputLeftovers).Count
+    Set-Item -Path function:script:Invoke-BoundedUvProbe -Value $realR2
 
     # --- U: -UvOptions ---------------------------------------------------------------------------
     Write-Host 'U1 — Get-BoundedProbeCommandLine: UvOptions go between `uv run` and `python`; absent = unchanged'

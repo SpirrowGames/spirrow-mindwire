@@ -35,6 +35,10 @@
 
 $ConductorRunKilledExitCode = 6
 $ConductorKillUnconfirmedExitCode = 7
+# Start-DaemonPython refused to start the conductor's Python. The sweep's
+# $SpawnRefusedBeforeStartExitCode (= SPAWN_REFUSED_BEFORE_START_EXIT_CODE in
+# src/spirrow_mindwire/conductor/spawn_refused.py): a launch deferral, no quarantine.
+$ConductorDaemonRefusedExitCode = 15
 # Mirrors src/spirrow_mindwire/conductor/run_budget.py EVENT_KIND_RUN_KILLED (a pytest pins the two).
 $ConductorRunKilledEventKind = 'conductor.run_killed'
 # Mirrors src/spirrow_mindwire/config.py DEFAULT_CONDUCTOR_RUN_HARD_BUDGET_S (a pytest pins the two).
@@ -222,8 +226,19 @@ function Invoke-ConductorBounded {
         # No default: the system temp dir (/tmp on Linux) is shared, and these files carry the
         # full run output. The caller names a directory under its data dir; it is made private here.
         [Parameter(Mandatory)][string]$TempDirectory,
-        [int]$KillGraceMs = $ConductorKillGraceMs
+        [int]$KillGraceMs = $ConductorKillGraceMs,
+        # The daemon layout (deploy/DaemonPython.ps1, dot-sourced by the caller). When set, $FilePath
+        # is ignored and the run is the daemon's checked python.exe with $Arguments, started by
+        # Start-DaemonPython (T-daemon-venv-editable-install-points-at-slot r14). A refused start
+        # (update marker, readiness check, busy lock) is exit $ConductorDaemonRefusedExitCode with a
+        # MINDWIRE_SPAWN_REFUSED_PAYLOAD row: nothing of the role started, so the sweep defers the
+        # launch instead of counting it against the thread.
+        $DaemonLayout = $null
     )
+    if ($null -ne $DaemonLayout) {
+        return Invoke-ConductorBoundedDaemon -Layout $DaemonLayout -Arguments $Arguments `
+            -HardBudgetSeconds $HardBudgetSeconds -WorkingDirectory $WorkingDirectory -KillGraceMs $KillGraceMs
+    }
     Initialize-ConductorPrivateDirectory -Path $TempDirectory
     $stem = Join-Path $TempDirectory ('mindwire-conductor-' + [guid]::NewGuid().ToString('N'))
     $outFile = "$stem.out"
@@ -287,5 +302,70 @@ function Invoke-ConductorBounded {
                 catch { Write-Warning "conductor output file not removed: $f ($($_.Exception.Message))" }
             }
         }
+    }
+}
+
+# The daemon-python half of Invoke-ConductorBounded. Output is read through the pipes
+# Start-DaemonPython opened (asynchronously from the first moment, so > 64 KB never blocks the
+# child), the hard budget is counted from the call, and the kill is the same confirmed tree kill.
+function Invoke-ConductorBoundedDaemon {
+    param(
+        [Parameter(Mandatory)]$Layout,
+        [string[]]$Arguments = @(),
+        [Parameter(Mandatory)][double]$HardBudgetSeconds,
+        [string]$WorkingDirectory = '',
+        [int]$KillGraceMs = $ConductorKillGraceMs
+    )
+    $result = @{ code = $null; lines = @(); killed = $false; confirmed = $true; pid = $null }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $budgetMs = [double]$HardBudgetSeconds * 1000
+    $s = Start-DaemonPython -Layout $Layout -Arguments $Arguments -WorkingDirectory $WorkingDirectory `
+        -VisibleTimeoutSeconds ([int][Math]::Max(1, [Math]::Min(600, $HardBudgetSeconds)))
+    if ($s.Status -ne 'started') {
+        $detail = switch ($s.Status) {
+            'not-ready' { "readiness check failed at the $($s.Check.Stage) stage: $($s.Check.Reason)" }
+            'update-marker-present' { 'state/daemon-update.json is present (see Update marker recovery in deploy/DaemonPython.ps1)' }
+            'lock-busy' { 'the daemon checkout lock is busy' }
+            default { "$($s.Error)" }
+        }
+        $payload = @{ role = 'conductor'; exc_type = 'DaemonPythonRefused'; detail = "$($s.Status): $detail" } | ConvertTo-Json -Compress
+        $result.code = $ConductorDaemonRefusedExitCode
+        $result.lines = @("conductor.daemon_python_refused status=$($s.Status) $detail", "MINDWIRE_SPAWN_REFUSED_PAYLOAD $payload")
+        return $result
+    }
+    $proc = $s.Process
+    $stop = $null
+    try {
+        $result.pid = $proc.Id
+        $leftMs = [int][Math]::Min([double][int]::MaxValue, [Math]::Max(0, $budgetMs - $sw.ElapsedMilliseconds))
+        if (-not $s.KilledUnconfirmedVisibility -and $proc.WaitForExit($leftMs)) {
+            $result.code = $proc.ExitCode
+        }
+        else {
+            $result.killed = $true
+            $stop = Stop-ConductorProcessTree -Process $proc -GraceMs $KillGraceMs
+            $result.confirmed = $stop.confirmed
+            $result.code = if ($stop.confirmed) { $ConductorRunKilledExitCode } else { $ConductorKillUnconfirmedExitCode }
+        }
+        $lines = @()
+        $done = $false
+        try { $done = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($s.StdoutTask, $s.StderrTask), $KillGraceMs) } catch { }
+        foreach ($t in @($s.StderrTask, $s.StdoutTask)) {
+            if ($t.IsCompleted -and -not $t.IsFaulted) { $lines += @(($t.Result -split "`r?`n") | Where-Object { $_ -ne '' }) }
+        }
+        if (-not $done) { $lines += 'WARNING: conductor output streams did not close after exit; output may be incomplete' }
+        if ($result.killed) {
+            $lines += "$ConductorRunKilledEventKind budget_s=$HardBudgetSeconds pid=$($result.pid)"
+            if (-not $result.confirmed) {
+                $lines += ("conductor.run_kill_unconfirmed pid=$($result.pid) survivors=" +
+                           ((@($stop.survivors) -join ',')) + " listed=$($stop.listed)")
+            }
+        }
+        $result.lines = $lines
+        return $result
+    }
+    finally {
+        try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch { }
+        $proc.Dispose()
     }
 }

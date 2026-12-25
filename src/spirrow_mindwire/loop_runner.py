@@ -144,6 +144,7 @@ from .config import (
     resolve_tierc_rules_snapshot_dir,
     resolve_turn_ref_snapshot_dir,
 )
+from .daemon_env import daemon_venv_env_leaks
 from .decider.annotation import ANNOTATING_TIERC_MODES
 from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
@@ -2185,6 +2186,25 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    if args.mode == "conductor":
+        # T-daemon-venv-editable-install-points-at-slot r14: the wrappers strip the venv-selecting
+        # variables before starting the daemon (deploy/DaemonPython.ps1 Remove-DaemonVenvEnv). If
+        # any survived, every agent turn this conductor spawns would inherit the daemon venv, so
+        # refuse before anything is spawned: exit 13 (check=config), a launch the sweep reverts.
+        leaks = daemon_venv_env_leaks()
+        if leaks:
+            refused = PreflightError(
+                "the daemon venv is selectable from this process's environment "
+                f"({', '.join(leaks)}); start the conductor through deploy/run-conductor.ps1",
+                check="config",
+            )
+            emit_preflight_refused_payload(refused)
+            logger.error(
+                "preflight refused exit=%d check=config: %s",
+                PREFLIGHT_REFUSED_EXIT_CODE,
+                refused.detail,
+            )
+            sys.exit(PREFLIGHT_REFUSED_EXIT_CODE)
     try:
         settings = load_settings()
     except Exception as exc:
