@@ -142,6 +142,43 @@ PLAYBOOK: dict[str, Play] = {
         Who.DIRECT,
         _LOG + " でその run の終わり方 (timeout・例外・予算切れ) を確かめ、" + _RELAUNCH,
     ),
+    # T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957 Obj-2-5): the last
+    # launch on this head spawned nothing because the session board claim did not clear. The
+    # holders are listed sorted by uuid; one step for the whole stop, the safe side first: any
+    # live holder → do not close; any unknown or no holder → check liveness; all dead → the
+    # recovery steps, row by row, with Takahito's ruling. The ledger never decides a row is an
+    # orphan (ADR-2026-12-08-27 keeps liveness and recovery out of it).
+    "park_claim_dup_alive": Play(
+        "前の起動の session board 行が残っていて、起動が duplicate で止められた"
+        " (起動を拒否された時点で holder は動いていた: {holders})",
+        Who.DIRECT,
+        "行を閉じない。今も動いているかを含め、state/conductor-inflight.json と"
+        "その holder のプロセスが固まっていないかを確かめる。"
+        "終われば次の backoff で自動的に再開する",
+    ),
+    "park_claim_dup_unknown": Play(
+        "前の起動の session board 行が残っていて、起動が duplicate で止められた"
+        " (起動を拒否された時点で holder の生死が分からなかった: {holders})",
+        Who.DIRECT,
+        "holder の生存を確かめる (T-close-orphan-board-rows-2026-12-20b msg-12948 の"
+        "条件 2・3: プロセスが無いこと、1800s を過ぎたこと。mindwire session-board-audit で"
+        "行の一覧と分類を見る)。そのうえで msg-12948 の 3 条件をすべて 1 行ずつ確かめ、"
+        "満たした行だけ、Takahito の裁定を得て (msg-12108) その手順で閉じる",
+    ),
+    "park_claim_dup_dead": Play(
+        "前の起動の session board 行が残っていて、起動が duplicate で止められた"
+        " (起動を拒否された時点で holder のプロセスは無かった: {holders})",
+        Who.TAKAHITO,
+        "表示した各行について T-close-orphan-board-rows-2026-12-20b msg-12948 の 3 条件を"
+        "1 行ずつ確かめる。満たした行だけ、Takahito の裁定を得て (msg-12108) その手順で閉じる。"
+        "閉じれば次の backoff で自動的に再開する",
+    ),
+    "park_claim_other": Play(
+        "session board の claim が通らず、起動できなかった (verdict: {verdict})",
+        Who.DIRECT,
+        _LOG + " の session_board.claim の行を確かめる。原因が解ければ次の backoff で"
+        "自動的に再開する",
+    ),
     "park_stalled": Play(
         "同じ head で起動を繰り返したため conductor が駐機した",
         Who.DIRECT,
@@ -392,6 +429,10 @@ DETAIL_WORDS: dict[str, str] = {
     "round_cap": "1 回の実行のラウンド上限に達した",
     "empty_thread": "スレッドに msg が無い",
     "ci_wait": "CI 待ち",
+    # A session board claim verdict other than ``duplicate`` (``session_board.ClaimVerdict``).
+    "stale_read": "board の一覧が書き込みに追いついていない",
+    "undeclared": "開始の行が board に入ったか確かめられない",
+    "unreadable": "board の一覧を読めなかった",
     # Why a shared clone is parked (``clone_guard.DirtyCloneReason``).
     "dirty_tree": "未 commit の変更がある",
     "op_in_progress": "merge / rebase などの途中",

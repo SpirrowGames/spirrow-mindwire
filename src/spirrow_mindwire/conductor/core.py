@@ -128,6 +128,7 @@ from ..precedents import (
     parse_precedents_marker,
     read_snapshot,
 )
+from ..relay.core import drop_relay_messages
 from ..repo_projects import PrProject, RepoProjectMap
 from ..routing import (
     GuardIClosure,
@@ -4290,7 +4291,10 @@ class Conductor:
         messages = result.get("messages", []) if isinstance(result, dict) else []
         self._thread_tags = _thread_tags(result)
         self._thread_owner = _thread_owner(result)
-        return [m for m in messages if isinstance(m, dict)]
+        # W-2 (T-role-sessions-cannot-post-to-related-threads v0.10): a stored relay report never
+        # takes part in progress, so the head handoff stays the one before it. Independent of any
+        # current relay setting (tests/test_relay_core.py::test_is_relay_independent_of_settings).
+        return drop_relay_messages([m for m in messages if isinstance(m, dict)])
 
     async def _fire_pr_gate(self, pr_ref: str) -> tuple[RelayRoute, dict[str, Any]]:
         """Fire the Tier B naysayer review on ``pr_ref`` and take back its verdict (PR-2b-2).
@@ -6279,12 +6283,30 @@ class Conductor:
 
         The stop line names the board's verdict (``claim_verdict=``) so the sweep's notice says
         why the claim failed, and on a duplicate the first holder's uuid (``claim_holder=``), the
-        row an operator would look at. Both are closed-vocabulary tokens: an enum value and a
-        uuid4 string. The private token is never on the line (pinned by
+        row an operator would look at. T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955
+        item 3): a duplicate also carries every holder with its class (``claim_holders=``, see
+        :func:`_claim_holders_token`), which the sweep records in ``head_skip.json`` for the stop
+        board's reason. The verdict is a :class:`ClaimVerdict` value; the holder is the
+        identifier as :func:`session_board.normalize_holder` leaves it (``[0-9A-Za-z-]{1,64}``,
+        or ``?`` for an unsafe one, pinned by
+        tests/test_conductor_session_board_wiring.py::test_unsafe_first_holder_cannot_split_the_stop_line).
+        The private token is never on the line (pinned by
         tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
         """
+        from .session_board import normalize_holder
+
         claim = refused.claim
-        holder = claim.holders[0] if claim.holders else None
+        # Round-4 gate (Obj-4-1): the first holder goes through the same normalization as
+        # ``claim_holders=``, so a whitespace or newline in it reads ``?`` and cannot split the
+        # stop line before the plural token (pinned by tests/test_conductor_session_board_wiring.py
+        # ::test_unsafe_first_holder_cannot_split_the_stop_line).
+        holder = (
+            normalize_holder(
+                claim.holders[0], claim.holder_classes[0] if claim.holder_classes else None
+            )[0]
+            if claim.holders
+            else None
+        )
         return self._stop(
             rounds,
             StopReason.CLAIM_REFUSED,
@@ -6293,6 +6315,7 @@ class Conductor:
             forced_saveable,
             claim_verdict=claim.verdict.value,
             claim_holder=holder,
+            claim_holders=_claim_holders_token(claim),
         )
 
     def _stop(
@@ -6308,6 +6331,7 @@ class Conductor:
         blocked_target: str | None = None,
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
+        claim_holders: str | None = None,
         detail: str | None = None,
         relay_post_failed: bool = False,
     ) -> ConductorOutcome:
@@ -6330,7 +6354,7 @@ class Conductor:
             detail = resolved.value if resolved is not None else None
         elif detail not in {d.value for d in DETAILS_BY_REASON[reason]}:
             raise ValueError(f"detail {detail!r} is not a detail of reason {reason.value!r}")
-        # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
+        # ``claim_verdict=`` / ``claim_holder=`` / ``claim_holders=`` only on CLAIM_REFUSED (see
         # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
         # after ``last_msg=``: the wrapper reads each ``key=`` with its own match
@@ -6342,7 +6366,7 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
@@ -6351,6 +6375,7 @@ class Conductor:
             f" blocked_target={blocked_target}" if blocked_target else "",
             f" claim_verdict={claim_verdict}" if claim_verdict else "",
             f" claim_holder={claim_holder}" if claim_holder else "",
+            f" claim_holders={claim_holders}" if claim_holders else "",
             f" detail={detail}" if detail else "",
             f" {RELAY_POST_FAILED}=1" if relay_post_failed else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
@@ -6467,6 +6492,30 @@ class RelayPostFailedError(SystemExit):
 
         super().__init__(RELAY_POST_FAILED_EXIT_CODE)
         self.detail = detail
+
+
+def _claim_holders_token(claim: SessionClaim) -> str | None:
+    """Every holder of a refused claim as ``<uuid>:<class>`` joined by ``,`` (no whitespace).
+
+    T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957 Obj-2-5): the stop
+    board names each holder with its class (``local_alive`` / ``local_dead`` / ``unknown``), and a
+    holder is first passed through :func:`~.session_board.normalize_holder`, so a missing or
+    unknown class reads ``unknown`` and an identifier that cannot be carried safely reads ``?``
+    with its class kept. Board order is kept here; the reader sorts. ``None`` when there is no
+    holder. The value therefore reads as one token. The private token is never part of it.
+    Pinned by tests/test_claim_refusal_reason.py::test_stop_line_carries_every_holder_with_its_class
+    and ::test_holder_survives_the_transport_boundary.
+    """
+    from .session_board import normalize_holder
+
+    if not claim.holders:
+        return None
+    classes = claim.holder_classes
+    parts = []
+    for i, holder in enumerate(claim.holders):
+        safe_uuid, klass = normalize_holder(holder, classes[i] if i < len(classes) else None)
+        parts.append(f"{safe_uuid}:{klass}")
+    return ",".join(parts)
 
 
 class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an error
