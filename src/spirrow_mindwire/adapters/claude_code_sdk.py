@@ -510,8 +510,8 @@ class ClaudeCodeSdkAdapter:
         # off: the options are exactly what they were before (pinned by
         # ``tests/test_m9i_job_launcher_entry.py::test_adapter_off_keeps_cli_path``). An
         # explicit ``"on"`` that cannot be used raises before any client is built, so the
-        # default CLI is never started instead (pinned by
-        # ``tests/test_m9i_job_launcher_entry.py::test_adapter_on_missing_launcher_starts_nothing``).
+        # default CLI is never started instead (pinned by ``tests/test_m9i_job_launcher_entry.py::
+        # test_adapter_on_missing_launcher_starts_nothing``).
         self._job_launcher = job_launcher
         self._job_launcher_path = job_launcher_path
         # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
