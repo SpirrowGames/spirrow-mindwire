@@ -475,14 +475,23 @@ class RemoteTurnDriver:
         author: str,
         role: str,
         payload: Mapping[str, Any],
+        before_create: Callable[[str], None] | None = None,
     ) -> StepOutcome:
         """Save ``creating`` first, then create (v3 §1). A save that fails raises before any
         request exists (fail-closed). An unanswered create stays ``creating``; the next tick's
-        :meth:`step` withdraws it."""
+        :meth:`step` withdraws it.
+
+        ``before_create`` (4c-3b) is called with the minted request id before anything is
+        saved or sent; it records the ledger entry and the inflight row (order ledger ->
+        inflight -> request). If it raises, nothing is saved and no request is created. Pinned
+        by ``tests/test_executor_remote_dispatch.py::test_hook_failure_sends_no_request``."""
         if self._store.load() is not None:
             raise RuntimeError("a remote turn is already in flight; step it first")
+        request_id = self._new_id()
+        if before_create is not None:
+            before_create(request_id)
         rec = InflightRemote(
-            request_id=self._new_id(),
+            request_id=request_id,
             project=project,
             thread_id=thread_id,
             executor=executor,
