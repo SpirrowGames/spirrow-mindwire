@@ -2672,7 +2672,14 @@ class Conductor:
         The synchronous PUT runs in a worker thread, so other coroutines on the loop keep
         progressing while it waits. Pinned by
         tests/test_ownership_push.py::test_conductor_push_ownership_sends_routed_head and
-        ::test_conductor_push_ownership_does_not_block_the_loop.
+        ::test_conductor_push_ownership_does_not_block_the_loop; the call on the routing path is
+        pinned by tests/test_conductor_core.py::
+        test_conductor_run_pushes_each_routed_head_and_failure_keeps_routing.
+
+        Trade-off kept on purpose (PR-gate round 3 advisory 4): the round awaits this call
+        before it acts on its route, so a slow dashboard adds to that round's latency. The httpx
+        timeout bounds each network operation, not the whole PUT. That latency has not been
+        measured yet; measure it before adding background delivery.
         """
         if self._ownership_pusher is None or not messages:
             return

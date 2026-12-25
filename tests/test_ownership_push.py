@@ -387,6 +387,17 @@ def test_b_output_matches_the_reviewing_example() -> None:
             ),
         ),
         ("T-example-human", lambda e: msg(e["msg_id"], "Heisenberg", "done\nNEXT: human")),
+        # PR-gate round 3 advisory 5: blocked and unread are generated too, not round-tripped.
+        (
+            "T-example-blocked",
+            lambda e: msg(
+                e["msg_id"],
+                "Heisenberg",
+                "waiting\nBLOCKED-ON: pr SpirrowGames/spirrow-mindwire#1\nNEXT: Bohr",
+            ),
+        ),
+        # a tail whose content is not a string: #704 fails the read the same way every retry
+        ("T-example-unread", lambda e: {"msg_id": e["msg_id"], "author": "Bohr", "content": None}),
     ],
 )
 def test_b_output_matches_the_generated_examples(thread_id: str, make: Any) -> None:
@@ -618,3 +629,43 @@ def test_routing_pusher_from_env_none_without_url_or_sweep(tmp_path: Path) -> No
     pusher = ownership_push.routing_pusher_from_env(sweep, url)
     assert pusher is not None
     assert pusher.projects == frozenset(["spirrow-mindwire"])
+
+
+# --- round 3: listings that must not count as whole ---------------------------------------------
+
+
+class _ListingMcp:
+    def __init__(self, listing: dict[str, Any], threads: dict[str, Any]) -> None:
+        self.listing = listing
+        self.threads = threads
+        self.reads: list[str] = []
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == "chatroom_list_threads":
+            return self.listing
+        self.reads.append(arguments["thread_id"])
+        return self.threads[arguments["thread_id"]]
+
+
+@pytest.mark.parametrize(
+    ("items", "total"),
+    [([], False), ([{"thread_id": "T-a", "last_msg_id": "msg-1"}], True)],
+)
+def test_boolean_total_is_not_a_count(items: list[dict[str, Any]], total: bool) -> None:
+    mcp = _ListingMcp({"items": items, "total": total}, {"T-a": payload(msg("msg-1", "Bohr", "x"))})
+    result = asyncio.run(scan(mcp, ["p"], lambda: ROSTER, clock=Clock()))
+    assert not result.complete
+    assert result.incomplete == [f"list_not_whole:p:{len(items)}/{total}"]
+    assert result.records == []
+
+
+def test_duplicate_listing_row_is_skipped_and_incomplete() -> None:
+    row = {"thread_id": "T-a", "last_msg_id": "msg-1"}
+    mcp = _ListingMcp(
+        {"items": [row, dict(row)], "total": 2}, {"T-a": payload(msg("msg-1", "Bohr", "x"))}
+    )
+    result = asyncio.run(scan(mcp, ["p"], lambda: ROSTER, clock=Clock()))
+    assert not result.complete
+    assert result.incomplete == ["list_row_duplicate:p/T-a"]
+    assert len(result.records) == 1
+    assert mcp.reads == ["T-a"]

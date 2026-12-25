@@ -241,15 +241,22 @@ async def scan(
         if not isinstance(items, list):
             result.incomplete.append(f"list_malformed:{project}")
             continue
-        if len(items) >= LIST_LIMIT or not isinstance(total, int) or len(items) != total:
+        # ``type(total) is int``: bool subclasses int, so ``total: false`` must not pass.
+        if len(items) >= LIST_LIMIT or type(total) is not int or len(items) != total:
             result.incomplete.append(f"list_not_whole:{project}:{len(items)}/{total}")
             continue
+        seen: set[str] = set()
         for item in items:
             thread_id = item.get("thread_id") if isinstance(item, dict) else None
             if not _is_id(thread_id):
                 result.incomplete.append(f"list_row_malformed:{project}")
                 continue
             assert isinstance(thread_id, str)
+            if thread_id in seen:
+                # one record per thread: a repeated row is skipped and the scan is not whole
+                result.incomplete.append(f"list_row_duplicate:{project}/{thread_id}")
+                continue
+            seen.add(thread_id)
             if is_skipped_thread(thread_id):
                 last = item.get("last_msg_id")
                 if not _is_id(last):

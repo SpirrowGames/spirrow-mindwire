@@ -3603,3 +3603,59 @@ async def test_merge_wait_gate_stop_posts_no_unrouted_notice() -> None:
     outcome = await _conductor(mcp, disp, orchestrator=gate).run()
     assert outcome.stop_reason is StopReason.MERGE_WAIT
     assert _conductor_relay_posts(mcp) == []
+
+
+# --------------------------------------------------------------------------- #
+# B5: the ownership push on the real routing path (T-conductor-pushes-ownership-evidence)
+# --------------------------------------------------------------------------- #
+
+
+async def _round_trip_with_pusher(putter: Any) -> tuple[Any, _ScriptedDispatcher, Any]:
+    from spirrow_mindwire.ownership_push import RoutingPusher
+
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="design proposal\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["critique\n\nNEXT: human"]})
+    pusher = None if putter is None else RoutingPusher(["spirrow-mindwire"], "http://m", putter)
+    conductor = Conductor(
+        mcp=mcp,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        max_rounds=40,
+        ownership_pusher=pusher,
+    )
+    return await conductor.run(), disp, pusher
+
+
+@pytest.mark.anyio
+async def test_conductor_run_pushes_each_routed_head_and_failure_keeps_routing() -> None:
+    from spirrow_mindwire.ownership_push import PutResult
+
+    urls: list[str] = []
+
+    def ok(url: str, body: dict[str, Any]) -> PutResult:
+        urls.append(url)
+        return PutResult(200)
+
+    failed: list[str] = []
+
+    def down(url: str, body: dict[str, Any]) -> PutResult:
+        failed.append(url)
+        return PutResult(None, "down")
+
+    base, base_disp, _ = await _round_trip_with_pusher(None)
+    sent, sent_disp, _ = await _round_trip_with_pusher(ok)
+    lost, lost_disp, lost_pusher = await _round_trip_with_pusher(down)
+
+    # one PUT per routed head, keyed by that head: Bohr's m1, then Einstein's reply m2
+    prefix = "http://m/v1/ownership/spirrow-mindwire/T-cond/"
+    assert urls == [prefix + "m1", prefix + "m2"]
+    # a failed send stops further sends for the run, and changes no routing outcome
+    assert failed == [prefix + "m1"]
+    assert lost_pusher.stopped
+    for outcome, disp in ((sent, sent_disp), (lost, lost_disp)):
+        assert outcome.stop_reason is base.stop_reason is StopReason.HUMAN
+        assert disp.spawns == base_disp.spawns == [(Role.NAYSAYER, "Einstein")]
+        assert [r for r, _ in disp.dispatches] == [r for r, _ in base_disp.dispatches]
