@@ -68,6 +68,7 @@ from __future__ import annotations
 import enum
 import logging
 import os
+import re
 import secrets
 import stat
 import uuid
@@ -107,6 +108,28 @@ END_ATTEMPTS = 2
 HOLDER_LOCAL_ALIVE = "local_alive"
 HOLDER_LOCAL_DEAD = "local_dead"
 HOLDER_UNKNOWN = "unknown"
+#: The three holder classes above, the closed set every producer and reader of a holder uses.
+HOLDER_CLASSES = frozenset({HOLDER_LOCAL_ALIVE, HOLDER_LOCAL_DEAD, HOLDER_UNKNOWN})
+#: The identifier written for a holder whose own identifier cannot be carried safely.
+HOLDER_UUID_INVALID = "?"
+_HOLDER_UUID_RE = re.compile(r"[0-9A-Za-z-]{1,64}")
+
+
+def normalize_holder(uuid: object, klass: object) -> tuple[str, str]:
+    """One holder as ``(uuid, class)`` that is safe to carry in a ``<uuid>:<class>,...`` token.
+
+    T-stall-ledger-shows-symptoms-not-roots (PR-gate #722 round 2). A holder is never dropped, so
+    its class is never lost: an identifier that is not a uuid-like token (whitespace, ``:``, ``,``,
+    anything else) becomes :data:`HOLDER_UUID_INVALID`, and a class outside
+    :data:`HOLDER_CLASSES` becomes :data:`HOLDER_UNKNOWN`. The conductor applies it before writing
+    the stop line and the head-skip CLI and stall ledger apply it again on reading. Pinned by
+    tests/test_claim_refusal_reason.py::test_holder_survives_the_transport_boundary.
+    """
+    # ``fullmatch``, not ``match`` with ``$``: ``$`` accepts a final newline (gate round 3).
+    ok = isinstance(uuid, str) and _HOLDER_UUID_RE.fullmatch(uuid) is not None
+    uuid_s = uuid if ok and isinstance(uuid, str) else HOLDER_UUID_INVALID
+    klass_s = klass if isinstance(klass, str) and klass in HOLDER_CLASSES else HOLDER_UNKNOWN
+    return uuid_s, klass_s
 
 
 #: Characters of a claim-line value (state root, host) written as-is; everything else (a space in
@@ -744,9 +767,11 @@ __all__ = [
     "END_REASON_DUPLICATE",
     "END_REASON_OPERATOR_RECOVERED",
     "END_REASON_RUN_ENDED",
+    "HOLDER_CLASSES",
     "HOLDER_LOCAL_ALIVE",
     "HOLDER_LOCAL_DEAD",
     "HOLDER_UNKNOWN",
+    "HOLDER_UUID_INVALID",
     "ROW_OPEN_CLEANUP_INCOMPLETE",
     "ROW_OPEN_END_UNCONFIRMED",
     "ROW_OPEN_EXIT_UNCONFIRMED",

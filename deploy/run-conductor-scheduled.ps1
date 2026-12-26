@@ -1433,7 +1433,11 @@ function Invoke-HeadSkipCommitTerminal {
         [string]$ThreadId,
         [string]$StopReason,
         [string]$HeadMsgId,
-        [string]$StateFilePath
+        [string]$StateFilePath,
+        # T-stall-ledger-shows-symptoms-not-roots: a `claim_refused` run's verdict and holders
+        # (stop line `claim_verdict=` / `claim_holders=`). The CLI keeps them only on that reason.
+        [string]$ClaimVerdict = '',
+        [string]$ClaimHolders = ''
     )
 
     $decideScript = Join-Path $repoRoot "scripts\head_skip_decide.py"
@@ -1448,6 +1452,8 @@ function Invoke-HeadSkipCommitTerminal {
         reason      = $StopReason
         head_msg_id = $HeadMsgId
     }
+    if ($ClaimVerdict) { $payload.claim_verdict = $ClaimVerdict }
+    if ($ClaimHolders) { $payload.claim_holders = $ClaimHolders }
     $payloadJson = ConvertTo-Json -InputObject $payload -Depth 4 -Compress
 
     # `--payload-file`, never inline `--payload` (see Invoke-HeadSkipCommitLaunch). Fail-open on
@@ -3345,7 +3351,7 @@ function Get-ConductorVerdict {
 
     $line = $Output | Where-Object { $_ -match 'conductor stopped:' } | Select-Object -Last 1
     $verdict = @{ reason = $null; rounds = $null; last_msg = $null; error_code = $null; blocked_target = $null
-                  claim_verdict = $null; claim_holder = $null; detail = $null }
+                  claim_verdict = $null; claim_holder = $null; claim_holders = $null; detail = $null }
     if (-not $line) { return $verdict }
     if ($line -match 'reason=(\S+)') { $verdict.reason = $Matches[1] }
     if ($line -match 'error_code=(\S+)') { $verdict.error_code = $Matches[1] }
@@ -3358,6 +3364,9 @@ function Get-ConductorVerdict {
     if ($line -match '(^|\s)blocked_target=(\S+)') { $verdict.blocked_target = $Matches[2] }
     if ($line -match '(^|\s)claim_verdict=(\S+)') { $verdict.claim_verdict = $Matches[2] }
     if ($line -match '(^|\s)claim_holder=(\S+)') { $verdict.claim_holder = $Matches[2] }
+    # T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3): every holder of a refused
+    # duplicate claim with its class, `<uuid>:<class>,...`, handed to commit-terminal as is.
+    if ($line -match '(^|\s)claim_holders=(\S+)') { $verdict.claim_holders = $Matches[2] }
     # `detail=` (msg-11624 D1, PR-A receiving side): copied only when the token matches the same
     # rule as stop_detail.DETAIL_TOKEN_RE (`^[a-z_]{1,40}$`); anything else leaves it $null, so a
     # malformed value never reaches a card or a log key. Pinned by tests/Test-SweepHeadCache.ps1.
@@ -9881,7 +9890,8 @@ try {
         # measured on T-human-outage-degrade-close-only. Every other reason clears the state.
         $terminalResult = Invoke-HeadSkipCommitTerminal -ThreadId $thread `
             -StopReason $verdict.reason -HeadMsgId $verdict.last_msg `
-            -StateFilePath $headSkipStatePath
+            -StateFilePath $headSkipStatePath `
+            -ClaimVerdict "$($verdict.claim_verdict)" -ClaimHolders "$($verdict.claim_holders)"
         if (-not $terminalResult.ok) {
             Write-Log "head_skip commit-terminal FAILED for $($cand.key) — $($terminalResult.error) (sweep CONTINUES: the thread stays on the ordinary backoff)"
         }
