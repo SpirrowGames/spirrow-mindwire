@@ -1250,3 +1250,78 @@ def test_claim_refused_after_a_naysayer_go_leaves_its_stop_line_and_posts_nothin
     assert " last_msg=m1 " in line
     assert line.endswith(" detail=claim_refused")
     assert "go_gate_to_human" not in line
+
+
+# --- T48 identity claim gate wiring (design v6, msg-13874) ---------------------------------
+
+
+class _ClaimMcp:
+    def __init__(self, answer: Any) -> None:
+        self.answer = answer
+        self.calls: list[str] = []
+
+    async def __call__(self, name: str, args: dict[str, Any]) -> Any:
+        self.calls.append(name)
+        return self.answer
+
+
+class _OpenClaimGuard:
+    def secure_dir(self, path: Any) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+
+    def verify_dir(self, path: Any) -> None:
+        pass
+
+    def verify_file(self, path: Any) -> None:
+        pass
+
+
+def _identity_gate(tmp_path: Any, answer: Any, *, enabled: bool = True) -> tuple[Any, _ClaimMcp]:
+    from spirrow_mindwire.identity.claim_gate import IdentityClaimGate, IdentityClaimStore
+
+    mk = _ClaimMcp(answer)
+    store = IdentityClaimStore(tmp_path, guard=_OpenClaimGuard(), sync_dir=lambda p: None)
+    return IdentityClaimGate(enabled=enabled, store=store, call_tool=mk), mk
+
+
+def _run_with_identity_gate(chat: _Chatroom, disp: Any, gate: Any) -> Any:
+    import asyncio
+
+    conductor = Conductor(
+        mcp=chat,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        identity_claim_gate=gate,
+    )
+    return asyncio.run(conductor.run())
+
+
+def test_identity_claim_refused_spawns_nothing_and_stops_claim_refused(tmp_path: Any) -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    gate, mk = _identity_gate(tmp_path, {"state": "refused"})
+    outcome = _run_with_identity_gate(chat, disp, gate)
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+    assert disp.spawns == []
+    assert chat.posts == []
+    assert mk.calls == ["identity_claim"]
+
+
+def test_identity_claim_active_spawns(tmp_path: Any) -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    gate, mk = _identity_gate(tmp_path, {"state": "active", "claim_id": "c-1"})
+    _run_with_identity_gate(chat, disp, gate)
+    assert (Role.IMPLEMENTER, "Heisenberg", None) in disp.spawns
+    assert "identity_release" not in mk.calls
+
+
+def test_identity_claim_disabled_gate_calls_nothing(tmp_path: Any) -> None:
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    gate, mk = _identity_gate(tmp_path, {"state": "refused"}, enabled=False)
+    _run_with_identity_gate(chat, disp, gate)
+    assert mk.calls == []
+    assert (Role.IMPLEMENTER, "Heisenberg", None) in disp.spawns
