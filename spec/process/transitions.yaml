@@ -501,6 +501,13 @@ rows:
 # has neither `maps_to` nor `retired` (a plain-string entry counts as pending until converted):
 #   pending := partial == true OR (no maps_to AND no retired)   (msg-14100; Einstein advisory 1 on msg-14100)
 # `verified: false` is a separate mark and does not affect the count.
+# `maps_to` rules (msg-14168, Einstein advisory 1 on msg-14168): a non-empty list, and every element
+# is the id of a row in this file. Prose goes in `note`, never in `maps_to`.
+# `pending` vs SC-1 (Einstein advisory 2 on msg-14168): `pending` counts entries whose mapping is
+# undecided or only partly decided; SC-1 (evidence.yaml, members = entries carrying
+# `switch_blocker: SC-1`) is an unresolved condition that blocks the switch. An entry can be
+# not-pending and still block the switch; pending == 0 does not permit the switch while SC-1 is
+# not released.
 old_rule_map:
   OLD-GUARD-I:
     maps_to: [T-DESIGN-GO, T-DESIGN-RULING]
@@ -518,7 +525,28 @@ old_rule_map:
   OLD-G3-DECIDER-VETO:
     maps_to: [T-TIERC-DECLARED, T-UNKNOWN]
     note: "T-TIERC-DECLARED: Decider CONFIRMED is a structured Tier-C source; whether EV-TIER-C-DECLARATION lists it is open with T-tierc-declaration-structured-field. T-UNKNOWN: Decider consultation not shown for this head (D-5). Both stop at a person, as today."
-  OLD-ADMISSION: pending (split per R-row first)
+  OLD-ADMISSION:
+    maps_to: [T-GATE-SAME-HEAD, T-PR-OPENED, T-FIX-PUSHED]  # decided R rows only (R6, R7)
+    partial: true  # 11 of 13 R rows undecided; the parent counts once, r_rows are not counted (turn C15)
+    note: >-
+      Split per R row of rules-inventory.yaml OLD-ADMISSION r_rows (turn C15 draft, proposer to
+      confirm). Undecided rows stay `pending` here; the new table has no pre-gate CI or
+      mergeability rows (CI enters at merge eligibility, ADR-16), so their destination is a design
+      decision, not a transcription.
+    r_rows:
+      R0-OVERRIDE: {pending: "human re-nomination; whether it is EV-HUMAN-RULING (T-HUMAN-RULING-RESUME) is undecided"}
+      R1a: {pending: "DEFER on empty rollup before the gate; no pre-gate CI wait row"}
+      R1b: {pending: "INVOKE after the empty-rollup race cap; depends on R1a"}
+      R1c: {pending: "CONFLICTING head -> implementer; no mergeability row"}
+      R1d: {pending: "CONFLICTING head already routed -> human; no mergeability row"}
+      R2: {pending: "DEFER while CI incomplete before the gate; no pre-gate CI wait row"}
+      R3: {pending: "CI incomplete over cap -> human; no pre-gate CI row"}
+      R4: {pending: "first red before the gate -> implementer; T-MERGE-INELIG-CI applies only after APPROVE"}
+      R5: {pending: "second red before the gate -> human; same as R4"}
+      R6: {maps_to: [T-GATE-SAME-HEAD], note: "same as OLD-R6-ROUTE"}
+      R7: {maps_to: [T-PR-OPENED, T-FIX-PUSHED], verified: false, note: "the gate is invoked on a head new to the gate; today R7 also requires CI green first — a D-6 replay difference (gate may run earlier), not a human-approval transition"}
+      R1e: {pending: "mergeability UNKNOWN within cap -> DEFER; no mergeability row"}
+      R1f: {pending: "mergeability UNKNOWN past cap -> human; no mergeability row"}
   OLD-R6-ROUTE:
     maps_to: [T-GATE-SAME-HEAD]
   OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIG-* (per-kind split pending)
@@ -529,7 +557,8 @@ old_rule_map:
   OLD-SELF-HANDOFF:
     retired: "as a rule: the next actor comes from the row, not from NEXT (D-2/D-3), so a NEXT naming its own author selects nothing; it is logged as a NEXT disagreement (EV-AUDIT-ROW, msg-12137 §4). Loop limits stay with T-RESOURCE-STALL."
   OLD-CONTINUE:
-    maps_to: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
+    maps_to: [T-UNKNOWN]
+    note: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
     switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
   OLD-STOP-DONE:
     maps_to: [T-POST-MERGE-DONE]
@@ -538,7 +567,8 @@ old_rule_map:
   OLD-BLOCKED-ON:
     maps_to: [T-WAIT-ARM, T-WAIT-FIRED]
   OLD-HUMAN-TASK:
-    maps_to: "T-UNKNOWN until a structured work-by-hand field exists (the three-line body form is retired as an input, D-3). It stops at a person as today; only the hold kind differs (unknown_evidence instead of operator work) — a D-6 replay difference to classify."
+    maps_to: [T-UNKNOWN]
+    note: "T-UNKNOWN until a structured work-by-hand field exists (the three-line body form is retired as an input, D-3). It stops at a person as today; only the hold kind differs (unknown_evidence instead of operator work) — a D-6 replay difference to classify."
     switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
   OLD-CONTROL-STATE:
     maps_to: [T-RESOURCE-STALL, T-UNKNOWN]
