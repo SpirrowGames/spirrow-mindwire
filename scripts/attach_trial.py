@@ -1,0 +1,389 @@
+"""Offline trial harness: today's prompt vs first-call attachments (PR-3 prime, msg-13977 v2).
+
+Thread ``T-naysayer-reads-the-repo-read-only``. Nothing here posts to GitHub or the chatroom and
+nothing is wired into the gate (msg-13977 advisory 7). Results go to local files only, under
+``--results`` (default ``.git/mindwire-scratch/attach_trial``).
+
+Subcommands, run per case in this order:
+
+``build CASE.json``
+    Rebuilds both prompts for the case — ``today`` (the case's own messages) and ``attached``
+    (the same messages plus the first-call attachments from
+    :mod:`spirrow_mindwire.naysayer.attach`) — measures each finished prompt, and writes
+    ``<case>/<mode>.prompt.json`` and ``<case>/measure.json``. A mode whose prompt is over the
+    Codex limit even with no attachments is ``not_comparable`` and gets no prompt file
+    (Obj-9-2). The case's ``expected`` block (the defect a LATE case should find, with file and
+    line) is written to ``<case>/expected.json`` BEFORE any reply exists, and is never
+    overwritten (advisory 6).
+
+``send CASE_ID MODE``
+    Sends ``<case>/<mode>.prompt.json`` once through Lexora (``--model``, default
+    ``naysayer``) and writes ``<mode>.reply.json`` with the content, wall time and usage. The
+    same call shape the gate uses; one call per mode, no re-ask (Obj-9-1).
+
+``score CASE_ID``
+    Reads each ``<mode>.reply.json``. A reply carrying a ``mindwire:read-request v1`` block is
+    ``not_finished`` and its verdict is not used; the requests are counted by kind. Writes
+    ``<case>/score.json``. Wrong-blocking / LATE-defect judgements are entered by hand in
+    ``<mode>.judgement.json`` (``wrong_blockings``, ``unverified``, ``late_defect``:
+    ``blocking|advisory|not_found``) against ``expected.json`` and the same criteria for both modes.
+
+``summarize``
+    Aggregates every scored case. Completion counts are per mode over all cases; the
+    wrong-blocking and LATE comparison is reported only over cases where BOTH modes finished
+    (msg-13978 advisory 1), and LATE ``not_finished`` is kept apart from ``not_found``.
+
+CASE.json::
+
+    {"case_id": "...", "kind": "pr_gate|design_review",
+     "git_dir": "...", "sha": "<40 hex>",
+     "messages": [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}],
+     "spans": [{"path": "...", "start": 1, "end": 9, "priority": "CHANGED_UNIT"}],
+     "symbols": ["changed_name"], "reference_texts": ["...design-review messages..."],
+     "adr_index_root": "<repo root holding spec/adr_index.yaml>",
+     "expected": {"defect": "...", "path": "...", "line": 1}}
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+import time
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from spirrow_mindwire.lexora.client import ChatMessage, LexoraClient
+from spirrow_mindwire.naysayer import attach as at
+from spirrow_mindwire.naysayer.adr_index import load_adr_entries
+from spirrow_mindwire.naysayer.repo_read import RepoReader, RepoSource
+
+MODES = ("today", "attached")
+DEFAULT_RESULTS = Path(".git") / "mindwire-scratch" / "attach_trial"
+
+
+def _dump(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+
+
+def _load(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def case_dir(results: Path, cid: str) -> Path:
+    """The case's directory under ``results``; a case id that is not one safe path component
+    (no separators, no ``..``, not absolute) or that resolves outside ``results`` is refused."""
+    if not isinstance(cid, str) or not _SAFE_ID.fullmatch(cid) or ".." in cid:
+        raise SystemExit(f"unsafe case id: {cid!r}")
+    out = (results / cid).resolve()
+    if out.parent != results.resolve():
+        raise SystemExit(f"case id escapes results root: {cid!r}")
+    return out
+
+
+def _with_block(
+    base: Sequence[ChatMessage], atts: Sequence[at.Attachment], missing: Sequence[at.NotAttached]
+) -> list[ChatMessage]:
+    msgs = list(base)
+    last = msgs[-1]
+    block = at.render_attachment_block(atts, missing)
+    msgs[-1] = ChatMessage(last.role, f"{last.content}\n\n{block}")
+    return msgs
+
+
+def gather_for_case(case: dict[str, Any], reader: RepoReader) -> at.Gathered:
+    requests = [
+        at.SpanRequest(
+            "head",
+            s["path"],
+            int(s["start"]),
+            int(s["end"]),
+            at.Priority[s.get("priority", "CHANGED_UNIT")],
+        )
+        for s in case.get("spans", [])
+    ]
+    missing: list[at.NotAttached] = []
+    for sym in case.get("symbols", []):
+        spans, note = at.caller_spans(reader, "head", sym)
+        requests += spans
+        if not spans and note:
+            # A failed lookup is recorded, so it can't be read as "no callers" (advisory 11).
+            missing.append(at.NotAttached(f"callers of {sym} ({note})", "unreadable"))
+    texts = case.get("reference_texts", [])
+    if texts:
+        refs = at.extract_references(texts)
+        requests += [
+            at.SpanRequest("head", p, s, e, at.Priority.REQUESTED) for p, s, e in refs.path_lines
+        ]
+        root = case.get("adr_index_root")
+        if refs.adr_ids and root:
+            spans_adr, missing_adr = at.adr_spans(
+                load_adr_entries(Path(root)), refs.adr_ids, "head"
+            )
+            requests += spans_adr
+            missing += missing_adr
+        elif refs.adr_ids:
+            missing += [
+                at.NotAttached(f"{a} (no adr_index_root)", "unreadable") for a in refs.adr_ids
+            ]
+        # Commits named in messages are citations, not the state under review (advisory 5);
+        # the trial lists them rather than reading another tree.
+        missing += [at.NotAttached(f"citation (commit {c})", "unreadable") for c in refs.commits]
+    got = at.gather_spans(reader, requests)
+    got.not_attached = [*missing, *got.not_attached]
+    return got
+
+
+def cmd_build(case_path: Path, results: Path) -> int:
+    case = _load(case_path)
+    cid = case["case_id"]
+    out = case_dir(results, cid)
+    # One build per case id: a rebuild could leave an obsolete prompt sendable or tie old
+    # replies / judgements to a new prompt, so it needs a fresh case id instead.
+    # The directory is reserved atomically (exist_ok=False), so two concurrent builds of one
+    # case id cannot both proceed and mix their observations.
+    try:
+        out.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"{cid}: case directory already exists; use a fresh case id", file=sys.stderr)
+        return 2
+    if "expected" in case:
+        _dump(out / "expected.json", case["expected"])
+    base = [ChatMessage(m["role"], m["content"]) for m in case["messages"]]
+    reader = RepoReader([RepoSource("head", Path(case["git_dir"]), case["sha"])])
+    measure: dict[str, Any] = {"kind": case.get("kind", "pr_gate")}
+
+    today = at.fit_prompt(lambda _a, _m: list(base), at.Gathered())
+    gathered = gather_for_case(case, reader)
+    attached = at.fit_prompt(
+        lambda a, m: _with_block(base, a, m), gathered, received=reader.received
+    )
+    for mode, res in (("today", today), ("attached", attached)):
+        measure[mode] = {
+            "comparable": res.comparable,
+            "chars": res.chars,
+            "utf8_bytes": res.utf8_bytes,
+            "attachments": len(res.attachments),
+            "not_attached": Counter(n.reason for n in res.not_attached),
+        }
+        if res.comparable:
+            _dump(
+                out / f"{mode}.prompt.json",
+                [{"role": m.role, "content": m.content} for m in res.messages],
+            )
+    _dump(out / "measure.json", measure)
+    print(json.dumps({cid: measure}, ensure_ascii=False))
+    return 0
+
+
+async def _send(prompt: list[ChatMessage], model: str, max_tokens: int) -> dict[str, Any]:
+    client = LexoraClient()
+    try:
+        t0 = time.monotonic()
+        comp = await client.chat_completion(model=model, messages=prompt, max_tokens=max_tokens)
+        return {
+            "content": comp.content,
+            "seconds": round(time.monotonic() - t0, 2),
+            "usage": comp.usage,
+            "model": comp.model,
+            "finish_reason": comp.finish_reason,
+        }
+    finally:
+        await client.aclose()
+
+
+def cmd_send(cid: str, mode: str, results: Path, model: str, max_tokens: int) -> int:
+    out = case_dir(results, cid)
+    measure_file = out / "measure.json"
+    prompt_file = out / f"{mode}.prompt.json"
+    if not measure_file.exists() or not _load(measure_file)[mode]["comparable"]:
+        print(f"{cid}/{mode}: not built or not comparable", file=sys.stderr)
+        return 2
+    if not prompt_file.exists():
+        print(f"{cid}/{mode}: no prompt", file=sys.stderr)
+        return 2
+    # One call per case and mode (Obj-9-1): the attempt is reserved before Lexora is called and
+    # a second send is refused, even when the first failed.
+    attempt = out / f"{mode}.attempt.json"
+    try:
+        with attempt.open("x", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"state": "reserved"}))
+    except FileExistsError:
+        print(f"{cid}/{mode}: already sent once; refusing a second call", file=sys.stderr)
+        return 3
+    prompt = [ChatMessage(m["role"], m["content"]) for m in _load(prompt_file)]
+    try:
+        reply = asyncio.run(_send(prompt, model, max_tokens))
+    except Exception as exc:  # the failed attempt is recorded, then re-raised
+        _dump(attempt, {"state": "failed", "error": type(exc).__name__})
+        raise
+    _dump(out / f"{mode}.reply.json", reply)
+    _dump(attempt, {"state": "sent"})
+    return 0
+
+
+COMPLETION_MARKER = "<!-- mindwire:objections v1 -->"
+
+
+VERDICT_LINE = re.compile(r"VERDICT: (?:APPROVE|REQUEST_CHANGES)")
+
+
+def review_format_ok(content: str, kind: str) -> bool:
+    """The terminal review format: the objections marker followed by a decodable JSON array
+    (optionally fenced) and, for a PR review, a final ``VERDICT:`` line after that array."""
+    idx = content.rfind(COMPLETION_MARKER)
+    if idx < 0:
+        return False
+    rest = content[idx + len(COMPLETION_MARKER) :].lstrip()
+    fenced = rest.startswith("```")
+    if fenced:
+        rest = rest[3:]
+        if rest.startswith("json"):
+            rest = rest[4:]
+        rest = rest.lstrip()
+    try:
+        data, end = json.JSONDecoder().raw_decode(rest)
+    except ValueError:
+        return False
+    if not isinstance(data, list):
+        return False
+    tail = rest[end:].strip()
+    if fenced:
+        if not tail.startswith("```"):
+            return False
+        tail = tail[3:].strip()
+    if kind == "design_review":
+        return True
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    return bool(lines) and VERDICT_LINE.fullmatch(lines[-1]) is not None
+
+
+def score_reply(reply: dict[str, Any], kind: str = "pr_gate") -> dict[str, Any]:
+    """``finished`` needs a normal stop and the terminal review format (``review_format_ok``);
+    a read-request reply is ``not_finished``, anything else ``incomplete``."""
+    content = str(reply.get("content", ""))
+    reqs = at.parse_read_requests(content)
+    if reqs is not None:
+        status = "not_finished"
+    elif reply.get("finish_reason") == "stop" and review_format_ok(content, kind):
+        status = "finished"
+    else:
+        status = "incomplete"
+    return {
+        "status": status,
+        "finish_reason": reply.get("finish_reason"),
+        "requests_by_kind": dict(Counter(str(r["op"]) for r in reqs or [])),
+        "seconds": reply.get("seconds"),
+        "usage": reply.get("usage", {}),
+    }
+
+
+def cmd_score(cid: str, results: Path) -> int:
+    out = case_dir(results, cid)
+    measure = _load(out / "measure.json")
+    score: dict[str, Any] = {}
+    for mode in MODES:
+        if not measure[mode]["comparable"]:
+            score[mode] = {"status": "not_comparable"}
+            continue
+        reply_file = out / f"{mode}.reply.json"
+        if not reply_file.exists():
+            # No reply: the attempt record tells an unattempted mode from a failed call and
+            # from a reservation whose call never recorded an outcome.
+            attempt = out / f"{mode}.attempt.json"
+            if not attempt.exists():
+                score[mode] = {"status": "not_sent"}
+            elif _load(attempt).get("state") == "failed":
+                score[mode] = {"status": "send_failed", "error": _load(attempt).get("error")}
+            else:
+                score[mode] = {"status": "send_indeterminate"}
+            continue
+        s = score_reply(_load(reply_file), measure.get("kind", "pr_gate"))
+        judgement = out / f"{mode}.judgement.json"
+        if s["status"] == "finished" and judgement.exists():
+            s["judgement"] = _load(judgement)
+        score[mode] = s
+    _dump(out / "score.json", score)
+    print(json.dumps({cid: score}, ensure_ascii=False))
+    return 0
+
+
+JUDGED_METRICS = ("wrong_blockings", "unverified", "late_defect")
+
+
+def summarize(scores: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Per-mode completion over all cases; each judged metric only over finished pairs where
+    BOTH modes carry that metric, with the rest listed as pending (never counted as zero)."""
+    status = {m: Counter(s[m]["status"] for s in scores.values()) for m in MODES}
+    both = [c for c, s in scores.items() if all(s[m]["status"] == "finished" for m in MODES)]
+    paired: dict[str, Any] = {}
+    pending: dict[str, list[str]] = {}
+    for metric in JUDGED_METRICS:
+        judged = [
+            c for c in both if all(metric in scores[c][m].get("judgement", {}) for m in MODES)
+        ]
+        pending[metric] = [c for c in both if c not in judged]
+        per_mode: dict[str, Any] = {}
+        for mode in MODES:
+            vals = [scores[c][mode]["judgement"][metric] for c in judged]
+            per_mode[mode] = (
+                dict(Counter(str(v) for v in vals))
+                if metric == "late_defect"
+                else sum(int(v) for v in vals)
+            )
+        paired[metric] = {"cases": judged, **per_mode}
+    not_finished = {
+        m: [c for c, s in scores.items() if s[m]["status"] == "not_finished"] for m in MODES
+    }
+    return {
+        "cases": len(scores),
+        "status_by_mode": {m: dict(v) for m, v in status.items()},
+        "both_finished_cases": both,
+        "paired_comparison": paired,
+        "pending_judgement": pending,
+        "not_finished_cases": not_finished,
+    }
+
+
+def cmd_summarize(results: Path) -> int:
+    scores = {p.parent.name: _load(p) for p in sorted(results.glob("*/score.json"))}
+    summary = summarize(scores)
+    _dump(results / "summary.json", summary)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    ap.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("case", type=Path)
+    s = sub.add_parser("send")
+    s.add_argument("case_id")
+    s.add_argument("mode", choices=MODES)
+    s.add_argument("--model", default="naysayer")
+    s.add_argument("--max-tokens", type=int, default=32_000)
+    c = sub.add_parser("score")
+    c.add_argument("case_id")
+    sub.add_parser("summarize")
+    args = ap.parse_args(argv)
+    if args.cmd == "build":
+        return cmd_build(args.case, args.results)
+    if args.cmd == "send":
+        return cmd_send(args.case_id, args.mode, args.results, args.model, args.max_tokens)
+    if args.cmd == "score":
+        return cmd_score(args.case_id, args.results)
+    return cmd_summarize(args.results)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
