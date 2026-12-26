@@ -432,6 +432,8 @@ class ClaudeCodeComposer:
         Tier-C). ``None`` means nobody classified the head, and the v5 path then treats
         it as Tier-C (PR #762 gate round 1, Obj-1-4; pinned by
         ``tests/test_v4_composer.py::TestHeadTierC::test_unclassified_v5_head_is_tier_c``).
+        It holds for one :meth:`compose` call only: compose reads it and resets it to
+        ``None`` (gate round 2, Obj-2-5), so it is set again before every request.
         Used on the v5 path only (prompt version ``"5"``): it goes into the user prompt and into
         :func:`.v4_answer.validate_v4_card`; v3 ignores it. Pinned by
         ``tests/test_v4_composer.py::TestHeadTierC``."""
@@ -461,9 +463,16 @@ class ClaudeCodeComposer:
         # Reset extras first, so a re-run on the same instance never
         # accidentally shows the previous call's telemetry.
         self.last_extras = {}
+        # Consume the head's classification for this one call (PR #762 gate round 2,
+        # Obj-2-5): it is read once, used for both the user prompt and validation, and
+        # cleared before anything can fail, so a reused composer never carries an
+        # earlier head's clearance to an unclassified one. Pinned by
+        # tests/test_v4_composer.py::TestHeadTierC::test_reused_composer_does_not_carry_clearance.
+        tier_c = self.head_tier_c is not False
+        self.head_tier_c = None
 
         system_prompt = self._render_system_prompt()
-        user_prompt = self._render_user_prompt(request)
+        user_prompt = self._render_user_prompt(request, tier_c=tier_c)
         argv = self._build_argv(system_prompt=system_prompt)
         argv_digest = self._digest_argv(argv)
         env = self._make_child_env()
@@ -562,7 +571,7 @@ class ClaudeCodeComposer:
             answer,
             tail_msg_ids={m.msg_id for m in request.tail},
             tail_used=len(request.tail),
-            tier_c=self.head_tier_c is not False,
+            tier_c=tier_c,
         )
         if isinstance(verdict, ReferBack):
             self.last_extras["composer_route"] = "refer_back"
@@ -571,8 +580,9 @@ class ClaudeCodeComposer:
         self.last_extras["composer_route"] = "human"
         absent = verdict.recommendation_absent
         if absent is not None:
-            # The audit record of a card with no recommendation (msg-13952): kind 1 is
-            # counted as a shortfall, kind 2 is recorded but not counted.
+            # The audit record of a card with no recommendation (msg-13952): since gate
+            # round 1 (Obj-1-5) the only kind that reaches here is tier_c_unwritable,
+            # which is counted as a shortfall.
             self.last_extras["recommendation_absent_kind"] = absent.kind
             self.last_extras["recommendation_absent_reason"] = absent.reason
             self.last_extras["recommendation_shortfall"] = "true" if absent.shortfall else "false"
@@ -593,7 +603,7 @@ class ClaudeCodeComposer:
         """
         return _PROMPTS_BY_VERSION[self._prompt_version]
 
-    def _render_user_prompt(self, request: DecisionRequestInput) -> str:
+    def _render_user_prompt(self, request: DecisionRequestInput, *, tier_c: bool = True) -> str:
         """The user prompt. D-38 shape (see spec §D-39 "User-prompt shape").
 
         Everything the model sees comes from ``request``. There is no
@@ -610,8 +620,8 @@ class ClaudeCodeComposer:
         ]
         if self._prompt_version == "5":
             # v5 path only: v3's user prompt stays byte-for-byte as it was (msg-13959).
-            # An unclassified head (None) is sent as Tier-C.
-            header_lines.append(f"tier_c: {'false' if self.head_tier_c is False else 'true'}")
+            # ``tier_c`` is the classification compose() consumed for this call.
+            header_lines.append(f"tier_c: {'true' if tier_c else 'false'}")
         header = "\n".join(header_lines)
 
         if request.tail:

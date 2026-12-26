@@ -276,6 +276,29 @@ class TestHeadTierC:
         assert b"tier_c: true" in runner.input_bytes
         assert env.composer_status is ComposerStatus.ERROR
 
+    def test_reused_composer_does_not_carry_clearance(self) -> None:
+        # PR #762 gate round 2, Obj-2-5: head A is cleared and composed; head B on the
+        # same composer is not classified, so it is Tier-C and its refer-back is refused.
+        runner = _Runner(REFER)
+        composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="5")
+        composer.head_tier_c = False
+        first = compose_once(composer, _request())
+        assert b"tier_c: false" in runner.input_bytes
+        assert first.composer_status is ComposerStatus.REFERRED
+        assert composer.head_tier_c is None
+        second = compose_once(composer, _request())
+        assert b"tier_c: true" in runner.input_bytes
+        assert second.composer_status is ComposerStatus.ERROR
+
+    def test_classification_is_cleared_when_composition_fails(self) -> None:
+        composer = ClaudeCodeComposer(
+            runner=_Runner({"route": "nope"}), cwd=".", prompt_version="5"
+        )
+        composer.head_tier_c = False
+        env = compose_once(composer, _request())
+        assert env.composer_status is ComposerStatus.ERROR
+        assert composer.head_tier_c is None
+
     def test_v3_user_prompt_and_result_ignore_head_tier_c(self) -> None:
         plain, marked = _Runner(HUMAN), _Runner(HUMAN)
         a = ClaudeCodeComposer(runner=plain, cwd=".")

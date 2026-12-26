@@ -71,12 +71,14 @@ _RECOMMENDATION_ABSENT_KINDS = (RECOMMENDATION_ABSENT_TIER_C, RECOMMENDATION_ABS
 
 @dataclass(frozen=True)
 class RecommendationAbsent:
-    """Why a human card carries no recommendation (msg-13952, rule 5's three kinds).
+    """Why a human card carries no recommendation (msg-13952, narrowed by PR #762 gate
+    round 1, Obj-1-5).
 
-    ``kind`` is the kind IN FORCE, not the model's word for it: on a Tier-C head it is
-    always ``tier_c_unwritable`` (kind 1 wins over kind 2, msg-13953 Obj-4-1).
-    ``shortfall`` is True for kind 1 only: a Tier-C card that could not be given a
-    recommendation is counted; a work / information request that needs none is not.
+    ``kind`` is the kind IN FORCE, not the model's word for it. Only a Tier-C head may
+    carry this block, and there it is always ``tier_c_unwritable`` (a legacy
+    ``not_needed`` is normalized to it, msg-13953 Obj-4-1), so every record that
+    :func:`validate_v4_card` accepts is a shortfall. ``shortfall`` keeps the
+    comparison so a parsed ``not_needed`` is never counted as accepted-without-shortfall.
     """
 
     kind: str
@@ -121,7 +123,7 @@ def validate_v4_card(
 
     ``tier_c`` is the CLI's reading of the head with the conductor's own
     ``declares_tier_c`` (an unreadable head counts as Tier-C); this module does not
-    judge Tier-C itself. Rule 5's three kinds, the first match deciding:
+    judge Tier-C itself. Rule 5's two cases, the first match deciding:
 
     1. ``tier_c`` head: a refer_back answer is refused (a Tier-C question is never sent
        back, v1.2 §0/§6); a card with no recommendation passes only with a
@@ -174,8 +176,8 @@ def validate_v4_answer(
     - human route: anything the v3 shape check rejects, fewer than 2 options, a
       recommendation that names no option, a blank ``recommendation_reason``, a
       recommendation given with an empty ``tail_msg_ids`` (rule 5 needs a tail fact
-      behind it), and a missing / blank ``recommendation`` unless rule 5's kind 1 or
-      kind 2 applies (see :func:`validate_v4_card`);
+      behind it), and a missing / blank ``recommendation`` unless the head is Tier-C and
+      the card carries a ``recommendation_absent`` block (see :func:`validate_v4_card`);
     - refer_back route: on a Tier-C head always; otherwise an unknown ``kind``, a blank
       ``reason``, any of ``question`` / ``options`` / ``recommendation`` /
       ``recommendation_reason`` present with any non-null value (an empty string or list
