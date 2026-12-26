@@ -552,7 +552,21 @@ old_rule_map:
       R1f: {pending: "mergeability UNKNOWN past cap -> human; no mergeability row"}
   OLD-R6-ROUTE:
     maps_to: [T-GATE-SAME-HEAD]
-  OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIG-* (per-kind split pending)
+  OLD-GATE-RESUME:
+    maps_to: [T-GATE-RC]  # union of the decided r_rows' maps_to (REQUEST_CHANGES only, turn C19)
+    partial: true  # 3 of 4 ResumeKind rows undecided; the parent counts once, r_rows are not counted (turn C19)
+    note: >-
+      Split per ResumeKind value of src/spirrow_mindwire/conductor/gate_resume.py (class
+      ResumeKind: all 4 values listed below; turn C19 draft, proposer to confirm). Today a resume
+      re-verifies a pr-gate-relay post left at the head against GitHub (verify_resume): VERIFIED ->
+      implementer; UNAVAILABLE / STALE -> RESUME_RETRY; CONTRADICTED -> guard (i) -> human;
+      ALREADY_MERGED (MERGE only) -> proposer. In the new table the stage is held as state, so a
+      resume is the original row evaluated again, not a row of its own.
+    r_rows:
+      REQUEST_CHANGES: {maps_to: [T-GATE-RC], note: "relay footer event=REQUEST_CHANGES on the current head, re-read from GitHub (REST head.sha + the gate login's latest review on it is CHANGES_REQUESTED). STALE (head moved) is T-FIX-PUSHED; CONTRADICTED is T-UNKNOWN."}
+      CI_ROUTE: {pending: "the R4 ci-route post (pre-gate CI red -> implementer); depends on OLD-ADMISSION R4, which waits for the pre-gate conditions design (msg-14174)"}
+      CONFLICT_ROUTE: {pending: "the R1c post (pre-gate conflict -> implementer); depends on OLD-ADMISSION R1c, same design (msg-14174). T-MERGE-INELIG-CONFLICT covers a conflict only after APPROVE."}
+      MERGE: {pending: "left undecided on purpose (#683, msg-14260)", note: "today: a relay heading + exactly one verdict footer event=APPROVE + exactly one column-zero `MERGE-SELF: pr= head=` line whose PR is the heading's and whose head is the footer's (resume_candidate / _merge_candidate); verified by _verify_merge from merge_source + review_source; and the APPROVE footer's objections must parse to NO advisory, else it goes to a person (rules-inventory OLD-GATE-RESUME) — the #683 stop even after the advisory was waived (msg-11838). Inputs: relay author name + body lines (heading, footer, MERGE-SELF line) + GitHub facts."}
   OLD-NEXT-TOKEN:
     retired: "as input: compared and logged only (msg-12137 §4)"
   OLD-ABSENT-TO-HUMAN:
