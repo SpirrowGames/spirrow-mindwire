@@ -334,13 +334,42 @@ try {
     try { $sp.Process.Kill($true); $null = $sp.Process.WaitForExit(10000) } catch { }
     Clear-DaemonUpdateMarker -Layout $layout
 
+    # Unconfirmed kill, the writer leaves an unreadable marker without throwing: not reported as a
+    # verified write (gate r3 #1); the lock is kept and the write retried until the child exits.
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(3)') `
+        -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 1 -Terminator { param($p) $false } `
+        -MarkerWriter { param($l) [System.IO.File]::WriteAllText($l.MarkerPath, '{not json') } -RetryIntervalMs 200
+    Check "timeout: unreadable marker -> MarkerWritten is false" $false $sp.MarkerWritten
+    CheckTrue "timeout: ...MarkerError says unreadable" ("$($sp.MarkerError)" -like '*unreadable*') "$($sp.MarkerError)"
+    Check "timeout: ...status is not kill-unconfirmed" 'started' $sp.Status
+    Clear-DaemonUpdateMarker -Layout $layout
+    # Readable marker with the wrong phase is not a verified write either.
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(3)') `
+        -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 1 -Terminator { param($p) $false } `
+        -MarkerWriter { param($l) Set-DaemonUpdateMarker -Layout $l -Phase 'something-else' } -RetryIntervalMs 200
+    Check "timeout: wrong-phase marker -> MarkerWritten is false" $false $sp.MarkerWritten
+    CheckTrue "timeout: ...MarkerError names the phase" ("$($sp.MarkerError)" -like '*something-else*') "$($sp.MarkerError)"
+    Clear-DaemonUpdateMarker -Layout $layout
+
     # Unconfirmed kill, marker write fails: the lock is NOT released until the child exits on its own
     # (it sleeps ~5s); no marker, MarkerWritten false with the error, and a confirmed exit at the end.
+    $probe = @{ During = $null }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(5)') `
         -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 1 -Terminator { param($p) $false } `
-        -MarkerWriter { param($l) throw 'disk full (test)' } -RetryIntervalMs 200
+        -MarkerWriter {
+            param($l)
+            # While the launcher is inside its failed-write retry (it holds the mutex), a SEPARATE
+            # process tries a bounded acquisition; it must fail (gate r3 #2). Probe once only.
+            if ($null -eq $probe.During) {
+                $probe.During = & pwsh -NoProfile -Command "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); try { if (`$m.WaitOne(500)) { 'acquired'; `$m.ReleaseMutex() } else { 'busy' } } catch [System.Threading.AbandonedMutexException] { 'acquired' }"
+            }
+            throw 'disk full (test)'
+        }.GetNewClosure() -RetryIntervalMs 200
     $sw.Stop()
+    Check "timeout: marker write failed -> another process cannot take the mutex during the retry" 'busy' "$($probe.During)".Trim()
+    $probeAfter = & pwsh -NoProfile -Command "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); try { if (`$m.WaitOne(5000)) { 'acquired'; `$m.ReleaseMutex() } else { 'busy' } } catch [System.Threading.AbandonedMutexException] { 'acquired' }"
+    Check "timeout: ...and can take it once the launcher returned" 'acquired' "$probeAfter".Trim()
     CheckTrue "timeout: marker write failed -> the lock was kept until the child exited" ($sw.Elapsed.TotalSeconds -ge 4 -and $sp.Process.HasExited) "$($sw.Elapsed.TotalSeconds)s"
     Check "timeout: ...status is 'started' (the child is gone)" 'started' $sp.Status
     Check "timeout: ...MarkerWritten is false" $false $sp.MarkerWritten

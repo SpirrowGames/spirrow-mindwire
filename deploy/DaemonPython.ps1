@@ -510,7 +510,8 @@ function Get-DaemonPythonLiveness {
 #   kill-unconfirmed      — a process WAS started (Process, StdoutTask, StderrTask are set), never
 #                           became visible within VisibleTimeoutSeconds, was sent a tree kill, and
 #                           its exit could not be confirmed. The fail-closed update marker (phase
-#                           `launch-kill-unconfirmed`) was written and read back under the lock
+#                           `launch-kill-unconfirmed`) was written and read back under the lock — present, parseable
+#                           JSON, and carrying that phase —
 #                           (MarkerWritten = $true), so every later Start-DaemonPython refuses with
 #                           `update-marker-present` until an operator clears it. The caller still
 #                           owns the process and both stream tasks: it must not assume the child is
@@ -618,7 +619,11 @@ function Start-DaemonPython {
                 # held, so no sync or launch proceeds past a live interpreter the scan cannot see.
                 try {
                     & $MarkerWriter $Layout
-                    if (-not (Get-DaemonUpdateMarker -Layout $Layout).Present) { throw 'the marker is not present after writing it' }
+                    # Read back: present, parseable and carrying the expected phase (gate r3 #1).
+                    $rb = Get-DaemonUpdateMarker -Layout $Layout
+                    if (-not $rb.Present) { throw 'the marker is not present after writing it' }
+                    if (-not $rb.Readable) { throw 'the marker is present but unreadable after writing it' }
+                    if ("$($rb.Content.phase)" -ne 'launch-kill-unconfirmed') { throw "the marker read back has phase '$($rb.Content.phase)', not 'launch-kill-unconfirmed'" }
                     $out.MarkerWritten = $true; $out.MarkerError = $null
                 }
                 catch { $out.MarkerWritten = $false; $out.MarkerError = "$_" }
