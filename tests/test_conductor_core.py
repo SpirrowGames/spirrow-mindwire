@@ -1852,7 +1852,7 @@ async def test_g3_stop_inputs_after_prefetch() -> None:
     assert on_path is True
     assert result is not None
     assert (result.head_msg_id, result.vetoed, result.close_reason) == ("m3", False, None)
-    assert result.matched_rule is None and result.should_ask_human is None
+    assert result.matched_rule is None  # no Decider result carries no rule (PR-5a)
     assert g3_reference(g3_on_path=on_path, origin_msg_id="m3", result=result)["state"] == (
         "evaluated"
     )
@@ -1893,6 +1893,37 @@ async def test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head() -> No
     on_path, result = vetoing._g3_stop_inputs("m4")
     assert on_path is True and result is not None
     assert (result.head_msg_id, result.vetoed, result.close_reason) == ("m4", False, None)
+
+
+class _RuleDecider(_VerdictDecider):
+    """A :class:`_VerdictDecider` whose result also names a ``matched_rule``."""
+
+    def __init__(self, rule: str | None) -> None:
+        super().__init__(TierCVerdictKind.LIKELY_NOT, ask_score=0.1)
+        self._rule = rule
+
+    async def clear_proceed(self, state: Any) -> Any:
+        dr = await super().clear_proceed(state)
+        return dataclasses.replace(dr, matched_rule=self._rule, matched_rule_source="choice")
+
+
+@pytest.mark.anyio
+async def test_g3_stop_inputs_carry_the_deciders_matched_rule_and_clear_it_next_head() -> None:
+    # PR #758 gate round 1 Obj 4: a non-null matched_rule from the Decider travels through
+    # _prefetch_proceed_veto into the stop inputs for that head, and is not carried to the next.
+    messages, handoff = _proceed_thread()
+    conductor = _run_conductor(decider=_RuleDecider("rule_3"))
+    await conductor._prefetch_proceed_veto(handoff, messages, 0)
+    on_path, result = conductor._g3_stop_inputs("m3")
+    assert on_path is True and result is not None
+    assert (result.head_msg_id, result.matched_rule) == ("m3", "rule_3")
+    conductor._decider = _RuleDecider(None)
+    other = [*messages[:-1], {**messages[-1], "msg_id": "m4"}]
+    await conductor._prefetch_proceed_veto(handoff, other, 1)
+    on_path, result = conductor._g3_stop_inputs("m4")
+    assert on_path is True and result is not None
+    assert (result.head_msg_id, result.matched_rule) == ("m4", None)
+    assert conductor._g3_matched_rule == ("m4", None)  # m3's rule_3 is gone
 
 
 @pytest.mark.anyio
