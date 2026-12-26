@@ -510,10 +510,13 @@ class ConductorConfig(_StrictModel):
 
     identity_claim_enabled: bool = False
     """T48 identity exclusive claim (design v6, thread T48-identity-exclusive-claim msg-13874):
-    when True the conductor takes the Magickit ``identity_claim`` before a spawn through
-    :class:`~spirrow_mindwire.identity.claim_gate.IdentityClaimGate`. Default False: no claim
-    tool is called. Turning it on in production is a separate decision outside T48's wiring.
-    Pinned by ``tests/test_identity_claim_gate.py::test_config_switch_defaults_off``."""
+    **reserved and ineffective in both states** (gate #759 round 2 obj 1). The production
+    builder ``loop_runner.build_identity_claim_gate`` builds no gate whatever this says, so no
+    claim tool is called and spawning is not protected by an identity claim; when True it only
+    logs a warning that identity claims stay off. It takes effect once the claim lifecycle
+    (recovery, heartbeat, notices, executor attribution) is wired. Pinned by
+    ``tests/test_identity_claim_gate.py::test_config_switch_defaults_off`` and
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``."""
 
     force_naysayer_only_on_explicit_human: bool = False
     """Cost lever: when True, the conductor forces an Obj2 naysayer consult ONLY on an explicit

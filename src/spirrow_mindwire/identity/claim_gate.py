@@ -9,29 +9,35 @@ called (pinned by ``tests/test_identity_claim_gate.py::test_disabled_calls_nothi
 What this module does and does not do (design v6):
 
 * A fresh ``request_id`` is made for every spawn attempt and written to :class:`IdentityClaimStore`
-  as ``phase=pending`` **before** ``identity_claim`` is sent. Only ``pending`` rows are resent,
-  with the same arguments, when the answer was lost; ``lookup`` is never used (a NULL-principal
-  row answers ``owner_unknown`` to it). Pinned by ``::test_lost_answer_is_resent_with_same_args``.
+  as ``phase=pending`` **before** ``identity_claim`` is sent. ``lookup`` is never used (a
+  NULL-principal row answers ``owner_unknown`` to it). This increment has **no automatic resend**
+  (gate #759 round 2 obj 4, fix_cut): a row whose answer was lost stays ``pending`` for a person
+  to reconcile on the Magickit host. Pinned by
+  ``::test_lost_answer_stays_pending_and_is_not_resent``.
 * ``state=active`` is the only answer that may lead to a spawn, and only after the row was
   rewritten to ``phase=spawned``; if that write fails, the caller gets ``refused`` and must not
-  spawn. A ``spawned`` row is never resent or resumed, restart included. Pinned by
-  ``::test_spawned_row_is_never_resent`` and ``::test_failed_spawned_write_refuses``.
+  spawn. An answer carrying an ``error`` or ``ok`` other than ``True`` never spawns, even with
+  ``state=active`` (gate #759 round 2 obj 2). Pinned by
+  ``::test_error_bearing_active_answer_does_not_spawn`` and ``::test_failed_spawned_write_refuses``.
 * ``refused`` / ``released*`` / ``request_id_mismatch`` settle the row (``phase=settled``) so it
-  leaves the resend set (go advisory 1). Pinned by ``::test_refusals_settle_the_row``.
+  is closed (go advisory 1). Pinned by ``::test_refusals_settle_the_row``.
 * No answer, a missing tool, or any other error → no spawn (fail closed). Pinned by
   ``::test_tool_error_does_not_spawn``.
 * mindwire never calls ``identity_release``: a tailnet caller has no principal, so Magickit
   refuses it (``owner_unknown``). Release is done by a person on the Magickit host with
   ``python -m magickit.identity_claim.recover``. Pinned by ``::test_release_is_never_called``.
-* The heartbeat is sent by the conductor for local and remote turns alike, so ``claim_id`` never
-  leaves the owner-only store: it is not in a notice, a log line or a ``repr``. Pinned by
-  ``::test_notice_carries_no_identifiers`` and
+* :meth:`IdentityClaimGate.heartbeat` reads ``claim_id`` from the owner-only store, so it is not
+  in a notice, a log line or a ``repr``. Pinned by ``::test_notice_carries_no_identifiers`` and
   ``::test_claim_id_absent_from_repr_and_logs``.
 
-Chatroom producer (OBL-CHATROOM-PRODUCER-READER-SURFACE): :func:`release_notice` builds the text;
-its intended reader is the human operator who runs the Magickit recover CLI. The caller posts it
-into the turn's own thread; when that thread is resolved the fallback is (1) the conductor's
-operator log line for the tick, which already carries the same non-secret fields.
+**Not wired yet (gate #759 round 2 obj 5).** The heartbeat and the notice helpers
+(:meth:`IdentityClaimGate.heartbeat`, :meth:`IdentityClaimGate.notice_once`,
+:func:`release_notice`) are standalone capabilities with no conductor caller: the conductor does
+not keep the successful request, sends no heartbeat, and posts no notice, and there is no
+resolved-thread fallback yet. Their tests exercise the helpers directly, not conductor delivery.
+The production builder (``loop_runner.build_identity_claim_gate``) returns ``None`` whatever the
+switch says, so none of this runs in production. Delivery, its reader surface and its fallback
+are designed with the lifecycle integration.
 """
 
 from __future__ import annotations
@@ -253,7 +259,7 @@ Verdict = Literal["spawn", "refused", "unknown", "error", "held"]
 @dataclass(frozen=True)
 class ClaimDecision:
     """``spawn`` is the only verdict that permits a spawn. ``unknown`` means the answer was lost:
-    the row stays ``pending`` and is resent by :meth:`IdentityClaimGate.resend_pending`."""
+    the row stays ``pending`` for a person to reconcile (no automatic resend)."""
 
     verdict: Verdict
     request: ClaimRequest | None
@@ -275,8 +281,9 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
-#: Notice de-duplication shared by every gate in this process (gate #759 obj 10).
-_NOTICED: set[tuple[str, str, str, str, str]] = set()
+#: Notice de-duplication shared by every gate in this process (gate #759 obj 10), keyed on the
+#: unique ``request_id`` only (round 2 advisory).
+_NOTICED: set[str] = set()
 
 _REFUSING_STATES = frozenset({"refused", "released", "released_by_human"})
 
@@ -321,20 +328,7 @@ class IdentityClaimGate:
             return ClaimDecision("refused", None, f"claim store refused: {exc}")
         return await self._send(record)
 
-    async def resend_pending(self) -> list[ClaimDecision]:
-        """Resend every ``pending`` row with its recorded arguments (lost answers only)."""
-        if not self._enabled:
-            return []
-        try:
-            rows = self._store.pending()
-        except ClaimStoreRefused as exc:
-            return [ClaimDecision("error", None, f"claim store refused: {exc}")]
-        # A resend never authorises a spawn (gate #759 obj 4, fix_cut): an ``active`` answer is
-        # recorded as held, for a person to recover. Pinned by
-        # ``tests/test_identity_claim_gate.py::test_lost_answer_is_resent_with_same_args``.
-        return [await self._send(r, authorize_spawn=False) for r in rows]
-
-    async def _send(self, record: ClaimRequest, *, authorize_spawn: bool = True) -> ClaimDecision:
+    async def _send(self, record: ClaimRequest) -> ClaimDecision:
         try:
             raw = await self._call(TOOL_CLAIM, record.tool_args())
         except Exception as exc:
@@ -352,13 +346,11 @@ class IdentityClaimGate:
             self._settle(record)
             return ClaimDecision("refused", record, f"state={state}")
         claim_id = raw.get("claim_id") if isinstance(raw, dict) else None
-        if state == "active" and isinstance(claim_id, str) and claim_id and not authorize_spawn:
-            held = replace(record, phase=Phase.SETTLED, claim_id=claim_id)
-            try:
-                self._store.write(held)
-            except ClaimStoreRefused:
-                log.warning("identity claim: could not record a recovered claim as held")
-            return ClaimDecision("held", held, "recovered claim held for a person to release")
+        if error is not None or (isinstance(raw, dict) and raw.get("ok", True) is not True):
+            # An error-bearing or ok!=True answer is contradictory: no spawn, row stays pending
+            # (gate #759 round 2 obj 2). Pinned by
+            # tests/test_identity_claim_gate.py::test_error_bearing_active_answer_does_not_spawn.
+            return ClaimDecision("unknown", record, "error-bearing identity_claim answer")
         if state == "active" and isinstance(claim_id, str) and claim_id:
             spawned = replace(record, phase=Phase.SPAWNED, claim_id=claim_id)
             try:
@@ -372,7 +364,7 @@ class IdentityClaimGate:
         try:
             self._store.write(replace(record, phase=Phase.SETTLED))
         except ClaimStoreRefused:
-            # A settled write that fails leaves the row pending, i.e. in the resend set.
+            # A settled write that fails leaves the row pending, for a person to reconcile.
             log.warning("identity claim: could not settle a request row")
 
     async def heartbeat(self, request: ClaimRequest) -> bool:
@@ -390,25 +382,15 @@ class IdentityClaimGate:
         except Exception as exc:
             log.warning("identity claim: heartbeat failed (%s)", type(exc).__name__)
             return False
-        # An explicit rejection or an empty/malformed answer is not a success (gate #759 obj 9).
-        # Pinned by ``tests/test_identity_claim_gate.py::test_heartbeat_rejection_is_false``.
-        return (
-            isinstance(raw, dict)
-            and bool(raw)
-            and not raw.get("error")
-            and raw.get("ok") is not False
-        )
+        # Only the explicit ``{"ok": true}`` form without an error is a success (gate #759 round 2
+        # obj 3, fix_cut); every other answer is not. Pinned by
+        # ``tests/test_identity_claim_gate.py::test_heartbeat_rejection_is_false``.
+        return isinstance(raw, dict) and raw.get("ok") is True and not raw.get("error")
 
     def notice_once(self, request: ClaimRequest, kind: NoticeKind) -> str | None:
         """The notice text the first time for this request in this process, else ``None``.
         No-duplicate holds within one process only (go msg-13873 advisory 4)."""
-        key = (
-            request.project,
-            request.identity_key,
-            request.thread_id,
-            request.executor,
-            request.request_id,
-        )
+        key = request.request_id
         if key in self._noticed:
             return None
         self._noticed.add(key)

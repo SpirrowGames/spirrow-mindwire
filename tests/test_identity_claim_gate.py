@@ -85,7 +85,6 @@ def test_disabled_calls_nothing(tmp_path: Path) -> None:
     gate, store = _gate(tmp_path, mk, enabled=False)
     decision = _acquire(gate)
     assert decision.may_spawn
-    assert asyncio.run(gate.resend_pending()) == []
     assert mk.calls == []
     assert store.records() == []
 
@@ -151,7 +150,6 @@ def test_refusals_settle_the_row(tmp_path: Path, answer: dict[str, Any]) -> None
     assert decision.verdict == "refused" and not decision.may_spawn
     assert [r.phase for r in store.records()] == [Phase.SETTLED]
     assert store.pending() == []
-    assert asyncio.run(gate.resend_pending()) == []
     assert len(mk.calls) == 1
 
 
@@ -206,37 +204,33 @@ def test_unrecognised_answer_does_not_spawn(tmp_path: Path) -> None:
     assert not _acquire(gate).may_spawn
 
 
-# 24
-@pytest.mark.parametrize(
-    ("second", "spawns"),
-    [(_active(), False), ({"state": "released"}, False), ({"state": "refused"}, False)],
-)
-def test_lost_answer_is_resent_with_same_args(
-    tmp_path: Path, second: dict[str, Any], spawns: bool
-) -> None:
-    mk = _Magickit([TimeoutError(), second])
+# 24 (gate #759 round 2 obj 4, fix_cut: no automatic resend)
+def test_lost_answer_stays_pending_and_is_not_resent(tmp_path: Path) -> None:
+    mk = _Magickit([TimeoutError()])
     gate, store = _gate(tmp_path, mk)
     first = _acquire(gate)
     assert first.verdict == "unknown" and not first.may_spawn
     assert [r.phase for r in store.pending()] == [Phase.PENDING]
-    (decision,) = asyncio.run(gate.resend_pending())
-    # gate #759 obj 4 (fix_cut): a resend never authorises a spawn; active is held.
-    assert decision.may_spawn is spawns
-    if second.get("state") == "active":
-        assert decision.verdict == "held" and store.pending() == []
-    assert mk.calls[0] == mk.calls[1]
-    assert all(name == TOOL_CLAIM for name, _ in mk.calls)  # never lookup
+    assert not hasattr(gate, "resend_pending")
+    # A new process over the same store sends nothing on its own.
+    IdentityClaimGate(enabled=True, store=store, call_tool=mk, new_request_id=_ids())
+    assert len(mk.calls) == 1 and mk.calls[0][0] == TOOL_CLAIM
 
 
-# 24 (restart) + go advisory 1
-def test_spawned_row_is_never_resent(tmp_path: Path) -> None:
-    mk = _Magickit([_active()])
-    gate, store = _gate(tmp_path, mk)
-    assert _acquire(gate).may_spawn
-    # A new process over the same store: nothing to resend, no second spawn.
-    restarted = IdentityClaimGate(enabled=True, store=store, call_tool=mk, new_request_id=_ids())
-    assert asyncio.run(restarted.resend_pending()) == []
-    assert len(mk.calls) == 1
+# gate #759 round 2 obj 2
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"state": "active", "claim_id": CLAIM_ID, "error": "owner_unknown"},
+        {"state": "active", "claim_id": CLAIM_ID, "ok": False},
+        {"state": "active", "claim_id": CLAIM_ID, "ok": 0},
+    ],
+)
+def test_error_bearing_active_answer_does_not_spawn(tmp_path: Path, answer: dict[str, Any]) -> None:
+    gate, store = _gate(tmp_path, _Magickit([answer]))
+    decision = _acquire(gate)
+    assert decision.verdict == "unknown" and not decision.may_spawn
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
 
 
 def test_failed_spawned_write_refuses(tmp_path: Path) -> None:
@@ -322,7 +316,20 @@ def test_notice_once_per_process(tmp_path: Path) -> None:
     assert other.notice_once(req, NoticeKind.EXIT_CONFIRMED) is None
 
 
-@pytest.mark.parametrize("answer", [{"ok": False, "error": "owner_unknown"}, {}, None])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"ok": False, "error": "owner_unknown"},
+        {},
+        None,
+        {"unexpected": 1},
+        {"ok": None},
+        {"ok": 0},
+        {"ok": 1},
+        {"state": "refused"},
+        {"ok": True, "error": "x"},
+    ],
+)
 def test_heartbeat_rejection_is_false(tmp_path: Path, answer: Any) -> None:
     mk = _Magickit([_active(), answer])
     gate, _ = _gate(tmp_path, mk)
@@ -353,7 +360,7 @@ def test_config_switch_defaults_off() -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_loop_builds_no_gate_while_switch_off(tmp_path: Path, enabled: bool) -> None:
+def test_loop_builds_no_gate_regardless_of_switch(tmp_path: Path, enabled: bool) -> None:
     from spirrow_mindwire.config import MindwireSettings
     from spirrow_mindwire.loop_runner import build_identity_claim_gate
 
