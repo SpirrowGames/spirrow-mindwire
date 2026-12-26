@@ -88,9 +88,6 @@ class Attachment:
         head = f"### {self.source_label}:{self.path} L{self.start}-L{self.end} ({kind})"
         return head + "".join(f"\n> {n}" for n in self.notes)
 
-    def render(self) -> str:
-        return f"{self.header()}\n```\n{self.text}\n```"
-
 
 @dataclass(frozen=True)
 class NotAttached:

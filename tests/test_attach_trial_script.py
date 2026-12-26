@@ -70,8 +70,12 @@ def test_build_writes_both_prompts_and_expected_first(case: Path, tmp_path: Path
     assert json.loads(expected.read_text(encoding="utf-8")) == {"defect": "kept"}
 
 
-def _done(body: str = "VERDICT: APPROVE") -> dict[str, str]:
-    return {"content": f"{body}\n{trial.COMPLETION_MARKER}\n[]", "finish_reason": "stop"}
+def _done(verdict: str = "VERDICT: APPROVE") -> dict[str, str]:
+    # PR review protocol order: body, objections block, final verdict line.
+    return {
+        "content": f"review\n{trial.COMPLETION_MARKER}\n[]\n{verdict}",
+        "finish_reason": "stop",
+    }
 
 
 def test_score_and_summarize_pair_only_both_finished(case: Path, tmp_path: Path) -> None:
@@ -197,6 +201,70 @@ def test_failed_send_is_recorded_and_not_retried(
         json.loads((d / "attached.attempt.json").read_text(encoding="utf-8"))["state"] == "failed"
     )
     assert trial.main(argv) == 3
+    assert trial.main(["--results", str(res), "score", "c1"]) == 0
+    score = json.loads((d / "score.json").read_text(encoding="utf-8"))
+    assert score["attached"] == {"status": "send_failed", "error": "RuntimeError"}
+    assert score["today"] == {"status": "not_sent"}
+    summary = trial.summarize({"c1": score})
+    assert summary["status_by_mode"]["attached"] == {"send_failed": 1}
+
+
+def test_reserved_attempt_without_reply_is_indeterminate(case: Path, tmp_path: Path) -> None:
+    res, d = _built(case, tmp_path)
+    (d / "today.attempt.json").write_text(json.dumps({"state": "reserved"}), encoding="utf-8")
+    assert trial.main(["--results", str(res), "score", "c1"]) == 0
+    score = json.loads((d / "score.json").read_text(encoding="utf-8"))
+    assert score["today"] == {"status": "send_indeterminate"}
+
+
+M = "<!-- mindwire:objections v1 -->"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        M,
+        f"r\n{M}\n[{{bad\nVERDICT: APPROVE",
+        f"r\n{M}\n[]",
+        f"r\n{M}\n[]\nVERDICT: APPROVE\ntrailing prose",
+        f"VERDICT: APPROVE\n{M}\n[]",
+        f"r\n{M}\n```json\n[]\nVERDICT: APPROVE",
+    ],
+)
+def test_marker_without_terminal_format_is_incomplete(content: str) -> None:
+    assert trial.score_reply({"content": content, "finish_reason": "stop"})["status"] == (
+        "incomplete"
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "kind"),
+    [
+        (f"r\n{M}\n[]\nVERDICT: REQUEST_CHANGES", "pr_gate"),
+        (f"r\n{M}\n```json\n[]\n```\nVERDICT: APPROVE", "pr_gate"),
+        (f"r\n{M}\n[]\nTIER-C-CHECK: none", "design_review"),
+    ],
+)
+def test_terminal_format_is_finished(content: str, kind: str) -> None:
+    reply = {"content": content, "finish_reason": "stop"}
+    assert trial.score_reply(reply, kind)["status"] == "finished"
+
+
+def test_build_reserves_case_dir_atomically(
+    case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res = tmp_path / "res"
+    real_mkdir = Path.mkdir
+
+    def racing_mkdir(self: Path, *a: object, **kw: object) -> None:
+        # Another build creates the directory between any check and this build's reservation.
+        if self == res / "c1" and not kw.get("exist_ok", False):
+            real_mkdir(self, parents=True, exist_ok=True)
+        real_mkdir(self, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+    assert trial.main(["--results", str(res), "build", str(case)]) == 2
+    assert not (res / "c1" / "expected.json").exists()
 
 
 def test_send_refuses_a_not_comparable_mode(

@@ -148,14 +148,18 @@ def cmd_build(case_path: Path, results: Path) -> int:
     out = case_dir(results, cid)
     # One build per case id: a rebuild could leave an obsolete prompt sendable or tie old
     # replies / judgements to a new prompt, so it needs a fresh case id instead.
-    if out.exists():
+    # The directory is reserved atomically (exist_ok=False), so two concurrent builds of one
+    # case id cannot both proceed and mix their observations.
+    try:
+        out.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
         print(f"{cid}: case directory already exists; use a fresh case id", file=sys.stderr)
         return 2
     if "expected" in case:
         _dump(out / "expected.json", case["expected"])
     base = [ChatMessage(m["role"], m["content"]) for m in case["messages"]]
     reader = RepoReader([RepoSource("head", Path(case["git_dir"]), case["sha"])])
-    measure: dict[str, Any] = {}
+    measure: dict[str, Any] = {"kind": case.get("kind", "pr_gate")}
 
     today = at.fit_prompt(lambda _a, _m: list(base), at.Gathered())
     gathered = gather_for_case(case, reader)
@@ -229,14 +233,47 @@ def cmd_send(cid: str, mode: str, results: Path, model: str, max_tokens: int) ->
 COMPLETION_MARKER = "<!-- mindwire:objections v1 -->"
 
 
-def score_reply(reply: dict[str, Any]) -> dict[str, Any]:
-    """``finished`` needs a normal stop, a non-empty body and the objections block every
-    review ends with; a read-request reply is ``not_finished``, anything else ``incomplete``."""
+VERDICT_LINE = re.compile(r"VERDICT: (?:APPROVE|REQUEST_CHANGES)")
+
+
+def review_format_ok(content: str, kind: str) -> bool:
+    """The terminal review format: the objections marker followed by a decodable JSON array
+    (optionally fenced) and, for a PR review, a final ``VERDICT:`` line after that array."""
+    idx = content.rfind(COMPLETION_MARKER)
+    if idx < 0:
+        return False
+    rest = content[idx + len(COMPLETION_MARKER) :].lstrip()
+    fenced = rest.startswith("```")
+    if fenced:
+        rest = rest[3:]
+        if rest.startswith("json"):
+            rest = rest[4:]
+        rest = rest.lstrip()
+    try:
+        data, end = json.JSONDecoder().raw_decode(rest)
+    except ValueError:
+        return False
+    if not isinstance(data, list):
+        return False
+    tail = rest[end:].strip()
+    if fenced:
+        if not tail.startswith("```"):
+            return False
+        tail = tail[3:].strip()
+    if kind == "design_review":
+        return True
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    return bool(lines) and VERDICT_LINE.fullmatch(lines[-1]) is not None
+
+
+def score_reply(reply: dict[str, Any], kind: str = "pr_gate") -> dict[str, Any]:
+    """``finished`` needs a normal stop and the terminal review format (``review_format_ok``);
+    a read-request reply is ``not_finished``, anything else ``incomplete``."""
     content = str(reply.get("content", ""))
     reqs = at.parse_read_requests(content)
     if reqs is not None:
         status = "not_finished"
-    elif reply.get("finish_reason") == "stop" and content.strip() and COMPLETION_MARKER in content:
+    elif reply.get("finish_reason") == "stop" and review_format_ok(content, kind):
         status = "finished"
     else:
         status = "incomplete"
@@ -259,9 +296,17 @@ def cmd_score(cid: str, results: Path) -> int:
             continue
         reply_file = out / f"{mode}.reply.json"
         if not reply_file.exists():
-            score[mode] = {"status": "not_sent"}
+            # No reply: the attempt record tells an unattempted mode from a failed call and
+            # from a reservation whose call never recorded an outcome.
+            attempt = out / f"{mode}.attempt.json"
+            if not attempt.exists():
+                score[mode] = {"status": "not_sent"}
+            elif _load(attempt).get("state") == "failed":
+                score[mode] = {"status": "send_failed", "error": _load(attempt).get("error")}
+            else:
+                score[mode] = {"status": "send_indeterminate"}
             continue
-        s = score_reply(_load(reply_file))
+        s = score_reply(_load(reply_file), measure.get("kind", "pr_gate"))
         judgement = out / f"{mode}.judgement.json"
         if s["status"] == "finished" and judgement.exists():
             s["judgement"] = _load(judgement)
