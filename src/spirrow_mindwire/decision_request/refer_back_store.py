@@ -78,7 +78,15 @@ class ReferPostError(Exception):
 
 @dataclass(frozen=True)
 class Advanced:
-    """The reservation was read in this tick; ``reservation`` is its state after it."""
+    """The reservation was read in this tick.
+
+    ``reservation`` is the snapshot this tick's own transaction committed (or read,
+    when nothing changed). It is not necessarily the database's state when
+    :func:`advance` returns: while this worker's ``post()`` runs outside the
+    transaction, another worker may settle the row (e.g. S2 to ``unconfirmed``), as
+    ``tests/test_refer_back_store.py::test_deadline_settles_while_post_hangs_and_late_success_returns_snapshot``
+    pins (PR #768 gate round 1, Obj-1-1). Read the store for the current state.
+    """
 
     reservation: Reservation
 

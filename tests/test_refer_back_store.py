@@ -45,19 +45,23 @@ def _no_post() -> None:
 # --- spawned workers (module level so spawn can import them) -----------------
 
 
+CRASH_EXIT = 73
+"""Distinct from the 1 an uncaught worker exception gives (gate round 1, advisory 3)."""
+
+
 def _worker(db: str, posts: str, obs: Observation, barrier: Any) -> None:
     def post() -> None:
         with open(posts, "a", encoding="utf-8") as fh:
             fh.write("post\n")
 
-    barrier.wait()
+    barrier.wait(30)
     result = advance(ReservationStore(db), "r1", obs, post)
     assert isinstance(result, Advanced)
 
 
 def _crashing_worker(db: str) -> None:
     def post() -> None:
-        os._exit(1)
+        os._exit(CRASH_EXIT)
 
     advance(ReservationStore(db), "r1", R4_OBS, post)
 
@@ -85,11 +89,17 @@ def test_concurrent_processes_claim_r4_at_most_once(
         ctx.Process(target=_worker, args=(store.path, str(posts), obs, barrier))
         for obs in (R4_OBS, other)
     ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(60)
-        assert p.exitcode == 0
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(60)
+        assert [p.exitcode for p in procs] == [0, 0]
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+                p.join(10)
     final = store.get("r1")
     assert final is not None
     assert final.state is not PostState.RESERVED
@@ -145,6 +155,39 @@ def test_deadline_settles_while_post_hangs_and_late_error_changes_nothing(
     assert calls == ["post"]
     assert len(errors) == 1 and isinstance(errors[0], ReferPostError)
     assert errors[0].reservation.state is PostState.SENDING
+    got = store.get("r1")
+    assert got is not None and got.state is PostState.UNCONFIRMED
+
+
+def test_deadline_settles_while_post_hangs_and_late_success_returns_snapshot(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+    results: list[Advanced | Busy] = []
+
+    def hanging_post() -> None:
+        calls.append("post")
+        started.set()
+        release.wait(30)
+
+    t = threading.Thread(target=lambda: results.append(advance(store, "r1", R4_OBS, hanging_post)))
+    t.start()
+    assert started.wait(30)
+    settled = advance(
+        store,
+        "r1",
+        Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
+        _no_post,
+    )
+    assert isinstance(settled, Advanced)
+    assert settled.reservation.state is PostState.UNCONFIRMED
+    release.set()
+    t.join(30)
+    assert calls == ["post"]
+    assert len(results) == 1 and isinstance(results[0], Advanced)
+    assert results[0].reservation.state is PostState.SENDING
     got = store.get("r1")
     assert got is not None and got.state is PostState.UNCONFIRMED
 
@@ -235,7 +278,7 @@ def test_crash_after_commit_does_not_resend(tmp_path: Path) -> None:
     proc = mp.get_context("spawn").Process(target=_crashing_worker, args=(store.path,))
     proc.start()
     proc.join(60)
-    assert proc.exitcode == 1
+    assert proc.exitcode == CRASH_EXIT
     got = store.get("r1")
     assert got is not None and got.state is PostState.SENDING
     tick2 = advance(
