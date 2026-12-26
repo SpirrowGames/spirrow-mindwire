@@ -91,7 +91,7 @@ function New-InflightSentinelRow {
 # round 1 objection 4; src/spirrow_mindwire/executor_pool/inflight_lock.py): a FileShare.None open
 # of <dir>/conductor-inflight.lock, retried until $TimeoutMs. Returns the open stream, or $null on
 # timeout. The OS releases it if the process dies; the lock file is never deleted.
-# Pinned by tests/Test-InflightLedger.ps1 ("held writer lock: update refused, file unchanged") and
+# Pinned by tests/Test-HoldAckViaPark.ps1 ("held writer lock: update refused, file unchanged") and
 # tests/test_executor_inflight_lock.py::test_python_holder_blocks_the_sweep_writer.
 function Open-InflightWriterLock {
     param([Parameter(Mandatory)][string]$Path, [int]$TimeoutMs = 10000)
@@ -122,8 +122,9 @@ function Update-InflightLedger {
     if ($null -eq $Io) { $Io = New-InflightLedgerIo }
     $events = @()
     $lock = $null
-    try { $lock = Open-InflightWriterLock -Path $Path -TimeoutMs $LockTimeoutMs } catch { $lock = $null }
-    if ($null -eq $lock) { return @{ ok = $false; error = 'conductor-inflight.lock not acquired (another writer holds it)'; events = $events } }
+    $lockError = "not acquired within $LockTimeoutMs ms (held by another writer, or not openable)"
+    try { $lock = Open-InflightWriterLock -Path $Path -TimeoutMs $LockTimeoutMs } catch { $lock = $null; $lockError = $_.Exception.Message }
+    if ($null -eq $lock) { return @{ ok = $false; error = "conductor-inflight.lock: $lockError"; events = $events } }
     try {
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         $tmp = $null

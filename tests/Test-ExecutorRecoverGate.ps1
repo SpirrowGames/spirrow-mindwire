@@ -60,7 +60,7 @@ try {
         $calls.Clear()
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
         Check "OFF ($($case.n)): CLI not called" ($calls.Count -eq 0 -and -not $g.Called)
-        Check "OFF ($($case.n)): launch allowed" ($g.Allowed -and $g.Allowed)
+        Check "OFF ($($case.n)): launch allowed" $g.Allowed
     }
 
     Set-Content -LiteralPath $cfg -Value "[executor_pool]`nexecutor_recover = true`n" -NoNewline
@@ -88,19 +88,43 @@ try {
         Check "unreadable setting is a stop, not off: $($bad.Trim() -replace "`n", ' / ')" ((-not $g.Allowed) -and $g.Reason -eq 'config-unreadable' -and $calls.Count -eq 0)
     }
 
-    # PR-gate round 1, obj 2: spellings this reader does not decode defer to the Python loader.
-    foreach ($amb in @("[executor_pool]`n`"executor\u005frecover`" = true`n", "executor_pool.executor_recover = true`n",
-            "executor_pool = { executor_recover = true }`n", "[`"executor_pool`"]`nexecutor_recover = true`n",
-            "[executor_pool]`n'executor_recover' = true`n")) {
-        Set-Content -LiteralPath $cfg -Value $amb -NoNewline
-        Check "ambiguous reads as ambiguous: $($amb.Trim() -replace "`n", ' / ')" ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'ambiguous')
-        $calls.Clear()
-        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
-        Check "ambiguous runs the CLI and its exit 10 stops: $($amb.Trim() -replace "`n", ' / ')" ($calls.Count -eq 1 -and -not $g.Allowed)
-        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 3 'boom')
-        Check "ambiguous with a failing CLI stops" (-not $g.Allowed)
+    # Round 1 obj 2 / round 2 obj 3: quoted, escaped and dotted spellings are decoded exactly.
+    foreach ($on in @("[executor_pool]`n`"executor\u005frecover`" = true`n", "executor_pool.executor_recover = true`n",
+            "[`"executor_pool`"]`nexecutor_recover = true`n", "[executor_pool]`n'executor_recover' = true`n",
+            "[ executor_pool ]`n`"executor_\U00000072ecover`" = true`n")) {
+        Set-Content -LiteralPath $cfg -Value $on -NoNewline
+        Check "decoded spelling reads on: $($on.Trim() -replace "`n", ' / ')" ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'on')
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
-        Check "ambiguous and Python reads off: launch allowed" ($g.Allowed -and $g.Called)
+        Check "decoded on + CLI not_configured is a mismatch stop" ((-not $g.Allowed) -and $g.Reason -eq 'config-mismatch')
+    }
+    # What this reader still cannot decode (an executor_pool inline table) defers to the Python loader.
+    Set-Content -LiteralPath $cfg -Value "executor_pool = { executor_recover = true }`n" -NoNewline
+    Check 'inline table reads as ambiguous' ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'ambiguous')
+    $calls.Clear()
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
+    Check 'ambiguous runs the CLI and its exit 10 stops' ($calls.Count -eq 1 -and -not $g.Allowed)
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 3 'boom')
+    Check 'ambiguous with a failing CLI stops' (-not $g.Allowed)
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
+    Check 'ambiguous and Python reads off: launch allowed' ($g.Allowed -and $g.Called)
+
+    # Round 2 obj 3: an unrelated quoted key changes nothing: off stays off without the CLI even
+    # when the CLI would fail, and on keeps its mismatch check.
+    Set-Content -LiteralPath $cfg -Value "`"schema_version`" = 1`n[executor_pool]`nexecutor_recover = false`n" -NoNewline
+    $calls.Clear()
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 3 'boom')
+    Check 'unrelated quoted key + false: off, CLI not called, launch allowed' ($g.Allowed -and $calls.Count -eq 0 -and -not $g.Called)
+    Set-Content -LiteralPath $cfg -Value "`"schema_version`" = 1`n[executor_pool]`nexecutor_recover = true`n" -NoNewline
+    $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
+    Check 'unrelated quoted key + true: mismatch still stops' ((-not $g.Allowed) -and $g.Reason -eq 'config-mismatch')
+
+    # Round 2 obj 2: escaped quotes inside a multi-line basic string do not close it.
+    foreach ($ml in @("[executors.sg-tomtebo-01]`nprojects = [`"`"`"a\`"`"`"b`"`"`"]`n`n[executor_pool]`nexecutor_recover = true`n",
+            "note = `"`"`"`nx \`"`"`" y`n`"`"`"`n[executor_pool]`nexecutor_recover = true`n",
+            "note = '''a'''`n[executor_pool]`nexecutor_recover = true`n",
+            "note = `"`"`"a`"`"`"`"`"`n[executor_pool]`nexecutor_recover = true`n")) {
+        Set-Content -LiteralPath $cfg -Value $ml -NoNewline
+        Check "multi-line string then enabled reads on: $($ml.Trim() -replace "`n", ' / ')" ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'on')
     }
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -110,11 +134,12 @@ finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyCon
 # deploy/run-conductor-scheduled.ps1 and run for real; only the launch after the guard is a stub.
 $src = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1'))
 $iGate = $src.IndexOf('$executorRecover = Invoke-ExecutorRecoverGate')
-$iLoop = $src.IndexOf('foreach ($cand in $candidates) {')
+$loopOpen = 'foreach ($cand in $candidates) {'
+$iLoop = $src.IndexOf($loopOpen)
 $guard = 'if (-not $executorRecoverAllowed) { continue }'
 $iGuard = $src.IndexOf($guard, [Math]::Max($iLoop, 0))
 Check 'sweep: gate runs before the first candidate loop' ($iGate -gt 0 -and $iLoop -gt $iGate)
-Check 'sweep: the guard is the first statement of the loop' ($iGuard -gt $iLoop -and -not $src.Substring($iLoop + 32, $iGuard - $iLoop - 32).Trim())
+Check 'sweep: the guard is the first statement of the loop' ($iGuard -gt $iLoop -and -not $src.Substring($iLoop + $loopOpen.Length, $iGuard - $iLoop - $loopOpen.Length).Trim())
 $span = $src.Substring($iGate, $iGuard + $guard.Length - $iGate) + "`n        `$null = `$script:launches.Add(`$cand.key)`n    }"
 $tick = [scriptblock]::Create($span)
 

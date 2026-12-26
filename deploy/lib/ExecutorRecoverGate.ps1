@@ -52,6 +52,27 @@ function Get-ExecutorRecoverVerdict {
     return [pscustomobject]@{ Allowed = $false; Reason = $null; LogLine = "executor-recover-stop exit=$ExitCode" }
 }
 
+# Index just past the closing delimiter $Q3 of a multi-line string, searching from $From, or -1.
+# In a basic string ("""), a backslash escapes the next character, so \""" does not close it
+# (PR #761 gate round 2, objection 2); up to two quotes directly before the delimiter belong to
+# the string, as TOML allows.
+function Find-TomlMlClose {
+    param([string]$Line, [int]$From, [string]$Q3)
+    $q = $Q3[0]
+    $i = $From
+    while ($i -lt $Line.Length) {
+        if ($q -eq '"' -and $Line[$i] -eq '\') { $i += 2; continue }
+        if ($i + 3 -le $Line.Length -and $Line.Substring($i, 3) -eq $Q3) {
+            $j = $i + 3
+            $extra = 0
+            while ($extra -lt 2 -and $j -lt $Line.Length -and $Line[$j] -eq $q) { $j++; $extra++ }
+            return $j
+        }
+        $i++
+    }
+    return -1
+}
+
 # Strip one TOML line to its code: comments dropped, string values replaced by S (key strings are
 # kept raw so a quoted key stays visible). $State.ml carries an open multi-line string between
 # lines. Returns @{ code; eq } where eq is the index of the first '=' outside strings, or -1.
@@ -62,9 +83,9 @@ function ConvertTo-TomlLineCode {
     $i = 0
     $n = $Line.Length
     if ($State.ml) {
-        $end = $Line.IndexOf($State.ml)
+        $end = Find-TomlMlClose -Line $Line -From 0 -Q3 $State.ml
         if ($end -lt 0) { return @{ code = ''; eq = -1 } }
-        $i = $end + 3
+        $i = $end
         $State.ml = $null
         $null = $sb.Append('S')
     }
@@ -74,10 +95,10 @@ function ConvertTo-TomlLineCode {
         if ($c -eq '"' -or $c -eq "'") {
             $q3 = ([string]$c) * 3
             if ($i + 3 -le $n -and $Line.Substring($i, 3) -eq $q3) {
-                $end = $Line.IndexOf($q3, $i + 3)
+                $end = Find-TomlMlClose -Line $Line -From ($i + 3) -Q3 $q3
                 $null = $sb.Append('S')
                 if ($end -lt 0) { $State.ml = $q3; break }
-                $i = $end + 3
+                $i = $end
                 continue
             }
             $j = $i + 1
@@ -98,19 +119,88 @@ function ConvertTo-TomlLineCode {
     return @{ code = $sb.ToString(); eq = $eq }
 }
 
+# A TOML key (dotted, bare / "basic" with escapes decoded / 'literal' segments) as a string array,
+# or $null when it does not parse (PR #761 gate round 2, objection 3: decode the key exactly, so
+# only a key that can name the setting is uncertain).
+function ConvertFrom-TomlKey {
+    param([string]$Text)
+    $segs = [System.Collections.Generic.List[string]]::new()
+    $i = 0
+    $n = $Text.Length
+    while ($true) {
+        while ($i -lt $n -and $Text[$i] -match '[ \t]') { $i++ }
+        if ($i -ge $n) { return $null }
+        $c = $Text[$i]
+        if ($c -eq '"') {
+            $sb = [System.Text.StringBuilder]::new()
+            $i++
+            $closed = $false
+            while ($i -lt $n) {
+                $d = $Text[$i]
+                if ($d -eq '"') { $closed = $true; $i++; break }
+                if ($d -eq '\') {
+                    if ($i + 1 -ge $n) { return $null }
+                    $e = $Text[$i + 1]
+                    switch -CaseSensitive ($e) {
+                        'b' { $null = $sb.Append([char]8); $i += 2 }
+                        't' { $null = $sb.Append("`t"); $i += 2 }
+                        'n' { $null = $sb.Append("`n"); $i += 2 }
+                        'f' { $null = $sb.Append([char]12); $i += 2 }
+                        'r' { $null = $sb.Append("`r"); $i += 2 }
+                        '"' { $null = $sb.Append('"'); $i += 2 }
+                        '\' { $null = $sb.Append('\'); $i += 2 }
+                        'u' {
+                            if ($i + 6 -gt $n -or $Text.Substring($i + 2, 4) -notmatch '^[0-9A-Fa-f]{4}$') { return $null }
+                            $null = $sb.Append([char]::ConvertFromUtf32([Convert]::ToInt32($Text.Substring($i + 2, 4), 16))); $i += 6
+                        }
+                        'U' {
+                            if ($i + 10 -gt $n -or $Text.Substring($i + 2, 8) -notmatch '^[0-9A-Fa-f]{8}$') { return $null }
+                            $null = $sb.Append([char]::ConvertFromUtf32([Convert]::ToInt32($Text.Substring($i + 2, 8), 16))); $i += 10
+                        }
+                        default { return $null }
+                    }
+                    continue
+                }
+                $null = $sb.Append($d)
+                $i++
+            }
+            if (-not $closed) { return $null }
+            $segs.Add($sb.ToString())
+        }
+        elseif ($c -eq "'") {
+            $end = $Text.IndexOf("'", $i + 1)
+            if ($end -lt 0) { return $null }
+            $segs.Add($Text.Substring($i + 1, $end - $i - 1))
+            $i = $end + 1
+        }
+        else {
+            $m = [regex]::Match($Text.Substring($i), '^[A-Za-z0-9_-]+')
+            if (-not $m.Success) { return $null }
+            $segs.Add($m.Value)
+            $i += $m.Length
+        }
+        while ($i -lt $n -and $Text[$i] -match '[ \t]') { $i++ }
+        if ($i -ge $n) { return , $segs.ToArray() }
+        if ($Text[$i] -ne '.') { return $null }
+        $i++
+    }
+}
+
 # [executor_pool].executor_recover from the mindwire.toml at $ConfigPath: 'on', 'off', or
-# 'ambiguous'. 'off' when the file is absent or nothing in it can be that key; comments and
-# string values never count (PR-gate round 1, obj 3). 'ambiguous' when a key, table header or
-# value could spell the key in a way this reader does not decode — a quoted or escaped key at
-# the top level or in [executor_pool], a dotted key, an inline table (obj 2); the sweep then
-# lets the Python loader decide. Throws when the plain key carries anything but true/false.
-# Pinned by tests/Test-ExecutorRecoverGate.ps1 and
+# 'ambiguous'. Comments and string values never count (PR-gate round 1, obj 3); keys and table
+# headers are decoded exactly (quotes, escapes, dots), so a quoted or escaped spelling of the
+# setting is read like the plain one and an unrelated quoted key changes nothing (round 1 obj 2,
+# round 2 obj 3). 'ambiguous' — the sweep then lets the Python loader decide — only for what can
+# still define the setting without being decoded here: an `executor_pool` inline table, or a key
+# or header that does not parse while it could be the setting. Throws when the setting carries
+# anything but true/false. Pinned by tests/Test-ExecutorRecoverGate.ps1 and
 # tests/test_executor_pool_config.py::test_executor_recover_reads_like_the_sweep.
 function Get-ExecutorRecoverSetting {
     param([string]$ConfigPath)
     if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return 'off' }
     $state = @{ ml = $null }
-    $section = ''
+    $section = @()
+    $sectionKnown = $true
     $result = 'off'
     $ambiguous = $false
     foreach ($line in [System.IO.File]::ReadAllLines($ConfigPath)) {
@@ -118,28 +208,29 @@ function Get-ExecutorRecoverSetting {
         $code = $r.code
         if (-not $code.Trim()) { continue }
         if ($r.eq -lt 0 -and $code -match '^\s*\[\[?(?<h>.*?)\]\]?\s*$') {
-            $h = $Matches.h
-            if ($h -match '["''\\]') { $section = '?' } else { $section = ($h -replace '\s*\.\s*', '.').Trim() }
+            $h = ConvertFrom-TomlKey -Text $Matches.h
+            if ($null -eq $h) { $section = @(); $sectionKnown = $false } else { $section = @($h); $sectionKnown = $true }
             continue
         }
-        if ($r.eq -lt 0) {
-            if ($code -match 'executor_recover') { $ambiguous = $true }
-            continue
-        }
-        $key = $code.Substring(0, $r.eq).Trim()
+        if ($r.eq -lt 0) { continue }
         $value = $code.Substring($r.eq + 1).Trim()
-        $relevant = $section -in @('', 'executor_pool', '?')
-        if ($value -match 'executor_recover') { $ambiguous = $true; continue }
-        if ($section -eq 'executor_pool' -and $key -ceq 'executor_recover') {
+        $k = ConvertFrom-TomlKey -Text $code.Substring(0, $r.eq)
+        if (-not $sectionKnown) {
+            if ($null -eq $k -or ($k -join '.') -match 'executor_recover|executor_pool') { $ambiguous = $true }
+            continue
+        }
+        if ($null -eq $k) {
+            if ($section.Count -eq 0 -or ($section.Count -eq 1 -and $section[0] -ceq 'executor_pool')) { $ambiguous = $true }
+            continue
+        }
+        $full = @($section) + @($k)
+        if ($full.Count -eq 2 -and $full[0] -ceq 'executor_pool' -and $full[1] -ceq 'executor_recover') {
             if ($value -ceq 'true') { $result = 'on' }
             elseif ($value -ceq 'false') { $result = 'off' }
             else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
             continue
         }
-        if (-not $relevant) { continue }
-        if ($key -match '["''\\]') { $ambiguous = $true; continue }
-        if ($section -eq '' -and ($key -replace '\s*\.\s*', '.') -match '^executor_pool(\.|$)') { $ambiguous = $true; continue }
-        if ($section -eq '?' -and $key -match 'executor_recover') { $ambiguous = $true; continue }
+        if ($full.Count -eq 1 -and $full[0] -ceq 'executor_pool') { $ambiguous = $true }
     }
     if ($ambiguous) { return 'ambiguous' }
     return $result
