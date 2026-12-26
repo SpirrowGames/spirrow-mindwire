@@ -269,6 +269,12 @@ PLAYBOOK: dict[str, Play] = {
         Who.DIRECT,
         "gate を撃つ: `/naysayer-review {ref} <設計スレッド>`",
     ),
+    "pr_held": Play(
+        "設計で決めた hold (`Gate: hold`) により gate を撃たずに止めている",
+        Who.DIRECT,
+        "hold を決めた設計スレッドで解除を決め、本文の `Gate: hold` 行を消す。"
+        "消した後、auto gate の再評価の結果を確かめる",
+    ),
     "pr_request_changes": Play(
         "REQUEST_CHANGES の後に修正が push されていない",
         Who.LOOP,

@@ -53,6 +53,7 @@ from spirrow_mindwire.github.client import (
     ReviewInfo,
 )
 from spirrow_mindwire.magickit.read_only import ReadOnlyMcp, ToolCaller
+from spirrow_mindwire.pr_event_advance.auto_gate.decide import has_gate_hold
 from spirrow_mindwire.stall_ledger.classifier import ClassifierInput
 from spirrow_mindwire.stall_ledger.heartbeat import FetchOutcome, SourceReport
 from spirrow_mindwire.stall_ledger.model import Unit, UnitKind
@@ -404,6 +405,7 @@ class GitHubOpenPrAdapter:
             mergeable_state=state.mergeable_state,
             head_committed_at=head.head_committed_date,
             ci_definitive=ci_is_definitive(head),
+            gate_hold=has_gate_hold(state.body or ""),
         )
 
 
@@ -415,7 +417,10 @@ def pr_note(state: PrState, mergeable_state: str | None) -> str:
     if state.is_draft:
         return "pr_draft"
     if not state.has_verdict:
-        return "pr_no_verdict"
+        # An intended hold is not "waiting for a re-fire" (item 2, msg-14051). The thread's
+        # status is deliberately not read. Pinned by
+        # tests/test_stall_ledger_pr_held.py::test_hold_without_verdict_is_pr_held.
+        return "pr_held" if state.has_gate_hold else "pr_no_verdict"
     if state.verdict_is_request_changes:
         return "pr_request_changes"
     if state.verdict_recorded_as_indefinite_input:
@@ -442,6 +447,7 @@ def build_pr_observation(
     mergeable_state: str | None,
     head_committed_at: datetime,
     ci_definitive: bool,
+    gate_hold: bool = False,
 ) -> UnitObservation:
     """Pure mapping from the GitHub reads to a :class:`UnitObservation` (see adapter doc)."""
     submitted: list[tuple[datetime, ReviewInfo]] = []
@@ -463,6 +469,7 @@ def build_pr_observation(
         verdict_recorded_as_indefinite_input=verdict_state == "COMMENTED",
         merge_state_is_executable=executable,
         is_approve_awaiting_human_merge=verdict_state == "APPROVED" and executable,
+        has_gate_hold=gate_hold,
     )
     motion: list[MotionEvent] = [MotionEvent(MotionType.HEAD_PUSH, head_sha, head_committed_at)]
     for at, review in submitted:

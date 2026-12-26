@@ -47,6 +47,11 @@ class PrState:
     verdict_recorded_as_indefinite_input: bool  # e.g. gate posted "ci=pending"
     merge_state_is_executable: bool  # False for DIRTY / BLOCKED / UNSTABLE etc.
     is_approve_awaiting_human_merge: bool  # verdict=APPROVE and human is the only actor
+    # T-stall-ledger-shows-symptoms-not-roots item 2 (Bohr msg-14051): the body carries a
+    # ``Gate: hold`` line, as :func:`~spirrow_mindwire.pr_event_advance.auto_gate.decide.
+    # has_gate_hold` reads it. Only the truth value is kept, never the line's text (Obj-2-2).
+    # It changes the stop's note (``pr_held``), not ``needs_actor``.
+    has_gate_hold: bool = False
 
 
 @dataclass(frozen=True)
