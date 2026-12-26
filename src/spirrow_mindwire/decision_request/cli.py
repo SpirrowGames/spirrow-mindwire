@@ -94,13 +94,10 @@ from .exceptions import (
     DecisionComposerTimeoutError,
 )
 from .ports import DecisionRequestComposer
-from .recovery_contract import ReferBackKind
 from .stub import DEFAULT_STUB_IDENTITY, FailingStubComposer, StubComposer
 from .v4_answer import (
     REFER_BACK_EXTRAS_KEYS,
     ReferBack,
-    refer_back_diagnostic,
-    substitute_for_tier_c,
 )
 from .value_objects import (
     ComposerStatus,
@@ -258,45 +255,51 @@ def _refer_back_extras(rb: ReferBack) -> dict[str, str]:
         "composer_route": "refer_back",
         "refer_back_kind": rb.kind.value,
         "refer_back_reason": rb.reason,
-        "refer_back_tier_c_substituted": "true" if rb.tier_c_substituted else "false",
     }
     if rb.goal_msg_id:
         out["refer_back_goal"] = rb.goal_msg_id
     return out
 
 
-def _apply_tier_c_substitution(
-    envelope: DecisionRequestEnvelope, head_body: str | None
-) -> DecisionRequestEnvelope:
-    """Turn a ``means_only`` refer-back into ``needs_supplement`` on a Tier-C head.
-
-    Design rev.2 §2: a Tier-C question is never one the agents may settle themselves, so
-    no refer-back on a Tier-C head says "choose the means yourselves". The rule itself is
-    :func:`.v4_answer.substitute_for_tier_c`; this applies it to the envelope and rebuilds
-    the ``error`` text from the kind in force. ``head_body`` must be the head's FULL body:
-    the head is judged with the conductor's own reader
-    (:func:`spirrow_mindwire.conductor.handoff.declares_tier_c`), and when the full body
-    is not known (``None``) the head cannot be cleared, so it is treated as Tier-C — the
-    safe side. Pinned by ``tests/test_v4_composer.py::TestTierCSubstitution``.
-    """
-    if envelope.composer_status is not ComposerStatus.REFERRED:
-        return envelope
-    if envelope.extras.get("refer_back_kind") != ReferBackKind.MEANS_ONLY.value:
-        return envelope
+def _head_is_tier_c(head_body: str | None) -> bool:
+    """The head's Tier-C status, read with the conductor's own reader
+    (:func:`spirrow_mindwire.conductor.handoff.declares_tier_c`) on the head's FULL body.
+    ``None`` (no full body: unread, or capped without the raw body) cannot be cleared, so it
+    is Tier-C — the safe side (PR #720 gate round 1, Obj-1-4). Pinned by
+    ``tests/test_v4_composer.py::TestHeadTierC``."""
+    if head_body is None:
+        return True
     from spirrow_mindwire.conductor.handoff import declares_tier_c
 
-    if head_body is not None and not declares_tier_c(head_body):
+    return bool(declares_tier_c(head_body))
+
+
+def _refuse_refer_back_on_tier_c(
+    envelope: DecisionRequestEnvelope, *, tier_c: bool
+) -> DecisionRequestEnvelope:
+    """A REFERRED envelope on a Tier-C head becomes an ERROR envelope (msg-13958).
+
+    A question that falls under the six articles is never sent back to the agents
+    (question etiquette v1.2 §0/§6). The composer already refuses a refer-back when it
+    was told the head is Tier-C; this is the backstop for any backend that was not told.
+    ERROR keeps the I-2 path: the raw notification still fires and the stop's thread and
+    head ids reach the person (msg-13960). The refer-back extras are dropped so the
+    envelope cannot be read as a refer-back. Pinned by
+    ``tests/test_v4_composer.py::TestHeadTierC::test_referred_envelope_on_a_tier_c_head_becomes_error``.
+    """
+    if not tier_c or envelope.composer_status is not ComposerStatus.REFERRED:
         return envelope
-    rb = substitute_for_tier_c(
-        ReferBack(
-            kind=ReferBackKind.MEANS_ONLY,
-            reason=envelope.extras.get("refer_back_reason", ""),
-            goal_msg_id=envelope.extras.get("refer_back_goal") or None,
-        )
-    )
+    kind = envelope.extras.get("refer_back_kind", "?")
     extras = {k: v for k, v in envelope.extras.items() if k not in REFER_BACK_EXTRAS_KEYS}
-    extras.update(_refer_back_extras(rb))
-    return dataclasses.replace(envelope, extras=extras, error=refer_back_diagnostic(rb.kind))
+    return dataclasses.replace(
+        envelope,
+        composer_status=ComposerStatus.ERROR,
+        extras=extras,
+        error=(
+            f"composer answered refer_back ({kind}) on a Tier-C head; a Tier-C question "
+            "is never sent back (question etiquette v1.2 §0/§6)"
+        ),
+    )
 
 
 def compose_once(
@@ -932,7 +935,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_PROMPT_VERSION,
         choices=RUNNABLE_PROMPT_VERSIONS,
         help=(
-            "Composer prompt version (default %(default)s). '4' turns on the question-etiquette "
+            "Composer prompt version (default %(default)s). '5' turns on the question-etiquette "
             "path (refer-back, required recommendation); it stays off until the recovery path "
             "and the board contract are deployed. Ignored unless --backend claude-code."
         ),
@@ -1033,8 +1036,11 @@ def main(argv: list[str] | None = None) -> int:
         model=(args.model if args.model != "" else None),
         prompt_version=args.prompt_version,
     )
+    head_tier_c = _head_is_tier_c(head_body_for_tier_c)
+    if isinstance(composer, ClaudeCodeComposer):
+        composer.head_tier_c = head_tier_c
     envelope = compose_once(composer, request)
-    envelope = _apply_tier_c_substitution(envelope, head_body_for_tier_c)
+    envelope = _refuse_refer_back_on_tier_c(envelope, tier_c=head_tier_c)
     if fetch_extras:
         # Merge fetch telemetry into whatever the composer recorded. The
         # composer's own extras take precedence when a key collides — an

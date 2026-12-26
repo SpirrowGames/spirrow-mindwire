@@ -1,24 +1,23 @@
-"""Which composer-v4 prompt rule carries which rule of the question etiquette.
+# ruff: noqa: RUF001 -- the rows quote the source document verbatim, full-width brackets included.
+"""Which composer prompt rule carries which rule of the question etiquette.
 
 Thread T-decision-composer-prompt-v4-question-etiquette, design rev.2 §4 (msg-12836)
-as cut by rev.3 §4 (msg-12838). The question etiquette's source document
+as cut by rev.3 §4 (msg-12838), re-checked against v1.2 in msg-13949 and reworded for
+prompt v5 (msg-13950, msg-13952, msg-13955). The question etiquette's source document
 (spirrow-docs ``docs/platform/question-etiquette.md``, id ``platform:question-etiquette``,
-v1.1) lives in another repository. Nothing reads it at run time. Drift is caught on
-two sides instead:
+v1.2) lives in another repository. Drift is caught on two sides:
 
 * **Prompt side** (always in CI): each row pins the sha256 of one numbered rule of
-  ``_SYSTEM_PROMPT_V4``, normalised by :func:`prompt_rule_text`. Changing a rule's
-  wording changes its row, so a review sees which etiquette mapping moved. Pinned by
-  ``tests/test_etiquette_norms.py::test_prompt_rule_shas_match_the_table``.
-* **Source side** (design rev.3 §4: the sha of each whole cited section of the source,
-  reported as ``match`` / ``drift`` / ``unreadable``): NOT built. No row of this table
-  has been checked against the document.
+  ``_SYSTEM_PROMPT`` (the newest prompt, v5), normalised by :func:`prompt_rule_text`.
+  Changing a rule's wording changes its row, so a review sees which etiquette mapping
+  moved. Pinned by ``tests/test_etiquette_norms.py::test_prompt_rule_shas_match_the_table``.
+* **Source side**: :mod:`.etiquette_source_check` compares the sha256 of the whole
+  document, read through the loop's docs clone, with
+  :data:`.etiquette_source_check.PINNED_SOURCE_SHA256`. ``drift`` means re-check these
+  rows against the source and move the pin.
 
-Every row is therefore UNVERIFIED against the source (:data:`SOURCE_UNVERIFIED`). The
-implementer who wrote this table could not read the source document, so no section
-beyond what msg-12790 states has been taken from it. The fields for a source-side
-section sha and its status are added together with the check that produces them, not
-before (PR #721 gate round 1, Obj-1-8).
+Each row's :attr:`EtiquetteNorm.source_section_basis` quotes the source v1.2 text the
+row was checked against (msg-13949; source @ ``66bdf9beb369``).
 """
 
 from __future__ import annotations
@@ -29,10 +28,7 @@ from dataclasses import dataclass
 
 SOURCE_DOC_ID = "platform:question-etiquette"
 SOURCE_DOC_PATH = "docs/platform/question-etiquette.md"
-SOURCE_DOC_VERSION = "1.1"
-
-SOURCE_UNVERIFIED = "unverified"
-"""The source-side status of every row: nobody has checked it against the document."""
+SOURCE_DOC_VERSION = "1.2"
 
 
 @dataclass(frozen=True)
@@ -40,40 +36,55 @@ class EtiquetteNorm:
     """One row: a prompt rule and the etiquette rule it is meant to carry."""
 
     prompt_rule: int
-    """The rule's number in ``_SYSTEM_PROMPT_V4``'s "Hard rules"."""
+    """The rule's number in ``_SYSTEM_PROMPT``'s "Hard rules"."""
 
     prompt_rule_sha256: str
     """sha256 of :func:`prompt_rule_text` for that rule."""
 
     etiquette_rule: str
-    """The etiquette rule, in the words of the request (msg-12790), not the document's."""
+    """The etiquette rule, with the conditions under which it applies."""
 
     source_section: str | None
-    """The source section id, only where msg-12790 names it for this rule."""
+    """The source sections the rule carries."""
 
     source_section_basis: str
-    """Where :attr:`source_section` comes from, or why it is empty."""
+    """The source v1.2 text the row was checked against, quoted."""
 
 
 ETIQUETTE_NORMS: tuple[EtiquetteNorm, ...] = (
     EtiquetteNorm(
         prompt_rule=5,
-        prompt_rule_sha256="96f3d7ebcefd84f7320a1aaaaac3b1e8dea90f8e946ac7e94dbab379620bc535",
-        etiquette_rule="A recommendation is required; without one, the card is referred back.",
-        source_section="§5",
-        source_section_basis="msg-12790: 「問いの作法 §5 では推奨は必須」",
+        prompt_rule_sha256="00bebfaac39cfd8f1feb37d02cedf040e853e9e3772e342aeaa0515c5d58a018",
+        etiquette_rule=(
+            "A recommendation is required; without one, an ordinary question is referred "
+            "back. Exceptions: a question under 六ヶ条 (tier_c) goes to the person with "
+            "recommendation_absent kind tier_c_unwritable; a request only for work only a "
+            "person can do, or for information, goes with kind not_needed; an estimate with "
+            "its basis may stand in for a measurement that is not proportionate."
+        ),
+        source_section="§5, §6, §0, §3",
+        source_section_basis=(
+            "§5 「推奨とその理由を必ず付ける。推奨が書けないなら、まだ聞く段階ではない」; "
+            "§6 「六ヶ条に当たる問いは、以下の差し戻し規則に優先して人に通す（§0）」 and "
+            "「推奨の無い問いは差し戻す（§5）。ただし、人にしかできない作業または情報の提供を"
+            "依頼するだけの場合、推奨は不要とする。」; §5 「実測自体が §3 の釣り合いを満たさない"
+            "ときは、見込みと根拠を書いて聞いてよい」"
+        ),
     ),
     EtiquetteNorm(
         prompt_rule=11,
-        prompt_rule_sha256="fa61f95710f09d45a859d919cbeff2caef1f5fa090daf83859479dffff037008",
+        prompt_rule_sha256="918333f7e2c92fce62fad0ee3308199f8eaa30cc8ea486ebe6c810bf0e434d1c",
         etiquette_rule=(
-            "Ask for a goal or a trade-off between results, not a choice of means; "
-            "rewrite a means question into results, or refer it back."
+            "Ask for a goal or a trade-off between results, not a choice of means; rewrite "
+            "a means question into results, refer it back when the goal is in the tail, or "
+            "ask for the goal. On tier_c the question is never referred back: it is rewritten "
+            "only if the original decision and its cost or scope survive, else asked as is."
         ),
-        source_section=None,
+        source_section="§6, §4, §0",
         source_section_basis=(
-            "msg-12790 cites §5 and §6 together for items 1-3 and does not say which "
-            "section holds this rule; the document was not read"
+            "§6 「到達点の形に書き直せるなら書き直す（§4）」「書き直せず、到達点も分かって"
+            "いるなら、判断不要として差し戻す」; §4 「問いは手段ではなく、到達点の形で書く」; "
+            "§0 「六ヶ条のいずれかに当たるものは、手段の選択であっても必ず人に聞く」"
         ),
     ),
     EtiquetteNorm(
@@ -83,10 +94,10 @@ ETIQUETTE_NORMS: tuple[EtiquetteNorm, ...] = (
             "Write gain and loss in terms a non-specialist can weigh: "
             "the user's experience, cost, schedule."
         ),
-        source_section=None,
+        source_section="§5",
         source_section_basis=(
-            "msg-12790 cites §5 and §6 together for items 1-3 and does not say which "
-            "section holds this rule; the document was not read"
+            "§5 「専門知識がなくても判断できる言葉で書く（プレイヤーの体験・費用・日程に翻訳"
+            "する）」「選択肢ごとに、得られる結果と失う結果を同じ観点で書く」"
         ),
     ),
 )
@@ -124,7 +135,6 @@ __all__ = [
     "SOURCE_DOC_ID",
     "SOURCE_DOC_PATH",
     "SOURCE_DOC_VERSION",
-    "SOURCE_UNVERIFIED",
     "EtiquetteNorm",
     "prompt_rule_sha256",
     "prompt_rule_text",

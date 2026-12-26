@@ -9,10 +9,12 @@ import pytest
 from spirrow_mindwire.decision_request.exceptions import DecisionComposerError
 from spirrow_mindwire.decision_request.recovery_contract import ReferBackKind
 from spirrow_mindwire.decision_request.v4_answer import (
-    TIER_C_SUBSTITUTED_REASON,
+    RECOMMENDATION_ABSENT_NOT_NEEDED,
+    RECOMMENDATION_ABSENT_TIER_C,
+    HumanCard,
     ReferBack,
-    substitute_for_tier_c,
     validate_v4_answer,
+    validate_v4_card,
 )
 from spirrow_mindwire.decision_request.value_objects import DecisionRequestOutput
 
@@ -136,32 +138,6 @@ def test_non_object_answer_is_refused(answer: object) -> None:
         _run(answer)
 
 
-def test_tier_c_substitution() -> None:
-    means = _run(_refer())
-    assert isinstance(means, ReferBack)
-    out = substitute_for_tier_c(means)
-    assert out.kind is ReferBackKind.NEEDS_SUPPLEMENT
-    assert out.tier_c_substituted is True
-    assert out.reason == TIER_C_SUBSTITUTED_REASON
-    assert out.goal_msg_id == means.goal_msg_id
-    supplement = _run(_refer(kind="needs_supplement", goal_msg_id=None))
-    assert isinstance(supplement, ReferBack)
-    assert substitute_for_tier_c(supplement) == supplement
-
-
-def test_tier_c_substitution_drops_a_delegating_reason() -> None:
-    # PR #721 gate round 1, Obj-1-1: a means_only reason that tells the agents to decide
-    # must not survive into the Tier-C needs_supplement.
-    delegating = (
-        "The goal is established in msg-1. The agents should choose the implementation themselves."
-    )
-    means = _run(_refer(reason=delegating))
-    assert isinstance(means, ReferBack)
-    out = substitute_for_tier_c(means)
-    assert out.reason == TIER_C_SUBSTITUTED_REASON
-    assert delegating not in out.reason
-
-
 def test_human_with_an_empty_tail_is_refused() -> None:
     # PR #721 gate round 1, Obj-1-3: no tail fact can support a recommendation.
     with pytest.raises(DecisionComposerError, match="empty tail"):
@@ -189,3 +165,111 @@ def test_needs_supplement_with_a_tail_goal_validates() -> None:
     out = _run(_refer(kind="needs_supplement", goal_msg_id="msg-2"))
     assert isinstance(out, ReferBack)
     assert out.goal_msg_id == "msg-2"
+
+
+# ---- rule 5's three kinds (msg-13952 / msg-13953 Obj-4-1 / msg-13958) -------------------
+
+_NO_REC = {"recommendation": None, "recommendation_reason": None}
+
+
+def _absent(kind: str, reason: str = "the head asks only for a password") -> dict[str, Any]:
+    return {"recommendation_absent": {"kind": kind, "reason": reason}}
+
+
+def _card(answer: dict[str, Any], *, tier_c: bool) -> HumanCard | ReferBack:
+    return validate_v4_card(answer, tail_msg_ids=TAIL, tail_used=2, tier_c=tier_c)
+
+
+def test_kind1_tier_c_head_without_recommendation_passes_as_a_shortfall() -> None:
+    out = _card(_human(**_NO_REC, **_absent("tier_c_unwritable")), tier_c=True)
+    assert isinstance(out, HumanCard)
+    assert out.output.recommendation is None
+    assert out.recommendation_absent is not None
+    assert out.recommendation_absent.kind == RECOMMENDATION_ABSENT_TIER_C
+    assert out.recommendation_absent.shortfall is True
+
+
+def test_kind1_wins_when_the_model_says_not_needed_on_a_tier_c_head() -> None:
+    out = _card(_human(**_NO_REC, **_absent("not_needed")), tier_c=True)
+    assert isinstance(out, HumanCard)
+    assert out.recommendation_absent is not None
+    assert out.recommendation_absent.kind == RECOMMENDATION_ABSENT_TIER_C
+    assert out.recommendation_absent.shortfall is True
+
+
+def test_kind2_not_needed_on_a_plain_head_passes_without_a_shortfall() -> None:
+    out = _card(_human(**_NO_REC, **_absent("not_needed")), tier_c=False)
+    assert isinstance(out, HumanCard)
+    assert out.recommendation_absent is not None
+    assert out.recommendation_absent.kind == RECOMMENDATION_ABSENT_NOT_NEEDED
+    assert out.recommendation_absent.shortfall is False
+
+
+@pytest.mark.parametrize("tier_c", [True, False])
+@pytest.mark.parametrize("reason", ["", "   ", None])
+def test_absent_block_without_a_reason_is_refused(tier_c: bool, reason: Any) -> None:
+    answer = _human(**_NO_REC, recommendation_absent={"kind": "not_needed", "reason": reason})
+    with pytest.raises(DecisionComposerError):
+        _card(answer, tier_c=tier_c)
+
+
+@pytest.mark.parametrize("raw", [{"kind": "other", "reason": "x"}, "not_needed", ["x"]])
+def test_absent_block_of_an_unknown_shape_is_refused(raw: Any) -> None:
+    with pytest.raises(DecisionComposerError):
+        _card(_human(**_NO_REC, recommendation_absent=raw), tier_c=True)
+
+
+def test_tier_c_unwritable_on_a_plain_head_waives_nothing() -> None:
+    with pytest.raises(DecisionComposerError):
+        _card(_human(**_NO_REC, **_absent("tier_c_unwritable")), tier_c=False)
+
+
+@pytest.mark.parametrize("tier_c", [True, False])
+def test_kind3_no_recommendation_and_no_absent_block_is_refused(tier_c: bool) -> None:
+    with pytest.raises(DecisionComposerError):
+        _card(_human(**_NO_REC), tier_c=tier_c)
+
+
+@pytest.mark.parametrize("kind", ["tier_c_unwritable", "not_needed"])
+@pytest.mark.parametrize("tier_c", [True, False])
+def test_absent_block_beside_a_recommendation_is_refused(kind: str, tier_c: bool) -> None:
+    with pytest.raises(DecisionComposerError):
+        _card(_human(**_absent(kind)), tier_c=tier_c)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {
+            "route": "refer_back",
+            "kind": "means_only",
+            "reason": "pick a tool",
+            "goal_msg_id": "msg-1",
+        },
+        {
+            "route": "refer_back",
+            "kind": "needs_supplement",
+            "reason": "no fact",
+            "goal_msg_id": None,
+        },
+    ],
+)
+def test_tier_c_head_refuses_both_refer_back_kinds(answer: dict[str, Any]) -> None:
+    # The same answers validate as refer-backs on a plain head ...
+    assert isinstance(_card(dict(answer), tier_c=False), ReferBack)
+    # ... and are an error (the ERROR envelope, never REFERRED) on a Tier-C head.
+    with pytest.raises(DecisionComposerError):
+        _card(dict(answer), tier_c=True)
+
+
+def test_recommended_card_on_a_tier_c_head_has_no_absent_record() -> None:
+    out = _card(_human(), tier_c=True)
+    assert isinstance(out, HumanCard)
+    assert out.recommendation_absent is None
+    assert out.output.recommendation == "A"
+
+
+def test_validate_v4_answer_default_is_unchanged_for_a_plain_head() -> None:
+    assert isinstance(_run(_human()), DecisionRequestOutput)
+    with pytest.raises(DecisionComposerError):
+        _run(_human(**_NO_REC))

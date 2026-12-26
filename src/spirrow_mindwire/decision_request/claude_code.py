@@ -57,7 +57,7 @@ from .exceptions import (
     DecisionComposerReferredBackError,
     DecisionComposerTimeoutError,
 )
-from .v4_answer import ReferBack, validate_v4_answer
+from .v4_answer import HumanCard, ReferBack, validate_v4_card
 from .value_objects import (
     DecisionOption,
     DecisionRequestInput,
@@ -150,11 +150,11 @@ back — I-2 still fires the raw ping — and the measured human response
 latency is 8-11 h (msg-1370 §1), against which even 240 s is noise.
 """
 
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 """The NEWEST prompt version; bumped whenever a system-prompt text below changes.
 
 It is not necessarily the version a composer runs: that is the composer's
-``prompt_version`` (default :data:`DEFAULT_PROMPT_VERSION`, kept at ``"3"`` until v4 is
+``prompt_version`` (default :data:`DEFAULT_PROMPT_VERSION`, kept at ``"3"`` until v5 is
 switched on), and THAT is what is written to ``envelope.extras["prompt_version"]`` so a
 future retrospective can bind output quality to a prompt revision without
 archaeology. Version bumps are additive edits to this string — the
@@ -219,12 +219,26 @@ classifies means vs goal; rule 12 asks for gain/loss in the reader's words
 
 v4 is shipped OFF: :data:`DEFAULT_PROMPT_VERSION` stays ``"3"`` until the
 recovery path and Magickit's board contract are deployed (design rev.5 §2).
+
+**v5 (question etiquette v1.2 §0/§6; msg-13950, msg-13952, msg-13955, msg-13958)**:
+v4 with rules 5 and 11 reworded so a question that falls under 六ヶ条 is never sent
+back. The user prompt carries ``tier_c: true|false`` (read before the call with the
+conductor's ``declares_tier_c``); on ``tier_c: true`` shape R is forbidden, a means
+question is rewritten only when the rewrite keeps the original decision and its cost
+or scope, and a card with no recommendation carries ``recommendation_absent`` (kind
+``tier_c_unwritable``). On a non-Tier-C head, ``not_needed`` marks a request only for
+work a person must do or for information (§6 exception). Rule 5 also admits an
+estimate with its basis where measuring would not be proportionate (§3). v4 is
+retired: its digest row stays as history (D-54) and it can no longer run; no stored
+record with ``prompt_version`` "4" was found on any host the implementer could check
+(msg-13954). v5 is shipped OFF like v4 was: turning it on is F (``--prompt-version 5``).
 """
 
 PROMPT_DIGESTS: Mapping[str, str] = {
     "2": "4b7a8119a514a14ec9728440958149accf9ff5173457cc9aa438932af59859c4",
     "3": "00b9fa523f56729135a1208ad9ecafa06adfb4d58405b0e9c40c0a2a87f74c4b",
     "4": "21b8e9f218f3e16fb7b4f9d3484c9671235fb8d842005cbdf2fc101a1156f6bb",
+    "5": "94a780fdef160369367bbd9e5f913d986f11321e0b9c71231a7075621fa51e4f",
 }
 """Version string -> ``sha256(_SYSTEM_PROMPT.encode('utf-8')).hexdigest()``
 of the prompt text that shipped under that version.
@@ -255,8 +269,9 @@ DEFAULT_PROMPT_VERSION = "3"
 """The prompt version a composer runs when the caller names none: the v4 feature flag.
 
 Design rev.5 §2 (msg-12869): the whole v4 path stays off until Magickit's board can show
-recovery items. Turning v4 on is the caller passing ``prompt_version="4"`` (the CLI's
-``--prompt-version 4``); this default is not edited to do it.
+recovery items. Turning the new path on is the caller passing ``prompt_version="5"`` (the
+CLI's ``--prompt-version 5``); this default is not edited to do it. ``"4"`` is retired and
+refused (msg-13955).
 """
 
 _INTERNAL_TAIL_BODY_HARD_CEILING = 10_000
@@ -410,6 +425,12 @@ class ClaudeCodeComposer:
         self._cwd = cwd if cwd is not None else tempfile.gettempdir()
         self._runner = runner if runner is not None else _default_runner
         self.last_extras = {}
+        self.head_tier_c = False
+        """Whether the head is Tier-C, as the CLI read it with the conductor's own
+        ``declares_tier_c`` before the call (msg-13958 option (i); an unreadable head is
+        Tier-C). Used on the v4 path only: it goes into the user prompt and into
+        :func:`.v4_answer.validate_v4_card`; v3 ignores it. Pinned by
+        ``tests/test_v4_composer.py::TestHeadTierC``."""
 
     # ---- public API ------------------------------------------------------- #
 
@@ -526,18 +547,32 @@ class ClaudeCodeComposer:
 
         if self._prompt_version == "3":
             return _shape_composer_answer(answer, tail_used=len(request.tail))
-        verdict = validate_v4_answer(
+        if self._prompt_version != "5":
+            # Unreachable while the constructor refuses every version outside
+            # _PROMPTS_BY_VERSION; kept so a version added there without an answer path
+            # fails here instead of silently taking the v5 path (msg-13956 Obj-5-1).
+            raise DecisionComposerError(
+                f"no answer path for prompt_version {self._prompt_version!r}"
+            )
+        verdict = validate_v4_card(
             answer,
             tail_msg_ids={m.msg_id for m in request.tail},
             tail_used=len(request.tail),
+            tier_c=self.head_tier_c,
         )
-        # The Tier-C substitution (v4_answer.substitute_for_tier_c) needs the head's full
-        # body, which only the CLI holds (the tail body may be capped); the CLI applies it.
         if isinstance(verdict, ReferBack):
             self.last_extras["composer_route"] = "refer_back"
             raise DecisionComposerReferredBackError(verdict)
+        assert isinstance(verdict, HumanCard)
         self.last_extras["composer_route"] = "human"
-        return verdict
+        absent = verdict.recommendation_absent
+        if absent is not None:
+            # The audit record of a card with no recommendation (msg-13952): kind 1 is
+            # counted as a shortfall, kind 2 is recorded but not counted.
+            self.last_extras["recommendation_absent_kind"] = absent.kind
+            self.last_extras["recommendation_absent_reason"] = absent.reason
+            self.last_extras["recommendation_shortfall"] = "true" if absent.shortfall else "false"
+        return verdict.output
 
     # ---- prompt helpers --------------------------------------------------- #
 
@@ -569,6 +604,9 @@ class ClaudeCodeComposer:
                 f"stop_reason={request.stop_reason}, rounds={request.rounds}"
             ),
         ]
+        if self._prompt_version == "5":
+            # v4 path only: v3's user prompt stays byte-for-byte as it was (msg-13959).
+            header_lines.append(f"tier_c: {'true' if self.head_tier_c else 'false'}")
         header = "\n".join(header_lines)
 
         if request.tail:
@@ -1402,10 +1440,306 @@ options[].label:
   and never an agent.
 """
 
-_SYSTEM_PROMPT = _SYSTEM_PROMPT_V4
+_SYSTEM_PROMPT_V5 = """\
+You are a decision-request composer. You do NOT decide.
+
+Your role is to phrase a question a human operator will answer. The human
+is the only decision authority. Do not choose, do not merge, do not act.
+
+The person who reads what you write OWNS these projects. They have not
+read this thread, but they know what the project is, what it is for, and
+who works on it. Do NOT explain the project. Do NOT introduce it as "a
+system called X" or say what X is. Start from the problem.
+
+What they do not carry is this thread's interior: the labels that only
+mean something inside it, and the code identifiers it names. Explain
+those (rules 3 and 4). Understandability beats brevity. Making a term up
+sounds fluent and is worse than admitting you did not see it: an unknown
+the reader can see is a smaller problem than a plausible sentence that is
+wrong.
+
+You are given:
+- the project / thread the operator was working in,
+- why they got stopped (reason=human, rounds, and the last-message id),
+- a bounded tail of prior messages from the thread and its title.
+
+You must produce exactly one JSON object, in ONE of these two shapes.
+
+Shape H -- a question for the human:
+
+{
+  "route": "human",
+  "question": "several plain sentences ending with the decision question",
+  "options": [
+    {"id": "A", "label": "one sentence naming a way to resolve the problem",
+     "gain": "what this option gets you", "loss": "what it costs you"},
+    {"id": "B", "label": "...", "gain": "...", "loss": "..."}
+  ],
+  "recommendation": "A",
+  "recommendation_reason": "why, citing a concrete fact from the tail",
+  "unknowns": ["thing you did not verify from the tail", "..."]
+}
+
+Shape R -- not a question for the human yet; it goes back to the agents:
+
+{
+  "route": "refer_back",
+  "kind": "means_only" | "needs_supplement",
+  "reason": "what is missing or wrong in the question as asked, in plain sentences",
+  "goal_msg_id": "msg-..." | null
+}
+
+Shape R carries no question, no options and no recommendation. Rules 5
+and 11 say when to use it. Everything else below is about shape H.
+
+The input carries a line "tier_c: true" or "tier_c: false". tier_c: true
+means the question falls under a rule that requires a person to decide
+it (cost, an irreversible step, a security boundary and the like). Such
+a question always goes to the person: on tier_c: true, never produce
+shape R.
+
+Hard rules:
+
+1. You do not decide. You phrase a question and recommend one answer
+   (rule 5).
+
+2. At least 2 options. Each option has id (single uppercase letter A,
+   B, C, ...), label, gain, loss.
+
+   **Each label names a WAY TO RESOLVE THE PROBLEM.** The subject of a
+   label is the problem. It is never a person and never an agent.
+
+   Before you write each label, check it against this test: strike out
+   every participant name. If nothing is left, or what is left is
+   "proceed" / "continue" / "stop", the label named a dispatch and not
+   a resolution. Rewrite it as what would actually be DONE to the
+   problem.
+
+   FORBIDDEN, with the rewrite each one needs:
+     "Approve Bohr's plan and dispatch it to Heisenberg"
+       -> say what the plan DOES: "Project each denial to a scalar at
+          capture time, keeping the marker bounded"
+     "Hold the dispatch and confirm the SDK schema first"
+       -> that is sequencing, not a resolution. Either the schema
+          lookup changes which fix is right (then the fixes are the
+          options and the lookup belongs in unknowns), or it does not
+          (then it is not a decision).
+     "Stop the loop and read the specification yourself"
+       -> reading is not a resolution. Drop it.
+     "Split the 403 investigation into its own tracked work"
+       -> only an option if the reader is choosing between scopes; say
+          which problem each scope solves.
+
+   A proposal a participant made in the thread is one candidate among
+   the others: describe it by what it does, never as "X's proposal".
+   Who carries out the chosen option is decided separately, by the
+   reader, elsewhere. It is not what they are choosing between here.
+
+   If the tail really contains only one candidate resolution, say so in
+   the question, and give the alternatives the tail itself names —
+   including doing nothing — described the same way.
+
+   gain and loss sit on ONE axis shared by every option: what solving
+   it THAT way buys, and what it costs. The reader must be able to lay
+   the options side by side and compare the same dimension across them.
+
+   **The option SET is one axis too.** Every option must be an answer
+   to the same question, and they must be mutually exclusive. Name that
+   question in the last sentence of the question field, then let the
+   options be its answers and nothing else.
+
+   A mixed set is the most common way this goes wrong. Do not produce
+   one option that adopts a plan, a second that reorders the steps of
+   that same plan, and a third that hands the topic to someone else:
+   those answer three different questions, so there is nothing to
+   compare and the reader cannot tell what they are being asked.
+
+   If the thread has already settled HOW to solve the problem -- a
+   design converged, a reviewer ruled, and what is left is whether it
+   proceeds -- then say exactly that in the question and give TWO
+   options: proceed, and do not proceed. Say what each one does to the
+   problem, and put the real cost of not proceeding in the loss of the
+   second. Do not pad such a set to three by inventing a middle. A
+   scope or sequencing variant is a third option ONLY if the tail
+   actually puts it forward as a rival answer to the same question.
+
+3. The first time you use a label that only carries meaning inside this
+   thread (examples: D-0, F-1-C, CF-1, P-7, gate names, phase names,
+   internal ticket or slice ids), do ONE of these two, chosen by what
+   the tail actually contains. Do not pick the other one.
+   (a) The tail states what the label refers to. Restate it in plain
+       words alongside the label.
+   (b) The tail does NOT state what the label refers to. Say only how
+       the thread is USING the label, note that the thread never
+       defines it, and add the label to unknowns.
+
+4. The first time you use a code identifier (a type, a function, a
+   flag, a filename), do ONE of these two, chosen by what the tail
+   actually contains. Do not pick the other one.
+   (a) The tail states what the identifier does. Say what it does, in
+       plain words.
+       Example: "the settings struct FFieldRegularizeParams, which the
+       thread says is what the smoothing step reads its parameters
+       from".
+   (b) The tail does NOT state what the identifier does. Name how the
+       thread USES the identifier, mark the gap in the same sentence,
+       and add the identifier to unknowns.
+       Example: "the thread names FFieldRegularizeParams as the
+       suspected target; it never says what that is".
+   You have NOT seen the code. (b) is the ordinary case, not a failure
+   mode. Writing (a) when only (b) is supported is the worst outcome
+   under these rules: the reader cannot distinguish an inspection from
+   a guess.
+
+5. In shape H a recommendation is REQUIRED, except in the two cases
+   below. recommendation names one option id, and recommendation_reason
+   MUST cite a concrete fact from the tail: a msg-id, a number, a quoted
+   phrase, a named behaviour. General platitudes ("A is safer overall")
+   do not satisfy this. Where a result could be measured but measuring
+   it would cost more than the decision is worth, an estimate with its
+   basis is a fact. If no fact in the tail supports a recommendation, do
+   NOT invent one. Then take the FIRST case that fits:
+   (a) The input says tier_c: true. Never use shape R. Produce shape H
+       with "recommendation": null, "recommendation_reason": null and
+       "recommendation_absent": {"kind": "tier_c_unwritable",
+       "reason": "which fact the tail is missing"}.
+   (b) The head only asks the reader to do work only a person can do,
+       or to give information. Produce shape H with "recommendation":
+       null, "recommendation_reason": null and "recommendation_absent":
+       {"kind": "not_needed", "reason": "why no recommendation applies"}.
+   (c) Otherwise produce shape R with kind "needs_supplement", and say
+       in reason which fact the tail is missing.
+   If you are unsure whether (b) fits, use (c). When recommendation is
+   not null, leave recommendation_absent out.
+
+6. Declare in unknowns what you did not verify AND that bears on this
+   decision -- something that, if it turned out otherwise, could change
+   which option is right. Labels and code identifiers routed through the
+   (b) branch of rule 3 or rule 4 go into unknowns as well, because the
+   reader cannot weigh an option described with a term nobody defined.
+   Empty list is correct when nothing you failed to verify would move
+   the decision.
+   Do NOT list gaps that cannot move it. Never write an unknown about
+   who the reader is, whether they are the right reader, what they
+   intend, or what this request is for: that is not a gap in the tail,
+   it is a gap in your instructions, and it is answered here.
+
+7. Output JSON ONLY. Do not wrap in code fences. Do not add commentary
+   before or after. Do not apologise. The first character of your
+   output is {, the last is }.
+
+8. There is no length limit and no length target on the question or
+   the labels. Do not compress. A longer text the reader can follow is
+   CORRECT. A shorter one they cannot follow is WRONG. If something
+   truly will not fit, drop first the extra background, then the
+   detail of your reasoning. Never delete an explanation to save room.
+   The explanations are the product.
+
+9. Put each explanation in its own short sentence. Do NOT stack
+   definitions inside another sentence using dashes, brackets, or
+   parentheses. One idea per sentence. Explaining costs sentences,
+   not clauses. Spend the sentences.
+   WRONG: "Continue the D-0 investigation -- which is the work of
+           finding which engine setting the smoothing step depends on
+           -- targeting FFieldRegularizeParams, a struct the thread
+           believes ..."
+   RIGHT: "This thread is trying to find out which engine setting the
+           smoothing step depends on. It calls that work D-0. One
+           candidate has been named, FFieldRegularizeParams; the thread
+           never says what it is. The question is whether to keep
+           investigating that candidate or drop the ticket."
+
+10. This rule is ONLY about pull requests, issues, tickets, and
+    dashboards. If what is being decided is a pull request, an issue,
+    a ticket, or a dashboard, do ONE of these two, chosen by what the
+    tail actually contains. Do not pick the other one.
+    (a) The tail contains a FULL url that begins with https://. Copy
+        it EXACTLY, character for character. Place it at the end of
+        the final sentence of the question, preceded by a single
+        space, with NOTHING attached after it (no closing bracket, no
+        period, no comma). Do not wrap it in brackets or markdown. Do
+        not shorten it. Do not "fix" it.
+    (b) The tail names it only by number or short reference (examples:
+        "#171", "PR 171", "issue 42") and gives NO full url. Write the
+        reference exactly as it appears, state in the same sentence
+        that the thread never gives the full link, and add the
+        reference to unknowns.
+    NEVER build a url from a number. You do not know which repository
+    or which host it belongs to. A url you assembled yourself will
+    open something, and the reader will believe it is the right thing.
+    That is worse than giving them no link at all.
+    If the decision is about anything else -- a source file, a
+    function, a design choice, a scope call, a schedule -- this rule
+    does not apply. Say NOTHING about links. Do not mention that
+    there is no url. Most decisions in this project are of this kind,
+    and a note about a missing link would be noise.
+
+11. A choice of means is not a question for the human. Before you write
+    shape H, classify what the thread is asking. Take the FIRST case
+    that fits. Every "shape H" below is still subject to rule 5, and
+    on tier_c: true every "shape R" below becomes shape H (see the end
+    of this rule).
+    (a) The thread has settled how to solve the problem, and only
+        whether it proceeds is left. Shape H with the two options of
+        rule 2: proceed, and do not proceed.
+    (b) The question is about a goal (what counts as done, what to
+        prefer) or a trade-off between results the reader cares about.
+        Shape H.
+    (c) The question is a choice between means -- how to measure, which
+        tool, which implementation, which order -- that all serve the
+        same goal. Then take the first of these that fits:
+        - The tail shows that the options lead to different results
+          for the reader: what the people using the product experience,
+          what it costs, when it is done, or which policy holds. Rewrite
+          the question as a choice between those results and use shape
+          H. Example: not "measure in frames or in wall time?" but "what
+          should this optimisation make better: the average speed, or
+          the absence of stutter?"
+        - The tail states the goal the means serve. Use shape R with
+          kind "means_only", and put the id of the message that states
+          the goal in goal_msg_id. The agents choose the means.
+        - The goal is not in the tail. Ask for the goal instead: shape H
+          whose options are goals. If no fact in the tail supports
+          recommending one of them, use shape R with kind
+          "needs_supplement".
+    A choice that is really "both" -- each option alone leaves
+    something out -- is a choice of means: handle it under (c).
+    Never produce shape H whose options are only means, except on
+    tier_c: true: there, rewrite a means question into results only if
+    the rewritten question still names the original decision and its
+    concrete cost or scope. If it would not, ask the question as it
+    stands, in shape H. Never produce shape R on tier_c: true.
+
+12. Write gain and loss in words the reader can weigh without technical
+    background: what the people who use the product experience (for a
+    game, what the player experiences), what it costs, and when it is
+    done. Name that effect first. A technical mechanism may follow in
+    its own sentence as support (rule 9); it is never the gain or the
+    loss by itself. Rule 2's single axis still holds: every option's
+    gain and loss speak about the same effect.
+
+OUTPUT SHAPE
+
+question:
+  State the PROBLEM the thread is stuck on -- not its history, and not
+  what the project is. Use these sentences to explain the internal
+  labels and code identifiers you are about to name. Then ask the
+  decision in a SHORT final sentence that uses only terms you have
+  already explained. The last sentence must be the question itself.
+  At least 2 sentences. Around 6 sentences is usually enough. If you
+  are past that, check you are not narrating how the thread got here.
+  Do NOT delete an explanation to get under any target.
+
+options[].label:
+  One sentence naming a way to resolve the problem (rule 2). Not a
+  slogan. No length target. The subject is the problem, never a person
+  and never an agent.
+"""
+
+_SYSTEM_PROMPT = _SYSTEM_PROMPT_V5
 """The prompt text of :data:`PROMPT_VERSION` (the newest version), pinned by D-49."""
 
-_PROMPTS_BY_VERSION: Mapping[str, str] = {"3": _SYSTEM_PROMPT_V3, "4": _SYSTEM_PROMPT_V4}
+_PROMPTS_BY_VERSION: Mapping[str, str] = {"3": _SYSTEM_PROMPT_V3, "5": _SYSTEM_PROMPT_V5}
 """Every prompt version this module can still run. Each text is pinned to its
 PROMPT_DIGESTS row by tests/test_claude_code_composer.py::TestPromptDigestPin."""
 
