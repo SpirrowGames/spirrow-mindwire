@@ -13,8 +13,12 @@ and the wrapper (PR-C) will supply those.
 ``sending`` means the reservation's single right to send has been used up: the post
 API may or may not have been called (rev.11). In the table, ``reserved`` becomes
 ``sending`` only through R4, and no row leads from ``sending`` back to ``reserved``,
-so a driver that persists ``sending`` durably before calling the API, and calls it
-only on its own R4 transition, calls it at most once per reservation. The table
+so a driver calls the post API at most once per reservation if it (a) claims R4
+exclusively, so that of two workers that read the same ``reserved`` snapshot only
+one may commit and act on its R4 result, (b) persists ``sending`` durably before
+calling the API, and (c) calls it only on the R4 transition it alone committed.
+The table cannot give (a)-(c); they are the driver's (PR #762 gate round 3,
+advisory 1). The table
 half of that is pinned by
 ``tests/test_refer_back.py::test_sending_is_entered_once_and_never_left_for_reserved``.
 
@@ -104,7 +108,9 @@ def decide(res: Reservation, obs: Observation) -> Reservation:
     """Apply the first matching row of rev.10 §3 and return the new reservation.
 
     A ``reserved`` result of row R4 is returned as ``sending`` and must be persisted
-    before the caller calls the post API; :func:`advance` does exactly that.
+    before the caller calls the post API. A terminal reservation is returned unchanged
+    (pinned by
+    ``tests/test_refer_back.py::test_late_post_after_unconfirmed_neither_resends_nor_rereserves``).
     """
     if res.state is PostState.RESERVED:
         if obs.head is not None and obs.head != res.origin_head:

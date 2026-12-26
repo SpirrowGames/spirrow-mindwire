@@ -151,12 +151,17 @@ def test_late_post_after_unconfirmed_neither_resends_nor_rereserves() -> None:
             Observation(tick=1, head="msg-1", eligible=True),
             Observation(tick=2, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
             Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
-            Observation(tick=4, head="msg-7", eligible=True, lookup=Lookup.FOUND),
         ],
     )
-    late = seen[-1]
-    assert late.state is PostState.UNCONFIRMED
+    unconfirmed = seen[-1]
+    assert unconfirmed.state is PostState.UNCONFIRMED
     assert [r.state for r in seen].count(PostState.SENDING) >= 1
+    # The late post R appears after the deadline (gate round 3, advisory 2): the
+    # terminal reservation is unchanged, so it neither confirms, resends nor re-reserves.
+    late = decide(
+        unconfirmed, Observation(tick=4, head="msg-7", eligible=True, lookup=Lookup.FOUND)
+    )
+    assert late == unconfirmed
     out = outcome(late)
     assert out is not None and not out.slot_returned
     assert not may_reserve("msg-1", [late])
