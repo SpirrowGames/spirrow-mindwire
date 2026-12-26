@@ -136,7 +136,7 @@ def test_stop_after_sending_persisted_never_calls_api_after_restart(tmp_path: Pa
     store.write(SENDING)
     calls: list[int] = []
     for tick in range(1, 4):
-        ReservationStore(tmp_path)  # restart
+        store = ReservationStore(tmp_path)  # restart
         advance(
             store,
             "r1",
@@ -225,3 +225,72 @@ def test_released_ineligible_then_new_reservation_posts(tmp_path: Path) -> None:
         store, "r2", Observation(tick=3, head="msg-1", eligible=True), lambda: calls.append(1)
     )
     assert nxt.state is PostState.SENDING and calls == [1]
+
+
+@pytest.mark.parametrize("bad", ["../other/r1", "/abs/r1", "a/b", "", "..", ".hidden", "r1\\x"])
+def test_reservation_id_outside_the_store_is_refused(tmp_path: Path, bad: str) -> None:
+    # PR #762 gate round 1, Obj-1-3: an id is one plain path component.
+    store = ReservationStore(tmp_path / "store")
+    with pytest.raises(ValueError, match="plain name"):
+        store.read(bad)
+    with pytest.raises(ValueError, match="plain name"):
+        store.write(Reservation(reservation_id=bad, origin_head="msg-1", created_tick=0))
+    assert not (tmp_path / "other").exists()
+
+
+def test_failed_persistence_never_calls_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR #762 gate round 1, Obj-1-2: if SENDING cannot be made durable, post is not called.
+    import os
+
+    store = ReservationStore(tmp_path)
+    store.write(RES)
+
+    def boom(fd: int) -> None:
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(os, "fsync", boom)
+    calls: list[int] = []
+    with pytest.raises(OSError, match="fsync failed"):
+        advance(
+            store, "r1", Observation(tick=1, head="msg-1", eligible=True), lambda: calls.append(1)
+        )
+    assert calls == []
+    stored = store.read("r1")
+    assert stored is not None and stored.state is PostState.RESERVED
+
+
+def test_concurrent_advance_posts_once_and_keeps_sending(tmp_path: Path) -> None:
+    # PR #762 gate round 1, Obj-1-1: a second worker that ticks while the first is
+    # inside its R4 post (lock held through another file handle) neither posts nor
+    # writes, so it cannot restore RESERVED; afterwards the store still says SENDING.
+    store = ReservationStore(tmp_path)
+    other = ReservationStore(tmp_path)
+    store.write(RES)
+    calls: list[str] = []
+    inner: list[Reservation] = []
+
+    def post_b() -> None:
+        calls.append("b")
+
+    def post_a() -> None:
+        calls.append("a")
+        inner.append(advance(other, "r1", Observation(tick=1, head="msg-1", eligible=True), post_b))
+        inner.append(
+            advance(other, "r1", Observation(tick=1, head="msg-2", eligible=False), post_b)
+        )
+
+    advance(store, "r1", Observation(tick=1, head="msg-1", eligible=True), post_a)
+    assert calls == ["a"]
+    assert [r.state for r in inner] == [PostState.SENDING, PostState.SENDING]
+    stored = other.read("r1")
+    assert stored is not None and stored.state is PostState.SENDING
+
+
+def test_lock_is_released_after_a_tick(tmp_path: Path) -> None:
+    store = ReservationStore(tmp_path)
+    store.write(RES)
+    advance(store, "r1", Observation(tick=1, head="msg-1", eligible=True), lambda: None)
+    with ReservationStore(tmp_path).lock("r1") as held:
+        assert held

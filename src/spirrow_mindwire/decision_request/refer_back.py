@@ -22,8 +22,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
+import sys
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -183,6 +185,50 @@ def may_reserve(origin_head: str, existing: Iterable[Reservation]) -> bool:
     return True
 
 
+_RESERVATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Sync a directory entry where the OS allows it (POSIX). Windows cannot open a
+    directory for fsync; there ``os.replace`` (MoveFileEx) is the commit point."""
+    if sys.platform == "win32":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 class ReservationStore:
     """One JSON file per reservation, replaced atomically on every write."""
 
@@ -190,18 +236,59 @@ class ReservationStore:
         self._dir = directory
 
     def _path(self, reservation_id: str) -> Path:
+        # PR #762 gate round 1, Obj-1-3: one plain path component only. Pinned by
+        # tests/test_refer_back.py::test_reservation_id_outside_the_store_is_refused.
+        if not _RESERVATION_ID.fullmatch(reservation_id):
+            raise ValueError(f"reservation id is not a plain name: {reservation_id!r}")
         return self._dir / f"{reservation_id}.json"
 
     def write(self, res: Reservation) -> None:
+        """Write ``res`` durably: file data and the directory entry are synced.
+
+        PR #762 gate round 1, Obj-1-2: the temporary file is fsynced before the
+        replace and the directory after it, so a crash cannot bring back the
+        previous state once ``write`` has returned. Any failure raises, and
+        :func:`advance` then never calls ``post``.
+        """
+        path = self._path(res.reservation_id)
+        created = not self._dir.exists()
         self._dir.mkdir(parents=True, exist_ok=True)
+        if created:
+            _fsync_dir(self._dir.parent)
         fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=".tmp-", suffix=".json")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(asdict(res), fh, sort_keys=True)
-            os.replace(tmp, self._path(res.reservation_id))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+        _fsync_dir(self._dir)
+
+    @contextlib.contextmanager
+    def lock(self, reservation_id: str) -> Iterator[bool]:
+        """Try to take this reservation's tick lock without waiting; yield whether it is held.
+
+        The lock is an OS file lock (``fcntl.flock`` / ``msvcrt.locking``) on
+        ``<id>.lock``, so the OS drops it when the holding process dies and a crash
+        never leaves the reservation locked for good. It serialises
+        :func:`advance`'s read/decide/write/post across processes and across file
+        handles in one process. Pinned by
+        ``tests/test_refer_back.py::test_concurrent_advance_posts_once_and_keeps_sending``.
+        """
+        path = self._path(reservation_id).with_suffix(".lock")
+        self._dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        held = False
+        try:
+            held = _try_lock(fd)
+            yield held
+        finally:
+            if held:
+                _unlock(fd)
+            os.close(fd)
 
     def read(self, reservation_id: str) -> Reservation | None:
         path = self._path(reservation_id)
@@ -224,18 +311,21 @@ def advance(
     once. An exception from ``post`` is swallowed: a failed or lost response is
     handled by S2/S3 on later ticks, never by sending again (rev.10 §3).
     """
-    res = store.read(reservation_id)
-    if res is None:
-        raise KeyError(reservation_id)
-    if res.state not in NON_TERMINAL:
-        return res
-    nxt = decide(res, obs)
-    store.write(nxt)
-    if res.state is PostState.RESERVED and nxt.state is PostState.SENDING:
-        # The outcome is decided by S1-S3 on later ticks, never by the response.
-        with contextlib.suppress(Exception):
-            post()
-    return nxt
+    with store.lock(reservation_id) as held:
+        res = store.read(reservation_id)
+        if res is None:
+            raise KeyError(reservation_id)
+        if not held or res.state not in NON_TERMINAL:
+            # Another worker holds this reservation's tick: it alone may read, decide,
+            # write and post, so this one changes nothing (PR #762 gate round 1, Obj-1-1).
+            return res
+        nxt = decide(res, obs)
+        store.write(nxt)
+        if res.state is PostState.RESERVED and nxt.state is PostState.SENDING:
+            # The outcome is decided by S1-S3 on later ticks, never by the response.
+            with contextlib.suppress(Exception):
+                post()
+        return nxt
 
 
 __all__ = [

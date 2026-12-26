@@ -9,7 +9,6 @@ import pytest
 from spirrow_mindwire.decision_request.exceptions import DecisionComposerError
 from spirrow_mindwire.decision_request.recovery_contract import ReferBackKind
 from spirrow_mindwire.decision_request.v4_answer import (
-    RECOMMENDATION_ABSENT_NOT_NEEDED,
     RECOMMENDATION_ABSENT_TIER_C,
     HumanCard,
     ReferBack,
@@ -49,7 +48,7 @@ def _refer(**over: Any) -> dict[str, Any]:
 
 
 def _run(answer: object) -> DecisionRequestOutput | ReferBack:
-    return validate_v4_answer(answer, tail_msg_ids=TAIL, tail_used=2)
+    return validate_v4_answer(answer, tail_msg_ids=TAIL, tail_used=2, tier_c=False)
 
 
 def test_human_with_recommendation_validates() -> None:
@@ -141,7 +140,7 @@ def test_non_object_answer_is_refused(answer: object) -> None:
 def test_human_with_an_empty_tail_is_refused() -> None:
     # PR #721 gate round 1, Obj-1-3: no tail fact can support a recommendation.
     with pytest.raises(DecisionComposerError, match="empty tail"):
-        validate_v4_answer(_human(), tail_msg_ids=set(), tail_used=0)
+        validate_v4_answer(_human(), tail_msg_ids=set(), tail_used=0, tier_c=False)
 
 
 @pytest.mark.parametrize("goal", ["msg-404", 42, "", "   ", ["msg-1"]])
@@ -157,7 +156,10 @@ def test_blank_goal_is_refused_even_if_the_tail_holds_a_blank_id(kind: str, goal
     # PR #721 gate round 2, Obj-2-2: membership alone let a stripped "" through.
     with pytest.raises(DecisionComposerError, match="goal_msg_id"):
         validate_v4_answer(
-            _refer(kind=kind, goal_msg_id=goal), tail_msg_ids={"", "msg-1"}, tail_used=2
+            _refer(kind=kind, goal_msg_id=goal),
+            tail_msg_ids={"", "msg-1"},
+            tail_used=2,
+            tier_c=False,
         )
 
 
@@ -197,12 +199,11 @@ def test_kind1_wins_when_the_model_says_not_needed_on_a_tier_c_head() -> None:
     assert out.recommendation_absent.shortfall is True
 
 
-def test_kind2_not_needed_on_a_plain_head_passes_without_a_shortfall() -> None:
-    out = _card(_human(**_NO_REC, **_absent("not_needed")), tier_c=False)
-    assert isinstance(out, HumanCard)
-    assert out.recommendation_absent is not None
-    assert out.recommendation_absent.kind == RECOMMENDATION_ABSENT_NOT_NEEDED
-    assert out.recommendation_absent.shortfall is False
+def test_not_needed_on_a_plain_head_is_refused() -> None:
+    # PR #762 gate round 1, Obj-1-5 (fix_cut): not_needed no longer waives the
+    # recommendation; before, this passed as a card with no shortfall.
+    with pytest.raises(DecisionComposerError, match="names not_needed; that waives nothing"):
+        _card(_human(**_NO_REC, **_absent("not_needed")), tier_c=False)
 
 
 @pytest.mark.parametrize("tier_c", [True, False])
@@ -273,3 +274,19 @@ def test_validate_v4_answer_default_is_unchanged_for_a_plain_head() -> None:
     assert isinstance(_run(_human()), DecisionRequestOutput)
     with pytest.raises(DecisionComposerError):
         _run(_human(**_NO_REC))
+
+
+def test_tier_c_no_recommendation_advice_names_tier_c_unwritable() -> None:
+    # PR #762 gate round 1, Obj-1-7: a Tier-C head is never sent back, so neither
+    # rejection may advise refer_back there; a plain head keeps the old advice.
+    with pytest.raises(DecisionComposerError) as missing:
+        _card(_human(**_NO_REC), tier_c=True)
+    with pytest.raises(DecisionComposerError) as empty_tail:
+        validate_v4_card(_human(), tail_msg_ids=set(), tail_used=0, tier_c=True)
+    for exc in (missing.value, empty_tail.value):
+        assert "tier_c_unwritable" in str(exc)
+        assert "refer_back/needs_supplement" not in str(exc)
+    with pytest.raises(DecisionComposerError, match="refer_back/needs_supplement"):
+        _card(_human(**_NO_REC), tier_c=False)
+    with pytest.raises(DecisionComposerError, match="refer_back/needs_supplement"):
+        validate_v4_card(_human(), tail_msg_ids=set(), tail_used=0, tier_c=False)

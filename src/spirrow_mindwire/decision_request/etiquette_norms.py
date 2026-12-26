@@ -5,16 +5,19 @@ Thread T-decision-composer-prompt-v4-question-etiquette, design rev.2 §4 (msg-1
 as cut by rev.3 §4 (msg-12838), re-checked against v1.2 in msg-13949 and reworded for
 prompt v5 (msg-13950, msg-13952, msg-13955). The question etiquette's source document
 (spirrow-docs ``docs/platform/question-etiquette.md``, id ``platform:question-etiquette``,
-v1.2) lives in another repository. Drift is caught on two sides:
+v1.2) lives in another repository. Drift has two sides; only the first is automatic today:
 
 * **Prompt side** (always in CI): each row pins the sha256 of one numbered rule of
   ``_SYSTEM_PROMPT`` (the newest prompt, v5), normalised by :func:`prompt_rule_text`.
   Changing a rule's wording changes its row, so a review sees which etiquette mapping
   moved. Pinned by ``tests/test_etiquette_norms.py::test_prompt_rule_shas_match_the_table``.
-* **Source side**: :mod:`.etiquette_source_check` compares the sha256 of the whole
-  document, read through the loop's docs clone, with
+* **Source side** (comparator only, not run automatically): :mod:`.etiquette_source_check`
+  compares a sha256 the caller supplies for the whole document with
   :data:`.etiquette_source_check.PINNED_SOURCE_SHA256`. ``drift`` means re-check these
-  rows against the source and move the pin.
+  rows against the source and move the pin. Nothing in this repository loads the
+  canonical document for this check or fails a gate on its verdict yet: CI has no docs
+  clone, so a change to the source is not caught by any test (PR #762 gate round 1,
+  Obj-1-6, fix_cut). The pin was last compared by hand in msg-13949.
 
 Each row's :attr:`EtiquetteNorm.source_section_basis` quotes the source v1.2 text the
 row was checked against (msg-13949; source @ ``66bdf9beb369``).
@@ -54,13 +57,14 @@ class EtiquetteNorm:
 ETIQUETTE_NORMS: tuple[EtiquetteNorm, ...] = (
     EtiquetteNorm(
         prompt_rule=5,
-        prompt_rule_sha256="00bebfaac39cfd8f1feb37d02cedf040e853e9e3772e342aeaa0515c5d58a018",
+        prompt_rule_sha256="9655d9438711b083a0aed9af2c02515d62520aff60c35044a1470a4dd50d036b",
         etiquette_rule=(
             "A recommendation is required; without one, an ordinary question is referred "
             "back. Exceptions: a question under 六ヶ条 (tier_c) goes to the person with "
-            "recommendation_absent kind tier_c_unwritable; a request only for work only a "
-            "person can do, or for information, goes with kind not_needed; an estimate with "
-            "its basis may stand in for a measurement that is not proportionate."
+            "recommendation_absent kind tier_c_unwritable; an estimate with its basis may "
+            "stand in for a measurement that is not proportionate. The §6 exception for a "
+            "request only for a person's work or for information is not a card here: such a "
+            "request has no two options (PR #762 gate round 1, Obj-1-5, fix_cut)."
         ),
         source_section="§5, §6, §0, §3",
         source_section_basis=(

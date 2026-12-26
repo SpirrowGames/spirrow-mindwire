@@ -226,8 +226,9 @@ back. The user prompt carries ``tier_c: true|false`` (read before the call with 
 conductor's ``declares_tier_c``); on ``tier_c: true`` shape R is forbidden, a means
 question is rewritten only when the rewrite keeps the original decision and its cost
 or scope, and a card with no recommendation carries ``recommendation_absent`` (kind
-``tier_c_unwritable``). On a non-Tier-C head, ``not_needed`` marks a request only for
-work a person must do or for information (§6 exception). Rule 5 also admits an
+``tier_c_unwritable``). There is no ``not_needed`` card: a request only for work a person
+must do or for information has no two options to decide between, so it is not a decision
+card (PR #762 gate round 1, Obj-1-5, fix_cut). Rule 5 also admits an
 estimate with its basis where measuring would not be proportionate (§3). v4 is
 retired: its digest row stays as history (D-54) and it can no longer run; no stored
 record with ``prompt_version`` "4" was found on any host the implementer could check
@@ -238,7 +239,7 @@ PROMPT_DIGESTS: Mapping[str, str] = {
     "2": "4b7a8119a514a14ec9728440958149accf9ff5173457cc9aa438932af59859c4",
     "3": "00b9fa523f56729135a1208ad9ecafa06adfb4d58405b0e9c40c0a2a87f74c4b",
     "4": "21b8e9f218f3e16fb7b4f9d3484c9671235fb8d842005cbdf2fc101a1156f6bb",
-    "5": "94a780fdef160369367bbd9e5f913d986f11321e0b9c71231a7075621fa51e4f",
+    "5": "a6fc32b8b7d5914771c7cd149ee059d749f8f0a2042286f5e07bb90355fc23a8",
 }
 """Version string -> ``sha256(_SYSTEM_PROMPT.encode('utf-8')).hexdigest()``
 of the prompt text that shipped under that version.
@@ -425,10 +426,13 @@ class ClaudeCodeComposer:
         self._cwd = cwd if cwd is not None else tempfile.gettempdir()
         self._runner = runner if runner is not None else _default_runner
         self.last_extras = {}
-        self.head_tier_c = False
+        self.head_tier_c: bool | None = None
         """Whether the head is Tier-C, as the CLI read it with the conductor's own
         ``declares_tier_c`` before the call (msg-13958 option (i); an unreadable head is
-        Tier-C). Used on the v4 path only: it goes into the user prompt and into
+        Tier-C). ``None`` means nobody classified the head, and the v5 path then treats
+        it as Tier-C (PR #762 gate round 1, Obj-1-4; pinned by
+        ``tests/test_v4_composer.py::TestHeadTierC::test_unclassified_v5_head_is_tier_c``).
+        Used on the v5 path only (prompt version ``"5"``): it goes into the user prompt and into
         :func:`.v4_answer.validate_v4_card`; v3 ignores it. Pinned by
         ``tests/test_v4_composer.py::TestHeadTierC``."""
 
@@ -558,7 +562,7 @@ class ClaudeCodeComposer:
             answer,
             tail_msg_ids={m.msg_id for m in request.tail},
             tail_used=len(request.tail),
-            tier_c=self.head_tier_c,
+            tier_c=self.head_tier_c is not False,
         )
         if isinstance(verdict, ReferBack):
             self.last_extras["composer_route"] = "refer_back"
@@ -605,8 +609,9 @@ class ClaudeCodeComposer:
             ),
         ]
         if self._prompt_version == "5":
-            # v4 path only: v3's user prompt stays byte-for-byte as it was (msg-13959).
-            header_lines.append(f"tier_c: {'true' if self.head_tier_c else 'false'}")
+            # v5 path only: v3's user prompt stays byte-for-byte as it was (msg-13959).
+            # An unclassified head (None) is sent as Tier-C.
+            header_lines.append(f"tier_c: {'false' if self.head_tier_c is False else 'true'}")
         header = "\n".join(header_lines)
 
         if request.tail:
@@ -1591,7 +1596,7 @@ Hard rules:
    under these rules: the reader cannot distinguish an inspection from
    a guess.
 
-5. In shape H a recommendation is REQUIRED, except in the two cases
+5. In shape H a recommendation is REQUIRED, except in case (a)
    below. recommendation names one option id, and recommendation_reason
    MUST cite a concrete fact from the tail: a msg-id, a number, a quoted
    phrase, a named behaviour. General platitudes ("A is safer overall")
@@ -1603,14 +1608,9 @@ Hard rules:
        with "recommendation": null, "recommendation_reason": null and
        "recommendation_absent": {"kind": "tier_c_unwritable",
        "reason": "which fact the tail is missing"}.
-   (b) The head only asks the reader to do work only a person can do,
-       or to give information. Produce shape H with "recommendation":
-       null, "recommendation_reason": null and "recommendation_absent":
-       {"kind": "not_needed", "reason": "why no recommendation applies"}.
-   (c) Otherwise produce shape R with kind "needs_supplement", and say
+   (b) Otherwise produce shape R with kind "needs_supplement", and say
        in reason which fact the tail is missing.
-   If you are unsure whether (b) fits, use (c). When recommendation is
-   not null, leave recommendation_absent out.
+   When recommendation is not null, leave recommendation_absent out.
 
 6. Declare in unknowns what you did not verify AND that bears on this
    decision -- something that, if it turned out otherwise, could change

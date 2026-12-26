@@ -62,8 +62,10 @@ def test_sha_ignores_trailing_whitespace_but_not_wording() -> None:
 
 def test_v5_rewords_only_rules_5_and_11_of_v4() -> None:
     # msg-13955: v5 is v4 with rules 5 and 11 reworded; rule 12 is carried unchanged.
-    assert prompt_rule_sha256(_SYSTEM_PROMPT, 12) == prompt_rule_sha256(_SYSTEM_PROMPT_V4, 12)
-    for rule in (5, 11):
-        assert prompt_rule_sha256(_SYSTEM_PROMPT, rule) != prompt_rule_sha256(
-            _SYSTEM_PROMPT_V4, rule
-        )
+    # PR #762 gate round 1, Obj-1-9: compare all twelve numbered rules, not just 5/11/12.
+    changed = {
+        rule
+        for rule in range(1, 13)
+        if prompt_rule_sha256(_SYSTEM_PROMPT, rule) != prompt_rule_sha256(_SYSTEM_PROMPT_V4, rule)
+    }
+    assert changed == {5, 11}

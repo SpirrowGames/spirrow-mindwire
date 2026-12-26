@@ -95,12 +95,27 @@ class HumanCard:
     recommendation_absent: RecommendationAbsent | None = None
 
 
+def _no_recommendation_advice(tier_c: bool) -> str:
+    """The recovery advice for a card that cannot carry a recommendation.
+
+    A Tier-C head is never sent back, so its advice names the ``tier_c_unwritable``
+    absence record instead of refer_back (PR #762 gate round 1, Obj-1-7; pinned by
+    ``tests/test_v4_answer.py::test_tier_c_no_recommendation_advice_names_tier_c_unwritable``).
+    """
+    if tier_c:
+        return (
+            "on a Tier-C head answer shape H with recommendation_absent "
+            '{"kind": "tier_c_unwritable", "reason": ...}; refer_back is refused there'
+        )
+    return "answer refer_back/needs_supplement instead"
+
+
 def validate_v4_card(
     answer: object,
     *,
     tail_msg_ids: Collection[str],
     tail_used: int,
-    tier_c: bool = False,
+    tier_c: bool,
 ) -> HumanCard | ReferBack:
     """Validate one v4 answer against the head's Tier-C status (msg-13952 / msg-13958).
 
@@ -112,17 +127,18 @@ def validate_v4_card(
        back, v1.2 §0/§6); a card with no recommendation passes only with a
        ``recommendation_absent`` block, and is recorded as ``tier_c_unwritable``
        whatever kind the model named.
-    2. non-Tier-C head, ``recommendation_absent.kind == "not_needed"``: a card with no
-       recommendation passes (the §6 work / information exception), not a shortfall.
-    3. otherwise: a card with no recommendation is refused, as before; a
-       ``tier_c_unwritable`` block on a non-Tier-C head waives nothing.
+    2. otherwise: a card with no recommendation is refused, as before; no
+       ``recommendation_absent`` block waives it on a non-Tier-C head. ``not_needed``
+       is still parsed but waives nothing: a pure work / information request has no
+       two options, so it is no decision card (PR #762 gate round 1, Obj-1-5, fix_cut;
+       pinned by ``tests/test_v4_answer.py::test_not_needed_on_a_plain_head_is_refused``).
 
     A card that carries both a recommendation and a ``recommendation_absent`` block is
     refused. Pinned by ``tests/test_v4_answer.py`` (the ``test_kind*`` /
     ``test_tier_c_head*`` / ``test_absent*`` cases).
     """
     if not isinstance(answer, dict):
-        raise DecisionComposerError(f"v4 answer must be a JSON object; got {type(answer).__name__}")
+        raise DecisionComposerError(f"v5 answer must be a JSON object; got {type(answer).__name__}")
     route = answer.get("route")
     if route == ROUTE_HUMAN:
         return _validate_human(
@@ -131,12 +147,12 @@ def validate_v4_card(
     if route == ROUTE_REFER_BACK:
         if tier_c:
             raise DecisionComposerError(
-                "v4 refer_back on a Tier-C head is refused: a question that falls under the "
+                "v5 refer_back on a Tier-C head is refused: a question that falls under the "
                 "six articles goes to the person, never back to the agents (question "
                 "etiquette v1.2 §0/§6)"
             )
         return _validate_refer_back(answer, tail_msg_ids=tail_msg_ids)
-    raise DecisionComposerError(f"v4 answer has no valid route: {route!r}")
+    raise DecisionComposerError(f"v5 answer has no valid route: {route!r}")
 
 
 def validate_v4_answer(
@@ -144,7 +160,7 @@ def validate_v4_answer(
     *,
     tail_msg_ids: Collection[str],
     tail_used: int,
-    tier_c: bool = False,
+    tier_c: bool,
 ) -> DecisionRequestOutput | ReferBack:
     """:func:`validate_v4_card` without the absence record: the card or the refer-back.
 
@@ -177,14 +193,14 @@ def _parse_absent(raw: object) -> tuple[str, str] | None:
         return None
     if not isinstance(raw, dict):
         raise DecisionComposerError(
-            f"v4 recommendation_absent must be an object or null; got {type(raw).__name__}"
+            f"v5 recommendation_absent must be an object or null; got {type(raw).__name__}"
         )
     kind = raw.get("kind")
     if kind not in _RECOMMENDATION_ABSENT_KINDS:
-        raise DecisionComposerError(f"v4 recommendation_absent has unknown kind {kind!r}")
+        raise DecisionComposerError(f"v5 recommendation_absent has unknown kind {kind!r}")
     reason = raw.get("reason")
     if not isinstance(reason, str) or not reason.strip():
-        raise DecisionComposerError("v4 recommendation_absent has an empty reason")
+        raise DecisionComposerError("v5 recommendation_absent has an empty reason")
     return str(kind), reason.strip()
 
 
@@ -203,28 +219,27 @@ def _validate_human(
     if output.recommendation is not None:
         if absent is not None:
             raise DecisionComposerError(
-                "v4 human answer carries both a recommendation and recommendation_absent"
+                "v5 human answer carries both a recommendation and recommendation_absent"
             )
         if not tail_msg_ids:
             raise DecisionComposerError(
-                "v4 human answer with an empty tail: no tail fact can support the "
-                "recommendation (rule 5) — answer refer_back/needs_supplement instead"
+                "v5 human answer with an empty tail: no tail fact can support the "
+                "recommendation (rule 5) — " + _no_recommendation_advice(tier_c)
             )
         # _shape_composer_answer + DecisionRequestOutput already guarantee the
         # recommendation names an option and carries a non-empty reason.
         return HumanCard(output)
     if absent is None:
         raise DecisionComposerError(
-            "v4 human answer has no recommendation; a card without one is refused "
-            "(question etiquette §5) — answer refer_back/needs_supplement instead"
+            "v5 human answer has no recommendation and no recommendation_absent; a card "
+            "without either is refused (question etiquette §5) — "
+            + _no_recommendation_advice(tier_c)
         )
     kind, reason = absent
     if tier_c:
         return HumanCard(output, RecommendationAbsent(RECOMMENDATION_ABSENT_TIER_C, reason))
-    if kind == RECOMMENDATION_ABSENT_NOT_NEEDED:
-        return HumanCard(output, RecommendationAbsent(RECOMMENDATION_ABSENT_NOT_NEEDED, reason))
     raise DecisionComposerError(
-        "v4 human answer on a non-Tier-C head names tier_c_unwritable; that waives "
+        f"v5 human answer on a non-Tier-C head names {kind}; that waives "
         "nothing — give a recommendation or answer refer_back/needs_supplement"
     )
 
@@ -237,16 +252,16 @@ def _validate_refer_back(
     present = [k for k in _REFER_BACK_FORBIDDEN_KEYS if answer.get(k) is not None]
     if present:
         raise DecisionComposerError(
-            f"v4 refer_back answer must not carry {present}; it names no card"
+            f"v5 refer_back answer must not carry {present}; it names no card"
         )
     kind_raw = answer.get("kind")
     try:
         kind = ReferBackKind(str(kind_raw))
     except ValueError as exc:
-        raise DecisionComposerError(f"v4 refer_back has unknown kind {kind_raw!r}") from exc
+        raise DecisionComposerError(f"v5 refer_back has unknown kind {kind_raw!r}") from exc
     reason = answer.get("reason")
     if not isinstance(reason, str) or not reason.strip():
-        raise DecisionComposerError("v4 refer_back has an empty reason")
+        raise DecisionComposerError("v5 refer_back has an empty reason")
     goal_raw = answer.get("goal_msg_id")
     goal: str | None = None
     if goal_raw is not None:
@@ -259,12 +274,12 @@ def _validate_refer_back(
             or goal_raw.strip() not in tail_msg_ids
         ):
             raise DecisionComposerError(
-                f"v4 refer_back goal_msg_id must be null or a msg-id in the tail; got {goal_raw!r}"
+                f"v5 refer_back goal_msg_id must be null or a msg-id in the tail; got {goal_raw!r}"
             )
         goal = goal_raw.strip()
     if kind is ReferBackKind.MEANS_ONLY and goal is None:
         raise DecisionComposerError(
-            f"v4 means_only must cite a goal_msg_id present in the tail; got {goal_raw!r}"
+            f"v5 means_only must cite a goal_msg_id present in the tail; got {goal_raw!r}"
         )
     return ReferBack(kind=kind, reason=reason.strip(), goal_msg_id=goal)
 

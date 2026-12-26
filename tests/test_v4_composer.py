@@ -148,9 +148,11 @@ def test_runnable_versions_are_3_and_5_and_the_v4_digest_row_is_kept() -> None:
 
 
 def test_v5_prompt_tells_the_model_about_tier_c_and_recommendation_absent() -> None:
-    for phrase in ("tier_c: true", "tier_c_unwritable", "not_needed", "recommendation_absent"):
+    for phrase in ("tier_c: true", "tier_c_unwritable", "recommendation_absent"):
         assert phrase in _SYSTEM_PROMPT_V5
         assert phrase not in _SYSTEM_PROMPT_V4
+    # PR #762 gate round 1, Obj-1-5 (fix_cut): v5 offers no not_needed card.
+    assert "not_needed" not in _SYSTEM_PROMPT_V5
 
 
 def test_v4_card_without_recommendation_is_an_error_not_a_card() -> None:
@@ -241,15 +243,16 @@ class TestHeadTierC:
         assert env.extras["recommendation_absent_reason"] == "no tail fact favours one"
         assert DecisionRequestEnvelope.from_json(env.to_json()) == env
 
-    def test_not_needed_card_on_a_plain_head_is_recorded_not_counted(self) -> None:
+    def test_not_needed_card_on_a_plain_head_is_an_error(self) -> None:
+        # PR #762 gate round 1, Obj-1-5 (fix_cut): before, this was an OK card with
+        # recommendation_absent_kind=not_needed and no shortfall.
         answer = dict(
             NO_REC_TIER_C,
             recommendation_absent={"kind": "not_needed", "reason": "asks only for a token"},
         )
         env = _envelope(answer, "5")
-        assert env.composer_status is ComposerStatus.OK
-        assert env.extras["recommendation_absent_kind"] == "not_needed"
-        assert env.extras["recommendation_shortfall"] == "false"
+        assert env.composer_status is ComposerStatus.ERROR
+        assert "recommendation_absent_kind" not in env.extras
 
     def test_plain_head_without_recommendation_is_still_an_error(self) -> None:
         env = _envelope(NO_REC_TIER_C, "5")
@@ -262,6 +265,16 @@ class TestHeadTierC:
         composer.head_tier_c = tier_c
         compose_once(composer, _request())
         assert f"tier_c: {'true' if tier_c else 'false'}".encode() in runner.input_bytes
+
+    def test_unclassified_v5_head_is_tier_c(self) -> None:
+        # PR #762 gate round 1, Obj-1-4: a composer nobody classified sends tier_c: true
+        # and refuses a refer-back, the same as an unreadable head.
+        runner = _Runner(REFER)
+        composer = ClaudeCodeComposer(runner=runner, cwd=".", prompt_version="5")
+        assert composer.head_tier_c is None
+        env = compose_once(composer, _request())
+        assert b"tier_c: true" in runner.input_bytes
+        assert env.composer_status is ComposerStatus.ERROR
 
     def test_v3_user_prompt_and_result_ignore_head_tier_c(self) -> None:
         plain, marked = _Runner(HUMAN), _Runner(HUMAN)

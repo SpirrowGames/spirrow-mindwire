@@ -3,9 +3,12 @@
 Thread T-decision-composer-prompt-v4-question-etiquette, msg-13186 (E moved up, fail-closed)
 and msg-13203 (compare a content digest of ``question-etiquette.md``, not the docs repo HEAD).
 
-Reader: the PR gate / CI reader of :mod:`.etiquette_norms`. The check reads the document
-through the loop's existing docs clone (:class:`spirrow_mindwire.question_etiquette.
-CanonicalDocSource`, the §7 distribution path), so no copy of the source is kept here.
+Reader: a person re-checking :mod:`.etiquette_norms` against the source. :func:`check_source`
+is a comparator only: it takes a document the caller already loaded (for instance through
+:class:`spirrow_mindwire.question_etiquette.CanonicalDocSource`, the §7 distribution path)
+and the pin. No code here loads the canonical document or fails a gate on the verdict;
+automatic source-side detection is deferred (PR #762 gate round 1, Obj-1-6, fix_cut), and
+a change to the source document leaves the tests green. No copy of the source is kept here.
 
 The verdict is one of three, and only ``match`` passes:
 
