@@ -186,12 +186,35 @@ function ConvertFrom-TomlKey {
     }
 }
 
+# The executor_recover member of a simple inline table `{ k = v, ... }`: its raw value, '' when the
+# table has no such member, or $null when the table is not simple (a quote, a nested table or
+# array, or a member that is not `bare-key = value`) and so is left to the Python loader.
+function Read-TomlSimpleInlineRecover {
+    param([string]$Value)
+    # $Value is the raw text after `=` (string values are masked in the code view, so a quoted key
+    # there would look bare). With no quote in it, a `#` can only start the trailing comment.
+    if ($Value -match '["'']') { return $null }
+    $hash = $Value.IndexOf('#')
+    if ($hash -ge 0) { $Value = $Value.Substring(0, $hash) }
+    $Value = $Value.Trim()
+    if ($Value -notmatch '^\{(?<body>[^{}\[\]]*)\}$') { return $null }
+    $body = $Matches.body
+    if (-not $body.Trim()) { return '' }
+    $found = ''
+    foreach ($member in $body.Split(',')) {
+        if ($member -notmatch '^\s*(?<k>[A-Za-z0-9_-]+)\s*=\s*(?<v>\S+)\s*$') { return $null }
+        if ($Matches.k -ceq 'executor_recover') { $found = $Matches.v }
+    }
+    return $found
+}
+
 # [executor_pool].executor_recover from the mindwire.toml at $ConfigPath: 'on', 'off', or
 # 'ambiguous'. Comments and string values never count (PR-gate round 1, obj 3); keys and table
 # headers are decoded exactly (quotes, escapes, dots), so a quoted or escaped spelling of the
 # setting is read like the plain one and an unrelated quoted key changes nothing (round 1 obj 2,
 # round 2 obj 3). 'ambiguous' — the sweep then lets the Python loader decide — only for what can
-# still define the setting without being decoded here: an `executor_pool` inline table, or a key
+# still define the setting without being decoded here: an `executor_pool` inline table that is not
+# simple (see Read-TomlSimpleInlineRecover; round 3 obj 2), or a key
 # or header that does not parse while it could be the setting. Throws when the setting carries
 # anything but true/false. Pinned by tests/Test-ExecutorRecoverGate.ps1 and
 # tests/test_executor_pool_config.py::test_executor_recover_reads_like_the_sweep.
@@ -230,7 +253,16 @@ function Get-ExecutorRecoverSetting {
             else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
             continue
         }
-        if ($full.Count -eq 1 -and $full[0] -ceq 'executor_pool') { $ambiguous = $true }
+        if ($full.Count -eq 1 -and $full[0] -ceq 'executor_pool') {
+            # An inline table (PR #761 gate round 3, objection 2): a simple one — bare keys and
+            # quote-free scalar values only — is decoded here, so `{}` and an explicit false stay
+            # off without the CLI; anything else defers to the Python loader.
+            $inline = Read-TomlSimpleInlineRecover -Value $line.Substring($line.IndexOf('=') + 1)
+            if ($null -eq $inline) { $ambiguous = $true; continue }
+            if ($inline -ceq 'true') { $result = 'on' }
+            elseif ($inline -ceq 'false' -or $inline -ceq '') { $result = 'off' }
+            else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
+        }
     }
     if ($ambiguous) { return 'ambiguous' }
     return $result

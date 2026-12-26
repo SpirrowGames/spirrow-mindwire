@@ -60,7 +60,7 @@ from typing import Any, Literal, Protocol, get_args
 
 from ..magickit.client import ThreadResolvedError
 from ..source_marker import append_executor_marker
-from .remote_dispatch import record_dispatch
+from .remote_dispatch import forget_dispatch, record_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -527,11 +527,14 @@ class RemoteTurnDriver:
                 # executor is reserved (D13), an ordinary resource wait. Pinned by
                 # tests/test_executor_remote.py::test_reserved_executor_clears_and_reselects.
                 self._store.save(None)
+                self._forget(rec)
                 return Reselect(f"executor {executor} is reserved (D13)")
             if exc.error == "request_id_mismatch":
                 # The id is another request's: park, so no tick withdraws, polls or acks it.
                 # Pinned by
                 # tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws.
+                # Nothing of ours was created, so this dispatch's records are dropped too.
+                self._forget(rec)
                 return await self._finish(
                     rec,
                     "parked",
@@ -548,6 +551,14 @@ class RemoteTurnDriver:
             raise
         self._store.save(replace(rec, state="sent"))
         return Pending(f"request {rec.request_id} sent to {executor}")
+
+    def _forget(self, rec: InflightRemote) -> None:
+        forget_dispatch(
+            self._store.path.parent,
+            run_id=rec.request_id,
+            project=rec.project,
+            thread_id=rec.thread_id,
+        )
 
     async def step(self) -> StepOutcome:
         rec = self._store.load()

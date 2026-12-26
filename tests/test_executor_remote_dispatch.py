@@ -39,6 +39,7 @@ class Requests:
         self.state_dir = state_dir
         self.created: list[str] = []
         self.seen_on_create: list[tuple[bool, bool]] = []
+        self.mint = _ids()
 
     async def create(self, *, request_id: str, **_: Any) -> Any:
         ledger = RemoteDispatchLedger(self.state_dir).load()
@@ -50,13 +51,25 @@ class Requests:
         return None
 
 
+def _ids() -> Any:
+    # Distinct successive ids, as the production generator mints (PR #761 gate round 3, obj 1).
+    n = 0
+
+    def mint() -> str:
+        nonlocal n
+        n += 1
+        return f"r{n}"
+
+    return mint
+
+
 def _driver(state_dir: Path, req: Requests) -> RemoteTurnDriver:
     return RemoteTurnDriver(
         store=InflightStore(state_dir),
         requests=req,  # type: ignore[arg-type]
         poster=None,  # type: ignore[arg-type]
         executor_live=lambda _n: True,
-        new_id=lambda: "r1",
+        new_id=req.mint,
     )
 
 
@@ -117,10 +130,12 @@ def test_interrupt_after_ledger_sends_nothing_twice(
     verdict = stop_verdict(tmp_path)
     assert verdict.exit_code == 10
     assert verdict.line == STOP_LINE
-    # A retried dispatch of the same run is refused before any request is created.
-    with pytest.raises(ValueError):
+    # A retry of the same handoff mints a new id (r2) and is still refused before any request is
+    # created: the thread has an outstanding ledger entry.
+    with pytest.raises(ValueError, match="outstanding dispatch 'r1'"):
         _start(tmp_path, req)
     assert req.created == []
+    assert [d.run_id for d in RemoteDispatchLedger(tmp_path).load()] == [RUN]
 
 
 def test_interrupt_after_inflight_sends_nothing_twice(
@@ -140,9 +155,11 @@ def test_interrupt_after_inflight_sends_nothing_twice(
     verdict = stop_verdict(tmp_path)
     assert verdict.exit_code == 10
     assert verdict.line == STOP_LINE
-    with pytest.raises(ValueError):
+    # The retry mints r2; both records of r1 are on disk, and r2 is refused before any request.
+    with pytest.raises(ValueError, match="outstanding dispatch 'r1'"):
         _start(tmp_path, req)
     assert req.created == []
+    assert set(json.loads((tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text())) == {RUN}
 
 
 def test_marker_present_refuses_dispatch(tmp_path: Path) -> None:
@@ -172,3 +189,25 @@ def test_malformed_inflight_file_sends_no_request(tmp_path: Path, text: str) -> 
         _start(tmp_path, req)
     assert req.created == []
     assert (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text(encoding="utf-8") == text
+
+
+def test_remote_row_for_the_thread_refuses_a_new_dispatch(tmp_path: Path) -> None:
+    # PR #761 gate round 3, obj 1: an inflight remote row for the thread's key (its ledger entry
+    # already gone) still refuses a new run id.
+    (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).write_text(
+        json.dumps(
+            {
+                "old": {
+                    "project": "spirrow-playproof",
+                    "key": "spirrow-playproof/T-canary",
+                    "executor": EXECUTOR,
+                    "transport": "remote",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    req = Requests(tmp_path)
+    with pytest.raises(ValueError, match="already has a remote row 'old'"):
+        _start(tmp_path, req)
+    assert req.created == []

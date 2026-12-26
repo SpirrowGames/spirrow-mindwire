@@ -872,7 +872,8 @@ def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
     assert isinstance(_run(d.start(**_START_KW)), Pending)
     first = d.inflight().request_id  # type: ignore[union-attr]
     InflightStore(tmp_path).save(None)
-    assert isinstance(_run(d.start(**_START_KW)), Pending)
+    # Another thread: the first one still holds its dispatch records (PR #761 gate round 3, obj 1).
+    assert isinstance(_run(d.start(**{**_START_KW, "thread_id": "T-other"})), Pending)
     second = d.inflight().request_id  # type: ignore[union-attr]
     assert first != second
     assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in (first, second))

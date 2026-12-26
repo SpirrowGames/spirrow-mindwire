@@ -274,8 +274,9 @@ def test_executor_recover_reads_like_the_sweep(
 def test_escaped_or_quoted_key_is_decoded_by_python(
     tmp_path: Path, body: str, expected: bool
 ) -> None:
-    """PR-gate round 1, obj 2/3: the spellings tests/Test-ExecutorRecoverGate.ps1 reads as
-    'ambiguous' (and so hands to this loader) are decoded here as the key, on."""
+    """PR-gate round 1, obj 2/3 and round 2, obj 3: the spellings
+    tests/Test-ExecutorRecoverGate.ps1 decodes as the key and reads 'on' (keeping its mismatch
+    check) are decoded here as the key, on."""
     full = '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL + body
     assert _load(tmp_path, full).executor_pool.executor_recover is expected
 
@@ -290,3 +291,20 @@ def test_escaped_triple_quote_before_enabled_setting(tmp_path: Path, projects: s
     body = f"[executors.sg-tomtebo-01]\nprojects = {projects}\n\n" + _POOL
     body += "executor_recover = true\n"
     assert _load(tmp_path, body).executor_pool.executor_recover is True
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("executor_pool = { executor_recover = false }\n", False),
+        ("executor_pool = {}\n", False),
+        ("executor_pool = { executor_recover = true }\n", True),
+    ],
+)
+def test_simple_inline_table_reads_like_the_sweep(
+    tmp_path: Path, body: str, expected: bool
+) -> None:
+    """PR #761 gate round 3, obj 2: the simple inline tables tests/Test-ExecutorRecoverGate.ps1
+    decodes itself (explicit false and ``{}`` off without the CLI, true on) read the same here."""
+    pool = _load(tmp_path, body).executor_pool
+    assert (pool.executor_recover if pool is not None else False) is expected
