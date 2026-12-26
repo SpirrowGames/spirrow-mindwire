@@ -87,9 +87,15 @@ async def recover_completed(state_dir: Path, client: TurnRequestClient) -> list[
         # Both removals under the shared writer lock (objection 4); a lock timeout keeps the run.
         try:
             with inflight_lock(state_dir):
+                # Re-read under the lock: the entry must still be exactly the dispatch whose
+                # status was checked (request id included), or a replacement that reused the run
+                # id is left alone (PR #761 gate round 2 objection 4). Pinned by
+                # ``tests/test_executor_recover_rows.py::test_replacement_during_status_is_kept``.
+                if dispatch not in ledger.load():
+                    continue
                 if not _drop_inflight_row(state_dir, dispatch):
                     continue
-                ledger.remove(dispatch.run_id)
+                ledger.remove_locked(dispatch.run_id)
         except (TimeoutError, RemoteLedgerUnreadableError):
             continue
         recovered.append(dispatch.run_id)

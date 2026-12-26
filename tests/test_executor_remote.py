@@ -232,6 +232,10 @@ def _driver(
     *,
     live: Callable[[str], bool] = lambda _name: True,
 ) -> _Driver:
+    # The driver records every dispatch in conductor-inflight.json, which must exist (4c-3b).
+    inflight = tmp_path / "conductor-inflight.json"
+    if not inflight.exists():
+        inflight.write_text("{}", encoding="utf-8")
     d = _Driver(
         store=InflightStore(tmp_path),
         requests=requests,
@@ -251,7 +255,6 @@ _START_KW: dict[str, Any] = {
     "author": "implementer-1",
     "role": "implementer",
     "payload": {"k": "v"},
-    "before_create": lambda _rid: None,
 }
 
 
@@ -855,6 +858,7 @@ def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
 def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
     """PR #718 finding 1 (cut): ids are minted, never supplied."""
     assert "request_id" not in inspect.signature(RemoteTurnDriver.start).parameters
+    (tmp_path / "conductor-inflight.json").write_text("{}", encoding="utf-8")
     req = FakeRequests()
     d = RemoteTurnDriver(
         store=InflightStore(tmp_path),

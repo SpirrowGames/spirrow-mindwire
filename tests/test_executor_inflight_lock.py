@@ -20,7 +20,10 @@ from spirrow_mindwire.executor_pool.recover_rows import recover_completed
 from spirrow_mindwire.executor_pool.recover_verdict import CONDUCTOR_INFLIGHT_FILENAME
 from spirrow_mindwire.executor_pool.remote import RequestRow
 from spirrow_mindwire.executor_pool.remote_dispatch import record_dispatch
-from spirrow_mindwire.executor_pool.remote_dispatch_ledger import RemoteDispatchLedger
+from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
+    RemoteDispatch,
+    RemoteDispatchLedger,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 EXECUTOR = "sg-proof-dev-01"
@@ -103,3 +106,21 @@ def test_python_holder_blocks_the_sweep_writer(tmp_path: Path) -> None:
     free = subprocess.run(["pwsh", "-NoProfile", "-Command", script], check=False)
     assert free.returncode == 0
     assert "x" in _inflight(tmp_path)
+
+
+def test_concurrent_direct_ledger_mutations_lose_nothing(tmp_path: Path) -> None:
+    """PR #761 gate round 2, obj 5: the public add/remove take the writer lock themselves."""
+    ledger = RemoteDispatchLedger(tmp_path)
+    ledger.add(RemoteDispatch("run-0", EXECUTOR, "T-0", "req-0"))
+    threads = [
+        threading.Thread(
+            target=lambda n=n: ledger.add(RemoteDispatch(f"run-{n}", EXECUTOR, f"T-{n}", None))
+        )
+        for n in range(1, 21)
+    ]
+    threads.append(threading.Thread(target=lambda: ledger.remove("run-0")))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert {d.run_id for d in ledger.load()} == {f"run-{n}" for n in range(1, 21)}

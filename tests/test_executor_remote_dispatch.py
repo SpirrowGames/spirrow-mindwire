@@ -15,7 +15,6 @@ from spirrow_mindwire.executor_pool.recover_verdict import (
     stop_verdict,
 )
 from spirrow_mindwire.executor_pool.remote import InflightStore, RemoteTurnDriver
-from spirrow_mindwire.executor_pool.remote_dispatch import record_dispatch
 from spirrow_mindwire.executor_pool.remote_dispatch_ledger import RemoteDispatchLedger
 
 EXECUTOR = "sg-proof-dev-01"
@@ -45,7 +44,7 @@ class Requests:
         ledger = RemoteDispatchLedger(self.state_dir).load()
         inflight = json.loads((self.state_dir / CONDUCTOR_INFLIGHT_FILENAME).read_text())
         self.seen_on_create.append(
-            (any(d.request_id == request_id for d in ledger), "run-1" in inflight)
+            (any(d.request_id == request_id for d in ledger), request_id in inflight)
         )
         self.created.append(request_id)
         return None
@@ -61,44 +60,44 @@ def _driver(state_dir: Path, req: Requests) -> RemoteTurnDriver:
     )
 
 
-def _hook(state_dir: Path) -> Any:
-    return record_dispatch(
-        state_dir,
-        run_id="run-1",
-        project="spirrow-playproof",
-        thread_id="T-canary",
-        executor=EXECUTOR,
-    )
-
-
-def _start(state_dir: Path, req: Requests, hook: Any) -> Any:
-    return asyncio.run(_driver(state_dir, req).start(**START_KW, before_create=hook))
+def _start(state_dir: Path, req: Requests) -> Any:
+    return asyncio.run(_driver(state_dir, req).start(**START_KW))
 
 
 def _empty_inflight(state_dir: Path) -> None:
     (state_dir / CONDUCTOR_INFLIGHT_FILENAME).write_text("{}", encoding="utf-8")
 
 
-def test_ledger_and_inflight_are_on_disk_before_create(tmp_path: Path) -> None:
+RUN = "r1"  # the driver keys the records by the minted request id (gate round 2, objection 1)
+STOP_LINE = f"stop-reason=inflight-row executor={EXECUTOR} run_id={RUN}"
+
+
+def test_every_start_records_before_create(tmp_path: Path) -> None:
     _empty_inflight(tmp_path)
     req = Requests(tmp_path)
-    _start(tmp_path, req, _hook(tmp_path))
-    assert req.created == ["r1"]
+    _start(tmp_path, req)
+    assert req.created == [RUN]
     assert req.seen_on_create == [(True, True)]
-    row = json.loads((tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text())["run-1"]
+    row = json.loads((tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text())[RUN]
     assert row["executor"] == EXECUTOR and row["transport"] == "remote"
+    assert row["key"] == "spirrow-playproof/T-canary"
+    (entry,) = RemoteDispatchLedger(tmp_path).load()
+    assert (entry.run_id, entry.request_id, entry.thread_id) == (RUN, RUN, "T-canary")
 
 
-def test_hook_failure_sends_no_request(tmp_path: Path) -> None:
+def test_record_failure_sends_no_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _empty_inflight(tmp_path)
     req = Requests(tmp_path)
 
-    def boom(_rid: str) -> None:
+    def boom(*_a: Any, **_k: Any) -> None:
         raise CrashError
 
+    monkeypatch.setattr(RemoteDispatchLedger, "add_locked", boom)
     with pytest.raises(CrashError):
-        _start(tmp_path, req, boom)
+        _start(tmp_path, req)
     assert req.created == []
     assert InflightStore(tmp_path).load() is None
+    assert json.loads((tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text()) == {}
 
 
 def test_interrupt_after_ledger_sends_nothing_twice(
@@ -112,35 +111,37 @@ def test_interrupt_after_ledger_sends_nothing_twice(
 
     monkeypatch.setattr(remote_dispatch, "_add_inflight_row", crash)
     with pytest.raises(CrashError):
-        _start(tmp_path, req, _hook(tmp_path))
+        _start(tmp_path, req)
     monkeypatch.undo()
     assert req.created == []
     verdict = stop_verdict(tmp_path)
     assert verdict.exit_code == 10
-    assert verdict.line == f"stop-reason=inflight-row executor={EXECUTOR} run_id=run-1"
+    assert verdict.line == STOP_LINE
     # A retried dispatch of the same run is refused before any request is created.
     with pytest.raises(ValueError):
-        _start(tmp_path, req, _hook(tmp_path))
+        _start(tmp_path, req)
     assert req.created == []
 
 
-def test_interrupt_after_inflight_sends_nothing_twice(tmp_path: Path) -> None:
+def test_interrupt_after_inflight_sends_nothing_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _empty_inflight(tmp_path)
     req = Requests(tmp_path)
-    inner = _hook(tmp_path)
 
-    def hook_then_crash(rid: str) -> None:
-        inner(rid)
+    def crash(*_a: Any, **_k: Any) -> None:
         raise CrashError
 
+    monkeypatch.setattr(InflightStore, "save", crash)
     with pytest.raises(CrashError):
-        _start(tmp_path, req, hook_then_crash)
+        _start(tmp_path, req)
+    monkeypatch.undo()
     assert req.created == []
     verdict = stop_verdict(tmp_path)
     assert verdict.exit_code == 10
-    assert verdict.line == f"stop-reason=inflight-row executor={EXECUTOR} run_id=run-1"
+    assert verdict.line == STOP_LINE
     with pytest.raises(ValueError):
-        _start(tmp_path, req, _hook(tmp_path))
+        _start(tmp_path, req)
     assert req.created == []
 
 
@@ -150,7 +151,7 @@ def test_marker_present_refuses_dispatch(tmp_path: Path) -> None:
     )
     req = Requests(tmp_path)
     with pytest.raises(ValueError):
-        _start(tmp_path, req, _hook(tmp_path))
+        _start(tmp_path, req)
     assert req.created == []
 
 
@@ -158,7 +159,7 @@ def test_missing_inflight_file_sends_no_request(tmp_path: Path) -> None:
     # PR-gate round 1, obj 6: a missing inflight file is the verdict's stop, never an empty store.
     req = Requests(tmp_path)
     with pytest.raises(ValueError, match="missing"):
-        _start(tmp_path, req, _hook(tmp_path))
+        _start(tmp_path, req)
     assert req.created == []
     assert not (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).exists()
 
@@ -168,13 +169,6 @@ def test_malformed_inflight_file_sends_no_request(tmp_path: Path, text: str) -> 
     (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).write_text(text, encoding="utf-8")
     req = Requests(tmp_path)
     with pytest.raises(ValueError):
-        _start(tmp_path, req, _hook(tmp_path))
+        _start(tmp_path, req)
     assert req.created == []
     assert (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text(encoding="utf-8") == text
-
-
-def test_start_requires_the_recording_hook(tmp_path: Path) -> None:
-    # PR-gate round 1, obj 1: no caller can create a request without recording it.
-    kw = {k: v for k, v in START_KW.items() if k != "before_create"}
-    with pytest.raises(TypeError):
-        asyncio.run(_driver(tmp_path, Requests(tmp_path)).start(**kw))

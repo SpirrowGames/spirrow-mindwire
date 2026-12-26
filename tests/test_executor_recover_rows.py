@@ -129,3 +129,21 @@ def test_row_of_another_turn_is_kept(tmp_path: Path, change: dict[str, Any]) -> 
     assert _run(state, _Client(DONE)) == []
     assert (state / "conductor-inflight.json").read_text(encoding="utf-8") == before
     assert len(RemoteDispatchLedger(state).load()) == 1
+
+
+def test_replacement_during_status_is_kept(tmp_path: Path) -> None:
+    """PR #761 gate round 2, obj 4: while recovery waits for req-1's status, run-1 is recovered
+    elsewhere and re-dispatched as req-2. The stale req-1 completion must not delete req-2."""
+    state = _state(tmp_path, inflight=_row())
+
+    class Swap:
+        async def status(self, request_id: str) -> RequestRow | None:
+            ledger = RemoteDispatchLedger(state)
+            ledger.remove("run-1")
+            ledger.add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-2"))
+            return DONE
+
+    assert asyncio.run(recover_completed(state, Swap())) == []  # type: ignore[arg-type]
+    (entry,) = RemoteDispatchLedger(state).load()
+    assert entry.request_id == "req-2"
+    assert "run-1" in json.loads((state / "conductor-inflight.json").read_text(encoding="utf-8"))

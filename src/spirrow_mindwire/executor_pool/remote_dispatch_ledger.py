@@ -23,7 +23,7 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .inflight_lock import unique_tmp
+from .inflight_lock import inflight_lock, unique_tmp
 
 LEDGER_FILENAME = "remote-dispatch-ledger.json"
 LEDGER_VERSION = 1
@@ -91,12 +91,24 @@ class RemoteDispatchLedger:
         os.replace(tmp, self.path)
 
     def add(self, dispatch: RemoteDispatch) -> None:
-        """Record a dispatch before its inflight row and request. Raises on any failure."""
+        """Record a dispatch before its inflight row and request, under the shared writer lock
+        (PR #761 gate round 2 objection 5). Raises on any failure. Pinned by
+        ``tests/test_executor_inflight_lock.py::test_concurrent_direct_ledger_mutations_lose_nothing``."""
+        with inflight_lock(self.path.parent):
+            self.add_locked(dispatch)
+
+    def remove(self, run_id: str) -> None:
+        """Drop one recovered dispatch under the shared writer lock; the file itself is kept."""
+        with inflight_lock(self.path.parent):
+            self.remove_locked(run_id)
+
+    def add_locked(self, dispatch: RemoteDispatch) -> None:
+        """:meth:`add` for a caller that already holds :func:`.inflight_lock.inflight_lock`."""
         current = self.load()
         if any(d.run_id == dispatch.run_id for d in current):
             raise ValueError(f"run_id {dispatch.run_id!r} is already in the ledger")
         self._save([*current, dispatch])
 
-    def remove(self, run_id: str) -> None:
-        """Drop one recovered dispatch; the file itself is kept (never auto-deleted)."""
+    def remove_locked(self, run_id: str) -> None:
+        """:meth:`remove` for a caller that already holds the lock (never auto-deletes the file)."""
         self._save([d for d in self.load() if d.run_id != run_id])

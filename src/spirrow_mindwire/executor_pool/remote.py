@@ -60,6 +60,7 @@ from typing import Any, Literal, Protocol, get_args
 
 from ..magickit.client import ThreadResolvedError
 from ..source_marker import append_executor_marker
+from .remote_dispatch import record_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -475,23 +476,28 @@ class RemoteTurnDriver:
         author: str,
         role: str,
         payload: Mapping[str, Any],
-        before_create: Callable[[str], None],
     ) -> StepOutcome:
         """Save ``creating`` first, then create (v3 §1). A save that fails raises before any
         request exists (fail-closed). An unanswered create stays ``creating``; the next tick's
         :meth:`step` withdraws it.
 
-        ``before_create`` (4c-3b) is called with the minted request id before anything is
-        saved or sent; it records the ledger entry and the inflight row (order ledger ->
-        inflight -> request). It is required, so no caller can create a request that recovery
-        has no record of (PR-gate round 1, obj 1; pinned by
-        ``tests/test_executor_remote_dispatch.py::test_start_requires_the_recording_hook``).
-        If it raises, nothing is saved and no request is created. Pinned by
-        ``tests/test_executor_remote_dispatch.py::test_hook_failure_sends_no_request``."""
+        Before anything is saved or sent, the driver itself records the dispatch (4c-3b, PR #761
+        gate round 2 objection 1): :func:`.remote_dispatch.record_dispatch` writes the
+        ``remote-dispatch-ledger.json`` entry, then the ``conductor-inflight.json`` row
+        (``transport=remote``), keyed by the minted request id as the run id. There is no way to
+        start a turn without it. If recording fails, nothing is saved and no request is created.
+        Pinned by ``tests/test_executor_remote_dispatch.py::test_every_start_records_before_create``
+        and ``tests/test_executor_remote_dispatch.py::test_record_failure_sends_no_request``."""
         if self._store.load() is not None:
             raise RuntimeError("a remote turn is already in flight; step it first")
         request_id = self._new_id()
-        before_create(request_id)
+        record_dispatch(
+            self._store.path.parent,
+            run_id=request_id,
+            project=project,
+            thread_id=thread_id,
+            executor=executor,
+        )(request_id)
         rec = InflightRemote(
             request_id=request_id,
             project=project,

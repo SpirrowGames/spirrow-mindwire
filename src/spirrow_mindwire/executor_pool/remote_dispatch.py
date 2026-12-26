@@ -64,7 +64,9 @@ def record_dispatch(
             _record(request_id)
 
     def _record(request_id: str) -> None:
-        RemoteDispatchLedger(state_dir).add(RemoteDispatch(run_id, executor, thread_id, request_id))
+        RemoteDispatchLedger(state_dir).add_locked(
+            RemoteDispatch(run_id, executor, thread_id, request_id)
+        )
         _add_inflight_row(
             state_dir,
             run_id,
