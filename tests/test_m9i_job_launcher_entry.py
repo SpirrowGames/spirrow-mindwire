@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -183,3 +184,50 @@ def test_implementer_on_unusable_refuses(tmp_path: Path, which: str) -> None:
     with pytest.raises(LauncherEntryError) as info:
         adapter._make_options()
     assert info.value.reason == which
+
+
+# ---------------------------------------------------------------------- F at the spawn (C2)
+
+needs_windows = pytest.mark.skipif(sys.platform != "win32", reason="CreateProcess semantics")
+
+
+def _fake_cli(tmp_path: Path) -> tuple[Path, Path]:
+    """A CLI stand-in that leaves a marker when (and only when) the OS actually starts it."""
+    marker = tmp_path / "started.txt"
+    cli = tmp_path / "fakecli.bat"
+    cli.write_text(f'@echo started> "{marker}"\r\n@exit /b 3\r\n', encoding="ascii")
+    return cli, marker
+
+
+@needs_windows
+def test_spawn_positive_control_default_path_starts_the_fake_cli(tmp_path: Path) -> None:
+    """Obj-38-2: the same setup on the default path really starts the fake CLI (marker shows).
+
+    Without this control, the marker's absence in the refusal test could mean the fake CLI
+    never runs at all.
+    """
+    cli, marker = _fake_cli(tmp_path)
+    adapter = ClaudeCodeSdkAdapter(cwd=tmp_path, cli_path=cli, spawn_timeout_seconds=30)
+    with pytest.raises(ClaudeCodeSdkSpawnError):
+        _spawn(adapter)  # the fake CLI exits 3 instead of speaking the protocol
+    assert marker.exists()
+
+
+@needs_windows
+def test_spawn_os_refuses_launcher_does_not_fall_back(tmp_path: Path) -> None:
+    """F: "on" with a launcher the OS refuses to execute fails the spawn; the default CLI
+    (here the fake CLI, also the target) is never started instead."""
+    cli, marker = _fake_cli(tmp_path)
+    launcher = tmp_path / "launcher.exe"
+    launcher.write_bytes(b"not a PE image")
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path,
+        cli_path=cli,
+        job_launcher="on",
+        job_launcher_path=launcher,
+        spawn_timeout_seconds=30,
+    )
+    with pytest.raises(ClaudeCodeSdkSpawnError) as info:
+        _spawn(adapter)
+    assert "Failed to start" in str(info.value)
+    assert not marker.exists()

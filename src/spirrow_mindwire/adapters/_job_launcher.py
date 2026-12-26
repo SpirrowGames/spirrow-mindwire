@@ -16,7 +16,9 @@ here turns the launcher on, and nothing here removes ``KILL_ON_JOB_CLOSE``.
   ``tests/test_m9i_job_launcher_entry.py::test_on_never_falls_back``).
 
 A launcher the OS refuses to execute cannot be detected before the spawn; that branch is the
-SDK's spawn failure and is exercised end to end by the M-9i harness, not here.
+SDK's spawn failure, and the default CLI is not started instead (pinned on Windows by
+``tests/test_m9i_job_launcher_entry.py::test_spawn_os_refuses_launcher_does_not_fall_back``,
+with its positive control ``test_spawn_positive_control_default_path_starts_the_fake_cli``).
 """
 
 from __future__ import annotations
