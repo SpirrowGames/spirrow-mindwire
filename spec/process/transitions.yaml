@@ -497,36 +497,77 @@ rows:
     needs_human: true
     verified: true
 
-# OLD rule -> new row or retirement (A2). `pending` = not decided in this draft.
+# OLD rule -> new row or retirement (A2). An entry is `pending` when `partial: true`, or when it
+# has neither `maps_to` nor `retired` (a plain-string entry counts as pending until converted):
+#   pending := partial == true OR (no maps_to AND no retired)   (msg-14100; Einstein advisory 1 on msg-14100)
+# `verified: false` is a separate mark and does not affect the count.
 old_rule_map:
-  OLD-GUARD-I: T-DESIGN-GO + T-DESIGN-RULING (guard is a row condition only, D-2)
-  OLD-CARVE-OUT-I: T-DESIGN-RULING
-  OLD-CARVE-OUT-II: "retired: pr-review handoffs are decided by state (T-PR-OPENED / T-FIX-PUSHED), not by NEXT form"
-  OLD-CARVE-OUT-III: "T-DESIGN-GO (attest kept as the row condition `attest valid`; author / control-state / G2 `TIER-C-CHECK:` body-line parts retired as inputs: D-2/D-3; G1 part is T-TIERC-DECLARED)"
-  OLD-G1: "T-TIERC-DECLARED (body scan retired: D-3)"
-  OLD-G3-DECIDER-VETO: "T-TIERC-DECLARED (Decider CONFIRMED is a structured Tier-C source; whether EV-TIER-C-DECLARATION lists it is open with T-tierc-declaration-structured-field) + T-UNKNOWN (Decider consultation not shown for this head, D-5). Both stop at a person, as today."
+  OLD-GUARD-I:
+    maps_to: [T-DESIGN-GO, T-DESIGN-RULING]
+    note: guard is a row condition only (D-2)
+  OLD-CARVE-OUT-I:
+    maps_to: [T-DESIGN-RULING]
+  OLD-CARVE-OUT-II:
+    retired: "pr-review handoffs are decided by state (T-PR-OPENED / T-FIX-PUSHED), not by NEXT form"
+  OLD-CARVE-OUT-III:
+    maps_to: [T-DESIGN-GO, T-TIERC-DECLARED]
+    note: "attest kept as the row condition `attest valid`; author / control-state / G2 `TIER-C-CHECK:` body-line parts retired as inputs: D-2/D-3; G1 part is T-TIERC-DECLARED"
+  OLD-G1:
+    maps_to: [T-TIERC-DECLARED]
+    note: "body scan retired (D-3)"
+  OLD-G3-DECIDER-VETO:
+    maps_to: [T-TIERC-DECLARED, T-UNKNOWN]
+    note: "T-TIERC-DECLARED: Decider CONFIRMED is a structured Tier-C source; whether EV-TIER-C-DECLARATION lists it is open with T-tierc-declaration-structured-field. T-UNKNOWN: Decider consultation not shown for this head (D-5). Both stop at a person, as today."
   OLD-ADMISSION: pending (split per R-row first)
-  OLD-R6-ROUTE: T-GATE-SAME-HEAD
+  OLD-R6-ROUTE:
+    maps_to: [T-GATE-SAME-HEAD]
   OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIG-* (per-kind split pending)
-  OLD-NEXT-TOKEN: "retired as input: compared and logged only (msg-12137 §4)"
-  OLD-ABSENT-TO-HUMAN: T-UNKNOWN
-  OLD-SELF-HANDOFF: "retired as a rule: the next actor comes from the row, not from NEXT (D-2/D-3), so a NEXT naming its own author selects nothing; it is logged as a NEXT disagreement (EV-AUDIT-ROW, msg-12137 §4). Loop limits stay with T-RESOURCE-STALL."
+  OLD-NEXT-TOKEN:
+    retired: "as input: compared and logged only (msg-12137 §4)"
+  OLD-ABSENT-TO-HUMAN:
+    maps_to: [T-UNKNOWN]
+  OLD-SELF-HANDOFF:
+    retired: "as a rule: the next actor comes from the row, not from NEXT (D-2/D-3), so a NEXT naming its own author selects nothing; it is logged as a NEXT disagreement (EV-AUDIT-ROW, msg-12137 §4). Loop limits stay with T-RESOURCE-STALL."
   OLD-CONTINUE:
     maps_to: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
     switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
-  OLD-STOP-DONE: "T-POST-MERGE-DONE for PR threads (input EV-MAGICKIT-RESULT, turn C9). The `STOP: done` body line is retired as an input (D-3). A thread with no PR that finishes has no row yet: it falls to T-UNKNOWN (fail-closed) — still pending."
-  OLD-BLOCKED-ON: T-WAIT-ARM + T-WAIT-FIRED
+  OLD-STOP-DONE:
+    maps_to: [T-POST-MERGE-DONE]
+    partial: true  # a thread with no PR that finishes has no row yet (msg-14100)
+    note: "T-POST-MERGE-DONE for PR threads (input EV-MAGICKIT-RESULT, turn C9). The `STOP: done` body line is retired as an input (D-3). A thread with no PR that finishes has no row yet: it falls to T-UNKNOWN (fail-closed)."
+  OLD-BLOCKED-ON:
+    maps_to: [T-WAIT-ARM, T-WAIT-FIRED]
   OLD-HUMAN-TASK:
     maps_to: "T-UNKNOWN until a structured work-by-hand field exists (the three-line body form is retired as an input, D-3). It stops at a person as today; only the hold kind differs (unknown_evidence instead of operator work) — a D-6 replay difference to classify."
     switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
-  OLD-CONTROL-STATE: "T-RESOURCE-STALL for hold and for an unreadable control state (the failsafe stays hold); EV-RESOURCE-FACT does not list control_state as an issuer yet, so this stays verified:false. supervised: T-DESIGN-GO is not taken and the go falls to T-UNKNOWN, i.e. a person, as today's REDIRECT (turn C11 draft, proposer to confirm)."
-  OLD-STALL: T-RESOURCE-STALL
-  OLD-SPAWN-REFUSED: T-RESOURCE-STALL
-  OLD-TERMINAL-STOPS: "retired as a separate rule: awaiting_human and stalled are explicit states, and no row leaves them without a new input (T-HUMAN-RULING-RESUME, a head change, or the limit lifted), so the same head is not re-dispatched (D-4). The SKIP-until-head-moves memo is replaced by the state itself (turn C11 draft)."
+  OLD-CONTROL-STATE:
+    maps_to: [T-RESOURCE-STALL, T-UNKNOWN]
+    verified: false  # EV-RESOURCE-FACT does not list control_state as an issuer yet (msg-14097)
+    note: "T-RESOURCE-STALL for hold and for an unreadable control state (the failsafe stays hold). supervised: T-DESIGN-GO is not taken and the go falls to T-UNKNOWN, i.e. a person, as today's REDIRECT (accepted msg-14097)."
+  OLD-STALL:
+    maps_to: [T-RESOURCE-STALL]
+  OLD-SPAWN-REFUSED:
+    maps_to: [T-RESOURCE-STALL]
+  OLD-TERMINAL-STOPS:
+    retired: "as a separate rule: awaiting_human and stalled are explicit states, and no row leaves them without a new input (T-HUMAN-RULING-RESUME, a head change, or the limit lifted), so the same head is not re-dispatched (D-4). The SKIP-until-head-moves memo is replaced by the state itself (turn C11 draft)."
   OLD-NO-PROGRESS: T-RESOURCE-STALL (pending)
   OLD-CONTINUE-CAP: pending
-  OLD-NONTERMINAL-RETRY: "CI_WAIT -> T-MERGE-CI-PENDING (the CI wait state). RESUME_RETRY, SLICE_END, BUDGET_YIELD, BUDGET_CUT, SUMMON_YIELD: retired as transitions — they end a dispatch without a stage change, so the same row is evaluated again on the next tick; repetition stays bounded by T-RESOURCE-STALL (OLD-STALL) (turn C11 draft)."
-  OLD-MERGE-WAIT: T-MERGE-ELIGIBLE-HUMAN
+  OLD-NONTERMINAL-RETRY:
+    maps_to: [T-MERGE-CI-PENDING, T-RESOURCE-STALL]
+    verified: false  # repetition bound not confirmed from a structured input for every reason (msg-14097, msg-14098 adv.1)
+    note: >-
+      CI_WAIT -> T-MERGE-CI-PENDING (waiting(ci_pending)). RESUME_RETRY, SLICE_END, BUDGET_YIELD,
+      BUDGET_CUT, SUMMON_YIELD: retired as transitions — they end a dispatch without a stage
+      change, so the same row is evaluated again on the next tick. Repetition bound (turn C13
+      read of src/spirrow_mindwire/conductor/stall.py): source = the sweep's head_skip record
+      `launches_same_head`, passed to the conductor with `launch_head_msg_id`; unit = one launch
+      on the same thread head with nothing posted (a post moves the head and is progress);
+      stop = launches_same_head >= STALL_THRESHOLD (3) with the head still the counted one
+      (`is_stalled`) -> T-RESOURCE-STALL. Not confirmed this turn: that each of the five reasons
+      increments launches_same_head (rules-inventory says CLAIM_REFUSED does not), and that the
+      head_skip record is the "stall ledger" EV-RESOURCE-FACT names as issuer. Hence verified: false.
+  OLD-MERGE-WAIT:
+    maps_to: [T-MERGE-ELIGIBLE-HUMAN]
   OLD-PR-SETTLED: pending
   OLD-UNSPAWNABLE-TARGET: T-UNKNOWN (pending)
   OLD-TIER-C-CONFLICT: T-TIERC-DECLARED (pending)
@@ -534,7 +575,8 @@ old_rule_map:
   OLD-AUTO-GATE-1C: T-PR-OPENED (pending)
   OLD-PARK-WAKE: T-WAIT-FIRED (pending)
   OLD-SETTLED-CLOSE: pending
-  OLD-RESOURCE-HOLD: T-RESOURCE-STALL
+  OLD-RESOURCE-HOLD:
+    maps_to: [T-RESOURCE-STALL]
 
 # Incident expectations (msg-12137 §7, msg-12141 §7, msg-12145). Each S1 test asserts the four
 # expectations: row id, next state, next actor, whether a side effect may be issued.
