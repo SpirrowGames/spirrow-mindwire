@@ -353,20 +353,24 @@ try {
 
     # Unconfirmed kill, marker write fails: the lock is NOT released until the child exits on its own
     # (it sleeps ~5s); no marker, MarkerWritten false with the error, and a confirmed exit at the end.
-    $probe = @{ During = $null }
+    $probe = @{ During = $null; Calls = 0; ProbedAtCall = 0 }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'import time; time.sleep(5)') `
         -MutexName $mutexName -Lister { @() } -VisibleTimeoutSeconds 1 -Terminator { param($p) $false } `
         -MarkerWriter {
             param($l)
-            # While the launcher is inside its failed-write retry (it holds the mutex), a SEPARATE
-            # process tries a bounded acquisition; it must fail (gate r3 #2). Probe once only.
-            if ($null -eq $probe.During) {
+            # The first call throws straight away, so the launcher has already caught one failed
+            # write. On the second call (the retry, after that failure) a SEPARATE process tries a
+            # bounded acquisition; it must fail (gate r3 #2, r4 #1). Probe once only.
+            $probe.Calls++
+            if ($probe.Calls -ge 2 -and $null -eq $probe.During) {
+                $probe.ProbedAtCall = $probe.Calls
                 $probe.During = & pwsh -NoProfile -Command "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); try { if (`$m.WaitOne(500)) { 'acquired'; `$m.ReleaseMutex() } else { 'busy' } } catch [System.Threading.AbandonedMutexException] { 'acquired' }"
             }
             throw 'disk full (test)'
         }.GetNewClosure() -RetryIntervalMs 200
     $sw.Stop()
+    Check "timeout: ...the probe ran on the retry, after a write had already failed" 2 $probe.ProbedAtCall
     Check "timeout: marker write failed -> another process cannot take the mutex during the retry" 'busy' "$($probe.During)".Trim()
     $probeAfter = & pwsh -NoProfile -Command "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); try { if (`$m.WaitOne(5000)) { 'acquired'; `$m.ReleaseMutex() } else { 'busy' } } catch [System.Threading.AbandonedMutexException] { 'acquired' }"
     Check "timeout: ...and can take it once the launcher returned" 'acquired' "$probeAfter".Trim()
