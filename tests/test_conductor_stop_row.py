@@ -83,8 +83,11 @@ async def test_stop_writes_row_with_origin_hash() -> None:
     assert outcome.last_msg_id is not None
     assert row["origin_sha256"] == _sha(_content_of(mcp, outcome.last_msg_id))
     assert row["origin_missing_reason"] is None
-    assert row["s2_applied"] is None and row["common_exclusion_hit"] is None
-    assert row["inspected"] is None
+    # v2 (msg-13890): S2 is absent in this producer; the re-read fills the observation.
+    assert row["s2_applied"] is False and row["common_exclusion_hit"] is False
+    assert row["observation_missing_reason"] is None
+    # The fake read carries no ``msg_count``, so the response is not shown whole.
+    assert row["inspected"]["whole_thread"] is False
     assert row["stop_msg_id"] is None
     assert row["project"] == _thread_ref().project_id
     assert row["thread"] == _thread_ref().thread_id
@@ -100,8 +103,10 @@ def test_stop_on_unsaved_head_is_origin_unavailable() -> None:
     sink = _Sink()
     conductor, _ = _wired(mcp, _ScriptedDispatcher(mcp, {}), sink)
     conductor._stop(0, StopReason.EMPTY, None, 0, 0)
+    conductor._flush_stop_row_unread()  # PR-5a: the row waits for finalize
     conductor._stop_origin = ("m1", "x")
     conductor._stop(0, StopReason.EMPTY, "m2", 0, 0)
+    conductor._flush_stop_row_unread()  # PR-5a: the row waits for finalize
     for row in sink.lines:
         assert row["origin_sha256"] is None
         assert row["origin_missing_reason"] == ORIGIN_UNAVAILABLE
@@ -251,15 +256,18 @@ def test_g3_on_origin_survives_a_distinct_stop_post() -> None:
     conductor._proceed_veto = ("m1", True, 0.9)
     conductor._g3_close_reason = "veto:0.90"
     conductor._g3_close_head = "m1"
+    conductor._g3_matched_rule = ("m1", "rule_3")
     conductor._stop_origin = ("m1", "x")
     conductor._note_round_post("m2")
     conductor._stop(0, StopReason.EMPTY, "m2", 0, 0)
+    conductor._flush_stop_row_unread()  # PR-5a: the row waits for finalize
     (row,) = sink.lines
     assert (row["origin_msg_id"], row["stop_msg_id"]) == ("m1", "m2")
     assert row["g3"]["state"] == "evaluated"
     assert row["g3"]["head_msg_id"] == "m1"
     assert row["g3"]["vetoed"] is True
     assert row["g3"]["close_reason"] == "veto:0.90"
+    assert row["g3"]["matched_rule"] == "rule_3"  # PR-5a: tied to origin m1, not stop post m2
 
 
 @pytest.mark.anyio
@@ -275,6 +283,7 @@ async def test_unencodable_head_is_origin_unavailable() -> None:
     assert outcome.stop_reason is StopReason.HUMAN
     conductor._stop_origin = ("m1", "design \ud800")
     conductor._stop(0, StopReason.EMPTY, "m1", 0, 0)
+    conductor._flush_stop_row_unread()  # PR-5a: the row waits for finalize
     last = sink.lines[-1]
     assert last["origin_msg_id"] == "m1"
     assert last["origin_sha256"] is None
@@ -290,13 +299,365 @@ def test_post_of_an_earlier_round_is_not_a_stop_post() -> None:
     conductor._stop_origin = ("m1", "x")
     conductor._note_round_post("m2")
     conductor._stop(0, StopReason.EMPTY, "m2", 0, 0)
+    conductor._flush_stop_row_unread()  # PR-5a: the row waits for finalize
     conductor._begin_round()
     conductor._stop_origin = ("m3", "y")
     conductor._note_round_post("m3")
     conductor._stop(1, StopReason.EMPTY, "m2", 0, 0)
+    conductor._flush_stop_row_unread()  # PR-5a: the row waits for finalize
     first, second = sink.lines
     assert (first["origin_msg_id"], first["stop_msg_id"]) == ("m1", "m2")
     assert first["origin_sha256"] == _sha("x")
     assert (second["origin_msg_id"], second["stop_msg_id"]) == ("m2", None)
     assert second["origin_sha256"] is None
     assert second["origin_missing_reason"] == ORIGIN_UNAVAILABLE
+
+
+# --- PR-5a: the row is written once, after one re-read (msg-13890 §1, Obj-28-4) -------------
+
+
+class _CountingMcp(_FakeChatroomMcp):
+    """Counts thread reads and, when ``meta``, answers with ``msg_count`` / ``last_msg_id``."""
+
+    def __init__(self, *, meta: bool = True) -> None:
+        super().__init__()
+        self.reads = 0
+        self.meta = meta
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        result = await super().call_tool(name, arguments)
+        if name == "chatroom_get_thread":
+            self.reads += 1
+            if self.meta and isinstance(result, dict):
+                msgs = result.get("messages", [])
+                result["thread"] = {
+                    "msg_count": len(msgs),
+                    "last_msg_id": msgs[-1]["msg_id"] if msgs else None,
+                }
+        return result
+
+
+def _seeded(meta: bool = True) -> tuple[_CountingMcp, _ScriptedDispatcher]:
+    mcp = _CountingMcp(meta=meta)
+    mcp.seed(author="Bohr", content="design\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["ok\n\nNEXT: human"]})
+    return mcp, disp
+
+
+@pytest.mark.anyio
+async def test_stop_row_written_once_after_reread() -> None:
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    await conductor.run()
+    (row,) = sink.lines
+    assert row["stop_row_v"] == 2
+    assert row["inspected"]["whole_thread"] is True
+    assert row["observation_missing_reason"] is None
+    assert row["common_exclusion_hit"] is False
+    assert conductor._pending_stop_row is None
+    await conductor._finalize_stop_row()  # no draft: nothing is read or written
+    assert len(sink.lines) == 1
+
+
+@pytest.mark.anyio
+async def test_no_ledger_means_no_reread() -> None:
+    wired_mcp, wired_disp = _seeded()
+    conductor, _ = _wired(wired_mcp, wired_disp, _Sink())
+    await conductor.run()
+    bare_mcp, bare_disp = _seeded()
+    bare = Conductor(
+        mcp=bare_mcp,
+        dispatcher=bare_disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+    )
+    await bare.run()
+    assert wired_mcp.reads == bare_mcp.reads + 1
+
+
+@pytest.mark.anyio
+async def test_reread_failure_writes_stop_read_failed() -> None:
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+
+    async def boom() -> Any:
+        raise RuntimeError("read refused")
+
+    conductor._read_thread_for_stop = boom  # type: ignore[method-assign]
+    outcome = await conductor.run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None and row["common_exclusion_hit"] is None
+
+
+@pytest.mark.anyio
+async def test_observation_exception_is_contained(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spirrow_mindwire.secretary_shadow import stop_ledger
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(stop_ledger, "stop_observation", boom)
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    outcome = await conductor.run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "observation_failed"
+
+
+@pytest.mark.anyio
+async def test_stop_without_origin_keeps_origin_unavailable_and_unknown_boundary() -> None:
+    mcp, _ = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, _ScriptedDispatcher(mcp, {}), sink)
+    conductor._stop(0, StopReason.HOLD, None, 0, 0)
+    await conductor._finalize_stop_row()
+    (row,) = sink.lines
+    assert row["origin_missing_reason"] == ORIGIN_UNAVAILABLE
+    assert row["inspected"]["count"] == 1  # the read itself is recorded (Obj-28-3)
+    assert row["observation_missing_reason"] == "boundary_unknown"
+    assert row["common_exclusion_hit"] is None
+
+
+@pytest.mark.anyio
+async def test_proceed_veto_detail_matches_wrapper() -> None:
+    from spirrow_mindwire.decider.hook import run_proceed_veto, run_proceed_veto_detail
+
+    kw: dict[str, Any] = {"thread_id": "T", "round_index": 0, "roster": {}, "messages": []}
+    detail = await run_proceed_veto_detail(None, **kw)
+    assert (await run_proceed_veto(None, **kw)) == detail[:2]
+    assert detail == (False, None, None)
+
+
+@pytest.mark.anyio
+async def test_cancel_during_reread_writes_row_and_reraises() -> None:
+    import asyncio
+
+    mcp, _ = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, _ScriptedDispatcher(mcp, {}), sink)
+    conductor._stop_origin = ("m1", "design\n\nNEXT: Einstein")
+    conductor._stop(0, StopReason.EMPTY, "m1", 0, 0)
+
+    reader_cancelled = asyncio.Event()
+
+    async def blocking() -> Any:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            reader_cancelled.set()
+            raise
+
+    conductor._read_thread_for_stop = blocking  # type: ignore[method-assign]
+    parent = asyncio.ensure_future(conductor._finalize_stop_row())
+    await asyncio.sleep(0.01)
+    parent.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await parent
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert conductor._pending_stop_row is None
+    await asyncio.wait_for(reader_cancelled.wait(), timeout=1.0)  # the cancel reached the read
+    await asyncio.sleep(0)
+    assert not conductor._stop_reread_tasks
+    assert len(sink.lines) == 1
+
+
+@pytest.mark.anyio
+async def test_reader_cancelling_itself_is_a_failed_read_not_a_cancel_of_run() -> None:
+    """A read task that ends cancelled on its own (not cancelled by the caller or the deadline)
+    is recorded as ``stop_read_failed`` and does not abort ``run()`` (PR #758 gate round 2
+    Obj 1: pins the ``task.cancelled()`` branch of ``_bounded_stop_reread``)."""
+    import asyncio
+
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+
+    async def cancels_itself() -> Any:
+        raise asyncio.CancelledError
+
+    conductor._read_thread_for_stop = cancels_itself  # type: ignore[method-assign]
+    outcome = await asyncio.wait_for(conductor.run(), timeout=5.0)
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+    await asyncio.sleep(0)
+    assert not conductor._stop_reread_tasks
+    assert len(sink.lines) == 1
+
+
+def _slow_cancel_reader(
+    *, cleanup_s: float, answer_after_cancel: bool
+) -> tuple[Any, dict[str, bool]]:
+    import asyncio
+
+    state = {"ended": False}
+
+    async def reader() -> Any:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(cleanup_s)  # slow to release after the cancel
+            state["ended"] = True
+            if answer_after_cancel:
+                return [], 0, None  # suppresses the cancel and "succeeds" after the deadline
+            raise
+        return [], 0, None
+
+    return reader, state
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer_after_cancel", [False, True])
+async def test_reread_timeout_bounds_a_slow_to_cancel_reader(
+    monkeypatch: pytest.MonkeyPatch, answer_after_cancel: bool
+) -> None:
+    import asyncio
+
+    from spirrow_mindwire.conductor import core
+
+    monkeypatch.setattr(core, "STOP_REREAD_TIMEOUT_S", 0.05)
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    reader, state = _slow_cancel_reader(cleanup_s=0.5, answer_after_cancel=answer_after_cancel)
+    conductor._read_thread_for_stop = reader  # type: ignore[method-assign]
+    # The outer timeout only catches a hang; the ordering that proves the bounded wait is
+    # ``not state["ended"]`` below: run() returned before the reader's cancel cleanup finished
+    # (PR #758 gate round 2 advisory 2: no wall-clock bound on the whole run).
+    outcome = await asyncio.wait_for(conductor.run(), timeout=5.0)
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+    assert not state["ended"]
+    await asyncio.sleep(0.7)
+    assert state["ended"] and not conductor._stop_reread_tasks
+    assert len(sink.lines) == 1
+
+
+@pytest.mark.anyio
+async def test_reread_result_after_deadline_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from spirrow_mindwire.conductor import core
+
+    monkeypatch.setattr(core, "STOP_REREAD_TIMEOUT_S", 0.05)
+    mcp, _ = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, _ScriptedDispatcher(mcp, {}), sink)
+    conductor._stop_origin = ("m1", "design\n\nNEXT: Einstein")
+    conductor._stop(0, StopReason.EMPTY, "m1", 0, 0)
+    reader, state = _slow_cancel_reader(cleanup_s=0.05, answer_after_cancel=True)
+    conductor._read_thread_for_stop = reader  # type: ignore[method-assign]
+    await conductor._finalize_stop_row()
+    await asyncio.sleep(0.2)
+    assert state["ended"]
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+
+
+class _ShapedMcp(_CountingMcp):
+    """Answers the post-stop re-read with a fixed response shape (PR #758 gate round 1 Obj 2)."""
+
+    def __init__(self, response: Any) -> None:
+        super().__init__()
+        self.response = response
+        self.stopped = False
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == "chatroom_get_thread" and self.stopped:
+            self.reads += 1
+            return self.response
+        return await super().call_tool(name, arguments)
+
+
+_MALFORMED: list[Any] = [
+    None,
+    {},
+    {"messages": "invalid"},
+    {"messages": ["not-a-dict"]},
+    {"messages": [{"msg_id": "m1"}]},
+    {"messages": [{"msg_id": "m1", "content": 7}]},
+    {"messages": [{"content": "body"}]},
+]
+
+
+async def _run_with_reread(response: Any) -> tuple[_ShapedMcp, dict[str, Any]]:
+    mcp = _ShapedMcp(response)
+    mcp.seed(author="Bohr", content="design\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["ok\n\nNEXT: human"]})
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    real_finalize = conductor._finalize_stop_row
+
+    async def finalize() -> None:
+        mcp.stopped = True
+        await real_finalize()
+
+    conductor._finalize_stop_row = finalize  # type: ignore[method-assign]
+    outcome = await conductor.run()
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    return mcp, row
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("response", _MALFORMED)
+async def test_malformed_reread_response_is_stop_read_failed(response: Any) -> None:
+    mcp, row = await _run_with_reread(response)
+    assert mcp.reads >= 1
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None and row["common_exclusion_hit"] is None
+
+
+@pytest.mark.anyio
+async def test_empty_reread_list_is_a_good_read() -> None:
+    _, row = await _run_with_reread({"messages": []})
+    assert row["observation_missing_reason"] != "stop_read_failed"
+    assert row["inspected"] is not None and row["inspected"]["count"] == 0
+
+
+@pytest.mark.anyio
+async def test_unread_flush_uses_the_ledger_constant() -> None:
+    from spirrow_mindwire.secretary_shadow.stop_ledger import STOP_READ_FAILED
+
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+    conductor._pending_stop_row = {"stop_row_v": 2}
+    conductor._flush_stop_row_unread()
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == STOP_READ_FAILED
+
+
+@pytest.mark.anyio
+async def test_board_end_failure_still_writes_the_stop_row() -> None:
+    # PR #758 gate round 1 Obj 1: when the board end raises on the outcome path, the re-read is
+    # skipped but the waiting row is still written once, as stop_read_failed, and the error
+    # propagates.
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+
+    async def boom(sessions: Any, **kw: Any) -> None:
+        raise RuntimeError("board end failed")
+
+    conductor._end_board_sessions = boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="board end failed"):
+        await conductor.run()
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+    assert conductor._pending_stop_row is None
+    await conductor._finalize_stop_row()
+    assert len(sink.lines) == 1

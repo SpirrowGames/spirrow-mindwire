@@ -96,7 +96,7 @@ from ..decider.hook import (
     ThreadMessage,
     is_tierc_entry,
     never_retry,
-    run_proceed_veto,
+    run_proceed_veto_detail,
     run_tierc_hook,
 )
 from ..decider.questions import UNHELD_YES, HoldRef
@@ -434,6 +434,8 @@ def _operator_fault_notice(fault: OperatorFault) -> str:
 #: abandoned, the claims still ``pending`` are reported as left open and the attempt is asked to
 #: cancel. It bounds the wait only, not the attempt's lifetime nor the process exit.
 BOARD_CLEANUP_TIMEOUT_S = 30.0
+#: Upper bound of the one R-stop re-read after a stop (msg-13890 §1).
+STOP_REREAD_TIMEOUT_S = 10.0
 
 #: Why a ``pending`` claim was reported ``cleanup_incomplete`` (msg-13038 §1): how the end
 #: attempt task ended as seen by the waiter. Written to the ``session_board.row_left_open`` log
@@ -1161,6 +1163,14 @@ class Conductor:
         # a missing or stale entry means it was NOT consulted for this head — an internal fault —
         # and reads as a veto (fail-closed, Einstein msg-5228 / msg-5230).
         self._proceed_veto: tuple[str, bool, float | None] | None = None
+        # ``(head_id, matched_rule)`` of the same consult, for the R-stop row only (msg-13890 §2).
+        self._g3_matched_rule: tuple[str, str | None] | None = None
+        # The R-stop row built by ``_stop`` and written once by ``_finalize_stop_row`` after one
+        # re-read (msg-13890 §1); ``None`` when there is no row waiting.
+        self._pending_stop_row: dict[str, Any] | None = None
+        #: Re-read tasks still running after a bounded wait gave up on them; held so they are
+        #: not collected mid-flight, dropped by :meth:`_collect_stop_reread` when they end.
+        self._stop_reread_tasks: set[asyncio.Future[Any]] = set()
         # Why G3 closed carve-out ③ on the last ``_route`` (``None`` = G3 did not close it); read
         # by the guard-(i) redirect notice so the human can tell a Jev veto from an internal fault.
         self._g3_close_reason: str | None = None
@@ -1243,6 +1253,7 @@ class Conductor:
                     y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
+            self._flush_stop_row_unread()
             try:
                 await self._end_board_sessions_after_raise(sessions)
             except BaseException as cleanup_exc:
@@ -1256,7 +1267,13 @@ class Conductor:
             raise orig
         try:
             await self._end_board_sessions(sessions)
+            # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
+            await self._finalize_stop_row()
         finally:
+            # A board end that raises skips the re-read; the waiting row is still written, as
+            # ``stop_read_failed`` (PR #758 gate round 1 Obj 1). A no-op once finalized. Pinned by
+            # tests/test_conductor_stop_row.py::test_board_end_failure_still_writes_the_stop_row.
+            self._flush_stop_row_unread()
             self._report_unresolved_claims()
         return outcome
 
@@ -3940,9 +3957,9 @@ class Conductor:
         head (Obj-20-2), not from a second copy of it. ``result`` is ``_proceed_veto`` and
         ``_g3_close_reason`` taken together (Obj-20-1); the close reason is copied only when
         :meth:`_proceed_vetoed_for` set it for that same head since the last prefetch, and is
-        ``None`` otherwise (e.g. a stop between prefetch and ``_route``). ``matched_rule`` and
-        ``should_ask_human`` stay ``None``: :func:`run_proceed_veto` returns only
-        ``(vetoed, ask_score)`` (msg-13474 §3).
+        ``None`` otherwise (e.g. a stop between prefetch and ``_route``). ``matched_rule`` is the
+        Decider result's field from :func:`run_proceed_veto_detail` for that same head
+        (msg-13890 §2).
         (``tests/test_conductor_core.py::test_g3_stop_inputs_after_prefetch`` /
         ``::test_g3_stop_inputs_without_prefetch_is_off_path`` /
         ``::test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head``.)
@@ -3961,6 +3978,11 @@ class Conductor:
             vetoed=vetoed,
             ask_score=ask_score,
             close_reason=self._g3_close_reason if self._g3_close_head == head_id else None,
+            matched_rule=(
+                self._g3_matched_rule[1]
+                if self._g3_matched_rule is not None and self._g3_matched_rule[0] == head_id
+                else None
+            ),
         )
 
     def _g3_vetoed_by_decider(self, head_msg_id: str) -> bool:
@@ -4016,6 +4038,7 @@ class Conductor:
         back via :meth:`_proceed_vetoed_for`, where a missing entry closes the door (R3').
         """
         self._proceed_veto = None
+        self._g3_matched_rule = None
         self._g3_on_path_head = None
         self._g3_close_head = None
         self._g3_prefetched_this_round = True
@@ -4036,7 +4059,7 @@ class Conductor:
         ):
             return
         self._g3_on_path_head = _msg_id(head) or None
-        vetoed, ask_score = await run_proceed_veto(
+        vetoed, ask_score, matched_rule = await run_proceed_veto_detail(
             self._decider,
             thread_id=self._thread_ref.thread_id,
             round_index=round_index,
@@ -4063,6 +4086,7 @@ class Conductor:
             logger.warning("G3 prefetch has no head msg id; carve-out ③ will close")
             return
         self._proceed_veto = (head_id, vetoed, ask_score)
+        self._g3_matched_rule = (head_id, matched_rule)
 
     def _hold_recheck(
         self,
@@ -6507,14 +6531,173 @@ class Conductor:
                 stop_reason=reason.value,
                 boundary=ledger.boundary(),
                 control=self._control_state.value,
-                s2_applied=None,
+                s2_applied=False,
                 common_exclusion_hit=None,
                 inspected=None,
                 g3=g3_reference(g3_on_path=on_path, origin_msg_id=origin_id or "", result=result),
             )
-            ledger.append(row)
+            self._pending_stop_row = row
         except Exception as exc:  # observation never gates (msg-13471 §2.3)
             logger.warning("stop ledger: row not built: %s", exc)
+
+    async def _read_thread_for_stop(
+        self,
+    ) -> tuple[list[dict[str, Any]], int | None, str | None]:
+        """One ``chatroom_get_thread`` read for the R-stop observation (msg-13890 §1).
+
+        Unlike :meth:`_fetch_messages` it leaves the thread tags and owner alone, so the re-read
+        changes no conductor state. A response whose shape cannot be established raises
+        :class:`ValueError`, so the caller records ``stop_read_failed`` rather than an inspection:
+        a non-dict envelope, ``messages`` missing or not a list, or any entry that is not a dict
+        with a string ``msg_id`` and a string ``content`` (PR #758 gate round 1 Obj 2, Einstein
+        Obj-29-2). A genuine empty list is a good read. Pinned by
+        tests/test_conductor_stop_row.py::test_malformed_reread_response_is_stop_read_failed /
+        ::test_empty_reread_list_is_a_good_read.
+        """
+        result = await self._mcp.call_tool(
+            "chatroom_get_thread",
+            {
+                "project": self._thread_ref.project_id,
+                "thread_id": self._thread_ref.thread_id,
+                "mode": "full",
+            },
+        )
+        if not isinstance(result, dict):
+            raise ValueError("re-read response is not an object")
+        raw = result.get("messages")
+        if not isinstance(raw, list):
+            raise ValueError("re-read response has no message list")
+        messages: list[dict[str, Any]] = []
+        for entry in raw:
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("msg_id"), str)
+                and isinstance(entry.get("content"), str)
+            ):
+                raise ValueError("re-read response has a malformed message entry")
+            messages.append(entry)
+        thread = result.get("thread")
+        meta = thread if isinstance(thread, dict) else {}
+        count = meta.get("msg_count")
+        last = meta.get("last_msg_id")
+        return (
+            messages,
+            count if isinstance(count, int) and not isinstance(count, bool) else None,
+            str(last) if last else None,
+        )
+
+    async def _finalize_stop_row(self) -> None:
+        """Write the R-stop row ``_stop`` left in ``_pending_stop_row``, once, after one re-read.
+
+        Observation only (Obj-28-4): the draft is taken before anything else, so it is never
+        written twice or carried into a later stop; no draft or no stop ledger → nothing is read.
+        A re-read that fails or exceeds :data:`STOP_REREAD_TIMEOUT_S` gives ``stop_read_failed``;
+        a cancel of the run writes the row the same way and is re-raised. Pinned by
+        tests/test_conductor_stop_row.py::test_stop_row_written_once_after_reread /
+        ::test_no_ledger_means_no_reread / ::test_reread_failure_writes_stop_read_failed /
+        ::test_observation_exception_is_contained /
+        ::test_cancel_during_reread_writes_row_and_reraises.
+        """
+        row, self._pending_stop_row = self._pending_stop_row, None
+        ledger = self._stop_ledger
+        if row is None or ledger is None:
+            return
+        from ..secretary_shadow.stop_ledger import (
+            OBSERVATION_FAILED,
+            STOP_READ_FAILED,
+            stop_observation,
+        )
+
+        read: tuple[list[dict[str, Any]], int | None, str | None] | None = None
+        try:
+            try:
+                read = await self._bounded_stop_reread()
+            except Exception as exc:  # includes the re-read timeout
+                logger.warning("stop ledger: re-read failed: %s", type(exc).__name__)
+                read = None
+        except asyncio.CancelledError:
+            row["observation_missing_reason"] = STOP_READ_FAILED
+            self._append_stop_row(row)
+            raise
+        try:
+            if read is None:
+                row["observation_missing_reason"] = STOP_READ_FAILED
+            else:
+                messages, count, last = read
+                row.update(
+                    stop_observation(
+                        messages,
+                        msg_count=count,
+                        last_msg_id=last,
+                        origin_msg_id=row.get("origin_msg_id"),
+                        origin_sha256=row.get("origin_sha256"),
+                        stop_msg_id=row.get("stop_msg_id"),
+                        read_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    )
+                )
+        except Exception as exc:  # observation never gates (msg-13471 §2.3)
+            logger.warning("stop ledger: observation failed: %s", exc)
+            row["observation_missing_reason"] = OBSERVATION_FAILED
+        self._append_stop_row(row)
+
+    async def _bounded_stop_reread(
+        self,
+    ) -> tuple[list[dict[str, Any]], int | None, str | None]:
+        """Run :meth:`_read_thread_for_stop` as its own task, waited on for at most
+        :data:`STOP_REREAD_TIMEOUT_S` (PR #758 gate round 1 Obj 3, Einstein Obj-29-1).
+
+        The wait does not depend on the read honouring cancellation: on timeout the task is asked
+        to cancel and :class:`TimeoutError` is raised at once, and a result the task produces
+        afterwards is never used. A cancel of the caller also asks the task to cancel and is
+        re-raised. Either way the task stays referenced in ``_stop_reread_tasks`` until it ends,
+        and its outcome is collected there. A read task that ends cancelled by itself is a failed
+        read (:class:`RuntimeError`), not a cancel of the caller. Pinned by
+        tests/test_conductor_stop_row.py::test_reread_timeout_bounds_a_slow_to_cancel_reader /
+        ::test_reread_result_after_deadline_is_not_used /
+        ::test_cancel_during_reread_writes_row_and_reraises /
+        ::test_reader_cancelling_itself_is_a_failed_read_not_a_cancel_of_run.
+        """
+        task: asyncio.Future[tuple[list[dict[str, Any]], int | None, str | None]] = (
+            asyncio.ensure_future(self._read_thread_for_stop())
+        )
+        self._stop_reread_tasks.add(task)
+        task.add_done_callback(self._collect_stop_reread)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=STOP_REREAD_TIMEOUT_S)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task not in done:
+            task.cancel()
+            raise TimeoutError(f"stop re-read exceeded {STOP_REREAD_TIMEOUT_S}s")
+        if task.cancelled():
+            raise RuntimeError("stop re-read was cancelled")
+        return task.result()
+
+    def _collect_stop_reread(self, task: asyncio.Future[Any]) -> None:
+        """Drop a finished re-read task and consume its outcome, so nothing is left unretrieved."""
+        self._stop_reread_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    def _flush_stop_row_unread(self) -> None:
+        """Write a waiting R-stop row without a re-read (the run raised): ``stop_read_failed``."""
+        row, self._pending_stop_row = self._pending_stop_row, None
+        if row is None or self._stop_ledger is None:
+            return
+        from ..secretary_shadow.stop_ledger import STOP_READ_FAILED
+
+        row["observation_missing_reason"] = STOP_READ_FAILED
+        self._append_stop_row(row)
+
+    def _append_stop_row(self, row: dict[str, Any]) -> None:
+        ledger = self._stop_ledger
+        if ledger is None:
+            return
+        try:
+            ledger.append(row)
+        except Exception as exc:  # observation never gates (msg-13471 §2.3)
+            logger.warning("stop ledger: row not written: %s", exc)
 
 
 class RelayPostFailedError(SystemExit):

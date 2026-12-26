@@ -23,7 +23,12 @@ try {
             @{ n = 'key true'; body = "[executor_pool]`nexecutor_recover = true`n"; want = 'on' },
             @{ n = 'comment names the key'; body = "schema_version = 1 # executor_recover = true`n"; want = 'off' },
             @{ n = 'string value names the key'; body = "[executor_pool]`nnote = `"executor_recover = true`"`n"; want = 'off' },
-            @{ n = 'multi-line string names the key'; body = "note = `"`"`"`nexecutor_recover = true`n`"`"`"`n"; want = 'off' },
+            @{ n = 'multi-line string names the key'; body = "[executor_pool]`nnote = `"`"`"`nexecutor_recover = true`n`"`"`"`n"; want = 'off' },
+            @{ n = 'multi-line literal string names the key'; body = "[executor_pool]`nnote = '''`nexecutor_recover = true`n'''`n"; want = 'off' },
+            @{ n = 'multi-line array with nested [1] then enabled'; body = "[executor_pool]`nmatrix = [`n    [1]`n]`nexecutor_recover = true`n"; want = 'on' },
+            @{ n = 'multi-line array with string brackets then enabled'; body = "[executor_pool]`nmatrix = [`n    `"]`", `"[x]`",`n    [1, 2],`n]`nexecutor_recover = true`n"; want = 'on' },
+            @{ n = 'multi-line array with quoted ] before nested [1] then enabled'; body = "[executor_pool]`nmatrix = [`n    `"]`",`n    [1]`n]`nexecutor_recover = true`n"; want = 'on' },
+            @{ n = 'inline false + quote in comment'; body = "executor_pool = { executor_recover = false } # don't enable recovery`n"; want = 'off' },
             @{ n = 'escaped triple quote then enabled'; body = "projects = [`"`"`"a\`"`"`"b`"`"`"]`n[executor_pool]`nexecutor_recover = true`n"; want = 'on' },
             @{ n = 'key in another table'; body = "[executors.x]`nexecutor_recover = true`n"; want = 'off' },
             @{ n = 'quoted key'; body = "[executor_pool]`n`"executor_recover`" = true`n"; want = 'on' },
@@ -39,7 +44,13 @@ try {
         $got = Get-ExecutorRecoverSetting -ConfigPath $cfg
         Check "$($case.n) reads $($case.want)" ($got -eq $case.want) "got=$got"
     }
-    foreach ($bad in @("[executor_pool]`nexecutor_recover = `"true`"`n", "[executor_pool]`nexecutor_recover = True`n")) {
+    foreach ($bad in @(
+            "[executor_pool]`nexecutor_recover = `"true`"`n",
+            "[executor_pool]`nexecutor_recover = True`n",
+            "executor_pool = { executor_recover = 1 }`n",
+            "[executor_pool.executor_recover]`nenabled = true`n",
+            "executor_pool.executor_recover.enabled = true`n",
+            "[executor_pool]`nexecutor_recover.enabled = true`n")) {
         Set-Content -LiteralPath $cfg -Value $bad -NoNewline
         $threw = $false
         try { $null = Get-ExecutorRecoverSetting -ConfigPath $cfg } catch { $threw = $true }

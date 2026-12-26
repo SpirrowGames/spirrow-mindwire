@@ -30,11 +30,14 @@ function Find-TomlMlClose {
 
 # Strip one TOML line to its code: comments dropped, string values replaced by S (key strings are
 # kept raw so a quoted key stays visible). $State.ml carries an open multi-line string between
-# lines. Returns @{ code; eq } where eq is the index of the first '=' outside strings, or -1.
+# lines; while $State.depth > 0 the line continues an array value, so every string on it is masked
+# and no '=' counts. Returns @{ code; eq } where eq is the index of the first '=' outside strings,
+# or -1.
 function ConvertTo-TomlLineCode {
     param([string]$Line, [hashtable]$State)
     $sb = [System.Text.StringBuilder]::new()
     $eq = -1
+    $mask = [bool]($State.depth -gt 0)
     $i = 0
     $n = $Line.Length
     if ($State.ml) {
@@ -63,11 +66,11 @@ function ConvertTo-TomlLineCode {
                 $j++
             }
             $stop = [Math]::Min($j + 1, $n)
-            if ($eq -lt 0) { $null = $sb.Append($Line.Substring($i, $stop - $i)) } else { $null = $sb.Append('S') }
+            if ($eq -lt 0 -and -not $mask) { $null = $sb.Append($Line.Substring($i, $stop - $i)) } else { $null = $sb.Append('S') }
             $i = $stop
             continue
         }
-        if ($c -eq '=' -and $eq -lt 0) { $eq = $sb.Length }
+        if ($c -eq '=' -and $eq -lt 0 -and -not $mask) { $eq = $sb.Length }
         $null = $sb.Append($c)
         $i++
     }
@@ -147,9 +150,12 @@ function ConvertFrom-TomlKey {
 function Read-TomlSimpleInlineRecover {
     param([string]$Value)
     # $Value is the raw text after `=` (string values are masked in the code view, so a quoted key
-    # there would look bare). With no quote in it, a `#` can only start the trailing comment.
-    if ($Value -match '["'']') { return $null }
+    # there would look bare). With no quote before it, a `#` can only start the trailing comment.
+    # A quote after the first `#` sits in the trailing comment and does not count (PR #765 gate
+    # round 1, objection 2); a quote before it does, and defers the table to the loader.
     $hash = $Value.IndexOf('#')
+    $quote = $Value.IndexOfAny([char[]]@('"', "'"))
+    if ($quote -ge 0 -and ($hash -lt 0 -or $quote -lt $hash)) { return $null }
     if ($hash -ge 0) { $Value = $Value.Substring(0, $hash) }
     $Value = $Value.Trim()
     if ($Value -notmatch '^\{(?<body>[^{}\[\]]*)\}$') { return $null }
@@ -171,12 +177,13 @@ function Read-TomlSimpleInlineRecover {
 # still define the setting without being decoded here: an `executor_pool` inline table that is not
 # simple (see Read-TomlSimpleInlineRecover; round 3 obj 2), or a key
 # or header that does not parse while it could be the setting. Throws when the setting carries
-# anything but true/false. Pinned by tests/Test-ExecutorRecoverGate.ps1 and
+# anything but true/false, including a table defined below it by a header or a longer key. Pinned by tests/Test-ExecutorRecoverGate.ps1 and
 # tests/test_executor_pool_config.py::test_executor_recover_reads_like_the_sweep.
 function Get-ExecutorRecoverSetting {
     param([string]$ConfigPath)
     if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return 'off' }
-    $state = @{ ml = $null }
+    $state = @{ ml = $null; depth = 0 }
+    $bad = "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand."
     $section = @()
     $sectionKnown = $true
     $result = 'off'
@@ -184,14 +191,26 @@ function Get-ExecutorRecoverSetting {
     foreach ($line in [System.IO.File]::ReadAllLines($ConfigPath)) {
         $r = ConvertTo-TomlLineCode -Line $line -State $state
         $code = $r.code
+        if ($state.depth -gt 0) {
+            # The line continues a multi-line array value: never a header or an assignment, so a
+            # nested `[1]` cannot change the table (PR #765 gate round 1, objection 1).
+            $state.depth += ([regex]::Matches($code, '\[').Count - [regex]::Matches($code, '\]').Count)
+            if ($state.depth -lt 0) { $state.depth = 0 }
+            continue
+        }
         if (-not $code.Trim()) { continue }
         if ($r.eq -lt 0 -and $code -match '^\s*\[\[?(?<h>.*?)\]\]?\s*$') {
             $h = ConvertFrom-TomlKey -Text $Matches.h
             if ($null -eq $h) { $section = @(); $sectionKnown = $false } else { $section = @($h); $sectionKnown = $true }
+            # A header below the setting makes it a table (round 1, objection 3).
+            if ($null -ne $h -and $h.Count -ge 2 -and $h[0] -ceq 'executor_pool' -and $h[1] -ceq 'executor_recover') { throw $bad }
             continue
         }
         if ($r.eq -lt 0) { continue }
         $value = $code.Substring($r.eq + 1).Trim()
+        # Strings are masked to S in $value, so only array brackets are counted here.
+        $state.depth += ([regex]::Matches($value, '\[').Count - [regex]::Matches($value, '\]').Count)
+        if ($state.depth -lt 0) { $state.depth = 0 }
         $k = ConvertFrom-TomlKey -Text $code.Substring(0, $r.eq)
         if (-not $sectionKnown) {
             if ($null -eq $k -or ($k -join '.') -match 'executor_recover|executor_pool') { $ambiguous = $true }
@@ -202,10 +221,13 @@ function Get-ExecutorRecoverSetting {
             continue
         }
         $full = @($section) + @($k)
+        # A longer key below the setting (executor_pool.executor_recover.x = ...) makes it a table
+        # (round 1, objection 3).
+        if ($full.Count -gt 2 -and $full[0] -ceq 'executor_pool' -and $full[1] -ceq 'executor_recover') { throw $bad }
         if ($full.Count -eq 2 -and $full[0] -ceq 'executor_pool' -and $full[1] -ceq 'executor_recover') {
             if ($value -ceq 'true') { $result = 'on' }
             elseif ($value -ceq 'false') { $result = 'off' }
-            else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
+            else { throw $bad }
             continue
         }
         if ($full.Count -eq 1 -and $full[0] -ceq 'executor_pool') {
@@ -216,7 +238,7 @@ function Get-ExecutorRecoverSetting {
             if ($null -eq $inline) { $ambiguous = $true; continue }
             if ($inline -ceq 'true') { $result = 'on' }
             elseif ($inline -ceq 'false' -or $inline -ceq '') { $result = 'off' }
-            else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
+            else { throw $bad }
         }
     }
     if ($ambiguous) { return 'ambiguous' }
