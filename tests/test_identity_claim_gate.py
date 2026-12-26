@@ -328,6 +328,9 @@ def test_notice_once_per_process(tmp_path: Path) -> None:
         {"ok": 1},
         {"state": "refused"},
         {"ok": True, "error": "x"},
+        {"ok": True, "state": "refused"},
+        {"ok": True, "error": {}},
+        {"ok": True, "error": None},
     ],
 )
 def test_heartbeat_rejection_is_false(tmp_path: Path, answer: Any) -> None:

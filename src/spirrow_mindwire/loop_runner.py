@@ -1673,7 +1673,7 @@ def build_identity_claim_gate(
     held-claim notices and per-dispatch executor attribution are not wired into the conductor
     yet, so the switch cannot enable the gate in production: with it on, a warning is logged and
     no claim tool is ever called. Pinned by
-    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_while_switch_off``.
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``.
     """
     if settings.conductor.identity_claim_enabled:
         logger.warning(

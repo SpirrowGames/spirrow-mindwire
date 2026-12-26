@@ -104,7 +104,7 @@ class ClaimRequest:
     claim_id: str | None = None
     # The identity as given, which is what Magickit's ``identity_claim`` takes and normalises
     # itself (spirrow-magickit T-T48-stage1 msg-2371 / msg-2373 §2). Empty only for a row
-    # written before this field existed; such a row resends ``identity_key``.
+    # written before this field existed; for such a row ``identity_key`` stands in for it.
     identity: str = ""
 
     def __repr__(self) -> str:
@@ -247,13 +247,14 @@ class IdentityClaimStore:
         return out
 
     def pending(self) -> list[ClaimRequest]:
-        """The only rows that may be resent."""
+        """Rows whose claim answer was never recorded; a person reconciles them (no automatic
+        resend)."""
         return [r for r in self.records() if r.phase is Phase.PENDING]
 
 
 ToolCall = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
-Verdict = Literal["spawn", "refused", "unknown", "error", "held"]
+Verdict = Literal["spawn", "refused", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -382,10 +383,10 @@ class IdentityClaimGate:
         except Exception as exc:
             log.warning("identity claim: heartbeat failed (%s)", type(exc).__name__)
             return False
-        # Only the explicit ``{"ok": true}`` form without an error is a success (gate #759 round 2
-        # obj 3, fix_cut); every other answer is not. Pinned by
-        # ``tests/test_identity_claim_gate.py::test_heartbeat_rejection_is_false``.
-        return isinstance(raw, dict) and raw.get("ok") is True and not raw.get("error")
+        # Only the single-key ``{"ok": true}`` dict is a success (gate #759 round 3 obj 1, fix_cut):
+        # any extra key (``state``, ``error`` of any value) or a non-``True`` ``ok`` is not.
+        # Pinned by ``tests/test_identity_claim_gate.py::test_heartbeat_rejection_is_false``.
+        return isinstance(raw, dict) and raw.keys() == {"ok"} and raw["ok"] is True
 
     def notice_once(self, request: ClaimRequest, kind: NoticeKind) -> str | None:
         """The notice text the first time for this request in this process, else ``None``.
