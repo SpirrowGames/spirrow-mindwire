@@ -73,24 +73,29 @@ def board_rows(stops: Sequence[OpenStop], *, now: datetime) -> list[dict[str, An
     ``pr-held:<owner/repo>``, whose ``since`` is the earliest member's and whose reason names each
     PR with its days since it stopped. This is the one place the board's rows are shaped, so a
     later pass (PR-B's chain grouping) goes in front of it here (Obj-1-9). A bundled row sits where
-    its earliest member would have. Pinned by
-    tests/test_stall_ledger_pr_held.py::test_board_bundles_held_prs_per_repo.
+    its earliest member would have (lowest ``since``; on a tie, the first seen), whatever order the
+    members come in. Pinned by
+    tests/test_stall_ledger_pr_held.py::test_board_bundles_held_prs_per_repo and
+    tests/test_stall_ledger_pr_held.py::test_bundle_sits_at_its_earliest_member_out_of_order.
     """
     held: dict[str, list[OpenStop]] = {}
-    for stop in stops:
+    #: Per repo, the index of its earliest member (lowest ``since``; on a tie, the first seen).
+    anchor: dict[str, int] = {}
+    for index, stop in enumerate(stops):
         repo = _held_repo(stop)
-        if repo is not None:
-            held.setdefault(repo, []).append(stop)
+        if repo is None:
+            continue
+        held.setdefault(repo, []).append(stop)
+        if repo not in anchor or stop.since < stops[anchor[repo]].since:
+            anchor[repo] = index
     rows: list[dict[str, Any]] = []
-    emitted: set[str] = set()
-    for stop in stops:
+    for index, stop in enumerate(stops):
         repo = _held_repo(stop)
         if repo is None:
             rows.append(_row(stop))
             continue
-        if repo in emitted:
+        if anchor[repo] != index:
             continue
-        emitted.add(repo)
         members = sorted(held[repo], key=lambda s: int(s.unit.rpartition("#")[2]))
         listed = "、".join(
             f"#{m.unit.rpartition('#')[2]} (停止から {max((now - m.since).days, 0)} 日)"

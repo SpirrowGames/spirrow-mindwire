@@ -24,10 +24,12 @@ from spirrow_mindwire.github.client import (
 )
 from spirrow_mindwire.stall_ledger.adapters import GitHubOpenPrAdapter, UnitObservation
 from spirrow_mindwire.stall_ledger.board import HELD_REASON, board_rows, payload
-from spirrow_mindwire.stall_ledger.notify import OpenStop
+from spirrow_mindwire.stall_ledger.driver import TickCounters, evaluate
+from spirrow_mindwire.stall_ledger.notify import OpenStop, open_stops
 from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK
 from spirrow_mindwire.stall_ledger.reasons import StateFiles, explain
 from spirrow_mindwire.stall_ledger.scope import LoopScope
+from spirrow_mindwire.stall_ledger.store import fresh_envelope, validate_v1_records
 
 T0 = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -92,6 +94,45 @@ def test_notice_timing_and_identity_match_pr_no_verdict() -> None:
     assert held.motion == plain.motion
 
 
+def test_hold_change_on_an_open_stop_keeps_its_notice_id_and_since() -> None:
+    """Held -> released -> held on one PR whose head never moves, through the ledger's store.
+
+    The stop opened while held must keep the same record, so the same notice id
+    (``<unit>@<stall_epoch_start>``) and the same ``since``, while its diagnosis follows the body.
+    """
+    github = _GitHub("Thread: T-x\nGate: hold\n")
+    adapter = GitHubOpenPrAdapter(github, "SpirrowGames", "spirrow-mindwire")  # type: ignore[arg-type]
+    store = validate_v1_records(fresh_envelope(), NOW)
+    files = StateFiles({}, {}, {}, {}, {})
+    scope = LoopScope((), ())
+    counters = TickCounters()
+
+    def tick(at: datetime) -> OpenStop:
+        result = asyncio.run(adapter.fetch())
+        asyncio.run(
+            evaluate(store=store, results=[result], now=at, log=lambda _l: None, counters=counters)
+        )
+        assert store.envelope is not None
+        (stop,) = open_stops(store.envelope, files=files, scope=scope, now=at)
+        return stop
+
+    first = tick(NOW)
+    assert first.causes == ("pr_held",)
+    github.body = "Thread: T-x\n"  # the hold line is removed; the head stays "s1"
+    second = tick(NOW + timedelta(minutes=15))
+    github.body = "Thread: T-x\nGate: hold\n"
+    third = tick(NOW + timedelta(minutes=30))
+
+    assert counters.opened == 1 and counters.closed == 0
+    assert second.causes == ("pr_no_verdict",)
+    assert third.causes == ("pr_held",)
+    assert first.reason != second.reason
+    epoch = store.records_raw[first.unit]["stall_epoch_start"]
+    for stop in (first, second, third):
+        assert stop.notice_id == f"{first.unit}@{epoch}"
+        assert stop.since == first.since == T0
+
+
 def test_hold_keeps_only_the_truth_value() -> None:
     obs = _observe("Gate: hold secret-ish words\n")
     assert "secret-ish" not in repr(obs)
@@ -152,12 +193,38 @@ def test_board_bundles_held_prs_per_repo() -> None:
     ]
     mindwire = rows[0]
     assert mindwire["since"] == "2026-12-01T00:00:00Z"  # the earliest member's since
-    assert mindwire["reason"] == (
-        f"{HELD_REASON}: #688 (停止から 16 日)、#697 (停止から 19 日)、#708 (停止から 14 日)"
+    assert HELD_REASON == (  # the fixed words, pinned literally (msg-14051)
+        "設計で決めた hold (`Gate: hold`) により gate を撃たずに止めている PR"
     )
+    assert mindwire["reason"] == (
+        "設計で決めた hold (`Gate: hold`) により gate を撃たずに止めている PR: "
+        "#688 (停止から 16 日)、#697 (停止から 19 日)、#708 (停止から 14 日)"
+    )
+
     assert mindwire["next"] is None
     assert "Gate: hold" in mindwire["next_action"]
     assert payload(stops, {}, now=NOW)["stops"] == rows
+
+
+def test_bundle_sits_at_its_earliest_member_out_of_order() -> None:
+    other = OpenStop(
+        notice_id="thread:p/T-a@x",
+        unit="thread:p/T-a",
+        since=T0 + timedelta(days=3),
+        next_token="Bohr",
+        reason="r",
+        next_action="a",
+        causes=("x",),
+    )
+    # The earliest held PR (#2, Dec 1) comes after the thread row, the first one seen (#1) before.
+    stops = [_held_stop(1, T0 + timedelta(days=5)), other, _held_stop(2, T0)]
+    rows = board_rows(stops, now=NOW)
+    assert [r["unit"] for r in rows] == ["thread:p/T-a", "pr-held:SpirrowGames/spirrow-mindwire"]
+    assert rows[1]["since"] == "2026-12-01T00:00:00Z"
+    # A tie on since keeps the first seen member's place.
+    tied = [_held_stop(1, T0), other, _held_stop(2, T0)]
+    first_row = board_rows(tied, now=NOW)[0]
+    assert first_row["unit"] == "pr-held:SpirrowGames/spirrow-mindwire"
 
 
 def test_a_stop_with_another_cause_is_not_bundled() -> None:
