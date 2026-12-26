@@ -271,6 +271,11 @@ $WipGcTimeoutSeconds = 60
 # session-board-audit (T-session-board-rows-leak-without-host-crash D-3): one session_list read per
 # configured project, at most once an hour.
 $SessionBoardAuditTimeoutSeconds = 120
+# ownership-push (T-conductor-pushes-ownership-evidence B4): the full PR-ownership pass, at most one
+# attempt per $OwnershipPushInterval, post-loop. The interval and the bound are starting values; the
+# pre-deployment measurements M1-M4 posted in that thread decide whether they stand.
+$OwnershipPushTimeoutSeconds = 300
+$OwnershipPushInterval = [TimeSpan]::FromMinutes(15)
 $SlotLeaseTimeoutSeconds = 60
 
 # --- paths -------------------------------------------------------------------------------------
@@ -295,6 +300,9 @@ $wipGcStatePath = Join-Path $dataDir "state\wip-gc.json"
 # session-board-audit's once-per-hour gate (`last_run_at`). Single writer: Invoke-SessionBoardAuditHourly
 # (deploy/lib/SessionBoardAudit.ps1). The notices themselves keep no state of their own.
 $sessionBoardAuditStatePath = Join-Path $dataDir "state\session-board-audit.json"
+# ownership-push's per-interval gate (`last_attempt_started_at`, the START of the last attempt).
+# Single writer: Invoke-OwnershipPushTick (deploy/lib/OwnershipPush.ps1).
+$ownershipPushStatePath = Join-Path $dataDir "state\ownership-push.json"
 # Preflight-deferral episodes per GitHub repo (T-preflight-transient-gh-failure-quarantines-threads
 # design v2 D-5b): { repo_key: { first_at, last_at, count, escalated, repo_dir } }. Sweep-only writer.
 $preflightDeferredStatePath = Join-Path $dataDir "state\preflight-deferred.json"
@@ -406,6 +414,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # gate around scripts/wip_gc.py. Calls Write-Log, Get-JsonState, Save-JsonState and
 # Get-ProbeJsonLine at call time.
 . (Join-Path $PSScriptRoot 'lib/WipGc.ps1')
+# ownership-push (T-conductor-pushes-ownership-evidence B4): Test-OwnershipPushDue / Invoke-
+# OwnershipPushTick, the per-interval gate around `mindwire ownership-push`. Calls Write-Log,
+# Get-JsonState, Save-JsonState and Get-ProbeJsonLine at call time.
+. (Join-Path $PSScriptRoot 'lib/OwnershipPush.ps1')
 # Board parked index (T-human-parked-threads-do-not-reach-the-todo-board, msg-10170 r2): Invoke-
 # ParkedIndexSync / Get-BoardParkedSyncDigestLines. Calls Write-Log and Invoke-MaterialPut at call time.
 . (Join-Path $PSScriptRoot 'lib/BoardParkedSync.ps1')
@@ -10132,6 +10144,17 @@ try {
             -Send { param($k, $sig, $m) Send-NotificationIfChanged -State $notifyState -Key $k -Signature $sig -Message $m }
         Save-JsonState -Path $notifyStatePath -State $notifyState
     }
+
+    # ownership-push (T-conductor-pushes-ownership-evidence B4): the full PR-ownership pass (snapshot
+    # to magickit), at most one attempt per $OwnershipPushInterval timed from the last attempt's
+    # START, failed attempts included. After the candidate loop, so its bound never counts against
+    # the pre-loop launch budget. Does nothing when MINDWIRE_DECISION_DASHBOARD_URL is blank. Never
+    # throws; see deploy/lib/OwnershipPush.ps1.
+    $null = Invoke-OwnershipPushTick -StatePath $ownershipPushStatePath `
+        -NowUtc ((Get-Date).ToUniversalTime()) -DashboardUrl "$env:MINDWIRE_DECISION_DASHBOARD_URL" `
+        -TimeoutSeconds $OwnershipPushTimeoutSeconds -Interval $OwnershipPushInterval `
+        -Invoke { param($t) Invoke-BoundedUvProbe -Label 'ownership-push' -TimeoutSeconds $t `
+                    -Arguments @('-m', 'spirrow_mindwire.cli', 'ownership-push', '--sweep-config', $sweepConfigPath) }
 
     # T-decision-request-composer S4 (D-32). Poll for threads currently parked on a human
     # decision, once per distinct project, and aggregate. Same order as the sweep candidate list
