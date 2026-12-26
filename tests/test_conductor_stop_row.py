@@ -469,6 +469,31 @@ async def test_cancel_during_reread_writes_row_and_reraises() -> None:
     assert len(sink.lines) == 1
 
 
+@pytest.mark.anyio
+async def test_reader_cancelling_itself_is_a_failed_read_not_a_cancel_of_run() -> None:
+    """A read task that ends cancelled on its own (not cancelled by the caller or the deadline)
+    is recorded as ``stop_read_failed`` and does not abort ``run()`` (PR #758 gate round 2
+    Obj 1: pins the ``task.cancelled()`` branch of ``_bounded_stop_reread``)."""
+    import asyncio
+
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+
+    async def cancels_itself() -> Any:
+        raise asyncio.CancelledError
+
+    conductor._read_thread_for_stop = cancels_itself  # type: ignore[method-assign]
+    outcome = await asyncio.wait_for(conductor.run(), timeout=5.0)
+    assert outcome.stop_reason is StopReason.HUMAN
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+    await asyncio.sleep(0)
+    assert not conductor._stop_reread_tasks
+    assert len(sink.lines) == 1
+
+
 def _slow_cancel_reader(
     *, cleanup_s: float, answer_after_cancel: bool
 ) -> tuple[Any, dict[str, bool]]:
@@ -496,7 +521,6 @@ async def test_reread_timeout_bounds_a_slow_to_cancel_reader(
     monkeypatch: pytest.MonkeyPatch, answer_after_cancel: bool
 ) -> None:
     import asyncio
-    import time
 
     from spirrow_mindwire.conductor import core
 
@@ -506,11 +530,11 @@ async def test_reread_timeout_bounds_a_slow_to_cancel_reader(
     conductor, _ = _wired(mcp, disp, sink)
     reader, state = _slow_cancel_reader(cleanup_s=0.5, answer_after_cancel=answer_after_cancel)
     conductor._read_thread_for_stop = reader  # type: ignore[method-assign]
-    started = time.monotonic()
-    outcome = await conductor.run()
-    elapsed = time.monotonic() - started
+    # The outer timeout only catches a hang; the ordering that proves the bounded wait is
+    # ``not state["ended"]`` below: run() returned before the reader's cancel cleanup finished
+    # (PR #758 gate round 2 advisory 2: no wall-clock bound on the whole run).
+    outcome = await asyncio.wait_for(conductor.run(), timeout=5.0)
     assert outcome.stop_reason is StopReason.HUMAN
-    assert elapsed < 0.4  # did not wait for the 0.5 s cancel cleanup
     (row,) = sink.lines
     assert row["observation_missing_reason"] == "stop_read_failed"
     assert row["inspected"] is None

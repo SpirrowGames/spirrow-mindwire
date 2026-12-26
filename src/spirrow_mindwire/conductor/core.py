@@ -6562,7 +6562,8 @@ class Conductor:
         read (:class:`RuntimeError`), not a cancel of the caller. Pinned by
         tests/test_conductor_stop_row.py::test_reread_timeout_bounds_a_slow_to_cancel_reader /
         ::test_reread_result_after_deadline_is_not_used /
-        ::test_cancel_during_reread_writes_row_and_reraises.
+        ::test_cancel_during_reread_writes_row_and_reraises /
+        ::test_reader_cancelling_itself_is_a_failed_read_not_a_cancel_of_run.
         """
         task: asyncio.Future[tuple[list[dict[str, Any]], int | None, str | None]] = (
             asyncio.ensure_future(self._read_thread_for_stop())
