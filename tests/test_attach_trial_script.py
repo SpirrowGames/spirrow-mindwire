@@ -66,15 +66,19 @@ def test_build_writes_both_prompts_and_expected_first(case: Path, tmp_path: Path
     assert "a.py L1-L2" in attached[-1]["content"]
     expected = res / "c1" / "expected.json"
     expected.write_text('{"defect": "kept"}', encoding="utf-8")
-    trial.main(["--results", str(res), "build", str(case)])
+    assert trial.main(["--results", str(res), "build", str(case)]) == 2
     assert json.loads(expected.read_text(encoding="utf-8")) == {"defect": "kept"}
+
+
+def _done(body: str = "VERDICT: APPROVE") -> dict[str, str]:
+    return {"content": f"{body}\n{trial.COMPLETION_MARKER}\n[]", "finish_reason": "stop"}
 
 
 def test_score_and_summarize_pair_only_both_finished(case: Path, tmp_path: Path) -> None:
     res = tmp_path / "out"
     trial.main(["--results", str(res), "build", str(case)])
     d = res / "c1"
-    (d / "today.reply.json").write_text(json.dumps({"content": "verdict"}), encoding="utf-8")
+    (d / "today.reply.json").write_text(json.dumps(_done()), encoding="utf-8")
     (d / "attached.reply.json").write_text(
         json.dumps(
             {
@@ -94,7 +98,11 @@ def test_score_and_summarize_pair_only_both_finished(case: Path, tmp_path: Path)
     trial.main(["--results", str(res), "summarize"])
     summary = json.loads((res / "summary.json").read_text(encoding="utf-8"))
     assert summary["both_finished_cases"] == []
-    assert summary["paired_comparison"]["today"]["wrong_blockings"] == 0
+    assert summary["paired_comparison"]["wrong_blockings"] == {
+        "cases": [],
+        "today": 0,
+        "attached": 0,
+    }
     assert summary["not_finished_cases"]["attached"] == ["c1"]
 
 
@@ -108,3 +116,100 @@ def test_not_comparable_mode_gets_no_prompt(
     measure = json.loads((res / "c1" / "measure.json").read_text(encoding="utf-8"))
     assert not measure["today"]["comparable"] and not measure["attached"]["comparable"]
     assert not (res / "c1" / "today.prompt.json").exists()
+
+
+def _built(case: Path, tmp_path: Path) -> tuple[Path, Path]:
+    res = tmp_path / "out"
+    assert trial.main(["--results", str(res), "build", str(case)]) == 0
+    return res, res / "c1"
+
+
+def test_paired_metrics_need_judgements_on_both_sides(case: Path, tmp_path: Path) -> None:
+    res, d = _built(case, tmp_path)
+    for mode in trial.MODES:
+        (d / f"{mode}.reply.json").write_text(json.dumps(_done()), encoding="utf-8")
+    (d / "today.judgement.json").write_text(
+        '{"wrong_blockings": 2, "unverified": 1, "late_defect": "blocking"}', encoding="utf-8"
+    )
+    (d / "attached.judgement.json").write_text('{"wrong_blockings": 0}', encoding="utf-8")
+    trial.main(["--results", str(res), "score", "c1"])
+    trial.main(["--results", str(res), "summarize"])
+    summary = json.loads((res / "summary.json").read_text(encoding="utf-8"))
+    assert summary["both_finished_cases"] == ["c1"]
+    paired = summary["paired_comparison"]
+    assert paired["wrong_blockings"] == {"cases": ["c1"], "today": 2, "attached": 0}
+    # attached has no unverified / late_defect judgement: pending, never counted as zero.
+    assert paired["unverified"] == {"cases": [], "today": 0, "attached": 0}
+    assert summary["pending_judgement"]["unverified"] == ["c1"]
+    assert summary["pending_judgement"]["late_defect"] == ["c1"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"content": "", "finish_reason": "stop"},
+        {"content": f"half {trial.COMPLETION_MARKER}", "finish_reason": "length"},
+        {"content": "VERDICT: APPROVE", "finish_reason": "stop"},
+    ],
+)
+def test_empty_or_truncated_reply_is_incomplete(reply: dict[str, str]) -> None:
+    assert trial.score_reply(reply)["status"] == "incomplete"
+
+
+def test_send_calls_once_and_refuses_a_second_call(
+    case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res, d = _built(case, tmp_path)
+    calls: list[int] = []
+
+    async def fake(prompt: object, model: str, max_tokens: int) -> dict[str, object]:
+        calls.append(1)
+        return {
+            "content": "x",
+            "seconds": 1.0,
+            "usage": {"t": 1},
+            "model": model,
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(trial, "_send", fake)
+    argv = ["--results", str(res), "send", "c1", "today"]
+    assert trial.main(argv) == 0
+    reply = json.loads((d / "today.reply.json").read_text(encoding="utf-8"))
+    assert reply["usage"] == {"t": 1} and reply["finish_reason"] == "stop"
+    assert trial.main(argv) == 3
+    assert calls == [1]
+
+
+def test_failed_send_is_recorded_and_not_retried(
+    case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res, d = _built(case, tmp_path)
+
+    async def boom(prompt: object, model: str, max_tokens: int) -> dict[str, object]:
+        raise RuntimeError("net")
+
+    monkeypatch.setattr(trial, "_send", boom)
+    argv = ["--results", str(res), "send", "c1", "attached"]
+    with pytest.raises(RuntimeError):
+        trial.main(argv)
+    assert (
+        json.loads((d / "attached.attempt.json").read_text(encoding="utf-8"))["state"] == "failed"
+    )
+    assert trial.main(argv) == 3
+
+
+def test_send_refuses_a_not_comparable_mode(
+    case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res = tmp_path / "out"
+    real = trial.at.fit_prompt
+    monkeypatch.setattr(trial.at, "fit_prompt", lambda r, g, **kw: real(r, g, **{**kw, "limit": 1}))
+    trial.main(["--results", str(res), "build", str(case)])
+    assert trial.main(["--results", str(res), "send", "c1", "today"]) == 2
+
+
+@pytest.mark.parametrize("bad", ["../x", "..", "/abs", "a/b", "a\\b", "C:x", ""])
+def test_unsafe_case_ids_are_refused(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(SystemExit):
+        trial.case_dir(tmp_path, bad)

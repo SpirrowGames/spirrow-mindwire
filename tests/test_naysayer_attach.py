@@ -157,3 +157,45 @@ def test_parse_read_requests() -> None:
     assert at.parse_read_requests("<!-- mindwire:read-request v1 -->\nnot json") == [
         {"op": "invalid"}
     ]
+
+
+def test_reversed_span_is_unreadable_and_not_recorded(reader: RepoReader) -> None:
+    got = at.gather_spans(reader, [_span("src/a.py", 8, 3, at.Priority.CALLER)])
+    assert got.attachments == [] and got.not_attached[0].reason == "unreadable"
+
+
+def test_parse_read_requests_raw_decode_shapes() -> None:
+    m = at.READ_REQUEST_MARKER
+    arr = '[{"op":"list","source":"head","path":""}]'
+    for reply in (f"{m}\n{arr}\nVERDICT: x", f"{m}\n```json\n{arr}\n```\nmore"):
+        got = at.parse_read_requests(reply)
+        assert got is not None and [r["op"] for r in got] == ["list"]
+    # Prose between the marker and an unrelated array: invalid, the array is not counted.
+    assert at.parse_read_requests(f"{m}\noops prose\n{arr}") == [{"op": "invalid"}]
+
+
+def test_metadata_redaction_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "ghp_" + "A" * 36
+    att = at.Attachment(
+        "head",
+        "head",
+        f"src/{secret}.py",
+        1,
+        1,
+        "1: x",
+        at.Priority.CALLER,
+        "review_state",
+        (f"note {secret}",),
+    )
+    miss = at.NotAttached(f"head:{secret}.py L1-L2", "unreadable")
+    block = at.render_attachment_block([att], [miss])
+    assert secret not in block
+
+    def boom(_v: object) -> object:
+        raise readonly_redact.RedactionError("x")
+
+    monkeypatch.setattr(at, "redact_result", boom)
+    block = at.render_attachment_block([att], [miss])
+    assert secret not in block
+    assert "attachment #1 (metadata redaction failed)" in block
+    assert "item #1: not attached (unreadable; description redaction failed)" in block

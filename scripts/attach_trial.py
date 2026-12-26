@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -74,6 +75,20 @@ def _load(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def case_dir(results: Path, cid: str) -> Path:
+    """The case's directory under ``results``; a case id that is not one safe path component
+    (no separators, no ``..``, not absolute) or that resolves outside ``results`` is refused."""
+    if not isinstance(cid, str) or not _SAFE_ID.fullmatch(cid) or ".." in cid:
+        raise SystemExit(f"unsafe case id: {cid!r}")
+    out = (results / cid).resolve()
+    if out.parent != results.resolve():
+        raise SystemExit(f"case id escapes results root: {cid!r}")
+    return out
+
+
 def _with_block(
     base: Sequence[ChatMessage], atts: Sequence[at.Attachment], missing: Sequence[at.NotAttached]
 ) -> list[ChatMessage]:
@@ -95,11 +110,13 @@ def gather_for_case(case: dict[str, Any], reader: RepoReader) -> at.Gathered:
         )
         for s in case.get("spans", [])
     ]
-    for sym in case.get("symbols", []):
-        # A grep that hit its per-call limit says so on each span it produced (advisory 4).
-        spans, _note = at.caller_spans(reader, "head", sym)
-        requests += spans
     missing: list[at.NotAttached] = []
+    for sym in case.get("symbols", []):
+        spans, note = at.caller_spans(reader, "head", sym)
+        requests += spans
+        if not spans and note:
+            # A failed lookup is recorded, so it can't be read as "no callers" (advisory 11).
+            missing.append(at.NotAttached(f"callers of {sym} ({note})", "unreadable"))
     texts = case.get("reference_texts", [])
     if texts:
         refs = at.extract_references(texts)
@@ -113,6 +130,10 @@ def gather_for_case(case: dict[str, Any], reader: RepoReader) -> at.Gathered:
             )
             requests += spans_adr
             missing += missing_adr
+        elif refs.adr_ids:
+            missing += [
+                at.NotAttached(f"{a} (no adr_index_root)", "unreadable") for a in refs.adr_ids
+            ]
         # Commits named in messages are citations, not the state under review (advisory 5);
         # the trial lists them rather than reading another tree.
         missing += [at.NotAttached(f"citation (commit {c})", "unreadable") for c in refs.commits]
@@ -124,10 +145,14 @@ def gather_for_case(case: dict[str, Any], reader: RepoReader) -> at.Gathered:
 def cmd_build(case_path: Path, results: Path) -> int:
     case = _load(case_path)
     cid = case["case_id"]
-    out = results / cid
-    expected = out / "expected.json"
-    if "expected" in case and not expected.exists():
-        _dump(expected, case["expected"])
+    out = case_dir(results, cid)
+    # One build per case id: a rebuild could leave an obsolete prompt sendable or tie old
+    # replies / judgements to a new prompt, so it needs a fresh case id instead.
+    if out.exists():
+        print(f"{cid}: case directory already exists; use a fresh case id", file=sys.stderr)
+        return 2
+    if "expected" in case:
+        _dump(out / "expected.json", case["expected"])
     base = [ChatMessage(m["role"], m["content"]) for m in case["messages"]]
     reader = RepoReader([RepoSource("head", Path(case["git_dir"]), case["sha"])])
     measure: dict[str, Any] = {}
@@ -172,19 +197,52 @@ async def _send(prompt: list[ChatMessage], model: str, max_tokens: int) -> dict[
 
 
 def cmd_send(cid: str, mode: str, results: Path, model: str, max_tokens: int) -> int:
-    prompt_file = results / cid / f"{mode}.prompt.json"
-    if not prompt_file.exists():
-        print(f"{cid}/{mode}: no prompt (not comparable or not built)", file=sys.stderr)
+    out = case_dir(results, cid)
+    measure_file = out / "measure.json"
+    prompt_file = out / f"{mode}.prompt.json"
+    if not measure_file.exists() or not _load(measure_file)[mode]["comparable"]:
+        print(f"{cid}/{mode}: not built or not comparable", file=sys.stderr)
         return 2
+    if not prompt_file.exists():
+        print(f"{cid}/{mode}: no prompt", file=sys.stderr)
+        return 2
+    # One call per case and mode (Obj-9-1): the attempt is reserved before Lexora is called and
+    # a second send is refused, even when the first failed.
+    attempt = out / f"{mode}.attempt.json"
+    try:
+        with attempt.open("x", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"state": "reserved"}))
+    except FileExistsError:
+        print(f"{cid}/{mode}: already sent once; refusing a second call", file=sys.stderr)
+        return 3
     prompt = [ChatMessage(m["role"], m["content"]) for m in _load(prompt_file)]
-    _dump(results / cid / f"{mode}.reply.json", asyncio.run(_send(prompt, model, max_tokens)))
+    try:
+        reply = asyncio.run(_send(prompt, model, max_tokens))
+    except Exception as exc:  # the failed attempt is recorded, then re-raised
+        _dump(attempt, {"state": "failed", "error": type(exc).__name__})
+        raise
+    _dump(out / f"{mode}.reply.json", reply)
+    _dump(attempt, {"state": "sent"})
     return 0
 
 
+COMPLETION_MARKER = "<!-- mindwire:objections v1 -->"
+
+
 def score_reply(reply: dict[str, Any]) -> dict[str, Any]:
-    reqs = at.parse_read_requests(str(reply.get("content", "")))
+    """``finished`` needs a normal stop, a non-empty body and the objections block every
+    review ends with; a read-request reply is ``not_finished``, anything else ``incomplete``."""
+    content = str(reply.get("content", ""))
+    reqs = at.parse_read_requests(content)
+    if reqs is not None:
+        status = "not_finished"
+    elif reply.get("finish_reason") == "stop" and content.strip() and COMPLETION_MARKER in content:
+        status = "finished"
+    else:
+        status = "incomplete"
     return {
-        "finished": reqs is None,
+        "status": status,
+        "finish_reason": reply.get("finish_reason"),
         "requests_by_kind": dict(Counter(str(r["op"]) for r in reqs or [])),
         "seconds": reply.get("seconds"),
         "usage": reply.get("usage", {}),
@@ -192,7 +250,7 @@ def score_reply(reply: dict[str, Any]) -> dict[str, Any]:
 
 
 def cmd_score(cid: str, results: Path) -> int:
-    out = results / cid
+    out = case_dir(results, cid)
     measure = _load(out / "measure.json")
     score: dict[str, Any] = {}
     for mode in MODES:
@@ -204,9 +262,8 @@ def cmd_score(cid: str, results: Path) -> int:
             score[mode] = {"status": "not_sent"}
             continue
         s = score_reply(_load(reply_file))
-        s["status"] = "finished" if s["finished"] else "not_finished"
         judgement = out / f"{mode}.judgement.json"
-        if s["finished"] and judgement.exists():
+        if s["status"] == "finished" and judgement.exists():
             s["judgement"] = _load(judgement)
         score[mode] = s
     _dump(out / "score.json", score)
@@ -214,18 +271,31 @@ def cmd_score(cid: str, results: Path) -> int:
     return 0
 
 
+JUDGED_METRICS = ("wrong_blockings", "unverified", "late_defect")
+
+
 def summarize(scores: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Per-mode completion over all cases; each judged metric only over finished pairs where
+    BOTH modes carry that metric, with the rest listed as pending (never counted as zero)."""
     status = {m: Counter(s[m]["status"] for s in scores.values()) for m in MODES}
     both = [c for c, s in scores.items() if all(s[m]["status"] == "finished" for m in MODES)]
     paired: dict[str, Any] = {}
-    for mode in MODES:
-        js = [scores[c][mode].get("judgement", {}) for c in both]
-        paired[mode] = {
-            "wrong_blockings": sum(int(j.get("wrong_blockings", 0)) for j in js),
-            "unverified": sum(int(j.get("unverified", 0)) for j in js),
-            "late_defect": dict(Counter(j["late_defect"] for j in js if "late_defect" in j)),
-        }
-    late_unfinished = {
+    pending: dict[str, list[str]] = {}
+    for metric in JUDGED_METRICS:
+        judged = [
+            c for c in both if all(metric in scores[c][m].get("judgement", {}) for m in MODES)
+        ]
+        pending[metric] = [c for c in both if c not in judged]
+        per_mode: dict[str, Any] = {}
+        for mode in MODES:
+            vals = [scores[c][mode]["judgement"][metric] for c in judged]
+            per_mode[mode] = (
+                dict(Counter(str(v) for v in vals))
+                if metric == "late_defect"
+                else sum(int(v) for v in vals)
+            )
+        paired[metric] = {"cases": judged, **per_mode}
+    not_finished = {
         m: [c for c, s in scores.items() if s[m]["status"] == "not_finished"] for m in MODES
     }
     return {
@@ -233,7 +303,8 @@ def summarize(scores: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "status_by_mode": {m: dict(v) for m, v in status.items()},
         "both_finished_cases": both,
         "paired_comparison": paired,
-        "not_finished_cases": late_unfinished,
+        "pending_judgement": pending,
+        "not_finished_cases": not_finished,
     }
 
 
