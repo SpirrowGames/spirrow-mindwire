@@ -29,7 +29,7 @@ function ConvertTo-OwnershipPushUtc {
 # True when no attempt is recorded, the record is unreadable, it lies in the future (a clock that
 # went back must not silence the pass), or -Interval has passed since the last attempt STARTED.
 function Test-OwnershipPushDue {
-    param([hashtable]$State, [datetime]$NowUtc, [TimeSpan]$Interval = [TimeSpan]::FromMinutes(15))
+    param([hashtable]$State, [datetime]$NowUtc, [Parameter(Mandatory)][TimeSpan]$Interval)
     if ($null -eq $State -or -not $State.ContainsKey('last_attempt_started_at') -or
         -not $State['last_attempt_started_at']) { return $true }
     try { $last = ConvertTo-OwnershipPushUtc $State['last_attempt_started_at'] }
@@ -47,7 +47,8 @@ function Invoke-OwnershipPushTick {
         # param($timeoutSeconds) -> the bounded probe's result hashtable (ok / code / stdout / error).
         [Parameter(Mandatory)][scriptblock]$Invoke,
         [int]$TimeoutSeconds = 300,
-        [TimeSpan]$Interval = [TimeSpan]::FromMinutes(15)
+        # No default: the one production value is $OwnershipPushInterval in run-conductor-scheduled.ps1.
+        [Parameter(Mandatory)][TimeSpan]$Interval
     )
     try {
         if (-not "$DashboardUrl".Trim()) { return $null }
@@ -58,7 +59,7 @@ function Invoke-OwnershipPushTick {
         Save-JsonState -Path $StatePath -State $state
         $r = & $Invoke $TimeoutSeconds
         if (-not $r.ok) {
-            Write-Log "WARN ownership-push: did not run ($($r.error)) — the sweep goes on, next try after the interval"
+            Write-Log "WARN ownership-push: probe failed or timed out ($($r.error)) — it may have scanned or sent before stopping; the sweep goes on, next try after the interval"
             return $null
         }
         $json = Get-ProbeJsonLine -Result $r
