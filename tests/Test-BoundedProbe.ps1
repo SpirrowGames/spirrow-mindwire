@@ -338,6 +338,13 @@ exit 3
     $back = [System.Text.Encoding]::UTF8.GetString($script:probeCalls[0].Bytes) | ConvertFrom-Json
     Check 'round-trip: thread_id with quotes' 'T-"q"' $back.thread_id
     Check 'round-trip: reason with newline' "human`nx" $back.reason
+    Check 'no claim fields when none passed' $false ($back.PSObject.Properties.Name -contains 'claim_verdict')
+    $script:probeCalls.Clear()
+    $res = Invoke-HeadSkipCommitTerminal -ThreadId 'T-a' -StopReason 'claim_refused' -HeadMsgId 'msg-9' -StateFilePath $stateFile `
+        -ClaimVerdict 'duplicate' -ClaimHolders 'aaaa-1:local_dead'
+    $back = [System.Text.Encoding]::UTF8.GetString($script:probeCalls[0].Bytes) | ConvertFrom-Json
+    Check 'claim_verdict passed to commit-terminal' 'duplicate' $back.claim_verdict
+    Check 'claim_holders passed to commit-terminal' 'aaaa-1:local_dead' $back.claim_holders
     Check 'temp file removed (normal)' 0 (Get-ProbeInputLeftovers).Count
     $script:probeMode = 'timeout'
     $res = Invoke-HeadSkipCommitTerminal -ThreadId 'T-a' -StopReason 'human' -HeadMsgId 'msg-9' -StateFilePath $stateFile

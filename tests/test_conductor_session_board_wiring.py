@@ -9,6 +9,7 @@ stops on CLAIM_REFUSED (NO_PROGRESS until T-session-board-recover-without-claim-
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -667,11 +668,44 @@ def test_stop_line_names_verdict_and_holder_not_token(caplog: pytest.LogCaptureF
     (line,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
     assert line.startswith("conductor stopped: reason=claim_refused rounds=0 ")
     assert f" last_msg=m1 claim_verdict=duplicate claim_holder={_OTHER}" in line
+    # T-stall-ledger-shows-symptoms-not-roots: every holder with its class, after claim_holder=.
+    assert re.search(
+        rf" claim_holder={_OTHER} claim_holders={_OTHER}:(local_alive|local_dead|unknown)(\s|$)",
+        line,
+    )
     # The private token goes to the board with the declare, and to nowhere else.
     (start,) = board.starts()
     token = start["mindwire_session_id"]
     assert token and token not in line
     assert all(token not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("first", ["b\n", "b c", " b", "b\r\nx", "b:local_dead,c"])
+def test_unsafe_first_holder_cannot_split_the_stop_line(
+    caplog: pytest.LogCaptureFixture, first: str
+) -> None:
+    """Round-4 gate (Obj-4-1): an unsafe FIRST holder reads ``?`` in ``claim_holder=`` too.
+
+    The whole logged stop line is taken the way the wrapper does (Get-ConductorVerdict keeps the
+    physical line holding ``conductor stopped:``), then ``claim_holders=`` is captured with the
+    wrapper's own pattern: both holders are still there, the second with its id.
+    """
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    board = _BoardMcp(others=[{**_OPEN_LOOP_ROW, "cc_session_uuid": first}, dict(_OPEN_LOOP_ROW)])
+    with caplog.at_level(logging.INFO):
+        outcome = _run(chat, disp, board)
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+    (message,) = [r.getMessage() for r in caplog.records if "conductor stopped:" in r.getMessage()]
+    physical = [ln for ln in re.split(r"\r\n|\r|\n", message) if "conductor stopped:" in ln]
+    assert physical == [message]  # no line break anywhere in the stop line
+    line = physical[-1]
+    assert " claim_verdict=duplicate claim_holder=? claim_holders=?:" in line
+    match = re.search(r"(^|\s)claim_holders=(\S+)", line)
+    assert match is not None
+    holders = match.group(2).split(",")
+    assert len(holders) == 2
+    assert holders[0].startswith("?:") and holders[1].startswith(f"{_OTHER}:")
 
 
 def test_stale_read_stops_claim_refused_with_its_verdict_and_no_holder(

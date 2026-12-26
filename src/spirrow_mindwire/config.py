@@ -846,11 +846,28 @@ class TurnIsolationConfig(_StrictModel):
     user: str | None = Field(default=None, min_length=1)
 
 
+class TurnRelayConfig(_StrictModel):
+    """``[turn.relay]`` — design W's relay report tool (T-role-sessions-relay-w).
+
+    ``enabled = false`` (the default) means the tool is not attached to any session
+    (``tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona``).
+    There is no relay credential: the tool posts over the daemon's existing Magickit connection
+    (design v0.12, msg-13933). Turning it on is the enablement HUMAN-TASK of design v0.12 (X's
+    deploy, C5, ``relay_reference_authorizers``, the two remaining checks). ``personas`` is the
+    closed set of personas the tool is offered to; widening it is a human decision (msg-13559
+    DECIDED).
+    """
+
+    enabled: bool = False
+    personas: tuple[str, ...] = ("Bohr",)
+
+
 class TurnConfig(_StrictModel):
-    """``[turn]`` — per-turn hooks: ``[turn.git]`` and ``[turn.isolation]``."""
+    """``[turn]`` — per-turn hooks: ``[turn.git]``, ``[turn.isolation]`` and ``[turn.relay]``."""
 
     git: TurnGitConfig = Field(default_factory=TurnGitConfig)
     isolation: TurnIsolationConfig = Field(default_factory=TurnIsolationConfig)
+    relay: TurnRelayConfig = Field(default_factory=TurnRelayConfig)
 
 
 EXECUTOR_CAPABILITY_WILDCARD = "*"
