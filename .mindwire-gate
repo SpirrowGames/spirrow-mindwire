@@ -42,6 +42,7 @@ pwsh -NoProfile -File tests/Test-UnregisteredIntake.ps1
 pwsh -NoProfile -File tests/Test-PreLoopBudget.ps1
 pwsh -NoProfile -File tests/Test-SettledClose.ps1
 pwsh -NoProfile -File tests/Test-WipGc.ps1
+pwsh -NoProfile -File tests/Test-OwnershipPush.ps1
 pwsh -NoProfile -File tests/Test-LedgerDrift.ps1
 pwsh -NoProfile -File tests/Test-PrReviewSweep.ps1
 pwsh -NoProfile -File tests/Test-HoldAckViaPark.ps1
