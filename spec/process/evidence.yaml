@@ -1,0 +1,333 @@
+# Evidence kinds that the new transition table may read (D-3, msg-12037), one entry per kind.
+#
+# Thread: T-conductor-owns-thread-state-machine, S0 (documents only).
+# Agreed design: Bohr msg-12137 (v2) §1 B10, §2, §6; msg-12141 (v3) §2-§4; msg-12143 (v4) §1-§3;
+# msg-12145 (v5). Go: Einstein msg-12146 (objections: []).
+#
+# Per kind (msg-12137 §1 B10):
+#   issuance     — the one legitimate issuing path. Anything not issued this way is not evidence.
+#   verification — how the reader checks the issuance.
+#   target       — what the evidence is about: design_version / pr / head / base.
+#   expiry       — when it stops being valid.
+#   on_missing   — where the thread stops when the evidence is missing or invalid.
+#   class        — decision_fact (the fold reads it) or audit_only (the fold never reads it),
+#                  msg-12141 §4.
+#   source       — existing code that issues / parses it today (repo-relative path under src/).
+#   open         — S0 questions not yet answered for this kind. `verified: false` means the
+#                  statement has not been checked against the code yet; it is a design claim.
+#
+# Status: DRAFT, first pass. The S0 checks listed under `s0_checks` are not done yet.
+
+schema_version: 1
+
+kinds:
+
+  - id: EV-NAYSAYER-VERDICT
+    what: >-
+      Design-review final verdict of the independent naysayer: one of objections /
+      go / go_with_unresolved / needs_human_ruling (msg-12143 §1).
+    issuance: >-
+      A naysayer post carrying the `mindwire:objections v1` JSON block and the dispatcher's
+      `attest:` footer (tier=naysayer, backend == expected).
+    verification: >-
+      Attest footer parsed and agreeing (source_marker.parse_attestation_marker /
+      attestation_agrees); objections block parsed (naysayer/review_rounds.read_objection_block).
+      A post by any other author with the same JSON shape is not evidence (msg-12137 §7 反例).
+    target: design_version  # the proposer post the verdict answers
+    expiry: >-
+      A newer proposer version of the same design supersedes it.
+    on_missing: awaiting_human(unknown_evidence)  # D-5
+    class: decision_fact
+    source:
+      - src/spirrow_mindwire/source_marker.py
+      - src/spirrow_mindwire/naysayer/review_rounds.py
+    open:
+      - >-
+        S0 check SC-1: whether go_with_unresolved and needs_human_ruling are readable as
+        structured fields today, or only from free text. If not, a request to add them to the
+        naysayer output is an S0 deliverable, and until then those verdicts do not advance to the
+        implementer automatically (msg-12141 §1).
+    verified: false
+
+  - id: EV-GATE-VERDICT
+    what: >-
+      PR-gate verdict on one PR head: APPROVE / REQUEST_CHANGES, with its advisory list.
+    issuance: >-
+      A GitHub review by the gate's login, relayed into the thread by pr-gate-relay.
+    verification: >-
+      The review author is the gate login and the review's commit_id equals the current head;
+      the relay is matched to it by gate records.
+    target: [pr, head, base]
+    expiry: >-
+      head changes; base changes (msg-12137 §5); a later REQUEST_CHANGES on the same head; PR
+      closed.
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    source:
+      - src/spirrow_mindwire/conductor/gate_records.py
+      - src/spirrow_mindwire/naysayer/pr_review.py
+    verified: false
+
+  - id: EV-ADVISORY-DISPOSITION
+    what: >-
+      Per advisory (gate verdict id + 1-based position): pending / address / waive
+      (msg-12137 §5).
+    issuance: >-
+      Not yet defined: no structured field exists for it today (to be confirmed). msg-12137 §8
+      defers the request until this file shows it is needed.
+    verification: TBD
+    target: [pr, head]
+    expiry: head changes (an `address` goes through the fix path and back to the gate).
+    on_missing: >-
+      awaiting_human(unknown_evidence); merge eligibility is not judged while any advisory is
+      pending.
+    class: decision_fact
+    open:
+      - >-
+        Locate any existing waiver record (grep hit: conductor/gate_records.py). If none is
+        structured, cut the field request here (msg-12137 §8).
+    verified: false
+
+  - id: EV-TIER-C-DECLARATION
+    what: Tier-C declaration of a post.
+    issuance: >-
+      The structured field designed in T-tierc-declaration-structured-field. Body lines
+      (`TIER-C:` anywhere in the text) are not evidence: that is the G1 misfire (msg-12037).
+    verification: per that thread's field design.
+    target: design_version
+    expiry: superseded by a newer post of the same author role.
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    open:
+      - Field shape is owned by T-tierc-declaration-structured-field; align when it lands.
+    verified: false
+
+  - id: EV-HUMAN-RULING
+    what: A human ruling answering an awaiting_human state.
+    issuance: author=human post from the ruling form (decision card answer).
+    verification: author identity verified as human by Magickit; ruling bound to the card.
+    target: >-
+      the stage, target and head the card was raised for (msg-12137 §3).
+    expiry: >-
+      head changes while waiting -> the ruling is void and the question is asked again.
+    on_missing: stay in awaiting_human
+    class: decision_fact
+    verified: false
+
+  - id: EV-GH-FACT
+    what: >-
+      Facts read from GitHub: PR state (open/merged/closed), head, base, CI conclusion,
+      mergeability.
+    issuance: a gh read by the Conductor.
+    verification: >-
+      Recorded with its record id, read time and target; a decision names the record ids it was
+      given (msg-12141 §2). Before cut-over no such record exists: a gh fact whose availability
+      at decision time cannot be shown is `unknown` in replay.
+    target: [pr, head, base]
+    expiry: target mismatch -> discarded (late APPROVE for an old head is not used).
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    verified: false
+
+  - id: EV-MAGICKIT-RESULT
+    what: >-
+      The result of a Magickit write the Conductor issued, read back in structured form. First
+      use: chatroom_close_thread for T-POST-MERGE-DONE / T-CLOSE-REFUSED (msg-14018 DECIDED).
+    issuance: >-
+      The call, then a chatroom_get_thread read-back. Contract as already implemented in
+      src/spirrow_mindwire/pr_review_sweep/phase2.py (attempt_close L406-428, read_status
+      L393-403) and gate_bootstrap.close_alert. Inputs to the outcome: whether the call raised,
+      and the read-back (readable or not; its `status`). Not an input: the content of the
+      error. `error_type` and message are recorded verbatim, never interpreted (turn C11,
+      msg-14091: corrects the earlier "status only" wording).
+    verification: >-
+      Every combination (turn C11, msg-14091 / Einstein msg-14090 advisory 1). "read failed" =
+      read_status returns None: the get_thread call raised, or thread / status is not a
+      string. Today's code is the phase2.py result unless noted.
+    outcome_table:
+      - {call: no_exception, readback: status_resolved,  today: CLOSED,  new: closed}
+      - {call: no_exception, readback: status_other,     today: "REFUSED (phase2); close_alert returns closed without reading back", new: unknown, why: "the two existing callers disagree; not decided by code -> D-5"}
+      - {call: no_exception, readback: read_failed,      today: "REFUSED (phase2); close_alert returns closed without reading back", new: unknown, why: "close not confirmed -> D-5"}
+      - {call: raised,       readback: status_resolved,  today: CLOSED,  new: closed}
+      - {call: raised,       readback: status_other,     today: REFUSED, new: refused}
+      - {call: raised,       readback: read_failed,      today: "REFUSED (phase2); close_alert raises GateBootstrapCloseError", new: unknown, why: "close not confirmed -> D-5"}
+    rows: >-
+      closed -> T-POST-MERGE-DONE; refused -> T-CLOSE-REFUSED; unknown -> T-UNKNOWN. refused only
+      when the call raised AND the read-back confirmed status != "resolved" (msg-14091).
+    target: [project, thread]
+    expiry: a newer read-back of the same thread supersedes it
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    verified: false
+
+  - id: EV-MERGE-ATTEMPT
+    what: >-
+      One merge attempt: key (thread, row_id, target, head, basis_event_id, attempt_no), outcome
+      not_sent / rejected / unknown, backoff origin (msg-12141 §3, msg-12143 §2).
+    issuance: written by the Conductor under the existing exclusion, before and after the call.
+    verification: read back from the durable record named in SC-3.
+    target: [pr, head]
+    expiry: none while the PR is open; attempt_no advances only on not_sent / rejected.
+    on_missing: >-
+      no automatic retry; merged -> post_merge, otherwise awaiting_human(unknown_evidence).
+    class: decision_fact
+    open:
+      - S0 check SC-3 (durable record) and SC-2 (exclusion covers conductor and sweep).
+    verified: false
+
+  - id: EV-PROPOSER-VERSION
+    what: >-
+      A proposer post that is a new version of the design (T-DESIGN-SUBMIT), and the structured
+      record that closes post-merge checks (T-POST-MERGE-DONE).
+    issuance: >-
+      OPEN (S0): no structured design-version marker has been identified yet. Today a version is
+      recognised only from free text ("v2", "v3"), which D-3 does not allow as input.
+    verification: open
+    target: design_version
+    expiry: superseded by the next version of the same design
+    on_missing: awaiting_human(unknown_evidence) (D-5)
+    class: decision_fact
+    open:
+      - Decide whether a structured design-version field is requested (msg-12137 §8 route).
+    verified: false
+
+  - id: EV-WAIT-DECLARATION
+    what: A structured BLOCKED-ON arm (thread / pr / deploy / queue-empty) and its reference.
+    issuance: >-
+      Today the arm is parsed from the head's control lines (OLD-BLOCKED-ON in
+      rules-inventory.yaml), i.e. a body line; a structured issuing path is not identified yet.
+    verification: open
+    target: the awaited thread / PR / deploy request / queue
+    expiry: the arm resolves (sweep), or the thread receives a newer decision input
+    on_missing: no wait is entered; the row that would have applied is evaluated instead
+    class: decision_fact
+    verified: false
+
+  - id: EV-RESOURCE-FACT
+    what: >-
+      Resource / execution limits that put a thread in `stalled` (stall, HOLD, round cap, spawn
+      refused, turn timeout) — the only inputs allowed to use `stalled` (msg-12137 §3).
+    issuance: >-
+      existing local records: stall ledger, loop_resource HOLD, ROUND_CAP (core.py:602 at
+      ca11fe51), spawn_refused records.
+    verification: read from the issuing module's own record
+    target: thread (and repo for HOLD)
+    expiry: the limit is lifted
+    on_missing: no stall; normal rows apply
+    class: decision_fact
+    verified: false
+
+  - id: EV-AUDIT-ROW
+    what: >-
+      Row id taken, evidence ids used, NEXT-line disagreements (msg-12137 §4), replay diffs.
+    issuance: existing Conductor log / stall ledger (no new Conclair event kind, msg-12137 §6).
+    verification: n/a
+    target: n/a
+    expiry: n/a
+    on_missing: n/a
+    class: audit_only  # the fold never reads it
+    verified: false
+
+s0_checks:
+  # Turn B (2026-12-24) findings. `status` is one of: open (not investigated), partial
+  # (investigated, not concluded), absent_confirmed (looked and the structured input is not
+  # there: carries basis + request_thread), present, concluded_no_contention (no common
+  # exclusion exists and none is needed because the paths share no protected operation;
+  # carries basis).
+  # Ready condition for `verified: false` (msg-13774, Einstein msg-13713 advisory 2): it may
+  # remain only on an item that was investigated and whose structured input was confirmed
+  # absent; such an item carries basis (file:line) and request_thread. The same holds for
+  # transition rows without an SC id. Uninvestigated `verified: false` blocks ready.
+  - id: SC-1
+    question: Final design verdicts readable in structured form? (msg-12141 §1, msg-12143 §1)
+    status: absent_confirmed
+    basis: >-
+      The objections block is structured: naysayer/review_rounds.py L47 OBJECTIONS_SENTINEL and
+      L198 read_objection_block (parses the JSON array to an ObjectionBlock). For the PR gate,
+      conductor/gate_records.py L872-878 tells an APPROVE with advisory from EMPTY / MISSING.
+      But no structured field carries the final design verdict itself (go / go-with-unresolved /
+      hold / ...): "unresolved" occurs in src/spirrow_mindwire/naysayer/ only in
+      adr_reverse_check.py, and an empty `[]` cannot tell go from go-with-unresolved. So `[]`
+      alone does not distinguish the four verdicts of msg-12143 §1.
+      Turn C5 (msg-13909 2(b)): request ① also covers `go_conditional`. The conditional-go
+      table that already exists (design_conditions.py::evaluate_thread) reads free body text
+      and author names (L150-153, L231-236: has_conditions_heading(m.content),
+      policy.is_naysayer(m.author)), so it is not a structured verdict either. The return paths
+      (implementer `not applied`, naysayer `Conditions-aborted:`) are NOT added to request ①:
+      they go to the human (T-CONDITIONS-RETURN, msg-13911 Obj-10-2 cut).
+    switch_blocker:
+      members: "derived — every old_rule_map entry in transitions.yaml carrying `switch_blocker: SC-1`; ids are not listed here (msg-14094)"
+      needs: structured records of CONTINUE and HUMAN-TASK (msg-14089 DECIDED), in request ①
+      released: false
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
+  - id: SC-1b
+    question: Is there a structured record of an advisory disposition (address / waive)? (#683)
+    status: absent_confirmed
+    basis: >-
+      grep over src/spirrow_mindwire for advisory_disposition / AdvisoryDisposition / waive /
+      "advisory.*declin": no hit. gate_records.py L881 prior_advisory_approvals only counts
+      advisory APPROVEs; the #683 waive (msg-11838) exists as free text only.
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
+  - id: SC-2
+    question: Do both the conductor and the sweep pass the same exclusion? (msg-12141 §3)
+    status: concluded_no_contention  # turn C3; see the vocabulary note above
+    basis: >-
+      (1) No common exclusion. Sweep: pr_review_sweep/scheduled_cli.py L226 / L462 hold
+      StateLock(<state_dir>/lock) (L107 / L115, a LedgerLock) for the whole run; that lock
+      file is under the sweep's own state_dir and nothing under conductor/ takes it. Normal
+      path: the MERGE-SELF relay is picked up by conductor/core.py L6073 (ResumeKind.MERGE,
+      needs the merge source) and checked by conductor/gate_resume.py L316-317 _verify_merge;
+      the merge itself is executed inside the implementer turn that core.py dispatches
+      (_dispatch_implementer, L1648 / L1733 / L1818), whose only exclusion found is the
+      per-slot clone lease (clone_slot_lease.py L254; per slot, not per PR). The per-PR lock
+      naysayer/final_check_store.py L72 covers the gate's final check only.
+      (2) The two paths do not act on the same object in the same phase. The sweep's write
+      is chatroom_close_thread on the pr-review ledger thread (pr_review_sweep/phase2.py
+      L421), and only for PRs in Phase 1 class TERMINAL_MERGED (phase2.py L125-126), i.e.
+      after the merge. The merge path acts on a PR that is still open: _verify_merge reads
+      the PR first and returns ALREADY_MERGED for a merged one (gate_resume.py L404 docstring
+      step 1; L436-438), and the merge procedure re-reads state=OPEN before merging (msg-11992
+      step 1). So there is no operation both paths perform on one protected object, and per
+      Einstein's advisory 4 on msg-13774 no common exclusion is requested: request 3 is not
+      raised.
+      Not traced (stated, not concluded): a conductor relay posted into a ledger thread the
+      sweep has just closed. That is a chatroom write refused on a resolved thread
+      (ThreadResolvedError), outside the merge exclusion this check asks about.
+    request_thread: none  # no request raised (advisory 4); request 3 of msg-13774 stays unused
+  - id: SC-3
+    question: >-
+      Is there a restart-durable record that can hold merge-attempt facts? (msg-12141 §4,
+      msg-12143 §3). If not: open the tracking thread and hold S2 (msg-12145).
+    status: absent_confirmed
+    basis: >-
+      grep over src/spirrow_mindwire for merge_attempt / MergeAttempt: no hit. The only merge
+      trace is the MERGE-SELF relay line in a message body (conductor/gate_records.py L713
+      render_merge_self_line, L728 merge_self_fields, L745 is_merge_self_relay), which is body
+      text, not a structured durable record. S2 is held until the tracking thread lands.
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '2', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one; S2 held (msg-12145)'}
+  - id: SC-4
+    question: >-
+      Does the #690 failure (msg-11992 TLS) count as not_sent from the record of the time?
+      (msg-12143 §2, msg-12145). Affects only the replay classification, not the S1
+      regression test's expectation.
+    status: present
+    classification: not_sent  # msg-13774 DECIDED
+    basis: >-
+      msg-11992 (T-sweeper-cannot-close-its-own-system-alerts, Heisenberg,
+      2026-12-11T18:17:14Z). Decisive point: the merge procedure stopped at step 2b, where
+      `git fetch origin develop refs/pull/690/head` failed with a schannel TLS handshake
+      error. Step 2b comes before the merge and push steps, so no merge operation was
+      reached. Consistent with it, not decisive alone: step 1 and the step-3 re-read both
+      gave state=OPEN, head fb7ded43, mergeCommit=null, and the body says "Nothing was
+      merged or pushed" (Einstein advisory 3 on msg-13774: those alone would not tell a failure after
+      sending apart).
+    source_kind: free_text_history  # an agent's report body. Used only as a historical
+      # source for classifying a past case in the replay; it is not a transition input, so
+      # D-3 (structured inputs only) does not apply to it (msg-13774).
+
+# D-6 replay: every difference is classified one by one as new_table_gap or past_malfunction
+# (msg-12037 D-6). No other class value exists. Notes below are per-difference context only.
+replay_notes:
+  - {difference: "close outcome unknown (read-back failed or not confirmed) recorded by today's code as REFUSED; new table sends it to T-UNKNOWN", class: null, note: "the new table separates unknown from refused on purpose (EV-MAGICKIT-RESULT outcome_table); classify each case at replay with its own basis, proposer's expectation past_malfunction (msg-14091); switch waits while any case is unclassified"}
+  - {difference: "close_alert: close raised no exception and no read-back was done; today's code returns success, new table (outcome_table) gives unknown -> T-UNKNOWN", class: null, note: "candidate difference only (msg-14097, Einstein msg-14098 adv.2): the old side had no read-back at all, so the replay compares against the old success return; actual count and class (new_table_gap / past_malfunction) are decided per case at the D-6 replay"}
+  - {difference: "close_alert: close raised an exception and the read-back failed; today's code raises, new table gives unknown -> T-UNKNOWN", class: null, note: "candidate difference only, kept separate from the no-read-back case (Einstein msg-14098 adv.2): here a read-back was attempted and failed, so the old side is an exception, not a success; actual count and class are decided per case at the D-6 replay"}

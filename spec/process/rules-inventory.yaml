@@ -1,0 +1,553 @@
+# Inventory of the routing rules that decide "who acts next" on a thread, as they stand today.
+#
+# Thread: T-conductor-owns-thread-state-machine, S0 (documents only).
+# Agreed design: Bohr msg-12135 (v1) as revised by msg-12137 (v2), msg-12141 (v3), msg-12143 (v4)
+# and msg-12145 (v5); go by Einstein on the post after msg-12145 (objections: []).
+#
+# What this file is (msg-12137 §1, A2): the OLD rules, one entry per rule, each with the code that
+# implements it, its condition, where it sends the thread, and the incidents it acted on. It is
+# NOT the new table. Every entry here is mapped, in spec/process/transitions.yaml, to a new row id
+# or to a retirement reason (field `maps_to` below, filled when transitions.yaml is written), so
+# that a rule that disappears in the replacement can still be traced.
+#
+# Status: DRAFT, first pass. Entries marked `inventory_status: partial` still need their
+# condition read in full from the code; `maps_to: null` means transitions.yaml does not exist yet.
+#
+# Field meanings:
+#   id              — stable id of the OLD rule (prefix OLD-).
+#   source          — module / symbol that implements it (repo-relative path under src/).
+#   input_kind      — what the rule reads today: next_line (the head's `NEXT:` token),
+#                     author (the author string), body_text (free text of a body),
+#                     structured (a footer / JSON / marker), gh_fact (read from GitHub now),
+#                     control_state (per-project run/supervised/hold), local_state (sweep state).
+#                     D-3 (msg-12037) allows only structured / gh_fact / human ruling as inputs
+#                     to the new table; anything else must be rewritten or retired.
+#   condition       — the rule's condition, as the code states it.
+#   outcome         — where the thread goes (stop reason / route / who is dispatched).
+#   needs_human     — whether this rule's outcome is a human approval / ruling point.
+#   incidents       — G1, #683, #690 where this rule acted (msg-12037, msg-12049, msg-12135 §0).
+#   maps_to         — new row id in transitions.yaml, or `retired: <reason>`.
+
+schema_version: 1
+entries:
+
+  # ---- guard (i): the design -> implementation edge -------------------------------------------
+  - id: OLD-GUARD-I
+    source: >-
+      src/spirrow_mindwire/routing.py::guard_proposer_to_implementer
+    input_kind: [author, control_state, structured, body_text]
+    condition: >
+      A handoff naming the implementer is HONORed when carve-out (1) the author is the human, or
+      carve-out (3) holds (OLD-CARVE-OUT-III) and the Decider does not veto (G3). Otherwise
+      REDIRECT to the human terminal.
+    outcome: >-
+      HONOR -> implementer dispatched; REDIRECT -> human terminal (StopReason.HUMAN,
+      explicit_human=False) with a conductor-relay write-back (core.py CONDUCTOR_RELAY_AUTHOR).
+    needs_human: >-
+      on REDIRECT
+    incidents:
+      - "#683: a pr-gate-relay MERGE relay (`MERGE-SELF:` + `NEXT: Heisenberg`) was read as a
+        design->implementation handoff and redirected (msg-12037 motive 2)."
+    maps_to: null
+
+  - id: OLD-CARVE-OUT-I
+    source: >-
+      src/spirrow_mindwire/routing.py::guard_proposer_to_implementer (author_is_human)
+    input_kind: [author]
+    condition: >-
+      The head's author is the configured human identity.
+    outcome: >-
+      HONOR.
+    needs_human: "no (it IS the human ruling)"
+    incidents:
+      - "#690: Fermi (embodiment=duet_app) is not the human identity; msg-12135 §0 keeps it so
+        (widening would be security)."
+    maps_to: null
+
+  - id: OLD-CARVE-OUT-II
+    source: >-
+      src/spirrow_mindwire/conductor/gate_records.py::decide_relay_route (RelayRoute)
+    input_kind: [structured, gh_fact]
+    condition: >
+      Decided before guard (i), on the PR-gate verdict fire_pr_review returned in the same run:
+      REQUEST_CHANGES -> implementer; APPROVE without advisory on an AUTO_MERGE_BASES base
+      ({develop}) with CI SUCCESS -> MERGE; APPROVE with advisory and 0 prior advisory APPROVEs
+      -> implementer (one triage turn); prior count unread -> human; >=1 prior and auto base ->
+      MERGE; otherwise -> human (merge wait); COMMENT -> human.
+    outcome: >-
+      implementer / MERGE (implementer told to merge, MERGE-SELF line) / human.
+    needs_human: >-
+      on HUMAN route (merge wait for main-bound PRs is not a decision, StopReason.MERGE_WAIT)
+    incidents:
+      - "#683: only applies inside the run that fired the gate; the relay left at the head fell
+        to guard (i) next run."
+    maps_to: null
+
+  - id: OLD-CARVE-OUT-III
+    source: >-
+      src/spirrow_mindwire/routing.py::carve_out_iii_admissible
+    input_kind: [author, control_state, structured, body_text]
+    condition: >
+      author is the naysayer AND control state is run AND the message is attested (P-3b stamp)
+      AND not G1 (OLD-G1) AND G2 (`TIER-C-CHECK: none` directly above the final NEXT line).
+    outcome: >-
+      admissible -> then G3 (Decider veto) decides HONOR.
+    needs_human: >-
+      when not admissible
+    incidents: []
+    maps_to: null
+
+  - id: OLD-G1
+    source: >-
+      src/spirrow_mindwire/conductor/tier_c_segment.py
+    input_kind: [body_text, author]
+    condition: >
+      Any `TIER-C: <label>` line in any message since the most recent human-authored message
+      (the human post, or a TIER-C-RESOLVED line by a recorder, is the only reset) closes
+      carve-out (3).
+    outcome: >-
+      carve-out (3) closed -> guard (i) REDIRECT.
+    needs_human: >-
+      yes
+    incidents:
+      - "G1 false positive: a fenced reply example `TIER-C: irreversible` was counted as a
+        declaration (msg-12037 motive 1, T-g1-tierc-scan-ignores-fenced-examples)."
+    maps_to: null
+
+  - id: OLD-G3-DECIDER-VETO
+    source: >-
+      src/spirrow_mindwire/routing.py::guard_proposer_to_implementer (decider_vetoes)
+    input_kind: [structured]
+    condition: >-
+      The Tier-C Decider judged CONFIRMED with should_ask_human >= tierc_v2_ask_min, or the
+      caller cannot show the Decider was consulted for this head.
+    outcome: >-
+      REDIRECT.
+    needs_human: >-
+      yes
+    incidents: []
+    maps_to: null
+    inventory_status: partial
+
+  # ---- PR gate admission (gate_admission.py) --------------------------------------------------
+  - id: OLD-ADMISSION
+    source: >-
+      src/spirrow_mindwire/gate_admission.py (GateAdmission; rows R0-OVERRIDE, R1a-R1f, R2-R7)
+    input_kind: [gh_fact, local_state, author]
+    condition: >
+      For a `NEXT: pr-review <ref>` head: R1c/R1d conflicting head; R1a/R1b empty rollup race;
+      R2 CI incomplete within cap (DEFER); R3 CI incomplete over cap (ROUTE_HUMAN); R4 first red
+      on head (ROUTE_IMPLEMENTER); R5 second red on head (ROUTE_HUMAN); R6 green and a gate
+      verdict already on this head (ALREADY_REVIEWED); R1e/R1f mergeability unknown; R7 INVOKE;
+      R0-OVERRIDE a human-authored re-nomination.
+    outcome: >-
+      INVOKE / DEFER (StopReason.CI_WAIT) / ROUTE_IMPLEMENTER / ROUTE_HUMAN / ALREADY_REVIEWED.
+    needs_human: >-
+      R3, R5, R1d
+    incidents:
+      - "#690: R6 refused a re-nomination of an already-APPROVEd head fb7ded43 after a transient
+        merge failure; only the human-identity R0-OVERRIDE could pass it (msg-12135 §0)."
+    maps_to: null
+    inventory_status: complete  # R-rows split below (turn B, 2026-12-24)
+    r_rows:  # source: gate_admission.py module docstring L52-150 and decide body L640-721
+      - {row: R0-OVERRIDE, condition: "nomination_is_self is False (human re-nomination)", outcome: INVOKE, needs_human: "no (is a human act)"}
+      - {row: R1a, condition: "rollup empty, now - head_pushed_at <= CAP_EMPTY_RACE", outcome: DEFER, needs_human: "no"}
+      - {row: R1b, condition: "rollup empty, past CAP_EMPTY_RACE", outcome: INVOKE, needs_human: "no"}
+      - {row: R1c, condition: "mergeable == CONFLICTING, head not routed to implementer", outcome: ROUTE_IMPLEMENTER, needs_human: "no"}
+      - {row: R1d, condition: "mergeable == CONFLICTING, head already routed", outcome: ROUTE_HUMAN, needs_human: "yes"}
+      - {row: R2, condition: "CI incomplete, within cap (CAP_CHECK / CAP_NOCLOCK)", outcome: DEFER, needs_human: "no"}
+      - {row: R3, condition: "CI incomplete, cap exceeded", outcome: ROUTE_HUMAN, needs_human: "yes"}
+      - {row: R4, condition: "CI red, head not yet routed to implementer", outcome: ROUTE_IMPLEMENTER, needs_human: "no"}
+      - {row: R5, condition: "CI red, head already routed to implementer", outcome: ROUTE_HUMAN, needs_human: "yes"}
+      - {row: R6, condition: "CI green, a gate verdict already on this head (verdict_heads)", outcome: ALREADY_REVIEWED, needs_human: "no (but #690)"}
+      - {row: R7, condition: "CI green (default)", outcome: INVOKE, needs_human: "no"}
+      - {row: R1e, condition: "applied last over INVOKE: mergeability UNKNOWN, within CAP_MERGE_UNKNOWN", outcome: DEFER, needs_human: "no"}
+      - {row: R1f, condition: "applied last over INVOKE: mergeability UNKNOWN, past CAP_MERGE_UNKNOWN", outcome: ROUTE_HUMAN, needs_human: "yes"}
+
+  - id: OLD-R6-ROUTE
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (_R6Route; R6 note / _post_advisory_promotion)
+    input_kind: [structured, author, next_line, gh_fact]
+    condition: >
+      On ALREADY_REVIEWED: if the head is the implementer's hand-back of an advisory-APPROVE
+      triage (author == persona the relay's NEXT named == implementer), promote via
+      advisory_promotion_route -> MERGE or MERGE_WAIT; otherwise post an R6 note ending
+      `NEXT: human` (MERGE_WAIT line when the prior verdict was a merge wait).
+    outcome: >-
+      MERGE / MERGE_WAIT / HUMAN.
+    needs_human: >-
+      HUMAN route
+    incidents: ["#690 (see OLD-ADMISSION)"]
+    maps_to: null
+
+  # ---- gate resume ----------------------------------------------------------------------------
+  - id: OLD-GATE-RESUME
+    source: >-
+      src/spirrow_mindwire/conductor/gate_resume.py (ResumeKind, ResumeOutcome, verify_resume)
+    input_kind: [structured, gh_fact]
+    condition: >
+      A pr-gate-relay post left at the head (REQUEST_CHANGES / CI_ROUTE / CONFLICT_ROUTE / MERGE)
+      is re-verified against GitHub now. VERIFIED -> dispatch implementer; UNAVAILABLE / STALE ->
+      StopReason.RESUME_RETRY (bounded by the stall watchdog); CONTRADICTED -> fall through to
+      guard (i); ALREADY_MERGED (MERGE only) -> fact posted, hand to proposer. MERGE requires an
+      APPROVE footer whose objections parse to NO advisory.
+    outcome: >-
+      implementer / resume_retry / guard (i) -> human / proposer.
+    needs_human: >-
+      on CONTRADICTED (via guard (i))
+    incidents:
+      - "#683: MERGE resume went to the human because the APPROVE carried one advisory, even
+        after msg-11838 decided to skip it (msg-12037 motive 2)."
+    maps_to: null
+
+  # ---- control lines (handoff.py / control.py) -----------------------------------------------
+  - id: OLD-NEXT-TOKEN
+    source: >-
+      src/spirrow_mindwire/conductor/core.py::_next_participant, conductor/handoff.py
+    input_kind: [next_line]
+    condition: >-
+      The final `NEXT: <name>` of the head names the participant to dispatch.
+    outcome: >-
+      dispatch that participant (subject to every other rule here).
+    needs_human: "`NEXT: human` -> StopReason.HUMAN"
+    incidents: ["#683", "#690"]
+    maps_to: null
+
+  - id: OLD-ABSENT-TO-HUMAN
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (StopReason.NO_HANDOFF)
+    input_kind: [next_line]
+    condition: >-
+      Missing or unparseable NEXT line.
+    outcome: >-
+      human fallback (terminal in head_skip).
+    needs_human: >-
+      yes
+    incidents: []
+    maps_to: null
+
+  - id: OLD-SELF-HANDOFF
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (StopReason.SELF_HANDOFF)
+    input_kind: [next_line, author]
+    condition: >-
+      The head's NEXT names its own author (and it is not an admitted CONTINUE).
+    outcome: >-
+      human (terminal).
+    needs_human: >-
+      yes
+    incidents: []
+    maps_to: null
+
+  - id: OLD-CONTINUE
+    source: >-
+      src/spirrow_mindwire/routing.py::continuation_admissible
+    input_kind: [author, body_text, local_state]
+    condition: >
+      Implementer-authored CONTINUE self-handoff with an unbroken chain from the last guard-(i)
+      entry; DIRTY clone wins over CAP; n > cap -> CAP.
+    outcome: >-
+      ADMIT -> next implementer turn; CAP -> proposer (continue_cap); DIRTY -> dirty-clone
+      handling; NO_CHAIN -> SELF_HANDOFF.
+    needs_human: >-
+      no
+    incidents: []
+    maps_to: null
+
+  - id: OLD-STOP-DONE
+    source: >-
+      src/spirrow_mindwire/conductor/handoff.py (STOP: done form)
+    input_kind: [body_text]
+    condition: >-
+      Final control line exactly `STOP: done`.
+    outcome: >-
+      settled (StopReason.SETTLED); refused forms -> MALFORMED_HANDOFF (terminal, notifies).
+    needs_human: >-
+      on MALFORMED_HANDOFF
+    incidents: []
+    maps_to: null
+
+  - id: OLD-BLOCKED-ON
+    source: >-
+      src/spirrow_mindwire/conductor/handoff.py (BLOCKED_ON_KEYWORD), park_wake
+    input_kind: [body_text]
+    condition: >-
+      `BLOCKED-ON: <arm> <ref>` directly above `NEXT: <wake>`; wake must be proposer or
+      naysayer; `pr-review` under BLOCKED-ON is refused.
+    outcome: >-
+      waiting; the sweep posts a wake message when the arm holds.
+    needs_human: >-
+      on refusal (MALFORMED_HANDOFF)
+    incidents: []
+    maps_to: null
+
+  - id: OLD-HUMAN-TASK
+    source: >-
+      src/spirrow_mindwire/conductor/handoff.py (HUMAN_TASK_KEYWORD), StopReason.OPERATOR_WORK
+    input_kind: [body_text]
+    condition: >-
+      The three-line HUMAN-TASK / TIER-C-CHECK: none / NEXT: human form.
+    outcome: >-
+      StopReason.OPERATOR_WORK (work by hand, not a decision).
+    needs_human: >-
+      yes (work, not a ruling)
+    incidents: []
+    maps_to: null
+
+  - id: OLD-CONTROL-STATE
+    source: >-
+      src/spirrow_mindwire/conductor/control.py (ControlState run/supervised/hold)
+    input_kind: [control_state]
+    condition: >-
+      hold -> StopReason.HOLD; supervised -> carve-out (3) closed; unreadable -> hold
+      (FAILSAFE_CONTROL_STATE).
+    outcome: >-
+      hold / design loop only / full autonomy.
+    needs_human: >-
+      no (a configured state)
+    incidents: []
+    maps_to: null
+
+  # ---- stops and watchdogs --------------------------------------------------------------------
+  - id: OLD-STALL
+    source: >-
+      src/spirrow_mindwire/conductor/stall.py (STALL_THRESHOLD = 3)
+    input_kind: [local_state]
+    condition: >-
+      The sweep launched the same head STALL_THRESHOLD times and nothing was posted.
+    outcome: >-
+      STALLED notice ending NEXT: human (terminal).
+    needs_human: >-
+      yes
+    incidents: []
+    maps_to: null
+
+  - id: OLD-SPAWN-REFUSED
+    source: >-
+      src/spirrow_mindwire/conductor/spawn_refused.py
+    input_kind: [local_state]
+    condition: >-
+      Spawn refused before any role started (all three D-2'' conditions).
+    outcome: >-
+      launch deferral; not counted toward stall; retried with backoff.
+    needs_human: >-
+      no
+    incidents: []
+    maps_to: null
+
+  - id: OLD-TERMINAL-STOPS
+    source: >-
+      src/spirrow_mindwire/conductor/head_skip.py::TERMINAL_STOP_REASONS
+    input_kind: [local_state]
+    condition: >-
+      Last stop on this head was malformed_handoff / no_handoff_to_human /
+      no_progress_to_human / self_handoff_to_human / stalled_to_human.
+    outcome: >-
+      SKIP until the head moves.
+    needs_human: "yes (parked)"
+    incidents: []
+    maps_to: null
+    stages:  # head_skip.py::decide, stage markers at L577 / L598 / L617 / L675
+      - {stage: "0", reads: "thread status string only", outcome: "SKIP on a finished thread; fail-open on unknown"}
+      - {stage: "1", reads: "head stop token only (NEXT: none / human ...)", outcome: "SKIP on a stop token"}
+      - {stage: "1b", reads: "recorded terminal outcome (TERMINAL_STOP_REASONS)", outcome: "SKIP until the head moves (this entry)"}
+      - {stage: "2", reads: "the head record (time)", outcome: "LAUNCH or DEFER only (backoff, _backoff_delay L528)"}
+
+  - id: OLD-NO-PROGRESS
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (StopReason.NO_PROGRESS, round loop "No-progress
+      guard"); head_skip.py::TERMINAL_STOP_REASONS
+    input_kind: [local_state]
+    condition: >-
+      In the same run, the role dispatched last round posted nothing new: the thread's latest
+      msg id equals the processed msg id.
+    outcome: >-
+      no_progress_to_human; posts nothing; terminal in head_skip until the head moves.
+    needs_human: "yes (parked, silent)"
+    incidents:
+      - "This thread: the implementer dispatched on continue relay msg-12150 posted nothing and
+        the head parked (msg-12439 condition 3)."
+    maps_to: null
+
+  - id: OLD-CONTINUE-CAP
+    source: >-
+      src/spirrow_mindwire/conductor/core.py::_act_on_continuation (ContinueVerdict.CAP)
+    input_kind: [local_state, author, body_text]
+    condition: >-
+      CONTINUE chain count n > continue cap; with unpushed work only in this clone -> human,
+      otherwise -> proposer ("設計側で切り直せ").
+    outcome: >-
+      conductor-relay notice ending NEXT: <proposer> or NEXT: human.
+    needs_human: >-
+      only with unpushed work
+    incidents: []
+    maps_to: null
+    weekly_cap: >-
+      checked 2026-12-24 (turn B): no weekly CAP enforced in code was found. "weekly" occurs in
+      conductor/continuation_ledger.py (L5, L30, L348: summarize / `mindwire continue-report`) and
+      cli.py L54/L149, all as a report view; nothing reads it to refuse a continuation. The
+      msg-12137 §3 "週間上限" therefore has no current code location; recorded as a report only.
+    round_cap: >-
+      conductor/core.py L603 StopReason.ROUND_CAP — runaway backstop, distinct from this cap.
+
+  # ---- non-terminal waits: nothing posted, the head is retried by the next tick ---------------
+  - id: OLD-NONTERMINAL-RETRY
+    source: >-
+      src/spirrow_mindwire/conductor/core.py StopReason CI_WAIT / RESUME_RETRY / SLICE_END /
+      BUDGET_YIELD / BUDGET_CUT / SUMMON_YIELD / CLAIM_REFUSED / PREFLIGHT_REFUSED / HOLD
+    input_kind: [gh_fact, local_state, control_state]
+    condition: >
+      CI not concluded within cap (CI_WAIT); gate resume could not verify (RESUME_RETRY);
+      gate-only lane ended before the implementer spawn (SLICE_END); run budget below the turn's
+      reserve (BUDGET_YIELD) or expired in a side-effect-free phase (BUDGET_CUT); an active Summon
+      covers the thread (SUMMON_YIELD); session-board claim did not clear (CLAIM_REFUSED);
+      preflight refused the launch (PREFLIGHT_REFUSED); control state hold (HOLD).
+    outcome: >-
+      stop, nothing posted, nobody notified; the same head is relaunched next tick. Bounded by
+      OLD-STALL except CLAIM_REFUSED (not counted toward stall).
+    needs_human: >-
+      no (via OLD-STALL after STALL_THRESHOLD)
+    incidents: []
+    maps_to: null
+    inventory_status: partial  # one entry per reason when transitions.yaml is written
+
+  - id: OLD-MERGE-WAIT
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (StopReason.MERGE_WAIT)
+    input_kind: [structured, gh_fact]
+    condition: >-
+      PR-gate APPROVE on a PR whose merge belongs to the human (base not in AUTO_MERGE_BASES,
+      i.e. main).
+    outcome: >-
+      relay ends NEXT: human; head_skip parks; OLD-PR-EVENT-1B resumes when merged/closed. Not a
+      decision card.
+    needs_human: "yes (the merge itself, not a decision)"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-PR-SETTLED
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (StopReason.PR_SETTLED); pr_event_advance/decide.py
+      ::lifecycle_post
+    input_kind: [next_line, gh_fact]
+    condition: >-
+      Head is `NEXT: pr-review <ref>` (or a MERGE gate-resume) and GitHub says the PR is already
+      merged or closed.
+    outcome: >-
+      fact posted under pr-event-relay; its NEXT (none / proposer / operator form) is the new
+      head; gate not fired.
+    needs_human: >-
+      no
+    incidents: []
+    maps_to: null
+
+  - id: OLD-UNSPAWNABLE-TARGET
+    source: >-
+      src/spirrow_mindwire/conductor/core.py (UNSPAWNABLE_TARGET, _spawn_blocked)
+    input_kind: [next_line, structured]
+    condition: >-
+      NEXT names an identity whose embodiment no adapter here can run (Fermi).
+    outcome: >-
+      notice ending NEXT: human, not a decision.
+    needs_human: "yes (not a decision)"
+    incidents: []
+    maps_to: null
+
+  - id: OLD-TIER-C-CONFLICT
+    source: >-
+      src/spirrow_mindwire/conductor/handoff.py::OperatorFault (TIER_C_CONFLICT, NO_TASK,
+      NO_TIER_C_CHECK); core.py stand-down
+    input_kind: [body_text]
+    condition: >-
+      A `NEXT: operator` / HUMAN-TASK form that also has a `TIER-C: <type>` line anywhere
+      (checked first), or lacks the task line, or lacks `TIER-C-CHECK: none` above NEXT.
+    outcome: >-
+      refused; stand-down notice -> human.
+    needs_human: >-
+      yes
+    incidents: []
+    maps_to: null
+
+  # ---- out-of-conductor writers that move a head ----------------------------------------------
+  - id: OLD-PR-EVENT-1B
+    source: >-
+      src/spirrow_mindwire/pr_event_advance/decide.py (rows 1-9, 2b, park rows 1a-1f)
+    input_kind: [author, body_text, next_line, gh_fact]
+    condition: >
+      Tail authored by pr-gate-relay with a readable verdict/admission heading (first line and
+      final NEXT only). Row 2b MERGE-SELF relay + merged/closed -> Noop; row 3 merged -> post
+      done/proposer; row 4 closed -> post proposer; rows 5-7 open -> Noop; row 8 ci-wait, same
+      head, CI terminal -> post `NEXT: pr-review <ref>`; row 9 unexpected -> Noop.
+    outcome: >-
+      writes one fact message whose NEXT is the next hand-off, or nothing.
+    needs_human: >-
+      no
+    incidents:
+      - "#683: row 2b left the MERGE-SELF relay to the implementer turn, which guard (i) had
+        already redirected (msg-12037 motive 2)."
+    maps_to: null
+
+  - id: OLD-AUTO-GATE-1C
+    source: >-
+      src/spirrow_mindwire/pr_event_advance/auto_gate/decide.py (rows 0-10)
+    input_kind: [gh_fact, body_text, next_line]
+    condition: >
+      Open PR: review requested / draft / bot author / base not in gate_bases / `Gate: hold` /
+      `Thread:` link missing or bad / thread finished / fired before / verdict on current head
+      -> Noop; tail token none or operator -> post `NEXT: pr-review <ref>`; other tail token ->
+      Noop(queued-behind).
+    outcome: >-
+      writes `NEXT: pr-review <ref>` into the design thread, or nothing.
+    needs_human: >-
+      no
+    incidents: []
+    maps_to: null
+
+  - id: OLD-PARK-WAKE
+    source: >-
+      src/spirrow_mindwire/park_wake/decide.py (arms thread / pr / deploy / queue-empty)
+    input_kind: [body_text, gh_fact, structured]
+    condition: >-
+      Tail is a BLOCKED-ON park whose arm fired (monotonic arms all at once; queue-empty one park
+      per key per tick, FIFO).
+    outcome: >-
+      one wake message ending NEXT: <wake>, routed by the conductor like any handoff, guard (i)
+      included.
+    needs_human: >-
+      no
+    incidents: []
+    maps_to: null
+
+  - id: OLD-SETTLED-CLOSE
+    source: >-
+      src/spirrow_mindwire/settled_close/classify.py (prediction of magickit
+      settled_disposition checks 1-9)
+    input_kind: [structured, body_text]
+    condition: >-
+      Head disposition.kind == done, body resolves to DONE, next_participant null, not
+      gate-pending, verified role proposer, older than grace, owner registered non-human.
+    outcome: >-
+      would_close (magickit is the authority; closers ship empty, so no close today).
+    needs_human: >-
+      no
+    incidents: []
+    maps_to: null
+
+  - id: OLD-RESOURCE-HOLD
+    source: >-
+      src/spirrow_mindwire/loop_resource.py (predicted resource identity for the sweep HOLD gate)
+    input_kind: [control_state, local_state]
+    condition: >-
+      A HOLD keyed on the predicted <host>/<org>/<repo> of a candidate's repo_dir.
+    outcome: >-
+      candidate not launched (sweep side).
+    needs_human: >-
+      no (a configured state)
+    incidents: []
+    maps_to: null
+
+  # ---- inventory TODO closed in turn B (2026-12-24) -------------------------------------------
+  # OLD-ADMISSION per R-row: r_rows above. head_skip stages: OLD-TERMINAL-STOPS.stages. Weekly
+  # cap: OLD-CONTINUE-CAP.weekly_cap (report only, no enforcing code). Not split this turn, by
+  # choice: OLD-NONTERMINAL-RETRY per reason (its entry already lists the reasons) and the
+  # operator-board §5.2 R-* rows (reference only, §F freezes the board — msg-12137 §6).
