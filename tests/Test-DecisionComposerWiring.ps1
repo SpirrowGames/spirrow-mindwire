@@ -2204,6 +2204,68 @@ CheckTrue 'one line: multi-line stderr -> text kept' ("$($g.error)" -match '^exi
 Check 'one line: ConvertTo-SingleLogLine' 'a b c d e' (ConvertTo-SingleLogLine "a`r`nb`nc`u{0085}d`u{2028}`u{2029}e")
 function Write-Log { param([string]$Message) }
 
+# --- refer-back tick (PR-C rev.5, msg-14333; Einstein round 34 Obj-34-3) ------------------------
+# The wrapper runs the tick once per sweep after the composer step. Lifted from the AST like the
+# rest; Invoke-ReferBackTickCli is the seam, stubbed so uv never runs. The Python side pins the
+# tick's own contract (tests/test_refer_back_tick.py: off creates no DB file, '5' is NotWired).
+foreach ($name in @('Get-ReferBackTickArguments', 'Invoke-ReferBackTickStep')) {
+    $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $fn) { throw "function not found in wrapper: $name" }
+    Invoke-Expression $fn.Extent.Text
+}
+$script:DecisionComposerPromptVersion = '3'
+$script:logLines = [System.Collections.Generic.List[string]]::new()
+function Write-Log { param([string]$Message) $script:logLines.Add($Message) }
+$script:tickCalls = [System.Collections.Generic.List[hashtable]]::new()
+$script:tickReturn = $null
+$script:tickThrow = $false
+function Invoke-ReferBackTickCli {
+    param([string]$StateDir, [string]$PromptVersion = $DecisionComposerPromptVersion, [int]$TimeoutSeconds = 60)
+    $script:tickCalls.Add(@{ StateDir = $StateDir; PromptVersion = $PromptVersion })
+    if ($script:tickThrow) { throw [System.IO.IOException]::new('secret detail') }
+    return $script:tickReturn
+}
+
+Check 'refer-back tick: argument shape' `
+    'run --no-sync python -m spirrow_mindwire.decision_request.refer_back_tick --state-dir "C:\d\state" --prompt-version 3' `
+    (Get-ReferBackTickArguments -StateDir 'C:\d\state' -PromptVersion '3')
+
+# Off, no DB, an unhandled parked thread: the composer is called as before, then the tick runs once
+# with the off value, and its summary is one log line.
+$script:composerCallCount = 0
+$script:composerReturn = @{ ok = $false; envelope = $null; error = 'stub' }
+$tickNotify = @{}
+Send-HumanParkAlert -PendingDecisionsState @{} -NotifyState $tickNotify -Key 'p/T-tick' `
+    -Project 'p' -ThreadId 'T-tick' -Signature 'sig-tick' -LastMsgId 'msg-1' `
+    -StopReason 'next_human' -Rounds 1 -RawFallback 'raw ping'
+$script:tickReturn = @{ ok = $true; exitCode = 0; error = $null;
+    summary = [pscustomobject]@{ enabled = $false; result = 'ok'; error_class = $null; counts = [pscustomobject]@{}; entries = @() } }
+Invoke-ReferBackTickStep -StateDir 'C:\d\state'
+CheckTrue 'refer-back tick: composer still called before the tick' ($script:composerCallCount -ge 1) "$($script:composerCallCount)"
+Check 'refer-back tick: ran once' 1 $script:tickCalls.Count
+Check 'refer-back tick: off value passed' '3' $script:tickCalls[0].PromptVersion
+CheckTrue 'refer-back tick: summary logged' ($script:logLines -match '^refer-back tick: exit=0 result=ok enabled=False').Count "$($script:logLines -join ' || ')"
+
+# NotWired (exit 2) and a throwing seam: logged, never thrown, no message text in the log.
+$script:logLines.Clear()
+$script:tickReturn = @{ ok = $false; exitCode = 2; error = $null;
+    summary = [pscustomobject]@{ enabled = $true; result = 'error'; error_class = 'NotWired'; counts = [pscustomobject]@{}; entries = @() } }
+$threw = $false
+try { Invoke-ReferBackTickStep -StateDir 'C:\d\state' -PromptVersion '5' } catch { $threw = $true }
+CheckTrue 'refer-back tick: NotWired does not throw' (-not $threw) ''
+CheckTrue 'refer-back tick: NotWired logged' ($script:logLines -match 'exit=2 result=error enabled=True error_class=NotWired').Count "$($script:logLines -join ' || ')"
+$script:logLines.Clear()
+$script:tickThrow = $true
+$threw = $false
+try { Invoke-ReferBackTickStep -StateDir 'C:\d\state' } catch { $threw = $true }
+$script:tickThrow = $false
+CheckTrue 'refer-back tick: wrapper error does not throw' (-not $threw) ''
+CheckTrue 'refer-back tick: wrapper error logged by class only' (($script:logLines -match 'FAILED \(wrapper error\) IOException').Count -and -not ($script:logLines -match 'secret detail').Count) "$($script:logLines -join ' || ')"
+# The wrapper calls the step exactly once, after the sweep's saves.
+$tickCallSites = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-ReferBackTickStep' }, $true)
+Check 'refer-back tick: one call site in the wrapper' 1 @($tickCallSites).Count
+function Write-Log { param([string]$Message) }
+
 Write-Host ''
 if ($script:failures -gt 0) {
     Write-Host "decision-composer wiring: $($script:failures) check(s) FAILED"
