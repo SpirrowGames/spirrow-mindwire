@@ -23,6 +23,8 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .inflight_lock import unique_tmp
+
 LEDGER_FILENAME = "remote-dispatch-ledger.json"
 LEDGER_VERSION = 1
 STOP_REASON_UNREADABLE = "remote-ledger-unreadable"
@@ -84,7 +86,7 @@ class RemoteDispatchLedger:
     def _save(self, dispatches: list[RemoteDispatch]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         body = {"version": LEDGER_VERSION, "dispatches": [asdict(d) for d in dispatches]}
-        tmp = self.path.with_suffix(".json.tmp")
+        tmp = unique_tmp(self.path)
         tmp.write_text(json.dumps(body, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.path)
 

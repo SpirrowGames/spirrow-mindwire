@@ -87,6 +87,27 @@ function New-InflightSentinelRow {
     return [ordered]@{ project = '*'; reason = $Reason; at = $NowIso }
 }
 
+# Exclusive writer lock shared with the Python writers (ADR-2026-10-09-23 4c-3b, PR #761 gate
+# round 1 objection 4; src/spirrow_mindwire/executor_pool/inflight_lock.py): a FileShare.None open
+# of <dir>/conductor-inflight.lock, retried until $TimeoutMs. Returns the open stream, or $null on
+# timeout. The OS releases it if the process dies; the lock file is never deleted.
+# Pinned by tests/Test-InflightLedger.ps1 ("held writer lock: update refused, file unchanged") and
+# tests/test_executor_inflight_lock.py::test_python_holder_blocks_the_sweep_writer.
+function Open-InflightWriterLock {
+    param([Parameter(Mandatory)][string]$Path, [int]$TimeoutMs = 10000)
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $lockPath = Join-Path $dir 'conductor-inflight.lock'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { return [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None) }
+        catch [System.IO.IOException] { }
+        catch [System.UnauthorizedAccessException] { }
+        if ($sw.ElapsedMilliseconds -ge $TimeoutMs) { return $null }
+        Start-Sleep -Milliseconds 20
+    }
+}
+
 # Read, repair (absent / corrupt -> `*` sentinel), apply $Mutate to the rows, write atomically.
 # Returns @{ ok; error; events } — events are log lines the caller writes (created / corrupt copy).
 # Never throws.
@@ -95,10 +116,15 @@ function Update-InflightLedger {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][scriptblock]$Mutate,
         [Parameter(Mandatory)][string]$NowIso,
-        [hashtable]$Io = $null
+        [hashtable]$Io = $null,
+        [int]$LockTimeoutMs = 10000
     )
     if ($null -eq $Io) { $Io = New-InflightLedgerIo }
     $events = @()
+    $lock = $null
+    try { $lock = Open-InflightWriterLock -Path $Path -TimeoutMs $LockTimeoutMs } catch { $lock = $null }
+    if ($null -eq $lock) { return @{ ok = $false; error = 'conductor-inflight.lock not acquired (another writer holds it)'; events = $events } }
+    try {
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         $tmp = $null
         try {
@@ -142,6 +168,8 @@ function Update-InflightLedger {
         }
     }
     return @{ ok = $false; error = 'conductor-inflight.json changed twice under the update'; events = $events }
+    }
+    finally { $lock.Dispose() }
 }
 
 # At the start of every tick, before any candidate is looked at: create a MISSING ledger holding the

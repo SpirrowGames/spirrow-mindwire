@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .inflight_lock import inflight_lock, unique_tmp
 from .recover_verdict import CONDUCTOR_INFLIGHT_FILENAME
 from .remote_dispatch_ledger import RemoteDispatch, RemoteDispatchLedger
 
@@ -41,7 +42,7 @@ def _add_inflight_row(state_dir: Path, run_id: str, row: dict[str, Any]) -> None
     if run_id in data:
         raise ValueError(f"{path}: run_id {run_id!r} already has a row")
     data[run_id] = row
-    tmp = path.with_suffix(".json.tmp")
+    tmp = unique_tmp(path)
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -58,6 +59,11 @@ def record_dispatch(
     """Return the ``before_create`` hook that records ledger entry then inflight row."""
 
     def hook(request_id: str) -> None:
+        # Both writes under the shared writer lock (objection 4; see .inflight_lock).
+        with inflight_lock(state_dir):
+            _record(request_id)
+
+    def _record(request_id: str) -> None:
         RemoteDispatchLedger(state_dir).add(RemoteDispatch(run_id, executor, thread_id, request_id))
         _add_inflight_row(
             state_dir,

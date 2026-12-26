@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .inflight_lock import inflight_lock, unique_tmp
 from .recover_verdict import CONDUCTOR_INFLIGHT_FILENAME
 from .remote import TurnRequestClient, completed_with_claim_token
 from .remote_dispatch_ledger import (
@@ -60,7 +61,7 @@ def _drop_inflight_row(state_dir: Path, dispatch: RemoteDispatch) -> bool:
     if not isinstance(key, str) or key.partition("/")[2] != dispatch.thread_id:
         return False
     del data[dispatch.run_id]
-    tmp = path.with_suffix(".json.tmp")
+    tmp = unique_tmp(path)
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
     return True
@@ -83,8 +84,13 @@ async def recover_completed(state_dir: Path, client: TurnRequestClient) -> list[
             continue
         if row is None or not completed_with_claim_token(row):
             continue
-        if not _drop_inflight_row(state_dir, dispatch):
+        # Both removals under the shared writer lock (objection 4); a lock timeout keeps the run.
+        try:
+            with inflight_lock(state_dir):
+                if not _drop_inflight_row(state_dir, dispatch):
+                    continue
+                ledger.remove(dispatch.run_id)
+        except (TimeoutError, RemoteLedgerUnreadableError):
             continue
-        ledger.remove(dispatch.run_id)
         recovered.append(dispatch.run_id)
     return recovered
