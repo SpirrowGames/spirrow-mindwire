@@ -511,17 +511,21 @@ old_rule_map:
   OLD-NEXT-TOKEN: "retired as input: compared and logged only (msg-12137 §4)"
   OLD-ABSENT-TO-HUMAN: T-UNKNOWN
   OLD-SELF-HANDOFF: "retired as a rule: the next actor comes from the row, not from NEXT (D-2/D-3), so a NEXT naming its own author selects nothing; it is logged as a NEXT disagreement (EV-AUDIT-ROW, msg-12137 §4). Loop limits stay with T-RESOURCE-STALL."
-  OLD-CONTINUE: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
+  OLD-CONTINUE:
+    maps_to: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
+    switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
   OLD-STOP-DONE: "T-POST-MERGE-DONE for PR threads (input EV-MAGICKIT-RESULT, turn C9). The `STOP: done` body line is retired as an input (D-3). A thread with no PR that finishes has no row yet: it falls to T-UNKNOWN (fail-closed) — still pending."
   OLD-BLOCKED-ON: T-WAIT-ARM + T-WAIT-FIRED
-  OLD-HUMAN-TASK: "T-UNKNOWN until a structured work-by-hand field exists (the three-line body form is retired as an input, D-3). It stops at a person as today; only the hold kind differs (unknown_evidence instead of operator work) — a D-6 replay difference to classify."
-  OLD-CONTROL-STATE: pending
+  OLD-HUMAN-TASK:
+    maps_to: "T-UNKNOWN until a structured work-by-hand field exists (the three-line body form is retired as an input, D-3). It stops at a person as today; only the hold kind differs (unknown_evidence instead of operator work) — a D-6 replay difference to classify."
+    switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
+  OLD-CONTROL-STATE: "T-RESOURCE-STALL for hold and for an unreadable control state (the failsafe stays hold); EV-RESOURCE-FACT does not list control_state as an issuer yet, so this stays verified:false. supervised: T-DESIGN-GO is not taken and the go falls to T-UNKNOWN, i.e. a person, as today's REDIRECT (turn C11 draft, proposer to confirm)."
   OLD-STALL: T-RESOURCE-STALL
   OLD-SPAWN-REFUSED: T-RESOURCE-STALL
-  OLD-TERMINAL-STOPS: pending
+  OLD-TERMINAL-STOPS: "retired as a separate rule: awaiting_human and stalled are explicit states, and no row leaves them without a new input (T-HUMAN-RULING-RESUME, a head change, or the limit lifted), so the same head is not re-dispatched (D-4). The SKIP-until-head-moves memo is replaced by the state itself (turn C11 draft)."
   OLD-NO-PROGRESS: T-RESOURCE-STALL (pending)
   OLD-CONTINUE-CAP: pending
-  OLD-NONTERMINAL-RETRY: pending
+  OLD-NONTERMINAL-RETRY: "CI_WAIT -> T-MERGE-CI-PENDING (the CI wait state). RESUME_RETRY, SLICE_END, BUDGET_YIELD, BUDGET_CUT, SUMMON_YIELD: retired as transitions — they end a dispatch without a stage change, so the same row is evaluated again on the next tick; repetition stays bounded by T-RESOURCE-STALL (OLD-STALL) (turn C11 draft)."
   OLD-MERGE-WAIT: T-MERGE-ELIGIBLE-HUMAN
   OLD-PR-SETTLED: pending
   OLD-UNSPAWNABLE-TARGET: T-UNKNOWN (pending)

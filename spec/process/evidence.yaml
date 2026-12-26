@@ -135,16 +135,25 @@ kinds:
       use: chatroom_close_thread for T-POST-MERGE-DONE / T-CLOSE-REFUSED (msg-14018 DECIDED).
     issuance: >-
       The call, then a chatroom_get_thread read-back. Contract as already implemented in
-      src/spirrow_mindwire/pr_review_sweep/phase2.py (attempt_close; module rule 1) and
-      gate_bootstrap.close_alert: the outcome is decided by the read-back `status`, never by the
-      error. Fields: `status` of the read-back; `error_type` and message of the call (recorded
-      verbatim, not interpreted).
+      src/spirrow_mindwire/pr_review_sweep/phase2.py (attempt_close L406-428, read_status
+      L393-403) and gate_bootstrap.close_alert. Inputs to the outcome: whether the call raised,
+      and the read-back (readable or not; its `status`). Not an input: the content of the
+      error. `error_type` and message are recorded verbatim, never interpreted (turn C11,
+      msg-14091: corrects the earlier "status only" wording).
     verification: >-
-      closed   = read-back readable AND status == "resolved" (whether or not the call raised).
-      refused  = call raised AND read-back readable AND status != "resolved".
-      unknown  = read-back failed or unparseable -> D-5 (T-UNKNOWN), not refused (Einstein
-      msg-14019 advisory 1). Note: phase2.py today folds `unknown` into REFUSED; the new table
-      separates them, which is a D-6 replay difference to classify.
+      Every combination (turn C11, msg-14091 / Einstein msg-14090 advisory 1). "read failed" =
+      read_status returns None: the get_thread call raised, or thread / status is not a
+      string. Today's code is the phase2.py result unless noted.
+    outcome_table:
+      - {call: no_exception, readback: status_resolved,  today: CLOSED,  new: closed}
+      - {call: no_exception, readback: status_other,     today: "REFUSED (phase2); close_alert returns closed without reading back", new: unknown, why: "the two existing callers disagree; not decided by code -> D-5"}
+      - {call: no_exception, readback: read_failed,      today: "REFUSED (phase2); close_alert returns closed without reading back", new: unknown, why: "close not confirmed -> D-5"}
+      - {call: raised,       readback: status_resolved,  today: CLOSED,  new: closed}
+      - {call: raised,       readback: status_other,     today: REFUSED, new: refused}
+      - {call: raised,       readback: read_failed,      today: "REFUSED (phase2); close_alert raises GateBootstrapCloseError", new: unknown, why: "close not confirmed -> D-5"}
+    rows: >-
+      closed -> T-POST-MERGE-DONE; refused -> T-CLOSE-REFUSED; unknown -> T-UNKNOWN. refused only
+      when the call raised AND the read-back confirmed status != "resolved" (msg-14091).
     target: [project, thread]
     expiry: a newer read-back of the same thread supersedes it
     on_missing: awaiting_human(unknown_evidence)
@@ -246,6 +255,10 @@ s0_checks:
       policy.is_naysayer(m.author)), so it is not a structured verdict either. The return paths
       (implementer `not applied`, naysayer `Conditions-aborted:`) are NOT added to request ①:
       they go to the human (T-CONDITIONS-RETURN, msg-13911 Obj-10-2 cut).
+    switch_blocker:
+      members: "derived — every old_rule_map entry in transitions.yaml carrying `switch_blocker: SC-1`; ids are not listed here (msg-14094)"
+      needs: structured records of CONTINUE and HUMAN-TASK (msg-14089 DECIDED), in request ①
+      released: false
     request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-13710, request: '1', note: 'tracked in this thread (msg-13712 Obj-7-1); replace with the dedicated thread id once Fermi opens one'}
   - id: SC-1b
     question: Is there a structured record of an advisory disposition (address / waive)? (#683)
@@ -311,3 +324,8 @@ s0_checks:
     source_kind: free_text_history  # an agent's report body. Used only as a historical
       # source for classifying a past case in the replay; it is not a transition input, so
       # D-3 (structured inputs only) does not apply to it (msg-13774).
+
+# D-6 replay: every difference is classified one by one as new_table_gap or past_malfunction
+# (msg-12037 D-6). No other class value exists. Notes below are per-difference context only.
+replay_notes:
+  - {difference: "close outcome unknown (read-back failed or not confirmed) recorded by today's code as REFUSED; new table sends it to T-UNKNOWN", class: null, note: "the new table separates unknown from refused on purpose (EV-MAGICKIT-RESULT outcome_table); classify each case at replay with its own basis, proposer's expectation past_malfunction (msg-14091); switch waits while any case is unclassified"}
