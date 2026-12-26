@@ -58,25 +58,97 @@ function Join-LaunchPermission {
     return ($ExistingAllowed -and [bool]$Verdict.Allowed)
 }
 
-# [executor_pool].executor_recover from the mindwire.toml at $ConfigPath. $false when the file or
-# the key is absent. Throws on a value other than the literals true/false, or on the key written
-# outside an [executor_pool] table header (a dotted key the line reader would otherwise miss).
-function Get-ExecutorRecoverEnabled {
-    param([string]$ConfigPath)
-    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $false }
-    $section = ''
-    $enabled = $false
-    foreach ($line in [System.IO.File]::ReadAllLines($ConfigPath)) {
-        if ($line -match '^\s*\[([^\]]+)\]\s*(#.*)?$') { $section = $Matches[1].Trim(); continue }
-        if ($line -notmatch 'executor_recover') { continue }
-        if ($line -match '^\s*#') { continue }
-        if ($section -ne 'executor_pool' -or $line -notmatch '^\s*executor_recover\s*=') {
-            throw "executor_recover in $ConfigPath is not a plain key of the [executor_pool] table; fix the config by hand."
-        }
-        if ($line -cmatch '^\s*executor_recover\s*=\s*(true|false)\s*(#.*)?$') { $enabled = ($Matches[1] -ceq 'true') }
-        else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
+# Strip one TOML line to its code: comments dropped, string values replaced by S (key strings are
+# kept raw so a quoted key stays visible). $State.ml carries an open multi-line string between
+# lines. Returns @{ code; eq } where eq is the index of the first '=' outside strings, or -1.
+function ConvertTo-TomlLineCode {
+    param([string]$Line, [hashtable]$State)
+    $sb = [System.Text.StringBuilder]::new()
+    $eq = -1
+    $i = 0
+    $n = $Line.Length
+    if ($State.ml) {
+        $end = $Line.IndexOf($State.ml)
+        if ($end -lt 0) { return @{ code = ''; eq = -1 } }
+        $i = $end + 3
+        $State.ml = $null
+        $null = $sb.Append('S')
     }
-    return $enabled
+    while ($i -lt $n) {
+        $c = $Line[$i]
+        if ($c -eq '#') { break }
+        if ($c -eq '"' -or $c -eq "'") {
+            $q3 = ([string]$c) * 3
+            if ($i + 3 -le $n -and $Line.Substring($i, 3) -eq $q3) {
+                $end = $Line.IndexOf($q3, $i + 3)
+                $null = $sb.Append('S')
+                if ($end -lt 0) { $State.ml = $q3; break }
+                $i = $end + 3
+                continue
+            }
+            $j = $i + 1
+            while ($j -lt $n) {
+                if ($c -eq '"' -and $Line[$j] -eq '\') { $j += 2; continue }
+                if ($Line[$j] -eq $c) { break }
+                $j++
+            }
+            $stop = [Math]::Min($j + 1, $n)
+            if ($eq -lt 0) { $null = $sb.Append($Line.Substring($i, $stop - $i)) } else { $null = $sb.Append('S') }
+            $i = $stop
+            continue
+        }
+        if ($c -eq '=' -and $eq -lt 0) { $eq = $sb.Length }
+        $null = $sb.Append($c)
+        $i++
+    }
+    return @{ code = $sb.ToString(); eq = $eq }
+}
+
+# [executor_pool].executor_recover from the mindwire.toml at $ConfigPath: 'on', 'off', or
+# 'ambiguous'. 'off' when the file is absent or nothing in it can be that key; comments and
+# string values never count (PR-gate round 1, obj 3). 'ambiguous' when a key, table header or
+# value could spell the key in a way this reader does not decode — a quoted or escaped key at
+# the top level or in [executor_pool], a dotted key, an inline table (obj 2); the sweep then
+# lets the Python loader decide. Throws when the plain key carries anything but true/false.
+# Pinned by tests/Test-ExecutorRecoverGate.ps1 and
+# tests/test_executor_pool_config.py::test_executor_recover_reads_like_the_sweep.
+function Get-ExecutorRecoverSetting {
+    param([string]$ConfigPath)
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return 'off' }
+    $state = @{ ml = $null }
+    $section = ''
+    $result = 'off'
+    $ambiguous = $false
+    foreach ($line in [System.IO.File]::ReadAllLines($ConfigPath)) {
+        $r = ConvertTo-TomlLineCode -Line $line -State $state
+        $code = $r.code
+        if (-not $code.Trim()) { continue }
+        if ($r.eq -lt 0 -and $code -match '^\s*\[\[?(?<h>.*?)\]\]?\s*$') {
+            $h = $Matches.h
+            if ($h -match '["''\\]') { $section = '?' } else { $section = ($h -replace '\s*\.\s*', '.').Trim() }
+            continue
+        }
+        if ($r.eq -lt 0) {
+            if ($code -match 'executor_recover') { $ambiguous = $true }
+            continue
+        }
+        $key = $code.Substring(0, $r.eq).Trim()
+        $value = $code.Substring($r.eq + 1).Trim()
+        $relevant = $section -in @('', 'executor_pool', '?')
+        if ($value -match 'executor_recover') { $ambiguous = $true; continue }
+        if ($section -eq 'executor_pool' -and $key -ceq 'executor_recover') {
+            if ($value -ceq 'true') { $result = 'on' }
+            elseif ($value -ceq 'false') { $result = 'off' }
+            else { throw "[executor_pool].executor_recover in $ConfigPath is not the literal true or false; fix the config by hand." }
+            continue
+        }
+        if (-not $relevant) { continue }
+        if ($key -match '["''\\]') { $ambiguous = $true; continue }
+        if ($section -eq '' -and ($key -replace '\s*\.\s*', '.') -match '^executor_pool(\.|$)') { $ambiguous = $true; continue }
+        if ($section -eq '?' -and $key -match 'executor_recover') { $ambiguous = $true; continue }
+    }
+    if ($ambiguous) { return 'ambiguous' }
+    return $result
 }
 
 # One tick's executor-recover gate. Off: the CLI is not run and the launch is allowed (Called=$false).
@@ -89,12 +161,12 @@ function Invoke-ExecutorRecoverGate {
         [int]$TimeoutSeconds = 60,
         [Parameter(Mandatory)][scriptblock]$Invoke
     )
-    try { $on = Get-ExecutorRecoverEnabled -ConfigPath $ConfigPath }
+    try { $setting = Get-ExecutorRecoverSetting -ConfigPath $ConfigPath }
     catch {
         return [pscustomobject]@{ Allowed = $false; Reason = 'config-unreadable'; Called = $false
             LogLine = 'executor-recover-stop reason=config-unreadable' }
     }
-    if (-not $on) { return [pscustomobject]@{ Allowed = $true; Reason = $null; Called = $false; LogLine = $null } }
+    if ($setting -eq 'off') { return [pscustomobject]@{ Allowed = $true; Reason = $null; Called = $false; LogLine = $null } }
     $cliArgs = @('-m', 'spirrow_mindwire.cli', 'executor-recover', '--state-dir', $StateDir)
     if ($ConfigPath) { $cliArgs += @('--config', $ConfigPath) }
     $r = & $Invoke $cliArgs $TimeoutSeconds 'executor-recover'
@@ -103,7 +175,9 @@ function Invoke-ExecutorRecoverGate {
             LogLine = 'executor-recover-stop reason=probe-failed' }
     }
     $out = @("$($r.stdout)" -split "`r?`n")
+    # 'ambiguous' defers to the Python loader: its not_configured is then the answer, not a mismatch.
     if ([int]$r.code -eq 0 -and ($out -match 'not_configured')) {
+        if ($setting -eq 'ambiguous') { return [pscustomobject]@{ Allowed = $true; Reason = $null; Called = $true; LogLine = $null } }
         return [pscustomobject]@{ Allowed = $false; Reason = 'config-mismatch'; Called = $true
             LogLine = 'executor-recover-stop reason=config-mismatch' }
     }

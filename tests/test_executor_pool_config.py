@@ -261,3 +261,19 @@ def test_executor_recover_reads_like_the_sweep(
             _load(tmp_path, body)
     else:
         assert _load(tmp_path, body).executor_pool.executor_recover is expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('"executor\\u005frecover" = true\n', True),
+        ("'executor_recover' = true\n", True),
+    ],
+)
+def test_escaped_or_quoted_key_is_decoded_by_python(
+    tmp_path: Path, body: str, expected: bool
+) -> None:
+    """PR-gate round 1, obj 2/3: the spellings tests/Test-ExecutorRecoverGate.ps1 reads as
+    'ambiguous' (and so hands to this loader) are decoded here as the key, on."""
+    full = '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL + body
+    assert _load(tmp_path, full).executor_pool.executor_recover is expected

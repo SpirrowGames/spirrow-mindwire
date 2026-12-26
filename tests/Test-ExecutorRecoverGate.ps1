@@ -55,7 +55,11 @@ try {
     foreach ($case in @(
             @{ n = 'no config file'; body = $null },
             @{ n = 'no key'; body = "[executor_pool]`nmagickit_url = `"http://x`"`n" },
-            @{ n = 'key false'; body = "[executor_pool]`nexecutor_recover = false # off`n" })) {
+            @{ n = 'key false'; body = "[executor_pool]`nexecutor_recover = false # off`n" },
+            @{ n = 'inline comment names the key'; body = "schema_version = 1 # executor_recover remains disabled`n" },
+            @{ n = 'string value names the key'; body = "[executor_pool]`nnote = `"executor_recover = true`"`n" },
+            @{ n = 'multi-line string names the key'; body = "note = `"`"`"`nexecutor_recover = true`n`"`"`"`n[executor_pool]`nmagickit_url = `"http://x`"`n" },
+            @{ n = 'key in another table'; body = "[executors.x]`nexecutor_recover = true`n" })) {
         if ($null -eq $case.body) { Remove-Item -LiteralPath $cfg -ErrorAction SilentlyContinue } else { Set-Content -LiteralPath $cfg -Value $case.body -NoNewline }
         $calls.Clear()
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
@@ -81,11 +85,26 @@ try {
     $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
     Check 'ON but CLI reads off (not_configured): no launch' ((-not $g.Allowed) -and $g.Reason -eq 'config-mismatch') $g.LogLine
 
-    foreach ($bad in @("[executor_pool]`nexecutor_recover = `"true`"`n", "[executor_pool]`nexecutor_recover = True`n", "executor_pool.executor_recover = true`n")) {
+    foreach ($bad in @("[executor_pool]`nexecutor_recover = `"true`"`n", "[executor_pool]`nexecutor_recover = True`n")) {
         Set-Content -LiteralPath $cfg -Value $bad -NoNewline
         $calls.Clear()
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '')
         Check "unreadable setting is a stop, not off: $($bad.Trim() -replace "`n", ' / ')" ((-not $g.Allowed) -and $g.Reason -eq 'config-unreadable' -and $calls.Count -eq 0)
+    }
+
+    # PR-gate round 1, obj 2: spellings this reader does not decode defer to the Python loader.
+    foreach ($amb in @("[executor_pool]`n`"executor\u005frecover`" = true`n", "executor_pool.executor_recover = true`n",
+            "executor_pool = { executor_recover = true }`n", "[`"executor_pool`"]`nexecutor_recover = true`n",
+            "[executor_pool]`n'executor_recover' = true`n")) {
+        Set-Content -LiteralPath $cfg -Value $amb -NoNewline
+        Check "ambiguous reads as ambiguous: $($amb.Trim() -replace "`n", ' / ')" ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'ambiguous')
+        $calls.Clear()
+        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
+        Check "ambiguous runs the CLI and its exit 10 stops: $($amb.Trim() -replace "`n", ' / ')" ($calls.Count -eq 1 -and -not $g.Allowed)
+        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 3 'boom')
+        Check "ambiguous with a failing CLI stops" (-not $g.Allowed)
+        $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
+        Check "ambiguous and Python reads off: launch allowed" ($g.Allowed -and $g.Called)
     }
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
