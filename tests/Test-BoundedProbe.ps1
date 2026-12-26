@@ -466,7 +466,10 @@ exit 3
     # +1 for Get-OperatorWorkMaterial (same thread, PR-3): -m spirrow_mindwire.decision_request.
     # operator_material for the operator-work material PUT, only while
     # MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on; no -UvOptions, like Get-JevMaterial.
-    Check 'thirty-eight helper call sites in the sweep script' 38 $helperCalls.Count
+    # +1 for the executor-recover gate (ADR-2026-10-09-23 4c-3b): the -Invoke scriptblock handed to
+    # Invoke-ExecutorRecoverGate once per tick before the candidate loop, run only when
+    # [executor_pool].executor_recover is on; -m spirrow_mindwire.cli executor-recover; no -UvOptions.
+    Check 'thirty-nine helper call sites in the sweep script' 39 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count

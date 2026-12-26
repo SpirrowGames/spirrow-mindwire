@@ -60,6 +60,7 @@ from typing import Any, Literal, Protocol, get_args
 
 from ..magickit.client import ThreadResolvedError
 from ..source_marker import append_executor_marker
+from .remote_dispatch import forget_dispatch, record_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +259,29 @@ class RequestRow:
     status: str
     result: Mapping[str, Any] | None = None
     reject_reason: str | None = None
+    #: Magickit's stored row state (``done`` for a completed row) and its ``completion_auth``
+    #: column, both kept exactly as decoded from JSON (any type) so that
+    #: :func:`completed_with_claim_token` can judge them strictly.
+    state: Any = None
+    completion_auth: Any = None
+
+
+def completed_with_claim_token(row: RequestRow) -> bool:
+    """Whether ``row`` may ground an automatic recovery: its ``state`` is ``"done"`` and its
+    ``completion_auth`` is the ``str`` ``"token"`` exactly (msg-13354 §1).
+
+    ``completion_auth='token'`` shows only that the completion carried that claim's token, not
+    who the executor is (Magickit D5). Every other value — ``None``, a missing field, ``True``,
+    ``"TOKEN"``, ``"token "``, ``""``, ``1``, or ``"token"`` on a row that is not ``done`` —
+    answers ``False``. Pinned by
+    ``tests/test_executor_remote_magickit.py::test_completed_with_claim_token_is_strict``.
+    """
+    return (
+        type(row.state) is str
+        and row.state == "done"
+        and type(row.completion_auth) is str
+        and row.completion_auth == "token"
+    )
 
 
 WithdrawOutcome = Literal["withdrawn", "claimed", "completed"]
@@ -455,11 +479,27 @@ class RemoteTurnDriver:
     ) -> StepOutcome:
         """Save ``creating`` first, then create (v3 §1). A save that fails raises before any
         request exists (fail-closed). An unanswered create stays ``creating``; the next tick's
-        :meth:`step` withdraws it."""
+        :meth:`step` withdraws it.
+
+        Before anything is saved or sent, the driver itself records the dispatch (4c-3b, PR #761
+        gate round 2 objection 1): :func:`.remote_dispatch.record_dispatch` writes the
+        ``remote-dispatch-ledger.json`` entry, then the ``conductor-inflight.json`` row
+        (``transport=remote``), keyed by the minted request id as the run id. There is no way to
+        start a turn without it. If recording fails, nothing is saved and no request is created.
+        Pinned by ``tests/test_executor_remote_dispatch.py::test_every_start_records_before_create``
+        and ``tests/test_executor_remote_dispatch.py::test_record_failure_sends_no_request``."""
         if self._store.load() is not None:
             raise RuntimeError("a remote turn is already in flight; step it first")
+        request_id = self._new_id()
+        record_dispatch(
+            self._store.path.parent,
+            run_id=request_id,
+            project=project,
+            thread_id=thread_id,
+            executor=executor,
+        )(request_id)
         rec = InflightRemote(
-            request_id=self._new_id(),
+            request_id=request_id,
             project=project,
             thread_id=thread_id,
             executor=executor,
@@ -487,11 +527,14 @@ class RemoteTurnDriver:
                 # executor is reserved (D13), an ordinary resource wait. Pinned by
                 # tests/test_executor_remote.py::test_reserved_executor_clears_and_reselects.
                 self._store.save(None)
+                self._forget(rec)
                 return Reselect(f"executor {executor} is reserved (D13)")
             if exc.error == "request_id_mismatch":
                 # The id is another request's: park, so no tick withdraws, polls or acks it.
                 # Pinned by
                 # tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws.
+                # Nothing of ours was created, so this dispatch's records are dropped too.
+                self._forget(rec)
                 return await self._finish(
                     rec,
                     "parked",
@@ -508,6 +551,14 @@ class RemoteTurnDriver:
             raise
         self._store.save(replace(rec, state="sent"))
         return Pending(f"request {rec.request_id} sent to {executor}")
+
+    def _forget(self, rec: InflightRemote) -> None:
+        forget_dispatch(
+            self._store.path.parent,
+            run_id=rec.request_id,
+            project=rec.project,
+            thread_id=rec.thread_id,
+        )
 
     async def step(self) -> StepOutcome:
         rec = self._store.load()

@@ -210,6 +210,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .executor_pool.executor_tick_cli import add_arguments as add_executor_tick_arguments
 
     add_executor_tick_arguments(xt)
+    xr = sub.add_parser(
+        "executor-recover",
+        help="ADR-23 4c-3b: exit 10 + stop-reason= line if a run may be in flight; no-op if off",
+    )
+    from .executor_pool.executor_recover_cli import add_arguments as add_executor_recover_arguments
+
+    add_executor_recover_arguments(xr)
     return parser
 
 
@@ -351,6 +358,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .executor_pool.executor_tick_cli import run as run_executor_tick
 
         raise SystemExit(run_executor_tick(args))
+    if args.command == "executor-recover":
+        from .executor_pool.executor_recover_cli import run as run_executor_recover
+
+        raise SystemExit(run_executor_recover(args))
     raise SystemExit(2)  # unreachable: argparse rejects anything else
 
 

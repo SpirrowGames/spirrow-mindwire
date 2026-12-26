@@ -70,7 +70,9 @@ def test_remote_row_is_read_with_a_magickit_url(tmp_path: Path) -> None:
     s = _load(
         tmp_path,
         '[executors.sg-proof-dev-01]\ntransport = "remote"\ncapabilities = ["ue"]\n'
-        'projects = ["spirrow-playproof"]\n' + _POOL + 'magickit_url = "http://mk:8000"\n',
+        'projects = ["spirrow-playproof"]\n'
+        + _POOL
+        + 'magickit_url = "http://mk:8000"\nexecutor_recover = true\n',
     )
     assert s.executors["sg-proof-dev-01"].transport == "remote"
     assert s.executor_pool.magickit_url == "http://mk:8000"
@@ -83,6 +85,30 @@ def test_remote_row_without_a_magickit_url_is_refused(tmp_path: Path) -> None:
             '[executors.sg-proof-dev-01]\ntransport = "remote"\n'
             'projects = ["spirrow-playproof"]\n' + _POOL,
         )
+
+
+@pytest.mark.parametrize("recover", [None, "false"])
+def test_remote_row_without_executor_recover_is_refused(
+    tmp_path: Path, recover: str | None
+) -> None:
+    """msg-12683 Obj-24-1: remote with recover OFF is refused at load, with no value echoed."""
+    line = "" if recover is None else f"executor_recover = {recover}\n"
+    with pytest.raises(ValueError, match="executor_recover") as err:
+        _load(
+            tmp_path,
+            '[executors.sg-proof-dev-01]\ntransport = "remote"\n'
+            'projects = ["spirrow-playproof"]\n'
+            + _POOL
+            + 'magickit_url = "http://mk:8000"\n'
+            + line,
+        )
+    assert "mk:8000" not in str(err.value)
+
+
+def test_local_only_ledger_with_recover_off_is_read(tmp_path: Path) -> None:
+    """INV-0: no remote row, recover OFF — read as before."""
+    s = _load(tmp_path, '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL)
+    assert s.executor_pool.executor_recover is False
 
 
 def test_remote_row_with_empty_projects_is_refused(tmp_path: Path) -> None:
@@ -216,3 +242,69 @@ def test_executor_local_name_must_fit_the_url_with_a_magickit_url(name: str) -> 
         ExecutorLocalConfig(name=name, projects={"p": "p"}, magickit_url="http://mk:8000")
     # Without a URL the name never becomes a path segment: stdout reporting is unchanged (INV-0).
     assert ExecutorLocalConfig(name=name, projects={"p": "p"}).name == name
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("true", True), ("false", False), ('"true"', None), ("True", None)],
+)
+def test_executor_recover_reads_like_the_sweep(
+    tmp_path: Path, value: str, expected: bool | None
+) -> None:
+    """Thread msg-13988 Einstein advisory 1: the same examples tests/Test-ExecutorRecoverGate.ps1
+    feeds Get-ExecutorRecoverEnabled read the same way here — the literals true/false as bools,
+    anything else refused (``None``), so neither side reads "off" where the other reads "on"."""
+    body = '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL + f"executor_recover = {value}\n"
+    if expected is None:
+        # A TOML parse error (True) or a ValidationError ("true").
+        with pytest.raises(ValueError):
+            _load(tmp_path, body)
+    else:
+        assert _load(tmp_path, body).executor_pool.executor_recover is expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('"executor\\u005frecover" = true\n', True),
+        ("'executor_recover' = true\n", True),
+        ('"executor_\\U00000072ecover" = true\n', True),
+    ],
+)
+def test_escaped_or_quoted_key_is_decoded_by_python(
+    tmp_path: Path, body: str, expected: bool
+) -> None:
+    """PR-gate round 1, obj 2/3 and round 2, obj 3: the spellings
+    tests/Test-ExecutorRecoverGate.ps1 decodes as the key and reads 'on' (keeping its mismatch
+    check) are decoded here as the key, on."""
+    full = '[executors.sg-tomtebo-01]\nprojects = ["p"]\n' + _POOL + body
+    assert _load(tmp_path, full).executor_pool.executor_recover is expected
+
+
+@pytest.mark.parametrize(
+    "projects",
+    ['["""a\\"""b"""]', '["""p"""]'],
+)
+def test_escaped_triple_quote_before_enabled_setting(tmp_path: Path, projects: str) -> None:
+    """PR #761 gate round 2, obj 2: the fixtures tests/Test-ExecutorRecoverGate.ps1 reads as
+    'on' — an escaped quote inside a multi-line basic string does not close it — read on here."""
+    body = f"[executors.sg-tomtebo-01]\nprojects = {projects}\n\n" + _POOL
+    body += "executor_recover = true\n"
+    assert _load(tmp_path, body).executor_pool.executor_recover is True
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("executor_pool = { executor_recover = false }\n", False),
+        ("executor_pool = {}\n", False),
+        ("executor_pool = { executor_recover = true }\n", True),
+    ],
+)
+def test_simple_inline_table_reads_like_the_sweep(
+    tmp_path: Path, body: str, expected: bool
+) -> None:
+    """PR #761 gate round 3, obj 2: the simple inline tables tests/Test-ExecutorRecoverGate.ps1
+    decodes itself (explicit false and ``{}`` off without the CLI, true on) read the same here."""
+    pool = _load(tmp_path, body).executor_pool
+    assert (pool.executor_recover if pool is not None else False) is expected

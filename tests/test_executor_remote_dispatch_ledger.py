@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from spirrow_mindwire.executor_pool import remote_dispatch_ledger as rdl
+from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
+    RemoteDispatch,
+    RemoteDispatchLedger,
+    RemoteLedgerUnreadableError,
+)
+
+D1 = RemoteDispatch(run_id="r1", executor="sg-proof-dev-01", thread_id="T-a", request_id="q1")
+D2 = RemoteDispatch(run_id="r2", executor="sg-voxel-dev-01", thread_id="T-b")
+
+
+def test_missing_file_is_empty(tmp_path: Path) -> None:
+    assert RemoteDispatchLedger(tmp_path).load() == []
+
+
+def test_add_and_remove_round_trip_and_file_is_kept(tmp_path: Path) -> None:
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(D1)
+    led.add(D2)
+    assert RemoteDispatchLedger(tmp_path).load() == [D1, D2]
+    led.remove("r1")
+    led.remove("r2")
+    assert led.load() == []
+    assert led.path.exists()
+
+
+def test_duplicate_run_id_is_refused(tmp_path: Path) -> None:
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(D1)
+    with pytest.raises(ValueError):
+        led.add(D1)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not json",
+        "[" * 5000 + "]" * 5000,
+        json.dumps({"version": 2, "dispatches": []}),
+        json.dumps({"version": True, "dispatches": []}),
+        json.dumps({"version": 1.0, "dispatches": []}),
+        json.dumps({"version": 1}),
+        json.dumps({"version": 1, "dispatches": {}}),
+        json.dumps({"version": 1, "dispatches": ["x"]}),
+        json.dumps({"version": 1, "dispatches": [{"run_id": "r", "executor": "e"}]}),
+        json.dumps(
+            {"version": 1, "dispatches": [{"run_id": "r", "executor": "e", "thread_id": 1}]}
+        ),
+        json.dumps(
+            {
+                "version": 1,
+                "dispatches": [{"run_id": "r", "executor": "e", "thread_id": "t", "request_id": 3}],
+            }
+        ),
+        json.dumps(
+            {
+                "version": 1,
+                "dispatches": [{"run_id": "r", "executor": "e", "thread_id": "t", "x": 1}],
+            }
+        ),
+        json.dumps(
+            {
+                "version": 1,
+                "dispatches": [
+                    {"run_id": "r", "executor": "e", "thread_id": "t"},
+                    {"run_id": "r", "executor": "e", "thread_id": "t"},
+                ],
+            }
+        ),
+    ],
+)
+def test_unreadable_ledger_raises(tmp_path: Path, body: str) -> None:
+    led = RemoteDispatchLedger(tmp_path)
+    led.path.write_text(body, encoding="utf-8")
+    with pytest.raises(RemoteLedgerUnreadableError):
+        led.load()
+    # add() must refuse too, so no request can follow an unreadable ledger
+    with pytest.raises(RemoteLedgerUnreadableError):
+        led.add(D1)
+    assert led.path.read_text(encoding="utf-8") == body
+
+
+def test_failed_save_leaves_previous_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(D1)
+    before = led.path.read_text(encoding="utf-8")
+
+    def boom(src: object, dst: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        led.add(D2)
+    assert led.path.read_text(encoding="utf-8") == before
+    assert led.load() == [D1]
+
+
+def test_stop_reason_spelling() -> None:
+    assert rdl.STOP_REASON_UNREADABLE == "remote-ledger-unreadable"

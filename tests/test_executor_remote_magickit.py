@@ -19,6 +19,7 @@ import pytest
 from spirrow_mindwire.executor_pool.remote import (
     TurnRequestConflictError,
     TurnRequestUnreachableError,
+    completed_with_claim_token,
 )
 from spirrow_mindwire.executor_pool.remote_magickit import (
     IDEMPOTENCY_KEY_REUSED,
@@ -179,6 +180,40 @@ def test_status_reads_result_and_404_is_none() -> None:
         "/v1/executor-pool/turn-requests/r1",
     )
     assert _run(_client(_answer(_Seen(), 404, {"error": "not_found"})).status("r1")) is None
+
+
+_MISSING = object()
+
+
+@pytest.mark.parametrize(
+    ("state", "auth", "expected"),
+    [
+        ("done", "token", True),
+        ("done", None, False),
+        ("done", _MISSING, False),
+        ("done", True, False),
+        ("done", "TOKEN", False),
+        ("done", "token ", False),
+        ("done", "", False),
+        ("done", 1, False),
+        ("claimed", "token", False),
+        ("queued", "token", False),
+        (_MISSING, "token", False),
+        (["done"], "token", False),
+    ],
+)
+def test_completed_with_claim_token_is_strict(state: Any, auth: Any, expected: bool) -> None:
+    """msg-13354 §1: only ``state == "done"`` with ``completion_auth`` the str ``"token"``
+    grounds an automatic recovery; every other value of the listed set does not."""
+    body = {**ROW, "status": "completed", "result": {"ok": True, "body": "b"}}
+    del body["state"]
+    if state is not _MISSING:
+        body["state"] = state
+    if auth is not _MISSING:
+        body["completion_auth"] = auth
+    row = _run(_client(_answer(_Seen(), 200, body)).status("r1"))
+    assert row is not None
+    assert completed_with_claim_token(row) is expected
 
 
 def test_ack_row_404_none_and_409_conflict() -> None:
