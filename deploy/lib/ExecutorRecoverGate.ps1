@@ -15,9 +15,8 @@
 # Exit 10 with no recognised reason, and any other non-zero exit, still stop the launch; their log
 # line names only the exit code (no command output is echoed, so no value can leak through it).
 #
-# Join with the sweep's existing launch permission is AND (Join-LaunchPermission): either one
-# refusing means no launch. deploy/run-conductor-scheduled.ps1 calls Invoke-ExecutorRecoverGate once
-# per tick, before its candidate loop.
+# deploy/run-conductor-scheduled.ps1 calls Invoke-ExecutorRecoverGate once per tick, before its
+# candidate loop, and skips every candidate when the verdict's Allowed is false.
 #
 # Off/on is read here, on the PS side, so that a broken CLI cannot stop launches on a host where
 # executor_recover is off (INV-0, thread msg-13988). Both sides read the same file: the sweep passes
@@ -51,11 +50,6 @@ function Get-ExecutorRecoverVerdict {
         return [pscustomobject]@{ Allowed = $false; Reason = $null; LogLine = "executor-recover-stop exit=10 reason=unrecognised" }
     }
     return [pscustomobject]@{ Allowed = $false; Reason = $null; LogLine = "executor-recover-stop exit=$ExitCode" }
-}
-
-function Join-LaunchPermission {
-    param([bool]$ExistingAllowed, $Verdict)
-    return ($ExistingAllowed -and [bool]$Verdict.Allowed)
 }
 
 # Strip one TOML line to its code: comments dropped, string values replaced by S (key strings are

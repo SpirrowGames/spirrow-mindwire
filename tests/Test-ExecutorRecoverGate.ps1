@@ -39,10 +39,6 @@ $v = Get-ExecutorRecoverVerdict -ExitCode 3 -Output @('stop-reason=marker-absent
 Check 'other non-zero exit logs only the exit code' ($v.LogLine -eq 'executor-recover-stop exit=3' -and $null -eq $v.Reason) $v.LogLine
 
 $stop = Get-ExecutorRecoverVerdict -ExitCode 10 -Output @('stop-reason=marker-corrupt')
-Check 'AND: both allow -> launch' (Join-LaunchPermission -ExistingAllowed $true -Verdict $ok)
-Check 'AND: recover stops -> no launch' (-not (Join-LaunchPermission -ExistingAllowed $true -Verdict $stop))
-Check 'AND: existing refuses -> no launch' (-not (Join-LaunchPermission -ExistingAllowed $false -Verdict $ok))
-Check 'AND: both refuse -> no launch' (-not (Join-LaunchPermission -ExistingAllowed $false -Verdict $stop))
 
 # --- Invoke-ExecutorRecoverGate: PS reads off/on; off never runs the CLI (msg-13988) -----------
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("erg-" + [guid]::NewGuid().ToString('N'))
@@ -64,7 +60,7 @@ try {
         $calls.Clear()
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')
         Check "OFF ($($case.n)): CLI not called" ($calls.Count -eq 0 -and -not $g.Called)
-        Check "OFF ($($case.n)): launch allowed" ($g.Allowed -and (Join-LaunchPermission -ExistingAllowed $true -Verdict $g))
+        Check "OFF ($($case.n)): launch allowed" ($g.Allowed -and $g.Allowed)
     }
 
     Set-Content -LiteralPath $cfg -Value "[executor_pool]`nexecutor_recover = true`n" -NoNewline
@@ -75,10 +71,10 @@ try {
     Check 'ON: CLI reads the same config file' ($argv -like "*executor-recover --state-dir $tmp --config $cfg*") $argv
 
     $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=inflight-row executor=sg-proof-dev-01 run_id=run-1')
-    Check 'ON exit 10: no launch' ((-not (Join-LaunchPermission -ExistingAllowed $true -Verdict $g)) -and $g.LogLine -eq 'executor-recover-stop reason=inflight-row executor=sg-proof-dev-01 run_id=run-1') $g.LogLine
+    Check 'ON exit 10: no launch' ((-not $g.Allowed) -and $g.LogLine -eq 'executor-recover-stop reason=inflight-row executor=sg-proof-dev-01 run_id=run-1') $g.LogLine
     foreach ($code in @(1, 2, -1)) {
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake $code 'boom')
-        Check "ON exit ${code}: no launch" (-not (Join-LaunchPermission -ExistingAllowed $true -Verdict $g)) $g.LogLine
+        Check "ON exit ${code}: no launch" (-not $g.Allowed) $g.LogLine
     }
     $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke { param($a, $t, $l) @{ code = $null; stdout = ''; timedOut = $true; error = $null } }
     Check 'ON timed out: no launch' ((-not $g.Allowed) -and $g.Reason -eq 'probe-failed')

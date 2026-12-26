@@ -8806,12 +8806,13 @@ try {
     Invoke-PrecedentsHealth -StateDir $slotStateDir
 
     # ADR-23 4c-3b: with [executor_pool].executor_recover on, `mindwire executor-recover` runs once
-    # per tick and any non-zero exit launches nothing this tick (AND with the existing permission).
+    # per tick and any non-zero exit launches nothing this tick (the candidate loop below skips every
+    # candidate; each candidate's own checks still apply when it is allowed).
     # Off (the default) the CLI is not run at all (INV-0). Pinned by tests/Test-ExecutorRecoverGate.ps1.
     $executorRecover = Invoke-ExecutorRecoverGate -ConfigPath $configPath -StateDir $slotStateDir `
         -TimeoutSeconds $PrEventAdvanceProbeTimeoutSeconds `
         -Invoke { param($a, $t, $l) Invoke-BoundedUvProbe -Arguments $a -TimeoutSeconds $t -Label $l }
-    $executorRecoverAllowed = Join-LaunchPermission -ExistingAllowed $true -Verdict $executorRecover
+    $executorRecoverAllowed = [bool]$executorRecover.Allowed
     if (-not $executorRecoverAllowed) { Write-Log "$($executorRecover.LogLine) (no launch this tick)" }
 
     foreach ($cand in $candidates) {
