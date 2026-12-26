@@ -91,6 +91,7 @@ from ..decider.annotation import (
     annotation_from_result,
     append_annotation,
 )
+from ..decider.etiquette_stage import EtiquetteDeps
 from ..decider.hook import (
     Decider,
     ThreadMessage,
@@ -860,6 +861,8 @@ class Conductor:
         launches_same_head: int = 0,
         launch_head_msg_id: str | None = None,
         tierc_gate: TierCGate | None = None,
+        etiquette_mode: str = "off",
+        etiquette_deps: Callable[[], EtiquetteDeps | None] | None = None,
         tierc_annotations_path: Path | None = None,
         retry_of: RetryOf | None = None,
         decisions_log_path: Path | None = None,
@@ -1045,6 +1048,12 @@ class Conductor:
         # gate bounces goes back to its author (``_enforce_tierc_gate``) — the one sanctioned
         # exception to D20 monotonicity, bounded by RETRY / fail-open (see :mod:`.tierc_gate`).
         self._tierc_gate = tierc_gate
+        # T-question-etiquette-obligations-and-jev step 2: ``[decider.tierc] etiquette`` and, when
+        # supplied, a per-turn factory for this tick's EtiquetteDeps (canonical text, runner, pass
+        # record). ``off`` passes nothing new to the hook, so the hook call is develop's
+        # (tests/test_etiquette_conductor.py::test_conductor_off_passes_develop_call).
+        self._etiquette_mode = etiquette_mode
+        self._etiquette_deps = etiquette_deps
         # Jev annotation (DECIDED 2e-2). ``None`` = nothing written (a bare Conductor, or a Decider
         # that is off / shadow). Written by ``_annotate_tierc`` only for a head that stops at the
         # human; display only — nothing reads it back into a stop, notice or route (D20).
@@ -2317,7 +2326,21 @@ class Conductor:
                 HoldRef(hold_id=h.hold_id, held_msg_id=h.held_msg_id, held_basis=h.held_basis)
                 for h in self._open_security_holds(messages)
             ],
+            **self._etiquette_hook_kwargs(),
         )
+
+    def _etiquette_hook_kwargs(self) -> dict[str, Any]:
+        """The etiquette arguments for :func:`run_tierc_hook`; empty under ``off``."""
+        if self._etiquette_mode == "off":
+            return {}
+        deps: EtiquetteDeps | None = None
+        if self._etiquette_deps is not None:
+            try:
+                deps = self._etiquette_deps()
+            except Exception:
+                # Fail-closed toward the human: no deps → row 3, existing delivery kept.
+                logger.warning("etiquette deps unavailable; row 3", exc_info=True)
+        return {"etiquette_mode": self._etiquette_mode, "etiquette": deps}
 
     async def _enforce_tierc_gate(
         self,

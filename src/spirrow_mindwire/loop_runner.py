@@ -1623,6 +1623,9 @@ def build_conductor(
             retry_of=retry_of,
             # Tier-C admission gate, enforced (DECIDED 2e-1b); ``None`` under mode="off".
             tierc_gate=tierc_gate,
+            # T-question-etiquette-obligations-and-jev step 2: the setting only. No deps factory is
+            # wired yet, so a non-off mode stops at D-3b row 3 and keeps the existing delivery.
+            etiquette_mode=dec_cfg.tierc.etiquette,
             # §2.6 decision log extraction (T-tier-c-admission-gate U4a): always wired, in every
             # [tierc_gate] mode — it records proposer / implementer choices, not gate decisions.
             decisions_log_path=resolve_tier_c_decisions_log_path(settings),

@@ -104,3 +104,47 @@ async def test_shadow_without_canonical_stops_at_row3(
     assert n == 1
     (pre,) = [r for r in rows if r.startswith("etiquette_precheck ")]
     assert " row=3 " in pre and "reason=canonical_unavailable" in pre and "action=deliver" in pre
+
+
+@pytest.mark.anyio
+async def test_stage_wired_logs_bounce_record(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from spirrow_mindwire.decider.etiquette_canonical import CanonicalText
+    from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt, PassRecord
+    from spirrow_mindwire.decider.etiquette_runner import EtiquetteRunner
+    from spirrow_mindwire.decider.etiquette_stage import EtiquetteDeps
+
+    canon = CanonicalText("d" * 40, "sd", "# T\n## 2. 手段の決め方\nbody\n")
+    content = json.dumps({"verdict": "violates", "requirement": "2. 手段の決め方", "span": "a"})
+
+    async def infer(messages: list[dict[str, str]]) -> dict[str, Any]:
+        return {
+            "choices": [{"message": {"content": content}}],
+            "lexora": {"backend": "light", "backend_type": "vllm"},
+        }
+
+    async def notify(text: str) -> None:
+        return None
+
+    deps = EtiquetteDeps(
+        tierc_mode="bounce",
+        tier="light",
+        runner=EtiquetteRunner(halt=EtiquetteHalt(tmp_path / "halt.json"), notify=notify),
+        infer=infer,
+        canonical=canon,
+        pass_record=PassRecord(tier="light", backend="light"),
+    )
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    dr_off, rows_off, _ = await _run(caplog, now=now)
+    dr, rows, n = await _run(caplog, now=now, etiquette_mode="bounce", etiquette=deps)
+    # The hook stays an observer: same decision and decider row; the stage row carries D-3k.
+    assert decision_result_to_dict(dr) == decision_result_to_dict(dr_off)
+    assert [r for r in rows if not r.startswith("etiquette_")] == rows_off
+    assert n == 1
+    (st,) = [r for r in rows if r.startswith("etiquette_stage ")]
+    assert " row=5 " in st and "action=bounce" in st
+    assert f"etiquette_commit={canon.commit}" in st and "requirement=2. 手段の決め方" in st

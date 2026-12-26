@@ -74,6 +74,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from spirrow_mindwire.decider.etiquette_stage import EtiquetteDeps, EtiquetteResult, run_etiquette
 from spirrow_mindwire.decider.etiquette_table import EtiquetteDisposition, precheck
 from spirrow_mindwire.decider.questions import HoldRef
 from spirrow_mindwire.decider.result import DecisionResult, decision_result_to_dict
@@ -539,6 +540,7 @@ async def run_tierc_hook(
     security_holds: Sequence[HoldRef] = (),
     etiquette_mode: str = "off",
     etiquette_halted: bool = False,
+    etiquette: EtiquetteDeps | None = None,
 ) -> DecisionResult | None:
     """Entry check → admission gate (compute-only) → evaluate + log. Never changes the routing.
 
@@ -549,6 +551,10 @@ async def run_tierc_hook(
     and logs the row; until the canonical-text fetch (D-3e) is wired the canonical text counts as
     unavailable, so the turn stops at row 3 and keeps the existing delivery with no inference
     (``tests/test_etiquette_hook.py::test_shadow_without_canonical_stops_at_row3``).
+    With ``etiquette`` supplied (this tick's canonical text, the runner and the pass record) the
+    turn goes through rows 1-6 via :func:`~spirrow_mindwire.decider.etiquette_stage.run_etiquette`
+    and the row plus its D-3k fields are logged; the returned result is still the Decider's, so
+    delivery is unchanged (``tests/test_etiquette_hook.py::test_stage_wired_logs_bounce_record``).
 
     ``security_holds`` are the head author's open security holds in this thread; they add the
     ``tierc-v5-hold`` questions to the same single call (T-tier-c-six-articles-security-boundary,
@@ -628,7 +634,16 @@ async def run_tierc_hook(
         logged_at=at,
         ask_line=head_summary_for(head.content)[1],
     )
-    if etiquette_mode != "off":
+    if etiquette_mode != "off" and etiquette is not None:
+        await _log_etiquette_stage(
+            thread_id=thread_id,
+            head=head,
+            routed=routed,
+            dr=dr,
+            etiquette_mode=etiquette_mode,
+            deps=etiquette,
+        )
+    elif etiquette_mode != "off":
         _log_etiquette_precheck(
             thread_id=thread_id,
             head=head,
@@ -688,6 +703,44 @@ def _log_etiquette_precheck(
             " etiquette_retry=1" if disposition.retry else "",
         )
     return disposition
+
+
+async def _log_etiquette_stage(
+    *,
+    thread_id: str,
+    head: ThreadMessage,
+    routed: str,
+    dr: DecisionResult,
+    etiquette_mode: str,
+    deps: EtiquetteDeps,
+) -> EtiquetteResult | None:
+    """Rows 1-6 for this turn, logged with the D-3k fields. Record-only: delivery is unchanged.
+
+    The ASK comes from the existing Tier-C extraction (:func:`extract_ask`). ``run_etiquette``
+    never raises; ``None`` (stage failure) logs nothing and keeps the existing delivery.
+    """
+    result = await run_etiquette(
+        deps,
+        etiquette_mode=etiquette_mode,
+        first_stage_confirmed_to_human=routed == "stop" and proceed_vetoed(dr),
+        head=head.content,
+        ask=extract_ask(head.content),
+    )
+    if result is None:
+        return None
+    d = result.disposition
+    fields = "".join(f" {k}={v}" for k, v in result.record.items())
+    logger.info(
+        "etiquette_stage thread=%s msg=%s row=%d action=%s reason=%s%s%s",
+        thread_id,
+        head.msg_id,
+        d.row,
+        d.action,
+        d.reason,
+        " etiquette_retry=1" if d.retry else "",
+        fields,
+    )
+    return result
 
 
 def proceed_vetoed(dr: DecisionResult | None) -> bool:
