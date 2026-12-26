@@ -27,6 +27,7 @@ try {
             @{ n = 'multi-line literal string names the key'; body = "[executor_pool]`nnote = '''`nexecutor_recover = true`n'''`n"; want = 'off' },
             @{ n = 'multi-line array with nested [1] then enabled'; body = "[executor_pool]`nmatrix = [`n    [1]`n]`nexecutor_recover = true`n"; want = 'on' },
             @{ n = 'multi-line array with string brackets then enabled'; body = "[executor_pool]`nmatrix = [`n    `"]`", `"[x]`",`n    [1, 2],`n]`nexecutor_recover = true`n"; want = 'on' },
+            @{ n = 'multi-line array with quoted ] before nested [1] then enabled'; body = "[executor_pool]`nmatrix = [`n    `"]`",`n    [1]`n]`nexecutor_recover = true`n"; want = 'on' },
             @{ n = 'inline false + quote in comment'; body = "executor_pool = { executor_recover = false } # don't enable recovery`n"; want = 'off' },
             @{ n = 'escaped triple quote then enabled'; body = "projects = [`"`"`"a\`"`"`"b`"`"`"]`n[executor_pool]`nexecutor_recover = true`n"; want = 'on' },
             @{ n = 'key in another table'; body = "[executors.x]`nexecutor_recover = true`n"; want = 'off' },
