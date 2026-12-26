@@ -45,6 +45,8 @@ def test_duplicate_run_id_is_refused(tmp_path: Path) -> None:
         "not json",
         "[" * 5000 + "]" * 5000,
         json.dumps({"version": 2, "dispatches": []}),
+        json.dumps({"version": True, "dispatches": []}),
+        json.dumps({"version": 1.0, "dispatches": []}),
         json.dumps({"version": 1}),
         json.dumps({"version": 1, "dispatches": {}}),
         json.dumps({"version": 1, "dispatches": ["x"]}),

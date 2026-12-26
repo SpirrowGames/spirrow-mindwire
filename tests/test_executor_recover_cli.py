@@ -99,7 +99,17 @@ def _remote_state(tmp_path: Path) -> Path:
     state.mkdir()
     RemoteDispatchLedger(state).add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-1"))
     (state / "conductor-inflight.json").write_text(
-        json.dumps({"run-1": {"project": "p", "executor": "sg-proof-dev-01"}}), encoding="utf-8"
+        json.dumps(
+            {
+                "run-1": {
+                    "project": "p",
+                    "key": "p/T-x",
+                    "executor": "sg-proof-dev-01",
+                    "transport": "remote",
+                }
+            }
+        ),
+        encoding="utf-8",
     )
     return state
 

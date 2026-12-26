@@ -27,12 +27,15 @@ from .remote_dispatch_ledger import RemoteDispatch, RemoteDispatchLedger
 
 def _add_inflight_row(state_dir: Path, run_id: str, row: dict[str, Any]) -> None:
     path = state_dir / CONDUCTOR_INFLIGHT_FILENAME
-    data: dict[str, Any] = {}
-    if path.is_file():
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(loaded, dict):
-            raise ValueError(f"{path}: not an object")
-        data = loaded
+    # A missing file is the verdict reader's ``marker-absent`` stop, not an empty store: refuse
+    # rather than create it (PR-gate round 1, obj 6). Pinned by
+    # ``tests/test_executor_remote_dispatch.py::test_missing_inflight_file_sends_no_request``.
+    if not path.is_file():
+        raise ValueError(f"{path}: inflight file is missing; not dispatching")
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict) or not all(isinstance(v, dict) for v in loaded.values()):
+        raise ValueError(f"{path}: not an object of objects")
+    data: dict[str, Any] = loaded
     if "*" in data:
         raise ValueError(f"{path}: a '*' marker is present; not dispatching")
     if run_id in data:

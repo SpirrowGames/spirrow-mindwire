@@ -51,7 +51,13 @@ def _drop_inflight_row(state_dir: Path, dispatch: RemoteDispatch) -> bool:
     row = data.get(dispatch.run_id)
     if row is None:
         return True
-    if row.get("executor") != dispatch.executor:
+    # Delete only the row this dispatch wrote: same executor, remote transport and thread
+    # (PR-gate round 1, obj 5); anything else is left for manual recovery. Pinned by
+    # ``tests/test_executor_recover_rows.py::test_row_of_another_turn_is_kept``.
+    if row.get("executor") != dispatch.executor or row.get("transport") != "remote":
+        return False
+    key = row.get("key")
+    if not isinstance(key, str) or key.partition("/")[2] != dispatch.thread_id:
         return False
     del data[dispatch.run_id]
     tmp = path.with_suffix(".json.tmp")

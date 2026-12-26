@@ -251,6 +251,7 @@ _START_KW: dict[str, Any] = {
     "author": "implementer-1",
     "role": "implementer",
     "payload": {"k": "v"},
+    "before_create": lambda _rid: None,
 }
 
 

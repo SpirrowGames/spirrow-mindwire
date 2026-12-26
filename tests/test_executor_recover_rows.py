@@ -42,7 +42,14 @@ def _state(tmp_path: Path, *, inflight: object, request_id: str | None = "req-1"
 
 
 def _row() -> dict[str, Any]:
-    return {"run-1": {"project": "p", "executor": "sg-proof-dev-01"}}
+    return {
+        "run-1": {
+            "project": "p",
+            "key": "p/T-x",
+            "executor": "sg-proof-dev-01",
+            "transport": "remote",
+        }
+    }
 
 
 def _run(state: Path, client: _Client) -> list[str]:
@@ -107,3 +114,18 @@ def test_unreadable_ledger_recovers_nothing_and_writes_nothing(tmp_path: Path) -
     assert _run(state, client) == []
     assert client.asked == []
     assert (state / "remote-dispatch-ledger.json").read_text(encoding="utf-8") == "{"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"key": "p/T-other"}, {"transport": "local"}, {"key": None}, {"transport": None}],
+)
+def test_row_of_another_turn_is_kept(tmp_path: Path, change: dict[str, Any]) -> None:
+    # PR-gate round 1, obj 5: recovery deletes only the row this dispatch wrote.
+    row = {**_row()["run-1"], **change}
+    row = {k: v for k, v in row.items() if v is not None}
+    state = _state(tmp_path, inflight={"run-1": row})
+    before = (state / "conductor-inflight.json").read_text(encoding="utf-8")
+    assert _run(state, _Client(DONE)) == []
+    assert (state / "conductor-inflight.json").read_text(encoding="utf-8") == before
+    assert len(RemoteDispatchLedger(state).load()) == 1

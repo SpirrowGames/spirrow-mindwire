@@ -152,3 +152,29 @@ def test_marker_present_refuses_dispatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         _start(tmp_path, req, _hook(tmp_path))
     assert req.created == []
+
+
+def test_missing_inflight_file_sends_no_request(tmp_path: Path) -> None:
+    # PR-gate round 1, obj 6: a missing inflight file is the verdict's stop, never an empty store.
+    req = Requests(tmp_path)
+    with pytest.raises(ValueError, match="missing"):
+        _start(tmp_path, req, _hook(tmp_path))
+    assert req.created == []
+    assert not (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).exists()
+
+
+@pytest.mark.parametrize("text", ["[]", '{"run-0": 1}'])
+def test_malformed_inflight_file_sends_no_request(tmp_path: Path, text: str) -> None:
+    (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).write_text(text, encoding="utf-8")
+    req = Requests(tmp_path)
+    with pytest.raises(ValueError):
+        _start(tmp_path, req, _hook(tmp_path))
+    assert req.created == []
+    assert (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text(encoding="utf-8") == text
+
+
+def test_start_requires_the_recording_hook(tmp_path: Path) -> None:
+    # PR-gate round 1, obj 1: no caller can create a request without recording it.
+    kw = {k: v for k, v in START_KW.items() if k != "before_create"}
+    with pytest.raises(TypeError):
+        asyncio.run(_driver(tmp_path, Requests(tmp_path)).start(**kw))

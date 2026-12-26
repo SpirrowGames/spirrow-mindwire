@@ -70,7 +70,8 @@ class RemoteDispatchLedger:
             data = json.loads(raw)
         except (ValueError, RecursionError) as exc:
             raise RemoteLedgerUnreadableError(f"{self.path}: not JSON") from exc
-        if not isinstance(data, dict) or data.get("version") != LEDGER_VERSION:
+        version = data.get("version") if isinstance(data, dict) else None
+        if type(version) is not int or version != LEDGER_VERSION:
             raise RemoteLedgerUnreadableError(f"{self.path}: unsupported ledger (version != 1)")
         entries = data.get("dispatches")
         if not isinstance(entries, list):
