@@ -40,6 +40,74 @@ def _z(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+#: The playbook code of an intended hold (``adapters.pr_note``); such stops are bundled per repo.
+PR_HELD = "pr_held"
+#: The fixed words of a bundled hold row; only the PR numbers and the days vary (msg-14051).
+HELD_REASON = "設計で決めた hold (`Gate: hold`) により gate を撃たずに止めている PR"
+
+
+def _held_repo(stop: OpenStop) -> str | None:
+    """``owner/repo`` of a ``pr:`` stop whose only cause is an intended hold, else ``None``."""
+    kind, _, slug = stop.unit.partition(":")
+    if kind != "pr" or stop.causes != (PR_HELD,):
+        return None
+    repo, sep, number = slug.rpartition("#")
+    return repo if sep and repo and number.isdigit() else None
+
+
+def _row(stop: OpenStop) -> dict[str, Any]:
+    return {
+        "unit": stop.unit,
+        "since": _z(stop.since),
+        "next": stop.next_token,
+        "reason": stop.reason,
+        "next_action": stop.next_action,
+    }
+
+
+def board_rows(stops: Sequence[OpenStop], *, now: datetime) -> list[dict[str, Any]]:
+    """The board's rows: every stop as it is, except intended holds, one row per repo.
+
+    T-stall-ledger-shows-symptoms-not-roots item 2 (Bohr msg-14051, go msg-14116). The per-PR
+    stops, their notices and their notice ids are untouched; only this view bundles them into
+    ``pr-held:<owner/repo>``, whose ``since`` is the earliest member's and whose reason names each
+    PR with its days since it stopped. This is the one place the board's rows are shaped, so a
+    later pass (PR-B's chain grouping) goes in front of it here (Obj-1-9). A bundled row sits where
+    its earliest member would have. Pinned by
+    tests/test_stall_ledger_pr_held.py::test_board_bundles_held_prs_per_repo.
+    """
+    held: dict[str, list[OpenStop]] = {}
+    for stop in stops:
+        repo = _held_repo(stop)
+        if repo is not None:
+            held.setdefault(repo, []).append(stop)
+    rows: list[dict[str, Any]] = []
+    emitted: set[str] = set()
+    for stop in stops:
+        repo = _held_repo(stop)
+        if repo is None:
+            rows.append(_row(stop))
+            continue
+        if repo in emitted:
+            continue
+        emitted.add(repo)
+        members = sorted(held[repo], key=lambda s: int(s.unit.rpartition("#")[2]))
+        listed = "、".join(
+            f"#{m.unit.rpartition('#')[2]} (停止から {max((now - m.since).days, 0)} 日)"
+            for m in members
+        )
+        rows.append(
+            {
+                "unit": f"pr-held:{repo}",
+                "since": _z(min(m.since for m in members)),
+                "next": None,
+                "reason": f"{HELD_REASON}: {listed}",
+                "next_action": members[0].next_action,
+            }
+        )
+    return rows
+
+
 def payload(
     stops: Sequence[OpenStop],
     blind: Mapping[str, tuple[str, datetime]],
@@ -51,16 +119,7 @@ def payload(
         "schema": SCHEMA,
         "generated_at": _z(now),
         "stale_after_seconds": int(STALE_AFTER.total_seconds()),
-        "stops": [
-            {
-                "unit": s.unit,
-                "since": _z(s.since),
-                "next": s.next_token,
-                "reason": s.reason,
-                "next_action": s.next_action,
-            }
-            for s in stops
-        ],
+        "stops": board_rows(stops, now=now),
         "blind": [
             {
                 "source": name,
@@ -110,4 +169,15 @@ def push(
     return put(url_for(base_url, host), payload(stops, blind, now=now))
 
 
-__all__ = ["ENV_BASE_URL", "STALE_AFTER", "PutResult", "http_putter", "payload", "push", "url_for"]
+__all__ = [
+    "ENV_BASE_URL",
+    "HELD_REASON",
+    "PR_HELD",
+    "STALE_AFTER",
+    "PutResult",
+    "board_rows",
+    "http_putter",
+    "payload",
+    "push",
+    "url_for",
+]
