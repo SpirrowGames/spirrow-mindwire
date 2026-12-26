@@ -125,12 +125,13 @@ def test_deadline_settles_while_post_hangs_and_late_error_changes_nothing(
     store = _store(tmp_path)
     started, release = threading.Event(), threading.Event()
     calls: list[str] = []
+    released: list[bool] = []
     errors: list[BaseException] = []
 
     def hanging_post() -> None:
         calls.append("post")
         started.set()
-        release.wait(30)
+        released.append(release.wait(30))
         raise RuntimeError("late failure")
 
     def run() -> None:
@@ -141,17 +142,21 @@ def test_deadline_settles_while_post_hangs_and_late_error_changes_nothing(
 
     t = threading.Thread(target=run)
     t.start()
-    assert started.wait(30)
-    settled = advance(
-        store,
-        "r1",
-        Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
-        _no_post,
-    )
-    assert isinstance(settled, Advanced)
-    assert settled.reservation.state is PostState.UNCONFIRMED
-    release.set()
-    t.join(30)
+    try:
+        assert started.wait(30)
+        settled = advance(
+            store,
+            "r1",
+            Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
+            _no_post,
+        )
+        assert isinstance(settled, Advanced)
+        assert settled.reservation.state is PostState.UNCONFIRMED
+    finally:
+        release.set()
+        t.join(30)
+    # The post was still waiting when the row was settled (gate round 2 advisory).
+    assert released == [True]
     assert calls == ["post"]
     assert len(errors) == 1 and isinstance(errors[0], ReferPostError)
     assert errors[0].reservation.state is PostState.SENDING
@@ -165,26 +170,31 @@ def test_deadline_settles_while_post_hangs_and_late_success_returns_snapshot(
     store = _store(tmp_path)
     started, release = threading.Event(), threading.Event()
     calls: list[str] = []
+    released: list[bool] = []
     results: list[Advanced | Busy] = []
 
     def hanging_post() -> None:
         calls.append("post")
         started.set()
-        release.wait(30)
+        released.append(release.wait(30))
 
     t = threading.Thread(target=lambda: results.append(advance(store, "r1", R4_OBS, hanging_post)))
     t.start()
-    assert started.wait(30)
-    settled = advance(
-        store,
-        "r1",
-        Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
-        _no_post,
-    )
-    assert isinstance(settled, Advanced)
-    assert settled.reservation.state is PostState.UNCONFIRMED
-    release.set()
-    t.join(30)
+    try:
+        assert started.wait(30)
+        settled = advance(
+            store,
+            "r1",
+            Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
+            _no_post,
+        )
+        assert isinstance(settled, Advanced)
+        assert settled.reservation.state is PostState.UNCONFIRMED
+    finally:
+        release.set()
+        t.join(30)
+    # The post was still waiting when the row was settled (gate round 2 advisory).
+    assert released == [True]
     assert calls == ["post"]
     assert len(results) == 1 and isinstance(results[0], Advanced)
     assert results[0].reservation.state is PostState.SENDING
