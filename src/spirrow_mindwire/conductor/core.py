@@ -1252,6 +1252,10 @@ class Conductor:
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
         finally:
+            # A board end that raises skips the re-read; the waiting row is still written, as
+            # ``stop_read_failed`` (PR #758 gate round 1 Obj 1). A no-op once finalized. Pinned by
+            # tests/test_conductor_stop_row.py::test_board_end_failure_still_writes_the_stop_row.
+            self._flush_stop_row_unread()
             self._report_unresolved_claims()
         return outcome
 

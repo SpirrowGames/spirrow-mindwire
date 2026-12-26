@@ -614,3 +614,26 @@ async def test_unread_flush_uses_the_ledger_constant() -> None:
     conductor._flush_stop_row_unread()
     (row,) = sink.lines
     assert row["observation_missing_reason"] == STOP_READ_FAILED
+
+
+@pytest.mark.anyio
+async def test_board_end_failure_still_writes_the_stop_row() -> None:
+    # PR #758 gate round 1 Obj 1: when the board end raises on the outcome path, the re-read is
+    # skipped but the waiting row is still written once, as stop_read_failed, and the error
+    # propagates.
+    mcp, disp = _seeded()
+    sink = _Sink()
+    conductor, _ = _wired(mcp, disp, sink)
+
+    async def boom(sessions: Any, **kw: Any) -> None:
+        raise RuntimeError("board end failed")
+
+    conductor._end_board_sessions = boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="board end failed"):
+        await conductor.run()
+    (row,) = sink.lines
+    assert row["observation_missing_reason"] == "stop_read_failed"
+    assert row["inspected"] is None
+    assert conductor._pending_stop_row is None
+    await conductor._finalize_stop_row()
+    assert len(sink.lines) == 1
