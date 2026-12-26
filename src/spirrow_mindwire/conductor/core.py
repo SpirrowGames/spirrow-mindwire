@@ -304,6 +304,7 @@ from .tierc_gate import (
 
 if TYPE_CHECKING:
     from ..naysayer.pr_review import PrReviewOutcome
+    from ..ownership_push import RoutingPusher
     from ..secretary_shadow.stop_ledger import G3Result, StopLedger
     from ..secretary_shadow.turn_ledger import TurnLedger
 
@@ -878,6 +879,7 @@ class Conductor:
         identity_claim_gate: IdentityClaimGate | None = None,
         identity_claim_executor: str = "local",
         precedents_injector: PrecedentsInjector | None = None,
+        ownership_pusher: RoutingPusher | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -937,6 +939,10 @@ class Conductor:
         # Set by ``_route`` on an admitted / capped CONTINUE; consumed by ``run`` right after.
         self._continuation: tuple[ContinueVerdict, ContinuePlan] | None = None
         self._thread_ref = thread_ref
+        # B5 (T-conductor-pushes-ownership-evidence): one single ownership PUT per routed head.
+        # ``None`` (the default) sends nothing. The caller builds one pusher per conductor
+        # run, so its stop-after-first-failure state lasts one conductor run.
+        self._ownership_pusher = ownership_pusher
         # The tags of the last ``chatroom_get_thread`` read (None until one succeeds or when
         # the response carries none) — handed to every event for the naysayer's N-3 routing.
         self._thread_tags: tuple[str, ...] | None = None
@@ -1919,6 +1925,7 @@ class Conductor:
             # proposer's handoff, a supervised project or an undeclared proceed costs no call.
             await self._prefetch_proceed_veto(handoff, messages, round_index)
             route = self._route(handoff, messages)
+            await self._push_ownership(messages)
             continuation, self._continuation = self._continuation, None
             if continuation is not None:
                 acted = await self._act_on_continuation(
@@ -2669,6 +2676,31 @@ class Conductor:
             if identity.casefold() == author.casefold():
                 return identity, role
         raise KeyError(author)
+
+    async def _push_ownership(self, messages: list[dict[str, Any]]) -> None:
+        """B5: hand the routed head to the ownership pusher (T-conductor-pushes-ownership-evidence).
+
+        The synchronous PUT runs in a worker thread, so other coroutines on the loop keep
+        progressing while it waits. Pinned by
+        tests/test_ownership_push.py::test_conductor_push_ownership_sends_routed_head and
+        ::test_conductor_push_ownership_does_not_block_the_loop; the call on the routing path is
+        pinned by tests/test_conductor_core.py::
+        test_conductor_run_pushes_each_routed_head_and_failure_keeps_routing.
+
+        Trade-off kept on purpose (PR-gate round 3 advisory 4): the round awaits this call
+        before it acts on its route, so a slow dashboard adds to that round's latency. The httpx
+        timeout bounds each network operation, not the whole PUT. That latency has not been
+        measured yet; measure it before adding background delivery.
+        """
+        if self._ownership_pusher is None or not messages:
+            return
+        await asyncio.to_thread(
+            self._ownership_pusher.push,
+            self._thread_ref.project_id,
+            self._thread_ref.thread_id,
+            messages[-1],
+            self._roster,
+        )
 
     def _route(self, handoff: Handoff, messages: list[dict[str, Any]]) -> RouteDecision:
         """Decide who to dispatch (``role is None`` = stop with the returned ``StopReason``).
@@ -6281,10 +6313,18 @@ class Conductor:
 
         The stop line names the board's verdict (``claim_verdict=``) so the sweep's notice says
         why the claim failed, and on a duplicate the first holder's uuid (``claim_holder=``), the
-        row an operator would look at. Both are closed-vocabulary tokens: an enum value and a
-        uuid4 string. The private token is never on the line (pinned by
+        row an operator would look at. T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955
+        item 3): a duplicate also carries every holder with its class (``claim_holders=``, see
+        :func:`_claim_holders_token`), which the sweep records in ``head_skip.json`` for the stop
+        board's reason. The verdict is a :class:`ClaimVerdict` value; the holder is the
+        identifier as :func:`session_board.normalize_holder` leaves it (``[0-9A-Za-z-]{1,64}``,
+        or ``?`` for an unsafe one, pinned by
+        tests/test_conductor_session_board_wiring.py::test_unsafe_first_holder_cannot_split_the_stop_line).
+        The private token is never on the line (pinned by
         tests/test_conductor_session_board_wiring.py::test_stop_line_names_verdict_and_holder_not_token).
         """
+        from .session_board import normalize_holder
+
         claim = refused.claim
         if claim is None:
             decision = refused.identity_decision
@@ -6298,7 +6338,17 @@ class Conductor:
                 claim_verdict=f"identity_{verdict}",
                 claim_holder=None,
             )
-        holder = claim.holders[0] if claim.holders else None
+        # Round-4 gate (Obj-4-1): the first holder goes through the same normalization as
+        # ``claim_holders=``, so a whitespace or newline in it reads ``?`` and cannot split the
+        # stop line before the plural token (pinned by tests/test_conductor_session_board_wiring.py
+        # ::test_unsafe_first_holder_cannot_split_the_stop_line).
+        holder = (
+            normalize_holder(
+                claim.holders[0], claim.holder_classes[0] if claim.holder_classes else None
+            )[0]
+            if claim.holders
+            else None
+        )
         return self._stop(
             rounds,
             StopReason.CLAIM_REFUSED,
@@ -6307,6 +6357,7 @@ class Conductor:
             forced_saveable,
             claim_verdict=claim.verdict.value,
             claim_holder=holder,
+            claim_holders=_claim_holders_token(claim),
         )
 
     def _stop(
@@ -6322,6 +6373,7 @@ class Conductor:
         blocked_target: str | None = None,
         claim_verdict: str | None = None,
         claim_holder: str | None = None,
+        claim_holders: str | None = None,
         detail: str | None = None,
         relay_post_failed: bool = False,
     ) -> ConductorOutcome:
@@ -6344,7 +6396,7 @@ class Conductor:
             detail = resolved.value if resolved is not None else None
         elif detail not in {d.value for d in DETAILS_BY_REASON[reason]}:
             raise ValueError(f"detail {detail!r} is not a detail of reason {reason.value!r}")
-        # ``claim_verdict=`` / ``claim_holder=`` only on CLAIM_REFUSED (see
+        # ``claim_verdict=`` / ``claim_holder=`` / ``claim_holders=`` only on CLAIM_REFUSED (see
         # :meth:`_claim_refused_stop`).
         # ``stop_class=`` is appended only on a ``NEXT: none`` settle (see ``_none_stop_class``),
         # after ``last_msg=``: the wrapper reads each ``key=`` with its own match
@@ -6356,7 +6408,7 @@ class Conductor:
         # :meth:`_blocked_target`), so it reads as one token like every other field.
         logger.info(
             "conductor stopped: reason=%s rounds=%d forced_naysayer=%d "
-            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s%s",
+            "forced_naysayer_saveable=%d last_msg=%s%s%s%s%s%s%s%s%s%s",
             reason.value,
             rounds,
             forced,
@@ -6365,6 +6417,7 @@ class Conductor:
             f" blocked_target={blocked_target}" if blocked_target else "",
             f" claim_verdict={claim_verdict}" if claim_verdict else "",
             f" claim_holder={claim_holder}" if claim_holder else "",
+            f" claim_holders={claim_holders}" if claim_holders else "",
             f" detail={detail}" if detail else "",
             f" {RELAY_POST_FAILED}=1" if relay_post_failed else "",
             f" stop_class={stop_class.value}" if stop_class is not None else "",
@@ -6481,6 +6534,30 @@ class RelayPostFailedError(SystemExit):
 
         super().__init__(RELAY_POST_FAILED_EXIT_CODE)
         self.detail = detail
+
+
+def _claim_holders_token(claim: SessionClaim) -> str | None:
+    """Every holder of a refused claim as ``<uuid>:<class>`` joined by ``,`` (no whitespace).
+
+    T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957 Obj-2-5): the stop
+    board names each holder with its class (``local_alive`` / ``local_dead`` / ``unknown``), and a
+    holder is first passed through :func:`~.session_board.normalize_holder`, so a missing or
+    unknown class reads ``unknown`` and an identifier that cannot be carried safely reads ``?``
+    with its class kept. Board order is kept here; the reader sorts. ``None`` when there is no
+    holder. The value therefore reads as one token. The private token is never part of it.
+    Pinned by tests/test_claim_refusal_reason.py::test_stop_line_carries_every_holder_with_its_class
+    and ::test_holder_survives_the_transport_boundary.
+    """
+    from .session_board import normalize_holder
+
+    if not claim.holders:
+        return None
+    classes = claim.holder_classes
+    parts = []
+    for i, holder in enumerate(claim.holders):
+        safe_uuid, klass = normalize_holder(holder, classes[i] if i < len(classes) else None)
+        parts.append(f"{safe_uuid}:{klass}")
+    return ",".join(parts)
 
 
 class _BudgetYield(Exception):  # noqa: N818 — a control-flow signal, not an error
