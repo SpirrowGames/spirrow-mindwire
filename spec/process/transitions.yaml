@@ -508,6 +508,9 @@ rows:
 # `switch_blocker: SC-1`) is an unresolved condition that blocks the switch. An entry can be
 # not-pending and still block the switch; pending == 0 does not permit the switch while SC-1 is
 # not released.
+# Parent / r_rows rules (msg-14177, Einstein advisory 1 on msg-14174 and on msg-14177): when an
+# entry carries `r_rows`, (a) its `maps_to` equals the union of the `maps_to` of the r_rows whose
+# destination is decided, and (b) it carries `partial: true` while any r_row is still pending.
 old_rule_map:
   OLD-GUARD-I:
     maps_to: [T-DESIGN-GO, T-DESIGN-RULING]
@@ -526,8 +529,8 @@ old_rule_map:
     maps_to: [T-TIERC-DECLARED, T-UNKNOWN]
     note: "T-TIERC-DECLARED: Decider CONFIRMED is a structured Tier-C source; whether EV-TIER-C-DECLARATION lists it is open with T-tierc-declaration-structured-field. T-UNKNOWN: Decider consultation not shown for this head (D-5). Both stop at a person, as today."
   OLD-ADMISSION:
-    maps_to: [T-GATE-SAME-HEAD, T-PR-OPENED, T-FIX-PUSHED]  # decided R rows only (R6, R7)
-    partial: true  # 11 of 13 R rows undecided; the parent counts once, r_rows are not counted (turn C15)
+    maps_to: [T-GATE-SAME-HEAD]  # union of the decided r_rows' maps_to (R6 only; R7 returned to pending, msg-14174)
+    partial: true  # 12 of 13 R rows undecided; the parent counts once, r_rows are not counted (turn C15, C17)
     note: >-
       Split per R row of rules-inventory.yaml OLD-ADMISSION r_rows (turn C15 draft, proposer to
       confirm). Undecided rows stay `pending` here; the new table has no pre-gate CI or
@@ -544,7 +547,7 @@ old_rule_map:
       R4: {pending: "first red before the gate -> implementer; T-MERGE-INELIG-CI applies only after APPROVE"}
       R5: {pending: "second red before the gate -> human; same as R4"}
       R6: {maps_to: [T-GATE-SAME-HEAD], note: "same as OLD-R6-ROUTE"}
-      R7: {maps_to: [T-PR-OPENED, T-FIX-PUSHED], verified: false, note: "the gate is invoked on a head new to the gate; today R7 also requires CI green first — a D-6 replay difference (gate may run earlier), not a human-approval transition"}
+      R7: {pending: "candidate [T-PR-OPENED, T-FIX-PUSHED] not adopted (msg-14174)", note: "the gate is invoked on a head new to the gate; today R7 also requires CI green first and the new table has no pre-gate CI wait condition, so mapping it now would run the gate before CI is green — a known table gap, decided with the pre-gate conditions design (CI, mergeability, R0-OVERRIDE)"}
       R1e: {pending: "mergeability UNKNOWN within cap -> DEFER; no mergeability row"}
       R1f: {pending: "mergeability UNKNOWN past cap -> human; no mergeability row"}
   OLD-R6-ROUTE:
