@@ -1,0 +1,383 @@
+"""T48 identity exclusive claim, mindwire side (design v6 msg-13874)."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spirrow_mindwire.conductor.session_claim_store import ClaimStoreRefused
+from spirrow_mindwire.identity.claim_gate import (
+    RECOVER_LIST_COMMAND,
+    TOOL_CLAIM,
+    TOOL_HEARTBEAT,
+    ClaimRequest,
+    IdentityClaimGate,
+    IdentityClaimStore,
+    NoticeKind,
+    Phase,
+    release_notice,
+)
+
+CLAIM_ID = "claim-7f3a9c0d11"
+
+
+class _OpenGuard:
+    def __init__(self) -> None:
+        self.refuse = False
+
+    def secure_dir(self, path: Path) -> None:
+        if self.refuse:
+            raise ClaimStoreRefused("no")
+        path.mkdir(parents=True, exist_ok=True)
+
+    def verify_dir(self, path: Path) -> None:
+        pass
+
+    def verify_file(self, path: Path) -> None:
+        pass
+
+
+class _Magickit:
+    def __init__(self, answers: list[Any]) -> None:
+        self.answers = list(answers)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def __call__(self, name: str, args: dict[str, Any]) -> Any:
+        self.calls.append((name, dict(args)))
+        answer = self.answers.pop(0) if self.answers else {"ok": True}
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def _ids() -> Any:
+    counter = itertools.count(1)
+    return lambda: f"req{next(counter)}"
+
+
+def _gate(
+    tmp_path: Path, mk: _Magickit, *, enabled: bool = True, guard: _OpenGuard | None = None
+) -> tuple[IdentityClaimGate, IdentityClaimStore]:
+    store = IdentityClaimStore(tmp_path, guard=guard or _OpenGuard(), sync_dir=lambda p: None)
+    return IdentityClaimGate(
+        enabled=enabled, store=store, call_tool=mk, new_request_id=_ids()
+    ), store
+
+
+def _acquire(gate: IdentityClaimGate) -> Any:
+    return asyncio.run(
+        gate.acquire(project="p", identity="Heisenberg", thread_id="T-x", executor="local")
+    )
+
+
+def _active() -> dict[str, Any]:
+    return {"state": "active", "claim_id": CLAIM_ID}
+
+
+# 25
+def test_disabled_calls_nothing(tmp_path: Path) -> None:
+    mk = _Magickit([])
+    gate, store = _gate(tmp_path, mk, enabled=False)
+    decision = _acquire(gate)
+    assert decision.may_spawn
+    assert mk.calls == []
+    assert store.records() == []
+
+
+def test_active_records_spawned_before_spawn(tmp_path: Path) -> None:
+    mk = _Magickit([_active()])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.may_spawn
+    assert mk.calls == [
+        (
+            TOOL_CLAIM,
+            {
+                "request_id": "req1",
+                "project": "p",
+                "identity": "Heisenberg",
+                "thread_id": "T-x",
+                "executor": "local",
+            },
+        )
+    ]
+    (row,) = store.records()
+    assert row.phase is Phase.SPAWNED and row.claim_id == CLAIM_ID
+
+
+def test_pending_written_before_the_call(tmp_path: Path) -> None:
+    seen: list[list[ClaimRequest]] = []
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        seen.append(store.records())
+        return _active()
+
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    assert _acquire(gate).may_spawn
+    assert [r.phase for r in seen[0]] == [Phase.PENDING]
+
+
+def test_unwritable_store_refuses_without_calling(tmp_path: Path) -> None:
+    guard = _OpenGuard()
+    guard.refuse = True
+    mk = _Magickit([_active()])
+    gate, _ = _gate(tmp_path, mk, guard=guard)
+    decision = _acquire(gate)
+    assert not decision.may_spawn and decision.verdict == "refused"
+    assert mk.calls == []
+
+
+# 7 + go advisory 1
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"state": "refused"},
+        {"state": "released"},
+        {"state": "released_by_human"},
+        {"error": "request_id_mismatch"},
+    ],
+)
+def test_refusals_settle_the_row(tmp_path: Path, answer: dict[str, Any]) -> None:
+    mk = _Magickit([answer])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.verdict == "refused" and not decision.may_spawn
+    assert [r.phase for r in store.records()] == [Phase.SETTLED]
+    assert store.pending() == []
+    assert len(mk.calls) == 1
+
+
+# 26
+@pytest.mark.parametrize("exc", [RuntimeError("unknown tool"), ValueError("bad")])
+def test_tool_error_does_not_spawn(tmp_path: Path, exc: Exception) -> None:
+    mk = _Magickit([exc])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.verdict == "unknown" and not decision.may_spawn
+    # gate #759 obj 7: an error cannot prove no claim was taken, so the row stays pending.
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+
+
+@pytest.mark.parametrize("answer", [{"state": []}, {"state": {}}, {"state": "active"}, None])
+def test_malformed_answer_stays_pending_and_never_spawns(tmp_path: Path, answer: Any) -> None:
+    mk = _Magickit([answer])
+    gate, store = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.verdict == "unknown" and not decision.may_spawn
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+
+
+def test_short_write_is_completed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os as _os
+
+    real = _os.write
+
+    def short(fd: int, data: Any) -> int:
+        return real(fd, bytes(data)[:3])
+
+    monkeypatch.setattr(_os, "write", short)
+    store = IdentityClaimStore(tmp_path / "state")
+    rec = ClaimRequest("r1", "p", "h", "T-x", "local")
+    store.write(rec)
+    monkeypatch.setattr(_os, "write", real)
+    assert store.load("r1") == rec
+
+
+def test_zero_progress_write_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os as _os
+
+    monkeypatch.setattr(_os, "write", lambda fd, data: 0)
+    store = IdentityClaimStore(tmp_path / "state")
+    with pytest.raises(ClaimStoreRefused):
+        store.write(ClaimRequest("r1", "p", "h", "T-x", "local"))
+
+
+def test_unrecognised_answer_does_not_spawn(tmp_path: Path) -> None:
+    mk = _Magickit([{"state": "active"}])  # no claim_id
+    gate, _ = _gate(tmp_path, mk)
+    assert not _acquire(gate).may_spawn
+
+
+# 24 (gate #759 round 2 obj 4, fix_cut: no automatic resend)
+def test_lost_answer_stays_pending_and_is_not_resent(tmp_path: Path) -> None:
+    mk = _Magickit([TimeoutError()])
+    gate, store = _gate(tmp_path, mk)
+    first = _acquire(gate)
+    assert first.verdict == "unknown" and not first.may_spawn
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+    assert not hasattr(gate, "resend_pending")
+    # A new process over the same store sends nothing on its own.
+    IdentityClaimGate(enabled=True, store=store, call_tool=mk, new_request_id=_ids())
+    assert len(mk.calls) == 1 and mk.calls[0][0] == TOOL_CLAIM
+
+
+# gate #759 round 2 obj 2
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"state": "active", "claim_id": CLAIM_ID, "error": "owner_unknown"},
+        {"state": "active", "claim_id": CLAIM_ID, "ok": False},
+        {"state": "active", "claim_id": CLAIM_ID, "ok": 0},
+    ],
+)
+def test_error_bearing_active_answer_does_not_spawn(tmp_path: Path, answer: dict[str, Any]) -> None:
+    gate, store = _gate(tmp_path, _Magickit([answer]))
+    decision = _acquire(gate)
+    assert decision.verdict == "unknown" and not decision.may_spawn
+    assert [r.phase for r in store.pending()] == [Phase.PENDING]
+
+
+def test_failed_spawned_write_refuses(tmp_path: Path) -> None:
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    writes = {"n": 0}
+    real_write = store.write
+
+    def flaky(record: ClaimRequest) -> None:
+        writes["n"] += 1
+        if record.phase is Phase.SPAWNED:
+            raise ClaimStoreRefused("disk full")
+        real_write(record)
+
+    store.write = flaky  # type: ignore[method-assign]
+    gate = IdentityClaimGate(
+        enabled=True, store=store, call_tool=_Magickit([_active()]), new_request_id=_ids()
+    )
+    decision = _acquire(gate)
+    assert decision.verdict == "refused" and not decision.may_spawn
+
+
+# 6' and the no-release rule
+def test_release_is_never_called(tmp_path: Path) -> None:
+    mk = _Magickit([_active(), {"ok": True}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert asyncio.run(gate.heartbeat(decision.request))
+    for kind in NoticeKind:
+        gate.notice_once(decision.request, kind)
+    assert [name for name, _ in mk.calls] == [TOOL_CLAIM, TOOL_HEARTBEAT]
+
+
+# 27 (local side: the conductor's heartbeat reaches the stored claim)
+def test_heartbeat_reads_claim_id_from_the_store(tmp_path: Path) -> None:
+    mk = _Magickit([_active(), {"ok": True}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert asyncio.run(gate.heartbeat(decision.request))
+    assert mk.calls[-1] == (TOOL_HEARTBEAT, {"claim_id": CLAIM_ID})
+
+
+def test_heartbeat_skips_non_spawned(tmp_path: Path) -> None:
+    mk = _Magickit([TimeoutError()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert not asyncio.run(gate.heartbeat(decision.request))
+    assert len(mk.calls) == 1
+
+
+# 6' / 8a / Obj-5-1 / Obj-5-2
+def test_notice_carries_no_identifiers(tmp_path: Path) -> None:
+    mk = _Magickit([_active()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    for kind in NoticeKind:
+        text = release_notice(decision.request, kind)
+        assert CLAIM_ID not in text and "req1" not in text
+        for field in ("project=p", "identity=heisenberg", "thread=T-x", "executor=local"):
+            assert field in text
+
+
+def test_unconfirmed_exit_notice_has_no_release_guidance() -> None:
+    req = ClaimRequest("r", "p", "h", "T-x", "local", Phase.SPAWNED, CLAIM_ID)
+    text = release_notice(req, NoticeKind.EXIT_UNCONFIRMED)
+    assert "終了未確認" in text and "解放しないでください" in text
+    assert RECOVER_LIST_COMMAND not in text and "解放待ち" not in text
+    for kind in (NoticeKind.NOT_STARTED, NoticeKind.EXIT_CONFIRMED):
+        assert RECOVER_LIST_COMMAND in release_notice(req, kind)
+    assert "未起動" in release_notice(req, NoticeKind.NOT_STARTED)
+
+
+def test_notice_once_per_process(tmp_path: Path) -> None:
+    req = ClaimRequest(f"r-{tmp_path.name}", "p", "h", "T-x", "local", Phase.SPAWNED, CLAIM_ID)
+    gate, _ = _gate(tmp_path, _Magickit([]))
+    assert gate.notice_once(req, NoticeKind.EXIT_CONFIRMED) is not None
+    assert gate.notice_once(req, NoticeKind.EXIT_CONFIRMED) is None
+    # gate #759 obj 10: a second gate in the same process shares the de-duplication.
+    other, _ = _gate(tmp_path / "other", _Magickit([]))
+    assert other.notice_once(req, NoticeKind.EXIT_CONFIRMED) is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"ok": False, "error": "owner_unknown"},
+        {},
+        None,
+        {"unexpected": 1},
+        {"ok": None},
+        {"ok": 0},
+        {"ok": 1},
+        {"state": "refused"},
+        {"ok": True, "error": "x"},
+        {"ok": True, "state": "refused"},
+        {"ok": True, "error": {}},
+        {"ok": True, "error": None},
+    ],
+)
+def test_heartbeat_rejection_is_false(tmp_path: Path, answer: Any) -> None:
+    mk = _Magickit([_active(), answer])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert not asyncio.run(gate.heartbeat(decision.request))
+
+
+# 28
+def test_claim_id_absent_from_repr_and_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    mk = _Magickit([_active(), RuntimeError(CLAIM_ID)])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert decision.request is not None
+    assert not asyncio.run(gate.heartbeat(decision.request))
+    assert CLAIM_ID not in repr(decision.request) and "req1" not in repr(decision.request)
+    assert CLAIM_ID not in repr(decision)
+    assert CLAIM_ID not in caplog.text
+
+
+def test_config_switch_defaults_off() -> None:
+    from spirrow_mindwire.config import ConductorConfig
+
+    assert ConductorConfig().identity_claim_enabled is False
+    assert ConductorConfig(identity_claim_enabled=True).identity_claim_enabled is True
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_loop_builds_no_gate_regardless_of_switch(tmp_path: Path, enabled: bool) -> None:
+    from spirrow_mindwire.config import MindwireSettings
+    from spirrow_mindwire.loop_runner import build_identity_claim_gate
+
+    settings = MindwireSettings.model_validate(
+        {
+            "paths": {"data_dir": str(tmp_path)},
+            "loop": {"repo_dir": str(tmp_path / "clone")},
+            "conductor": {"identity_claim_enabled": enabled},
+        }
+    )
+
+    class _Mcp:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError("no call expected at build time")
+
+    # gate #759 obj 1-3/5 (fix_cut): the switch cannot enable the incomplete wiring.
+    assert build_identity_claim_gate(settings, _Mcp()) is None

@@ -115,6 +115,7 @@ from ..gate_admission import (
 from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
+from ..identity.claim_gate import ClaimDecision, IdentityClaimGate
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..lexora.hold import NaysayerBackendHeld
@@ -554,9 +555,13 @@ class PrStateSource(Protocol):
 @dataclass(frozen=True)
 class SpawnClaimRefused:
     """``Conductor._spawn`` returned this instead of a handle: the session board claim did not
-    clear (duplicate, stale read, or a board fault), so nothing was spawned."""
+    clear (duplicate, stale read, or a board fault), so nothing was spawned.
 
-    claim: SessionClaim
+    T48 design v6 (msg-13874): when the identity claim gate refused instead, ``claim`` is
+    ``None`` and ``identity_decision`` carries the gate's verdict."""
+
+    claim: SessionClaim | None
+    identity_decision: ClaimDecision | None = None
 
 
 class StopReason(StrEnum):
@@ -871,6 +876,8 @@ class Conductor:
         clone_retreat_log_path: Path | None = None,
         references_index_path: Path | None = None,
         session_board: SessionBoard | None = None,
+        identity_claim_gate: IdentityClaimGate | None = None,
+        identity_claim_executor: str = "local",
         precedents_injector: PrecedentsInjector | None = None,
         ownership_pusher: RoutingPusher | None = None,
     ) -> None:
@@ -1126,6 +1133,10 @@ class Conductor:
         # ``_board_claims`` holds the claim each participating identity was spawned under in
         # this run, for the ``run_ended`` declaration at the end of :meth:`run`.
         self._session_board = session_board
+        # T48 identity exclusive claim (design v6, msg-13874). ``None`` or a disabled gate =
+        # no claim tool is called and spawning is as before.
+        self._identity_claim_gate = identity_claim_gate
+        self._identity_claim_executor = identity_claim_executor
         self._board_claims: dict[str, SessionClaim] = {}
         # Identities whose spawn was refused before start on its first attempt: no process was
         # ever started under that claim, so its row can be ended without exit evidence.
@@ -5606,6 +5617,18 @@ class Conductor:
         timed out (its process may exist: start state unknown) records nothing.
         """
         spawn_kwargs: dict[str, Any] = {}
+        gate = self._identity_claim_gate
+        if gate is not None and gate.enabled:
+            # T48 v6: the identity claim is taken before the board declare; anything but an
+            # ``active`` answer spawns nothing (fail-closed).
+            decision = await gate.acquire(
+                project=self._thread_ref.project_id,
+                identity=identity,
+                thread_id=self._thread_ref.thread_id,
+                executor=self._identity_claim_executor,
+            )
+            if not decision.may_spawn:
+                return SpawnClaimRefused(claim=None, identity_decision=decision)
         board_dispatcher = self._board_dispatcher
         if (
             self._session_board is not None
@@ -6303,6 +6326,18 @@ class Conductor:
         from .session_board import normalize_holder
 
         claim = refused.claim
+        if claim is None:
+            decision = refused.identity_decision
+            verdict = decision.verdict if decision is not None else "refused"
+            return self._stop(
+                rounds,
+                StopReason.CLAIM_REFUSED,
+                last_msg_id,
+                forced,
+                forced_saveable,
+                claim_verdict=f"identity_{verdict}",
+                claim_holder=None,
+            )
         # Round-4 gate (Obj-4-1): the first holder goes through the same normalization as
         # ``claim_holders=``, so a whitespace or newline in it reads ``?`` and cannot split the
         # stop line before the plural token (pinned by tests/test_conductor_session_board_wiring.py
