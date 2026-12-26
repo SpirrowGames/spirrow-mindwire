@@ -404,7 +404,10 @@ function Write-DaemonJsonAtomic {
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $tmp = "$Path.tmp"
     [System.IO.File]::WriteAllText($tmp, ($Object | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    # File.Move, not Move-Item: Move-Item onto an existing directory moves the file INTO it and
+    # reports success, so a record written to a path that is a directory would be lost silently
+    # (pinned by tests/Test-SyncRepo.ps1 "record fails -> failed, not updated").
+    [System.IO.File]::Move($tmp, $Path, $true)
 }
 
 function Set-DaemonUpdateMarker {
@@ -539,6 +542,9 @@ function Start-DaemonPython {
         [Parameter(Mandatory)][string[]]$Arguments,
         [string]$WorkingDirectory = '',
         [hashtable]$Environment = @{},
+        # Written to the child's stdin AFTER both output readers have started, then stdin is closed.
+        # $null: stdin is closed at once (nothing in the tree can block reading it).
+        [AllowNull()][byte[]]$StdinBytes = $null,
         [int]$LockTimeoutMs = 30000,
         [int]$VisibleTimeoutSeconds = 120,
         [int]$OriginTimeoutSeconds = 120,
@@ -595,10 +601,17 @@ function Start-DaemonPython {
             $out.Status = 'start-failed'; $out.Error = $_.Exception.Message
             return $out
         }
-        # Reading starts before anything waits (B38).
-        try { $proc.StandardInput.Close() } catch { }
+        # Reading starts before anything waits or writes (B38).
         $out.StdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $out.StderrTask = $proc.StandardError.ReadToEndAsync()
+        try {
+            if ($null -ne $StdinBytes -and $StdinBytes.Length -gt 0) {
+                $proc.StandardInput.BaseStream.Write($StdinBytes, 0, $StdinBytes.Length)
+                $proc.StandardInput.BaseStream.Flush()
+            }
+        }
+        catch { $out.Error = "stdin write failed: $($_.Exception.Message)" }
+        finally { try { $proc.StandardInput.Close() } catch { } }
         $out.Process = $proc
         $out.Status = 'started'
 
@@ -640,4 +653,102 @@ function Start-DaemonPython {
         return $out
     }
     finally { Exit-DaemonCheckoutLock $lock }
+}
+
+# ------------------------------------------------------------------------------------------------
+# 3. Invoke-DaemonPythonBounded — one bounded run of a daemon Python to completion
+# ------------------------------------------------------------------------------------------------
+
+# Start-DaemonPython, then wait for the process within ONE bound counted from the call (the
+# visibility wait inside Start-DaemonPython included), kill the whole tree on expiry, and collect
+# both streams (already being read since the start). After the root exits the stream tasks get at
+# most KillGraceMs; a grandchild still holding the pipe is killed and reported, not waited on.
+#
+# Start-DaemonPython's two process-starting statuses are both handled here (PR-b, Einstein note 3):
+#   started          — waited on within the remaining bound; a visibility-timeout kill that was
+#                      confirmed (KillAttempted and KillConfirmed) is reported as a timeout.
+#   kill-unconfirmed — the child may still be alive and the fail-closed marker is on disk: reported
+#                      as a timeout with killConfirmed from one more bounded wait, and the streams
+#                      and process are still disposed in `finally`, never left undrained.
+# Every other status started nothing and is returned as a refusal (ok = $false, error says why).
+#
+# Returns the bounded-probe shape the sweep's callers already key on:
+#   @{ ok; timedOut; killConfirmed; code; stdout; stderr; elapsedSec; pid; error; status }
+#   ok     $true when the process ran to completion within the bound (any exit code)
+#   status Start-DaemonPython's Status
+function Invoke-DaemonPythonBounded {
+    param(
+        [Parameter(Mandatory)]$Layout,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][int]$TimeoutSeconds,
+        [string]$Label = 'daemon-python',
+        [int]$KillGraceMs = 5000,
+        [string]$WorkingDirectory = '',
+        [hashtable]$Environment = @{},
+        [AllowNull()][byte[]]$StdinBytes = $null,
+        [int]$LockTimeoutMs = 30000,
+        [string]$MutexName = $DaemonCheckoutMutexName,
+        [scriptblock]$Lister = { Get-DaemonProcessRows },
+        [scriptblock]$Log = { param($m) }
+    )
+    $result = @{
+        ok = $false; timedOut = $false; killConfirmed = $false; code = $null
+        stdout = ''; stderr = ''; elapsedSec = 0.0; pid = $null; error = $null; status = $null
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $s = Start-DaemonPython -Layout $Layout -Arguments $Arguments -WorkingDirectory $WorkingDirectory `
+        -Environment $Environment -StdinBytes $StdinBytes -LockTimeoutMs $LockTimeoutMs `
+        -VisibleTimeoutSeconds $TimeoutSeconds -MutexName $MutexName -Lister $Lister
+    $result.status = $s.Status
+    if ($s.Status -ne 'started' -and $s.Status -ne 'kill-unconfirmed') {
+        $why = switch ($s.Status) {
+            'not-ready' { "the daemon checkout failed its readiness check ($($s.Check.Stage): $($s.Check.Reason))" }
+            'update-marker-present' { 'an earlier update did not finish (state/daemon-update.json); see "Update marker recovery" in deploy/DaemonPython.ps1' }
+            'lock-busy' { 'the checkout lock is busy (sync in progress)' }
+            default { "could not start: $($s.Error)" }
+        }
+        $result.error = "daemon python not started [$($s.Status)]: $why"
+        & $Log "DAEMON-PYTHON-REFUSED label=$Label status=$($s.Status)"
+        return $result
+    }
+    $proc = $s.Process
+    try {
+        $result.pid = $proc.Id
+        if ($s.LockHeldWaiting) { & $Log "DAEMON-PYTHON-LOCK-HELD label=$Label pid=$($proc.Id) (alive but not yet visible to the process scan; lock kept until visible or exited)" }
+        $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
+        if ($s.KillAttempted -or -not $proc.WaitForExit($leftMs)) {
+            $result.timedOut = $true
+            if ($s.KillAttempted -and $s.KillConfirmed) { $result.killConfirmed = $true }
+            else {
+                try { $proc.Kill($true) } catch { }
+                $result.killConfirmed = [bool]$proc.WaitForExit($KillGraceMs)
+            }
+            $sw.Stop()
+            $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+            if (-not $result.killConfirmed) { & $Log "KILL-UNCONFIRMED pid=$($result.pid) label=$Label status=$($s.Status) marker_written=$($s.MarkerWritten)" }
+            & $Log "TIMEOUT label=$Label elapsed=$($result.elapsedSec)s pid=$($result.pid) (bound ${TimeoutSeconds}s, process tree killed)"
+            $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; its exit could not be confirmed and the update marker was written ($($s.Error))" } else { "timed out after ${TimeoutSeconds}s (process tree killed)" }
+            return $result
+        }
+        $result.code = $proc.ExitCode
+        $streamsDone = $false
+        try { $streamsDone = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($s.StdoutTask, $s.StderrTask), $KillGraceMs) }
+        catch { $streamsDone = $false }
+        $sw.Stop()
+        $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        if (-not $streamsDone) {
+            try { $proc.Kill($true) } catch { }
+            & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code)"
+            $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms"
+            return $result
+        }
+        $result.stdout = $s.StdoutTask.Result
+        $result.stderr = $s.StderrTask.Result
+        $result.ok = $true
+        return $result
+    }
+    finally {
+        try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch { }
+        $proc.Dispose()
+    }
 }

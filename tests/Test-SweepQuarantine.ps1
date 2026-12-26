@@ -70,6 +70,11 @@ foreach ($name in 'Get-BoundedProbeCommandLine', 'Invoke-BoundedUvProbe',
     if (-not $fn) { throw "function not found in sweep script: $name" }
     Invoke-Expression $fn.Extent.Text
 }
+# r14 (T-daemon-venv-editable-install-points-at-slot): Invoke-BoundedUvProbe's default is now the
+# daemon's checked python (Start-DaemonPython), which needs a deployed daemon checkout. This real run
+# executes the scripts of THIS tree, so it passes the pre-r14 `uv run python` launcher explicitly.
+$script:realBoundedProbe = (Get-Item function:Invoke-BoundedUvProbe).ScriptBlock
+function script:Invoke-BoundedUvProbe { & $script:realBoundedProbe -Launcher @('uv', 'run', 'python') @args }
 
 $script:failures = 0
 function Check {

@@ -77,3 +77,14 @@ def _isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     this one).
     """
     monkeypatch.setenv("MINDWIRE_PATHS__DATA_DIR", str(tmp_path / "mindwire-data"))
+
+
+@pytest.fixture(autouse=True)
+def _daemon_env_check_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``loop_runner.main --mode conductor`` refuses to run when the daemon venv is selectable from
+    its environment (T-daemon-venv-editable-install-points-at-slot r14). The test runner itself is
+    started by ``uv run``, which sets ``VIRTUAL_ENV``, so every test that drives ``main`` would hit
+    that refusal. Off here; tests/test_daemon_env.py exercises the real check and re-enables it."""
+    import spirrow_mindwire.loop_runner as loop_runner
+
+    monkeypatch.setattr(loop_runner, "daemon_venv_env_leaks", lambda: [])
