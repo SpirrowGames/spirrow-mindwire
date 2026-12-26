@@ -129,6 +129,28 @@ kinds:
     class: decision_fact
     verified: false
 
+  - id: EV-MAGICKIT-RESULT
+    what: >-
+      The result of a Magickit write the Conductor issued, read back in structured form. First
+      use: chatroom_close_thread for T-POST-MERGE-DONE / T-CLOSE-REFUSED (msg-14018 DECIDED).
+    issuance: >-
+      The call, then a chatroom_get_thread read-back. Contract as already implemented in
+      src/spirrow_mindwire/pr_review_sweep/phase2.py (attempt_close; module rule 1) and
+      gate_bootstrap.close_alert: the outcome is decided by the read-back `status`, never by the
+      error. Fields: `status` of the read-back; `error_type` and message of the call (recorded
+      verbatim, not interpreted).
+    verification: >-
+      closed   = read-back readable AND status == "resolved" (whether or not the call raised).
+      refused  = call raised AND read-back readable AND status != "resolved".
+      unknown  = read-back failed or unparseable -> D-5 (T-UNKNOWN), not refused (Einstein
+      msg-14019 advisory 1). Note: phase2.py today folds `unknown` into REFUSED; the new table
+      separates them, which is a D-6 replay difference to classify.
+    target: [project, thread]
+    expiry: a newer read-back of the same thread supersedes it
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    verified: false
+
   - id: EV-MERGE-ATTEMPT
     what: >-
       One merge attempt: key (thread, row_id, target, head, basis_event_id, attempt_no), outcome

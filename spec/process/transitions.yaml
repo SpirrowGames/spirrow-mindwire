@@ -413,10 +413,12 @@ rows:
     verified: false
   - id: T-POST-MERGE-DONE
     from: post_merge
-    input: EV-GH-FACT
+    input: EV-MAGICKIT-RESULT
     condition: >-
-      the thread close returned success (Magickit chatroom_close_thread result). Done is reached
-      only on a confirmed close; a refused close is T-CLOSE-REFUSED (ADR-19 D-5, msg-13909 2(c)).
+      the close is confirmed: the read-back after chatroom_close_thread gives
+      status == "resolved" (EV-MAGICKIT-RESULT, msg-14018). Done is reached only on a confirmed
+      close; a refused close is T-CLOSE-REFUSED, an undeterminable one T-UNKNOWN (ADR-19 D-5,
+      msg-13909 2(c)).
     to: done
     next: none
     side_effect: none
@@ -424,10 +426,14 @@ rows:
     verified: false
   - id: T-CLOSE-REFUSED
     from: post_merge
-    input: EV-GH-FACT
+    input: EV-MAGICKIT-RESULT
     condition: >-
-      the thread close was refused (Magickit close-precondition gate, ADR-19 D-5: fresh review /
-      verdict / owner). Named reason instead of falling to T-UNKNOWN (msg-13909 2(c)).
+      the close is explicitly not done: chatroom_close_thread raised AND the read-back
+      (chatroom_get_thread) succeeded AND its status != "resolved" (ADR-19 D-5 close gate).
+      Named reason instead of falling to T-UNKNOWN (msg-13909 2(c)). A read-back that fails or
+      does not parse is NOT this row: the close cannot be determined and goes to T-UNKNOWN
+      (D-5, unknown_evidence), kept apart from close_refused for D-6 replay (Einstein
+      msg-14019 advisory 1).
     to: awaiting_human
     hold_kind: close_refused
     next: human
@@ -435,9 +441,11 @@ rows:
     needs_human: true
     verified: false
     note: >-
-      The close result is a Magickit tool result, not a GitHub fact; EV-GH-FACT is used as the
-      nearest external-fact kind in this draft. Whether a separate evidence kind is needed is
-      left to the C6 pending pass.
+      Input kind EV-MAGICKIT-RESULT (turn C9, msg-14018 DECIDED; replaces the provisional
+      EV-GH-FACT). The error_type / message of the refusal are recorded verbatim and never
+      interpreted (same rule as pr_review_sweep/phase2.py rule 1 and gate_bootstrap.close_alert):
+      the row does not tell a policy refusal from an infrastructure failure on the close call
+      itself; only the read-back decides.
 
   # ---- holds and resumes ----------------------------------------------------------------------
   - id: T-HUMAN-RULING-RESUME
@@ -494,19 +502,19 @@ old_rule_map:
   OLD-GUARD-I: T-DESIGN-GO + T-DESIGN-RULING (guard is a row condition only, D-2)
   OLD-CARVE-OUT-I: T-DESIGN-RULING
   OLD-CARVE-OUT-II: "retired: pr-review handoffs are decided by state (T-PR-OPENED / T-FIX-PUSHED), not by NEXT form"
-  OLD-CARVE-OUT-III: pending
+  OLD-CARVE-OUT-III: "T-DESIGN-GO (attest kept as the row condition `attest valid`; author / control-state / G2 `TIER-C-CHECK:` body-line parts retired as inputs: D-2/D-3; G1 part is T-TIERC-DECLARED)"
   OLD-G1: "T-TIERC-DECLARED (body scan retired: D-3)"
-  OLD-G3-DECIDER-VETO: pending
+  OLD-G3-DECIDER-VETO: "T-TIERC-DECLARED (Decider CONFIRMED is a structured Tier-C source; whether EV-TIER-C-DECLARATION lists it is open with T-tierc-declaration-structured-field) + T-UNKNOWN (Decider consultation not shown for this head, D-5). Both stop at a person, as today."
   OLD-ADMISSION: pending (split per R-row first)
   OLD-R6-ROUTE: T-GATE-SAME-HEAD
   OLD-GATE-RESUME: T-GATE-RC + T-MERGE-ELIGIBLE-AUTO + T-MERGE-INELIG-* (per-kind split pending)
   OLD-NEXT-TOKEN: "retired as input: compared and logged only (msg-12137 §4)"
   OLD-ABSENT-TO-HUMAN: T-UNKNOWN
-  OLD-SELF-HANDOFF: pending
-  OLD-CONTINUE: pending
-  OLD-STOP-DONE: T-POST-MERGE-DONE (pending)
+  OLD-SELF-HANDOFF: "retired as a rule: the next actor comes from the row, not from NEXT (D-2/D-3), so a NEXT naming its own author selects nothing; it is logged as a NEXT disagreement (EV-AUDIT-ROW, msg-12137 §4). Loop limits stay with T-RESOURCE-STALL."
+  OLD-CONTINUE: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
+  OLD-STOP-DONE: "T-POST-MERGE-DONE for PR threads (input EV-MAGICKIT-RESULT, turn C9). The `STOP: done` body line is retired as an input (D-3). A thread with no PR that finishes has no row yet: it falls to T-UNKNOWN (fail-closed) — still pending."
   OLD-BLOCKED-ON: T-WAIT-ARM + T-WAIT-FIRED
-  OLD-HUMAN-TASK: pending
+  OLD-HUMAN-TASK: "T-UNKNOWN until a structured work-by-hand field exists (the three-line body form is retired as an input, D-3). It stops at a person as today; only the hold kind differs (unknown_evidence instead of operator work) — a D-6 replay difference to classify."
   OLD-CONTROL-STATE: pending
   OLD-STALL: T-RESOURCE-STALL
   OLD-SPAWN-REFUSED: T-RESOURCE-STALL
