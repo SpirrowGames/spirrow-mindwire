@@ -508,6 +508,16 @@ class ConductorConfig(_StrictModel):
     spawnable: the roster is already the operator's statement that a persona is driven from
     here."""
 
+    identity_claim_enabled: bool = False
+    """T48 identity exclusive claim (design v6, thread T48-identity-exclusive-claim msg-13874):
+    **reserved and ineffective in both states** (gate #759 round 2 obj 1). The production
+    builder ``loop_runner.build_identity_claim_gate`` builds no gate whatever this says, so no
+    claim tool is called and spawning is not protected by an identity claim; when True it only
+    logs a warning that identity claims stay off. It takes effect once the claim lifecycle
+    (recovery, heartbeat, notices, executor attribution) is wired. Pinned by
+    ``tests/test_identity_claim_gate.py::test_config_switch_defaults_off`` and
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``."""
+
     force_naysayer_only_on_explicit_human: bool = False
     """Cost lever: when True, the conductor forces an Obj2 naysayer consult ONLY on an explicit
     ``NEXT: human`` (the genuine Tier-C handoff) — not on a guard-(i) design→implement redirect
