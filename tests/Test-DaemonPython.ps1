@@ -445,6 +445,11 @@ try {
 finally { Remove-Item -LiteralPath $planted -Force -ErrorAction SilentlyContinue }
 $deployDir = Join-Path $repoRoot 'deploy'
 $all = @(Get-ChildItem -LiteralPath $deployDir -Recurse -Filter '*.ps1' | ForEach-Object { Get-UvViolations $_.FullName } | ForEach-Object { $_ })
+# PR-b/PR-c split (Bohr msg-14186): the probes' default launcher moves to Start-DaemonPython in PR-c.
+# Until then exactly that one line is allowed; PR-c deletes this exception.
+$probeLine = @(Select-String -LiteralPath (Join-Path $deployDir 'run-conductor-scheduled.ps1') -SimpleMatch "[string[]]`$Launcher = @('uv', 'run', 'python')")
+Check "grep: exactly one probe default launcher left for PR-c" 1 $probeLine.Count
+$all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-scheduled.ps1:$($probeLine[0].LineNumber)" })
 Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
 # sync-repo reaches uv only through Invoke-Uv, and only as `sync --locked`.
 $syncAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $deployDir 'sync-repo.ps1'), [ref]$null, [ref]$null)

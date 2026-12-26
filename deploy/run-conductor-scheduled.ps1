@@ -375,8 +375,8 @@ $tailCacheDir = Join-Path $dataDir "state\tail-cache"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
 # --- the daemon's Python (T-daemon-venv-editable-install-points-at-slot r14) --------------------
-# Every daemon Python this wrapper starts — the probes (Invoke-BoundedUvProbe's default launcher),
-# the composer, and the tick through run-conductor.ps1 — goes through Start-DaemonPython. And the
+# The composer and the tick (through run-conductor.ps1) start the daemon Python through
+# Start-DaemonPython; the probes (Invoke-BoundedUvProbe's default launcher) follow in PR-c. And the
 # venv-selecting variables are removed from THIS process first, so nothing started from here (the
 # conductor, and through it every agent turn in a clone slot) inherits the daemon venv: that
 # inheritance is how a slot's `uv run --active` re-installed the slot into the daemon venv on
@@ -1039,15 +1039,11 @@ function Invoke-BoundedUvProbe {
         [Parameter(Mandatory)][string]$Label,
         [int]$KillGraceMs = $ProbeKillGraceMs,
         [string]$WorkingDirectory = $repoRoot,
-        # The command prefix. Empty (the production default) = the daemon's own checked python.exe,
-        # started by Start-DaemonPython (deploy/DaemonPython.ps1; T-daemon-venv-editable-install-
-        # points-at-slot r14): lock -> no update marker -> Test-DaemonImportReady -> python -I ...
-        # Tests substitute a fake launcher (e.g. pwsh -File) so the bound and the tree kill run
-        # without a daemon checkout; Invoke-SummonGit passes `git`.
-        [string[]]$Launcher = @(),
-        # uv's own options, inserted between `uv run` and the interpreter (see
-        # Get-BoundedProbeCommandLine). Only meaningful with an explicit `uv run` launcher (tests);
-        # ignored on the daemon-python path, where uv is not involved.
+        # The command prefix. Production always uses the default; tests substitute a fake probe
+        # launcher (e.g. pwsh -File) so the bound and the tree kill run without uv.
+        [string[]]$Launcher = @('uv', 'run', 'python'),
+        # uv's own options, inserted between `uv run` and `python` (see Get-BoundedProbeCommandLine).
+        # Empty by default: a caller that does not pass it gets exactly the argv it got before.
         [string[]]$UvOptions = @(),
         # Extra environment variables for the child (name -> value). Empty by default, so every
         # existing caller's environment is unchanged.
@@ -1057,11 +1053,6 @@ function Invoke-BoundedUvProbe {
     $result = @{
         ok = $false; timedOut = $false; killConfirmed = $false; code = $null
         stdout = ''; stderr = ''; elapsedSec = 0.0; pid = $null; error = $null
-    }
-    if (@($Launcher).Count -eq 0) {
-        return Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
-            -Label $Label -KillGraceMs $KillGraceMs -WorkingDirectory $WorkingDirectory -Environment $Environment `
-            -Log { param($m) Write-Log $m }
     }
     # A malformed launcher/option combination is an error RESULT like a failed start, never an
     # exception: every caller's fail-open / fail-closed policy keys on the result, not on a throw.
