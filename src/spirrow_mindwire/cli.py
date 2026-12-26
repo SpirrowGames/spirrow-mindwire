@@ -169,6 +169,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .pr_ownership import add_arguments as add_pr_ownership_arguments
 
     add_pr_ownership_arguments(own)
+    push = sub.add_parser(
+        "ownership-push",
+        help="push PR-ownership records to magickit (snapshot or single PUTs; --dry-run measures)",
+    )
+    from .ownership_push import add_arguments as add_ownership_push_arguments
+
+    add_ownership_push_arguments(push)
     drift = sub.add_parser(
         "ledger-drift",
         help="ledger_drift: where the task ledger lags merged PRs / open threads (read only)",
@@ -258,6 +265,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .pr_ownership import run as run_pr_ownership
 
         raise SystemExit(run_pr_ownership(args))
+    if args.command == "ownership-push":
+        from .ownership_push import run as run_ownership_push
+
+        raise SystemExit(run_ownership_push(args))
     if args.command == "ledger-drift":
         from .ledger_drift.__main__ import run as run_ledger_drift
 

@@ -1,0 +1,63 @@
+{
+  "provenance": {
+    "source": "spirrow-mindwire/T-conductor-pushes-ownership-evidence (stage B of spirrow-magickit/T-pr-page-ownership-command-not-wired)",
+    "note": "Canonical send/receive examples (mindwire side). Adopted from magickit a9e8a1d tests/data/ownership_records/examples.json, with the reviewing example's evidence_head set to null (#704 never gives a reviewing row a head) and a confirmed example added. canonical_commit stays null here; magickit records the mindwire commit it copied on its own copy (msg-13575 Obj-1-1).",
+    "canonical_commit": null
+  },
+  "examples": [
+    {
+      "name": "evidence: a NEXT: pr-review handoff naming one PR",
+      "project": "spirrow-magickit",
+      "thread_id": "T-example-evidence",
+      "msg_id": "msg-100",
+      "body": {
+        "state": "evidence",
+        "read_at": "2026-12-21T12:00:00.000000Z",
+        "evidence": [
+          {"pr": "spirrowgames/spirrow-magickit#213", "route": "reviewing", "evidence_head": null}
+        ]
+      }
+    },
+    {
+      "name": "evidence: a pr-gate-relay post handing to a roster persona",
+      "project": "spirrow-magickit",
+      "thread_id": "T-example-confirmed",
+      "msg_id": "msg-105",
+      "body": {
+        "state": "evidence",
+        "read_at": "2026-12-21T12:00:05.000000Z",
+        "evidence": [
+          {"pr": "spirrowgames/spirrow-magickit#213", "route": "confirmed", "evidence_head": "15bb74e27d04e17b077429713d39305186ea6197"}
+        ]
+      }
+    },
+    {
+      "name": "none: NEXT: human with no PR",
+      "project": "spirrow-magickit",
+      "thread_id": "T-example-human",
+      "msg_id": "msg-101",
+      "body": {"state": "none", "read_at": "2026-12-21T12:00:01.000000Z", "evidence": []}
+    },
+    {
+      "name": "none: BLOCKED-ON: pr ... resolved as NONE",
+      "project": "spirrow-mindwire",
+      "thread_id": "T-example-blocked",
+      "msg_id": "msg-102",
+      "body": {"state": "none", "read_at": "2026-12-21T12:00:02.000000Z", "evidence": []}
+    },
+    {
+      "name": "none: a thread #704 skips",
+      "project": "spirrow-mindwire",
+      "thread_id": "T-example-skipped",
+      "msg_id": "msg-103",
+      "body": {"state": "none", "read_at": "2026-12-21T12:00:03.000000Z", "evidence": []}
+    },
+    {
+      "name": "unread: the same input cannot be judged on retry",
+      "project": "spirrow-conclair",
+      "thread_id": "T-example-unread",
+      "msg_id": "msg-104",
+      "body": {"state": "unread", "read_at": "2026-12-21T12:00:04.000000Z", "evidence": []}
+    }
+  ]
+}
