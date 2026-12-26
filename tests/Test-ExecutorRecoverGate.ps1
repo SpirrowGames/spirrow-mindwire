@@ -105,5 +105,50 @@ try {
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
+# --- the scheduled sweep's own span: gate once per tick, then the candidate loop (PR #761 gate round 1,
+# objection 8). The span from the gate call through the loop's first statement is lifted from
+# deploy/run-conductor-scheduled.ps1 and run for real; only the launch after the guard is a stub.
+$src = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'deploy/run-conductor-scheduled.ps1'))
+$iGate = $src.IndexOf('$executorRecover = Invoke-ExecutorRecoverGate')
+$iLoop = $src.IndexOf('foreach ($cand in $candidates) {')
+$guard = 'if (-not $executorRecoverAllowed) { continue }'
+$iGuard = $src.IndexOf($guard, [Math]::Max($iLoop, 0))
+Check 'sweep: gate runs before the first candidate loop' ($iGate -gt 0 -and $iLoop -gt $iGate)
+Check 'sweep: the guard is the first statement of the loop' ($iGuard -gt $iLoop -and -not $src.Substring($iLoop + 32, $iGuard - $iLoop - 32).Trim())
+$span = $src.Substring($iGate, $iGuard + $guard.Length - $iGate) + "`n        `$null = `$script:launches.Add(`$cand.key)`n    }"
+$tick = [scriptblock]::Create($span)
+
+$st = Join-Path ([System.IO.Path]::GetTempPath()) ("erg-tick-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $st | Out-Null
+try {
+    $configPath = Join-Path $st 'mindwire.toml'
+    $slotStateDir = $st
+    $PrEventAdvanceProbeTimeoutSeconds = 5
+    $candidates = @(@{ key = 'p/T-1'; project = 'p' }, @{ key = 'q/T-2'; project = 'q' }, @{ key = 'p/T-3'; project = 'p' })
+    $script:logs = [System.Collections.ArrayList]::new()
+    function Write-Log { param([string]$m) $null = $script:logs.Add($m) }
+    $script:probe = $null
+    $script:probes = 0
+    function Invoke-BoundedUvProbe { param($Arguments, $TimeoutSeconds, $Label) $script:probes++; return $script:probe }
+    foreach ($case in @(
+            @{ n = 'off'; on = $false; probe = $null; launches = 3; probes = 0 },
+            @{ n = 'recovery ok (exit 0)'; on = $true; probe = @{ code = 0; stdout = ''; timedOut = $false; error = $null }; launches = 3; probes = 1 },
+            @{ n = 'exit 10'; on = $true; probe = @{ code = 10; stdout = 'stop-reason=marker-absent'; timedOut = $false; error = $null }; launches = 0; probes = 1 },
+            @{ n = 'exit 3'; on = $true; probe = @{ code = 3; stdout = 'boom'; timedOut = $false; error = $null }; launches = 0; probes = 1 },
+            @{ n = 'timeout'; on = $true; probe = @{ code = $null; stdout = ''; timedOut = $true; error = $null }; launches = 0; probes = 1 })) {
+        $body = if ($case.on) { "[executor_pool]`nexecutor_recover = true`n" } else { "[executor_pool]`nexecutor_recover = false`n" }
+        Set-Content -LiteralPath $configPath -Value $body -NoNewline
+        $script:probe = $case.probe
+        $script:probes = 0
+        $script:launches = [System.Collections.ArrayList]::new()
+        $script:logs.Clear()
+        . $tick
+        Check "sweep tick ($($case.n)): $($case.launches) of 3 candidates launched" ($script:launches.Count -eq $case.launches) "$($script:launches.Count)"
+        Check "sweep tick ($($case.n)): $($case.probes) recover probe(s)" ($script:probes -eq $case.probes) "$script:probes"
+        if ($case.launches -eq 0) { Check "sweep tick ($($case.n)): stop is logged once" (@($script:logs | Where-Object { $_ -like 'executor-recover-stop*(no launch this tick)' }).Count -eq 1) ($script:logs -join ' | ') }
+    }
+}
+finally { Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue }
+
 if ($script:failures -gt 0) { Write-Host "FAILED: $($script:failures)"; exit 1 }
 Write-Host "Test-ExecutorRecoverGate: all passed"
