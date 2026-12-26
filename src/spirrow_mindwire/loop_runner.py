@@ -180,6 +180,7 @@ from .github.client import (
     ReviewInfo,
     naysayer_github_token,
 )
+from .identity.claim_gate import IdentityClaimGate
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -1654,10 +1655,32 @@ def build_conductor(
             session_board=build_session_board(
                 settings, mcp, project=thread_ref.project_id, isolation_checked=isolation_checked
             ),
+            # T48 identity exclusive claim (design v6, msg-13874): built only when
+            # ``[conductor] identity_claim_enabled`` is set; ``None`` keeps the pre-T48 spawn.
+            identity_claim_gate=build_identity_claim_gate(settings, mcp),
         )
     except ValueError as exc:
         raise SystemExit(f"conductor misconfigured ([conductor] in mindwire.toml): {exc}") from exc
     return Stage3Conductor(mcp=mcp, registry=registry, dispatcher=dispatcher, conductor=conductor)
+
+
+def build_identity_claim_gate(
+    settings: MindwireSettings, mcp: McpToolCaller
+) -> IdentityClaimGate | None:
+    """The T48 identity claim gate. Always ``None`` for now (design v6, msg-13874).
+
+    Gate #759 objections 1-3 and 5 (fix_cut): lost-answer recovery, heartbeat tracking, the
+    held-claim notices and per-dispatch executor attribution are not wired into the conductor
+    yet, so the switch cannot enable the gate in production: with it on, a warning is logged and
+    no claim tool is ever called. Pinned by
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``.
+    """
+    if settings.conductor.identity_claim_enabled:
+        logger.warning(
+            "identity_claim_enabled is set, but the conductor wiring is incomplete; "
+            "identity claims stay off"
+        )
+    return None
 
 
 #: The stdout prefix of one duplicate holder a person should look at (D-4). The sweep turns each

@@ -19,6 +19,7 @@ pwsh -NoProfile -File tests/Test-ProjectLiveness.ps1
 pwsh -NoProfile -File tests/Test-ClearQuarantine.ps1
 pwsh -NoProfile -File tests/Test-Lease.ps1
 pwsh -NoProfile -File tests/Test-SyncRepo.ps1
+pwsh -NoProfile -File tests/Test-DaemonPython.ps1
 pwsh -NoProfile -File tests/Test-DecisionComposerWiring.ps1
 pwsh -NoProfile -File tests/Test-StopReasonPhrase.ps1
 pwsh -NoProfile -File tests/Test-SweepSequentiality.ps1
