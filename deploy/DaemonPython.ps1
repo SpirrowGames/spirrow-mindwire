@@ -676,6 +676,17 @@ function Start-DaemonPython {
 #   @{ ok; timedOut; killConfirmed; code; stdout; stderr; elapsedSec; pid; error; status }
 #   ok     $true when the process ran to completion within the bound (any exit code)
 #   status Start-DaemonPython's Status
+# Gate PR-b r1 #8: after a timeout or an unclosed stream, whatever output the readers already have is
+# kept. Each task gets at most $GraceMs in total; an unfinished one contributes nothing.
+function Get-DaemonPythonFinishedStreams {
+    param($StdoutTask, $StderrTask, [int]$GraceMs)
+    try { $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $GraceMs) } catch { }
+    $o = ''; $e = ''
+    try { if ($StdoutTask.IsCompletedSuccessfully) { $o = $StdoutTask.Result } } catch { }
+    try { if ($StderrTask.IsCompletedSuccessfully) { $e = $StderrTask.Result } } catch { }
+    return [pscustomobject]@{ Stdout = $o; Stderr = $e }
+}
+
 function Invoke-DaemonPythonBounded {
     param(
         [Parameter(Mandatory)]$Layout,
@@ -733,6 +744,8 @@ function Invoke-DaemonPythonBounded {
             $markerWord = if ($s.MarkerWritten) { 'the update marker was written and verified' } else { "the update marker was NOT written ($($s.MarkerError))" }
             $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; $rootWord after one more ${KillGraceMs}ms wait; $markerWord" } else { "timed out after ${TimeoutSeconds}s ($rootWord)" }
             if ($s.StdinError) { $result.error = "$($result.error); $($s.StdinError)" }
+            $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs $KillGraceMs
+            $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
             return $result
         }
         $result.code = $proc.ExitCode
@@ -745,6 +758,8 @@ function Invoke-DaemonPythonBounded {
             try { $proc.Kill($true) } catch { }
             & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code)"
             $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms"
+            $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs 0
+            $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
             return $result
         }
         $result.stdout = $s.StdoutTask.Result

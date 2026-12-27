@@ -403,6 +403,11 @@ try {
     Check "bounded: a hung process times out" $true $r.timedOut
     Check "bounded: the kill is confirmed" $true $r.killConfirmed
     CheckTrue "bounded: timeout text claims root exit only, not a tree kill (gate PR-b r1 #5)" (("$($r.error)" -like '*root process exit confirmed*') -and ("$($r.error)" -notlike '*tree killed*')) $r.error
+    # Gate PR-b r1 #8: output flushed before the hang is kept after the timeout kill.
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys, time; sys.stdout.write("before-hang"); sys.stdout.flush(); sys.stderr.write("diag"); sys.stderr.flush(); time.sleep(60)') `
+        -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
+    Check "bounded: timed-out run keeps flushed stdout" 'True|before-hang' "$($r.timedOut)|$($r.stdout)"
+    Check "bounded: timed-out run keeps flushed stderr" 'diag' $r.stderr
     # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
     # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
     # is still in progress when the child closes its end.
