@@ -542,7 +542,10 @@ function Start-DaemonPython {
         [Parameter(Mandatory)][string[]]$Arguments,
         [string]$WorkingDirectory = '',
         [hashtable]$Environment = @{},
-        # Written to the child's stdin AFTER both output readers have started, then stdin is closed.
+        # Written to the child's stdin AFTER both output readers have started, asynchronously (gate
+        # PR-b r1 #1): the write is started and its task returned as StdinTask, so a child that never
+        # reads cannot block this function while it holds the lock. The CALLER then owns StdinTask
+        # and closing stdin (Invoke-DaemonPythonBounded does both under its deadline).
         # $null: stdin is closed at once (nothing in the tree can block reading it).
         [AllowNull()][byte[]]$StdinBytes = $null,
         [int]$LockTimeoutMs = 30000,
@@ -566,7 +569,7 @@ function Start-DaemonPython {
         Status = 'lock-busy'; Sha = $null; Check = $null; Marker = $null; Process = $null
         StdoutTask = $null; StderrTask = $null; Argv = $null; LockHeldWaiting = $false
         KillAttempted = $false; KillConfirmed = $false; MarkerWritten = $false; MarkerError = $null
-        Error = $null; StdinError = $null
+        Error = $null; StdinError = $null; StdinTask = $null
     }
     $abandoned = $false
     $lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName -Abandoned ([ref]$abandoned)
@@ -604,20 +607,31 @@ function Start-DaemonPython {
         # Reading starts before anything waits or writes (B38).
         $out.StdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $out.StderrTask = $proc.StandardError.ReadToEndAsync()
-        try {
-            if ($null -ne $StdinBytes -and $StdinBytes.Length -gt 0) {
-                $proc.StandardInput.BaseStream.Write($StdinBytes, 0, $StdinBytes.Length)
-                $proc.StandardInput.BaseStream.Flush()
+        if ($null -ne $StdinBytes -and $StdinBytes.Length -gt 0) {
+            try { $out.StdinTask = $proc.StandardInput.BaseStream.WriteAsync($StdinBytes, 0, $StdinBytes.Length) }
+            catch {
+                $out.StdinError = "stdin write failed: $($_.Exception.Message)"; $out.Error = $out.StdinError
+                try { $proc.StandardInput.Close() } catch { }
             }
         }
-        catch { $out.StdinError = "stdin write failed: $($_.Exception.Message)"; $out.Error = $out.StdinError }
-        finally { try { $proc.StandardInput.Close() } catch { } }
+        else { try { $proc.StandardInput.Close() } catch { } }
         $out.Process = $proc
         $out.Status = 'started'
 
         $deadline = [DateTime]::UtcNow.AddSeconds($VisibleTimeoutSeconds)
         $first = $true
+        $stdinClosed = ($null -eq $out.StdinTask)
         while ($true) {
+            # A finished stdin write is closed here, so a child that reads to EOF before it becomes
+            # visible is not held open by this wait (never blocks: IsCompleted is only polled).
+            if (-not $stdinClosed -and $out.StdinTask.IsCompleted) {
+                if ($out.StdinTask.IsFaulted -or $out.StdinTask.IsCanceled) {
+                    $why = if ($out.StdinTask.Exception) { $out.StdinTask.Exception.GetBaseException().Message } else { 'cancelled' }
+                    $out.StdinError = "stdin write failed: $why"
+                }
+                try { $proc.StandardInput.Close() } catch { if (-not $out.StdinError) { $out.StdinError = "stdin write failed: closing stdin: $($_.Exception.Message)" } }
+                $stdinClosed = $true
+            }
             if ($proc.HasExited) { if ($out.KillAttempted) { $out.KillConfirmed = $true }; break }
             $live = Get-DaemonPythonLiveness -Layout $Layout -Lister $Lister
             if ($live.Ok -and (@($live.Daemon) -contains $proc.Id)) { break }
@@ -726,8 +740,25 @@ function Invoke-DaemonPythonBounded {
     try {
         $result.pid = $proc.Id
         if ($s.LockHeldWaiting) { & $Log "DAEMON-PYTHON-LOCK-HELD label=$Label pid=$($proc.Id) (alive but not yet visible to the process scan; lock kept until visible or exited)" }
+        # Gate PR-b r1 #1: stdin delivery runs under the same bound as the process. An undelivered
+        # input at the deadline is a timeout; a faulted write is a delivery failure (r1 #3).
+        $stdinTimedOut = $false
+        if ($null -ne $s.StdinTask -and -not $s.KillAttempted) {
+            $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
+            $done = $false
+            try { $done = [bool]$s.StdinTask.Wait($leftMs) } catch { $done = $true }
+            if (-not $done) { $stdinTimedOut = $true }
+            else {
+                if (-not $s.StdinError -and ($s.StdinTask.IsFaulted -or $s.StdinTask.IsCanceled)) {
+                    $why = if ($s.StdinTask.Exception) { $s.StdinTask.Exception.GetBaseException().Message } else { 'cancelled' }
+                    $s.StdinError = "stdin write failed: $why"
+                }
+                try { $proc.StandardInput.Close() }
+                catch { if (-not $s.StdinError) { $s.StdinError = "stdin write failed: closing stdin: $($_.Exception.Message)" } }
+            }
+        }
         $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
-        if ($s.KillAttempted -or -not $proc.WaitForExit($leftMs)) {
+        if ($s.KillAttempted -or $stdinTimedOut -or -not $proc.WaitForExit($leftMs)) {
             $result.timedOut = $true
             if ($s.KillAttempted -and $s.KillConfirmed) { $result.killConfirmed = $true }
             else {
@@ -776,6 +807,7 @@ function Invoke-DaemonPythonBounded {
     }
     finally {
         try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch { }
+        try { $proc.StandardInput.Close() } catch { }
         $proc.Dispose()
     }
 }

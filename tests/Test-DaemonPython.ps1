@@ -408,6 +408,14 @@ try {
         -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
     Check "bounded: timed-out run keeps flushed stdout" 'True|before-hang' "$($r.timedOut)|$($r.stdout)"
     Check "bounded: timed-out run keeps flushed stderr" 'diag' $r.stderr
+    # Gate PR-b r1 #1: a child that never reads stdin, given far more than a pipe holds, is bounded
+    # by the timeout; the write does not block the call.
+    $swIn = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') `
+        -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList -StdinBytes (New-Object byte[] (4MB))
+    $swIn.Stop()
+    Check "bounded: unread stdin -> timed out" $true $r.timedOut
+    CheckTrue "bounded: unread stdin -> returns within the bound plus grace (< 20s)" ($swIn.Elapsed.TotalSeconds -lt 20) "$($swIn.Elapsed.TotalSeconds)s"
     # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
     # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
     # is still in progress when the child closes its end.
