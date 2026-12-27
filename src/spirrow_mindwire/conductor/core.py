@@ -6670,6 +6670,7 @@ class Conductor:
                         origin_sha256=row.get("origin_sha256"),
                         stop_msg_id=row.get("stop_msg_id"),
                         read_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        roster=self._roster,
                     )
                 )
         except Exception as exc:  # observation never gates (msg-13471 §2.3)
