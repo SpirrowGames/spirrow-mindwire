@@ -54,7 +54,7 @@ from datetime import date
 from typing import Any
 
 from ..value_objects import Role
-from .handoff import declares_tier_c
+from .control_block import effective_tier_c
 
 __all__ = [
     "AUTONOMOUS_LOOP_ROLES",
@@ -199,7 +199,7 @@ def scan_tier_c_segment(
         if is_human(author):
             boundary = msg_id or None
             break
-        if declares_tier_c(body):
+        if effective_tier_c(msg):
             if msg_id and msg_id in pending:
                 matched.add(msg_id)
                 resolved_newest_first.append(msg_id)
