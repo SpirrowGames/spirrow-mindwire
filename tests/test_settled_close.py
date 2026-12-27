@@ -17,11 +17,15 @@ from spirrow_mindwire.settled_close import __main__ as cli
 from spirrow_mindwire.settled_close.classify import (
     LISTED_CLASSES,
     REFUSAL_REASON_CLASS,
+    SETTLED_CLOSE_DELEGATED_OWNERS,
     OwnerKind,
     SettledClass,
     ThreadHead,
     classify,
+    history_has_human_trace,
+    is_delegated_owner,
     is_protected_owner,
+    message_has_human_trace,
     refusal_class,
 )
 from spirrow_mindwire.settled_close.config import (
@@ -357,7 +361,9 @@ class _Chatroom:
             t = self.threads[tid]
             thread = {"owner": t["owner"], "tags": t.get("tags", [])}
             thread["status"] = self.status.get(tid, "active")
-            return {"thread": thread, "messages": [t["head"]]}
+            messages = t.get("history", [t["head"]])
+            thread["msg_count"] = t.get("msg_count", len(messages))
+            return {"thread": thread, "messages": messages}
         if name == "get_identity":
             roles = self.identities.get(arguments["identity_name"])
             if roles is None:
@@ -380,7 +386,7 @@ def _threads() -> dict[str, dict[str, Any]]:
             "owner": "operator",
             "head": _msg(msg_id="msg-2", timestamp=(_NOW - timedelta(hours=1)).isoformat()),
         },
-        "T-human": {"owner": "Fermi", "head": _msg(msg_id="msg-3")},
+        "T-human": {"owner": "human", "head": _msg(msg_id="msg-3")},
         "T-gated": {"owner": "operator", "tags": ["gate:naysayer"], "head": _msg(msg_id="msg-4")},
         "T-busy": {"owner": "operator", "head": _msg(msg_id="msg-5", content="Go.\nNEXT: Bohr")},
     }
@@ -419,7 +425,6 @@ def test_a_dry_run_reads_only_and_sorts_every_thread() -> None:
     }
     # one registry read per distinct owner, not per thread
     assert sorted(a["identity_name"] for n, a in room.calls if n == "get_identity") == [
-        "Fermi",
         "operator",
     ]
     out = report.as_dict()
@@ -575,3 +580,152 @@ def test_the_operator_cli_exposes_settled_close() -> None:
 
     args = _build_parser().parse_args(["settled-close", "--dry-run", "--include-legacy"])
     assert args.command == "settled-close" and args.dry_run and args.include_legacy
+
+
+# --- T-settled-closer-includes-fermi-owned-threads (Bohr msg-14402 v2) --------------------------
+
+_FERMI = ["proposer", "reviewer", "human"]
+
+
+@pytest.mark.parametrize(
+    ("body", "trace"),
+    [
+        ("All done.\n\nSTOP: done", False),
+        ("Work.\n\nNEXT: Bohr", False),
+        ("Over to you.\n\nNEXT: human", True),
+        ("Over to you.\n\nNEXT: operator", True),
+        ("Over to you.\n\nNEXT: Fermi", True),
+        # a control line counts whatever the last NEXT: says, or with none at all
+        ("HUMAN-TASK: restart the host\nTIER-C-CHECK: none\nNEXT: Bohr", True),
+        ("OPERATOR-TASK: restart the host\n\nNEXT: Bohr", True),
+        ("ASK: pay?\nTIER-C: cost\n", True),
+        ("HUMAN-TASK: restart, with no NEXT line at all", True),
+        # TIER-C-CHECK: is not TIER-C:
+        ("Fine.\nTIER-C-CHECK: none\nNEXT: Heisenberg", False),
+        # fenced examples are examples
+        ("Example:\n```\nHUMAN-TASK: x\nTIER-C: cost\nNEXT: human\n```\nNEXT: Bohr", False),
+        # mid-line mention is not a control line
+        ("we discussed `HUMAN-TASK:` lines\nNEXT: Bohr", False),
+        # undecidable bodies are fail-closed
+        ("", True),
+        ("   \n\t", True),
+        (None, True),
+        (42, True),
+    ],
+)
+def test_message_has_human_trace(body: Any, trace: bool) -> None:
+    assert message_has_human_trace(body) is trace
+
+
+def test_history_has_human_trace() -> None:
+    clean = [_msg(msg_id="msg-1", content="Go.\nNEXT: Heisenberg"), _msg(msg_id="msg-2")]
+    assert history_has_human_trace(clean, 2) is False
+    # a trace anywhere in the history, not only at the head
+    traced = [_msg(msg_id="msg-1", content="HUMAN-TASK: x\nTIER-C-CHECK: none\nNEXT: human")]
+    assert history_has_human_trace(traced + clean, 3) is True
+    # an incomplete or unprovable read is undecidable: fail-closed
+    for count in (1, 3, None, "2", True, 2.0):
+        assert history_has_human_trace(clean, count) is True, count
+    assert history_has_human_trace([], 0) is True
+    assert history_has_human_trace(None, 0) is True
+    assert history_has_human_trace(["junk", _msg()], 2) is True
+
+
+def test_delegated_owner_is_fermi_by_adr11_key() -> None:
+    assert SETTLED_CLOSE_DELEGATED_OWNERS == ("Fermi",)
+    assert is_delegated_owner("Fermi") and is_delegated_owner("fermi")
+    assert not is_delegated_owner("human")
+    assert not is_delegated_owner("Bohr")
+    assert not is_delegated_owner("")
+
+
+def test_delegated_owner_does_not_change_the_protection_judge() -> None:
+    """msg-14402 Obj-1-3: Fermi stays protected; the delegation is applied by the lookup only."""
+    assert is_protected_owner("Fermi", {"allowed_roles": _FERMI, "independence_class": "human"})
+
+
+def _fermi_threads() -> dict[str, dict[str, Any]]:
+    clean = [_msg(msg_id="msg-1", content="Go.\nNEXT: Heisenberg"), _msg(msg_id="msg-2")]
+    asked = [
+        _msg(msg_id="msg-1", content="HUMAN-TASK: x\nTIER-C-CHECK: none\nNEXT: human"),
+        _msg(msg_id="msg-2", content="Not yet, tomorrow.\nNEXT: Bohr"),
+        _msg(msg_id="msg-3"),
+    ]
+    return {
+        "T-clean": {"owner": "Fermi", "head": clean[-1], "history": clean},
+        "T-asked": {"owner": "Fermi", "head": asked[-1], "history": asked},
+        "T-short": {"owner": "Fermi", "head": clean[-1], "history": clean, "msg_count": 5},
+        "T-fresh": {
+            "owner": "Fermi",
+            "head": _msg(msg_id="msg-9", timestamp=(_NOW - timedelta(hours=1)).isoformat()),
+        },
+        "T-human": {"owner": "human", "head": clean[-1], "history": clean},
+        "T-agent-asked": {"owner": "operator", "head": asked[-1], "history": asked},
+    }
+
+
+def _fermi_run(identities: dict[str, list[str]], enabled: bool = False) -> Any:
+    room = _Chatroom(_fermi_threads(), identities)
+    return room, _run(room, enabled=enabled)
+
+
+def test_delegated_owner_closes_only_a_thread_with_no_human_trace() -> None:
+    _, report = _fermi_run({"operator": ["integrator"], "Fermi": _FERMI})
+    got = {r.thread_id: (r.verdict.cls, r.verdict.reason) for r in report.rows}
+    assert got == {
+        "T-clean": (SettledClass.WOULD_CLOSE, ""),
+        "T-asked": (SettledClass.HUMAN_TRACE, "human_trace"),
+        "T-short": (SettledClass.HUMAN_TRACE, "human_trace"),
+        "T-fresh": (SettledClass.DEFERRED, "grace_pending"),
+        "T-human": (SettledClass.OWNER_PENDING, "owner_human"),
+        # agent owners keep today's behaviour (msg-14402 §2-1)
+        "T-agent-asked": (SettledClass.WOULD_CLOSE, ""),
+    }
+    assert "human-trace" in render_table(report)
+
+
+def test_delegated_owner_enabled_pass_sends_only_the_clean_fermi_thread() -> None:
+    room, _ = _fermi_run({"operator": ["integrator"], "Fermi": _FERMI}, enabled=True)
+    closes = sorted(a["thread_id"] for n, a in room.calls if n == "chatroom_close_thread")
+    assert closes == ["T-agent-asked", "T-clean"]
+
+
+def test_delegated_owner_with_product_owner_stays_protected() -> None:
+    _, report = _fermi_run({"operator": ["integrator"], "Fermi": [*_FERMI, "product_owner"]})
+    v = next(r.verdict for r in report.rows if r.thread_id == "T-clean")
+    assert (v.cls, v.reason) == (SettledClass.OWNER_PENDING, "owner_human")
+
+
+def test_delegated_owner_not_registered_is_unresolved() -> None:
+    _, report = _fermi_run({"operator": ["integrator"]})
+    v = next(r.verdict for r in report.rows if r.thread_id == "T-clean")
+    assert (v.cls, v.reason) == (SettledClass.OWNER_PENDING, "owner_unresolved")
+
+
+def test_delegated_owner_lookup_unavailable_stays_pending() -> None:
+    class _Down(_Chatroom):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            if name == "get_identity" and arguments["identity_name"] in ("Fermi", "fermi"):
+                raise MagickitMcpError("down")
+            return await super().call_tool(name, arguments)
+
+    room = _Down(_fermi_threads(), {"operator": ["integrator"], "Fermi": _FERMI})
+    report = _run(room, enabled=False)
+    v = next(r.verdict for r in report.rows if r.thread_id == "T-clean")
+    assert (v.cls, v.reason) == (SettledClass.OWNER_PENDING, "owner_lookup_unavailable")
+
+
+def test_delegated_owner_matched_by_normalised_key() -> None:
+    """magickit looks the name up as given, then by its ADR-11 key; so does the lookup."""
+    threads = {"T-clean": {**_fermi_threads()["T-clean"], "owner": "fermi"}}
+    room = _Chatroom(threads, {"Fermi": _FERMI, "fermi": _FERMI})
+    v = _run(room, enabled=False).rows[0].verdict
+    assert v.cls is SettledClass.WOULD_CLOSE
+
+
+def test_a_thread_head_built_without_history_is_traced_by_default() -> None:
+    """Fail-closed default: a head that never had its history read never closes for Fermi."""
+    v = _cls(_head(), owner_kind=OwnerKind.DELEGATED)
+    assert (v.cls, v.reason) == (SettledClass.HUMAN_TRACE, "human_trace")
+    v = _cls(ThreadHead(_P, "T-x", "Fermi", (), _msg(), human_trace=False), OwnerKind.DELEGATED)
+    assert v.cls is SettledClass.WOULD_CLOSE

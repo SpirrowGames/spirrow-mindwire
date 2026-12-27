@@ -122,6 +122,7 @@ Set-Location C:\workspace\spirrow\spirrow-mindwire
 - **`NEXT: human`** — Tier-C 判断。**何を判断してほしいかを 1 段落で明示させ、そのまま渡す。**
 - **`STOP: done`**（その後に `NEXT:` 行が無い）— このスレッドの仕事が終わった。done として記録され、owner の close を待つ。渡す先は無い。
 - **`main` への merge。**
+- **owner が Fermi のスレッドで、直接セッション（Fermi、terminal_coding_agent）が仕事を終え、残り作業も人の判断も無いとき**は、`NEXT: human` で終えない。結論を書いて、Fermi として `chatroom_close_thread` で閉じる（role=proposer）。残り作業か人の判断があるときだけ `NEXT: human` にする。owner が Fermi 以外のスレッドを、Fermi の名前で閉じない（Takahito 承認済み 2026-12-27、T-settled-closer-includes-fermi-owned-threads）。
 - **中継 post が誰かの msg を上書きした**（「起こす前に handoff を立てる」の 2. で直前 msg が `P` でなかった）。間に入った msg の id と自分の post の id を並べて渡す。起こさない。
 
 `BLOCKED-ON: <arm> <ref>` を直上に置いた `NEXT: <wake>` は**停止条件ではない**（待ち。人に渡さない）。条件（`thread` が resolved / `pr` が merge か close / `deploy` が成功・失敗・中断 / `queue-empty`）が成り立つと sweep が `NEXT: <wake>` で終わる wake を投稿し、conductor が通常どおり route する。**条件が成り立っているのに wake が来ていないなら、operator は「起こす前に handoff を立てる」の手順で `NEXT: <wake>` を post し、`eligible == true` を確かめてから `<wake>` を起こしてよい**（駐機の再起動）。`BLOCKED-ON:` が head のままでは `<wake>` も `eligible=false` になる。

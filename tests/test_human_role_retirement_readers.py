@@ -51,9 +51,12 @@ class TestSettledCloseProtection:
     @pytest.mark.parametrize(
         ("owner", "record", "expected"),
         [
-            ("Fermi", _FERMI_NOW, OwnerKind.HUMAN),
-            # The case the stage order protects: Fermi after `human` is removed.
-            ("Fermi", _FERMI_AFTER, OwnerKind.HUMAN),
+            # Fermi stays protected by is_protected_owner, but the settled close is delegated
+            # for it at the owner step (Takahito 2026-12-27, T-settled-closer-includes-fermi-
+            # owned-threads msg-14281 / msg-14402), so the lookup answers DELEGATED.
+            ("Fermi", _FERMI_NOW, OwnerKind.DELEGATED),
+            # Fermi after `human` is removed: the delegation still applies.
+            ("Fermi", _FERMI_AFTER, OwnerKind.DELEGATED),
             ("someone", _PO, OwnerKind.HUMAN),
             ("Bohr", _AGENT, OwnerKind.AGENT),
         ],

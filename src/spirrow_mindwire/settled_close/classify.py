@@ -28,7 +28,12 @@ Order of the checks (magickit's, so the first failing check is the one it would 
    any other is ``not-eligible`` with ``<role>-done`` or ``role-unknown`` (msg-8185);
 8. the head must be at least ``grace`` old (``grace_pending`` -> ``deferred``);
 9. the owner must be a registered identity that is not the human (``owner_missing`` /
-   ``owner_human`` / ``owner_unresolved`` / ``owner_lookup_unavailable`` -> ``owner-pending``).
+   ``owner_human`` / ``owner_unresolved`` / ``owner_lookup_unavailable`` -> ``owner-pending``);
+10. an owner the close is delegated for (:data:`SETTLED_CLOSE_DELEGATED_OWNERS`, Fermi) closes
+    only when the thread carries no human trace anywhere in its history (``human-trace``). This
+    step is mindwire's alone: magickit's carve-out reads structured fields only (msg-8153 §3-2),
+    so the body scan lives here (T-settled-closer-includes-fermi-owned-threads, Bohr msg-14402
+    §2, Einstein go on v2).
 
 What this cannot predict and so does not try to: whether the closer is configured on the
 magickit side (``closer_not_configured``, which is every close today, since
@@ -38,6 +43,7 @@ The report says so next to ``would_close``.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -45,7 +51,12 @@ from enum import StrEnum
 from typing import Any
 
 from ..conductor.disposition import stop_line_of
-from ..conductor.handoff import StopStatus, posted_at_of
+from ..conductor.handoff import (
+    StopStatus,
+    _fenced_line_starts,
+    parse_next_token,
+    posted_at_of,
+)
 from ..identity.normalize import normalize_identity_key
 from ..value_objects import Role
 
@@ -73,6 +84,18 @@ PRODUCT_OWNER_ROLE = "product_owner"
 #: server-resolved identity ``human`` only (msg-10145); do not reuse this set for it.
 HUMAN_OWNER_ROLES = frozenset({HUMAN_ROLE, PRODUCT_OWNER_ROLE})
 HUMAN_INDEPENDENCE_CLASS = "human"
+#: Owners a settled close is delegated for although :func:`is_protected_owner` holds for them
+#: (Takahito ruling 2026-12-27, T-settled-closer-includes-fermi-owned-threads msg-14281 §裁定 1).
+#: Compared by ADR-11 key. Applied only where the owner's close eligibility is decided
+#: (:class:`~.runner.OwnerLookup`), never inside :func:`is_protected_owner` (msg-14402 Obj-1-3).
+#: magickit keeps its own copy in ``_settled_identity_refusal``'s owner step; the boundary cases
+#: in ``tests/test_settled_close.py`` (``test_delegated_owner_*``) are meant to be the same on both
+#: sides. A name on one side only is fail-closed: the other side refuses or does not send.
+SETTLED_CLOSE_DELEGATED_OWNERS = ("Fermi",)
+#: The addressees of a last ``NEXT:`` that hand a thread to the human side.
+HUMAN_SIDE_NEXT_TOKENS = frozenset({"human", "operator", "fermi"})
+#: Control lines that leave human work or a human decision behind, wherever they stand.
+HUMAN_TRACE_LINE_RE = re.compile(r"^(?:HUMAN-TASK|OPERATOR-TASK|TIER-C):", re.MULTILINE)
 
 
 class SettledClass(StrEnum):
@@ -92,6 +115,9 @@ class SettledClass(StrEnum):
     #: A PR-gate ledger: phase 2 of the PR-review sweep owns it. Counted, not listed.
     PR_GATE_LEDGER = "pr-gate-ledger"
     UNREADABLE = "unreadable"
+    #: A delegated owner's thread that handed work or a decision to the human side at least
+    #: once, or whose history could not be read in full. Never closed automatically.
+    HUMAN_TRACE = "human-trace"
     # Outcomes an enabled tick adds after it called close (read back, never inferred).
     CLOSED = "closed"
     HEAD_MOVED = "head-moved"
@@ -110,6 +136,7 @@ LISTED_CLASSES = (
     SettledClass.LEGACY_BLOCKED,
     SettledClass.UNCLASSIFIED,
     SettledClass.UNREADABLE,
+    SettledClass.HUMAN_TRACE,
     SettledClass.CLOSED,
     SettledClass.HEAD_MOVED,
     SettledClass.REFUSED,
@@ -121,6 +148,8 @@ class OwnerKind(StrEnum):
 
     AGENT = "agent"  # registered, without the human role
     HUMAN = "human"  # the human by name, or registered with the human role
+    #: registered, protected, but on :data:`SETTLED_CLOSE_DELEGATED_OWNERS` (and no product_owner)
+    DELEGATED = "delegated"
     UNRESOLVED = "unresolved"  # not registered: cannot be shown not to be the human
     UNAVAILABLE = "unavailable"  # the lookup did not answer
     MISSING = "missing"  # the thread has no owner
@@ -157,6 +186,50 @@ def is_protected_owner(owner: str, identity: Mapping[str, Any] | None) -> bool:
     return bool(identity.get("independence_class") == HUMAN_INDEPENDENCE_CLASS)
 
 
+def is_delegated_owner(owner: str) -> bool:
+    """``owner`` is on :data:`SETTLED_CLOSE_DELEGATED_OWNERS`, compared by ADR-11 key."""
+    key = normalize_identity_key(owner)
+    return bool(key) and any(
+        key == normalize_identity_key(d) for d in SETTLED_CLOSE_DELEGATED_OWNERS
+    )
+
+
+def message_has_human_trace(body: Any) -> bool:
+    """One message hands work or a decision to the human side, or cannot be read.
+
+    ``True`` for a body that is not a string or is blank (undecidable, fail-closed); for a
+    ``HUMAN-TASK:`` / ``OPERATOR-TASK:`` / ``TIER-C:`` line at line start outside a fenced block,
+    whatever the last ``NEXT:`` says (``TIER-C-CHECK:`` does not match); and for a last ``NEXT:``
+    naming ``human`` / ``operator`` / ``Fermi``. Pinned by
+    ``tests/test_settled_close.py::test_message_has_human_trace``.
+    """
+    if not isinstance(body, str) or not body.strip():
+        return True
+    fenced = _fenced_line_starts(body)
+    if any(m.start() not in fenced for m in HUMAN_TRACE_LINE_RE.finditer(body)):
+        return True
+    token = parse_next_token(body)
+    return token is not None and token.lower() in HUMAN_SIDE_NEXT_TOKENS
+
+
+def history_has_human_trace(messages: Any, msg_count: Any) -> bool:
+    """The whole history carries a human trace, or is not provably complete (fail-closed).
+
+    ``messages`` is ``chatroom_get_thread(mode="full")``'s list; ``msg_count`` the thread's own
+    count. A count that is missing, not an int, or different from the number of messages is
+    undecidable and answers ``True``. Pinned by
+    ``tests/test_settled_close.py::test_history_has_human_trace``.
+    """
+    if not isinstance(messages, list) or not messages:
+        return True
+    if isinstance(msg_count, bool) or not isinstance(msg_count, int) or msg_count != len(messages):
+        return True
+    for message in messages:
+        if not isinstance(message, dict) or message_has_human_trace(message.get("content")):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class ThreadHead:
     """One open thread and its newest message, as read this run."""
@@ -167,6 +240,9 @@ class ThreadHead:
     tags: tuple[str, ...]
     #: The newest message, as ``chatroom_get_thread`` returned it.
     head: Mapping[str, Any]
+    #: :func:`history_has_human_trace` over the full history. Defaults to ``True`` (fail-closed)
+    #: so a head built without reading the history never closes for a delegated owner.
+    human_trace: bool = True
 
     @property
     def head_msg_id(self) -> str:
@@ -264,6 +340,10 @@ def classify(
     if now - posted < grace:
         return Verdict(SettledClass.DEFERRED, "grace_pending", due_at=posted + grace)
 
+    if owner_kind is OwnerKind.DELEGATED:
+        if head.human_trace:
+            return Verdict(SettledClass.HUMAN_TRACE, "human_trace")
+        return Verdict(SettledClass.WOULD_CLOSE)
     if owner_kind is not OwnerKind.AGENT:
         return Verdict(SettledClass.OWNER_PENDING, _OWNER_REASON[owner_kind])
     return Verdict(SettledClass.WOULD_CLOSE)
@@ -306,18 +386,23 @@ __all__ = [
     "GATE_TAG",
     "HUMAN_INDEPENDENCE_CLASS",
     "HUMAN_OWNER_ROLES",
+    "HUMAN_TRACE_LINE_RE",
     "LISTED_CLASSES",
     "PRODUCT_OWNER_ROLE",
     "REFUSAL_ERROR_TYPE_CLASS",
     "REFUSAL_REASON_CLASS",
+    "SETTLED_CLOSE_DELEGATED_OWNERS",
     "SETTLED_DISPOSITION_ROLE",
     "OwnerKind",
     "SettledClass",
     "ThreadHead",
     "Verdict",
     "classify",
+    "history_has_human_trace",
+    "is_delegated_owner",
     "is_human_name",
     "is_protected_owner",
+    "message_has_human_trace",
     "parse_timestamp",
     "refusal_class",
 ]

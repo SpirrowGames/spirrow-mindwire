@@ -32,11 +32,14 @@ from ..pr_event_advance.runner import list_open_threads
 from ..value_objects import Role
 from .classify import (
     LISTED_CLASSES,
+    PRODUCT_OWNER_ROLE,
     OwnerKind,
     SettledClass,
     ThreadHead,
     Verdict,
     classify,
+    history_has_human_trace,
+    is_delegated_owner,
     refusal_class,
 )
 from .config import SettledCloseConfig
@@ -104,6 +107,11 @@ class OwnerLookup:
             roles = identity.get("allowed_roles") if isinstance(identity, dict) else None
             if not isinstance(roles, list):
                 return OwnerKind.UNAVAILABLE
+            # The delegation (msg-14281 裁定 1) is applied here, at the owner's close
+            # eligibility, and never inside the protection judge (msg-14402 Obj-1-3). A
+            # product_owner keeps the protection.
+            if is_delegated_owner(owner) and PRODUCT_OWNER_ROLE not in roles:
+                return OwnerKind.DELEGATED
             return OwnerKind.HUMAN if self._protected(owner, identity) else OwnerKind.AGENT
         return OwnerKind.UNRESOLVED
 
@@ -218,6 +226,7 @@ async def read_heads(
                 owner=owner if isinstance(owner, str) else "",
                 tags=tuple(t for t in tags if isinstance(t, str)) if isinstance(tags, list) else (),
                 head=rows[-1],
+                human_trace=history_has_human_trace(messages, thread.get("msg_count")),
             )
         )
     return heads, errors
