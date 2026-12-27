@@ -74,11 +74,15 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import secrets
 import sys
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import attempt_session
+from .attempt_session import CardEffect, ReferBackEffect, RouteEffect
 from .claude_code import (
     DEFAULT_CLAUDE_CLI,
     DEFAULT_MODEL,
@@ -87,6 +91,7 @@ from .claude_code import (
     RUNNABLE_PROMPT_VERSIONS,
     ClaudeCodeComposer,
 )
+from .compose_attempts import NextStep
 from .exceptions import (
     DecisionComposerEmptyError,
     DecisionComposerError,
@@ -94,6 +99,10 @@ from .exceptions import (
     DecisionComposerTimeoutError,
 )
 from .ports import DecisionRequestComposer
+from .recovery_contract import ComposeFailedDetail
+from .refer_back import Reservation
+from .refer_back_store import ReservationStore
+from .refer_back_tick import DB_FILENAME
 from .stub import DEFAULT_STUB_IDENTITY, FailingStubComposer, StubComposer
 from .v4_answer import (
     REFER_BACK_EXTRAS_KEYS,
@@ -940,7 +949,30 @@ def main(argv: list[str] | None = None) -> int:
             "and the board contract are deployed. Ignored unless --backend claude-code."
         ),
     )
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "PR-G (rev.4 (a)): directory of the refer-back SQLite. Turns on attempt control, "
+            "which needs --prompt-version 5 and --attempt-deadline-seconds as well."
+        ),
+    )
+    parser.add_argument(
+        "--attempt-deadline-seconds",
+        type=float,
+        default=None,
+        help=(
+            "PR-G (rev.4 (d)): cap on one attempt's deadline; the wrapper passes its own "
+            "time limit. No default (rev.5 O-4)."
+        ),
+    )
     args = parser.parse_args(argv)
+    # rev.5 O-4: exit 2 before the DB is opened. Pinned by
+    # tests/test_cli_attempt_control.py::test_state_dir_needs_deadline_and_v5.
+    if args.state_dir is not None and (
+        args.attempt_deadline_seconds is None or args.prompt_version != "5"
+    ):
+        parser.error("--state-dir needs --attempt-deadline-seconds and --prompt-version 5")
     if args.input == "-":
         raw = sys.stdin.read()
     else:
@@ -949,6 +981,16 @@ def main(argv: list[str] | None = None) -> int:
 
     request = _parse_input(raw)
 
+    if args.state_dir is not None:
+        return _main_attempt_controlled(args, request)
+    _write_envelope(_compose_envelope(args, request))
+    return 0
+
+
+def _compose_envelope(
+    args: argparse.Namespace, request: DecisionRequestInput
+) -> DecisionRequestEnvelope:
+    """One composition: tail fetch, composer call and the CLI-owned extras."""
     # D-38 tail fetch — Python side pulls the tail so the child never
     # touches the chatroom (D-36). Runs BEFORE composer construction so
     # the composer receives an already-populated request.
@@ -1089,6 +1131,10 @@ def main(argv: list[str] | None = None) -> int:
     merged = {k: v for k, v in envelope.extras.items() if k not in _SPAWN_BLOCKED_KEYS}
     merged.update(spawn_extras)
     envelope = dataclasses.replace(envelope, extras=merged)
+    return envelope
+
+
+def _write_envelope(envelope: DecisionRequestEnvelope) -> None:
     # D-33 (msg-1394 §14.3): stdout JSON is ASCII-only. The wrapper reads this pipe as UTF-8,
     # but on Windows the child's ``sys.stdout`` encoding is inherited from the console code page
     # (cp932 on the deploy host) and there is no exception path when the two disagree — the
@@ -1099,7 +1145,91 @@ def main(argv: list[str] | None = None) -> int:
     # that closes the hole only for callers who remember to set it.
     json.dump(envelope.to_json(), sys.stdout, ensure_ascii=True)
     sys.stdout.write("\n")
+
+
+def _attempt_outcome(
+    envelope: DecisionRequestEnvelope, key: tuple[str, str, str], reservation_id: str
+) -> tuple[ComposeFailedDetail | None, RouteEffect | None]:
+    """rev.4 (a) transaction 2 input: the ``fail_detail`` and the route effect of one result.
+
+    A card is ``(None, CardEffect)``, a postable refer-back is ``(None, ReferBackEffect)``,
+    a composer timeout is ``TIMEOUT`` and every other status (an ``ERROR`` envelope from
+    ``_refuse_refer_back_on_tier_c`` included, G-2') is ``VALIDATION``. Pinned by
+    ``tests/test_cli_attempt_control.py::test_outcome_mapping``.
+    """
+    status = envelope.composer_status
+    if status is ComposerStatus.OK:
+        return None, CardEffect()
+    if status is ComposerStatus.REFERRED and envelope.extras.get("composer_route") == "refer_back":
+        project, thread_id, head = key
+        res = Reservation(
+            reservation_id=reservation_id,
+            origin_head=head,
+            created_tick=0,
+            project=project,
+            thread_id=thread_id,
+        )
+        effect = ReferBackEffect(
+            res,
+            envelope.extras.get("refer_back_kind", ""),
+            envelope.extras.get("refer_back_goal"),
+            envelope.extras.get("refer_back_reason", ""),
+        )
+        return None, effect
+    if status is ComposerStatus.TIMEOUT:
+        return ComposeFailedDetail.TIMEOUT, None
+    return ComposeFailedDetail.VALIDATION, None
+
+
+def _main_attempt_controlled(
+    args: argparse.Namespace,
+    request: DecisionRequestInput,
+    *,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> int:
+    """PR-G: one CLI run is at most one attempt (rev.4 (a)); the exit code and stdout are
+    set only after transaction 2 commits (rev.5 O-1). Exit 3 writes no stdout, so the
+    wrapper caches nothing. Pinned by ``tests/test_cli_attempt_control.py``.
+    """
+    key = (request.project, request.thread_id, request.last_msg_id)
+    store = ReservationStore(Path(args.state_dir) / DB_FILENAME)
+    cap = timedelta(seconds=args.attempt_deadline_seconds)
+    begun = attempt_session.begin(store, key, now=clock(), deadline_cap=cap)
+    if begun.step is NextStep.DONE and begun.replay_envelope is not None:
+        sys.stdout.write(begun.replay_envelope + "\n")
+        return 0
+    if begun.step is NextStep.COMPOSE_FAILED:
+        _write_envelope(_compose_failed_envelope(request))
+        return 0
+    if begun.step is not NextStep.START or begun.attempt_token is None:
+        sys.stderr.write(f"attempt_pending: {begun.step.value}\n")
+        return attempt_session.EXIT_ATTEMPT_PENDING
+    envelope = _compose_envelope(args, request)
+    fail_detail, effect = _attempt_outcome(envelope, key, secrets.token_hex(16))
+    envelope_json = json.dumps(envelope.to_json(), ensure_ascii=True)
+    finished = attempt_session.finish(
+        store,
+        key,
+        attempt_token=begun.attempt_token,
+        now=clock(),
+        fail_detail=fail_detail,
+        envelope_json=envelope_json,
+        effect=effect,
+    )
+    code = attempt_session.exit_for(finished.step, finished.envelope_json)
+    if code != 0:
+        sys.stderr.write(f"attempt_pending: {finished.step.value}\n")
+        return code
+    if finished.envelope_json is not None:
+        sys.stdout.write(finished.envelope_json + "\n")
+    else:
+        _write_envelope(_compose_failed_envelope(request))
     return 0
+
+
+def _compose_failed_envelope(request: DecisionRequestInput) -> DecisionRequestEnvelope:
+    """The ``ERROR`` envelope of a request whose three attempts failed (rev.5 O-1)."""
+    return compose_once(FailingStubComposer(kind="error"), request)
 
 
 if __name__ == "__main__":  # pragma: no cover
