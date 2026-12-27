@@ -840,7 +840,9 @@ def bg_child_step(pidfile: Path, mode: str) -> Step:
     return Step("tool", "Bash", {"command": cmd, "description": "start a background child"})
 
 
-def child_before_cancel(pidfile: Path, killer: Any, obs: dict[str, Any]) -> None:
+def child_before_cancel(
+    pidfile: Path, killer: Any, obs: dict[str, Any], expect_exit: bool = False
+) -> None:
     """Before the cancel: ready mark seen, handle opened, alive (WAIT_TIMEOUT) and in the job."""
     end = time.monotonic() + 10
     while not pidfile.exists() and time.monotonic() < end:
@@ -855,6 +857,13 @@ def child_before_cancel(pidfile: Path, killer: Any, obs: dict[str, Any]) -> None
         obs["handle_opened"] = 0
         return
     obs["handle_opened"], obs["_h"] = 1, h
+    if expect_exit:
+        # The control (PR-gate #708 obj 5): its own exit is established BEFORE the cancel on the
+        # retained handle; 1 = exited by itself, 0 = still alive after 10 s, -1 = wait failed.
+        try:
+            obs["self_exit"] = int(ops.wait(h, 10.0))
+        except Exception:
+            obs["self_exit"] = -1
     obs["alive_check_ns"] = time.perf_counter_ns()
     try:  # signaled() raises on WAIT_FAILED: a failed wait is unavailable (-1), never "alive"
         obs["alive_before_cancel"] = int(not ops.signaled(h))
@@ -986,7 +995,7 @@ def p5_case(
             if diag is not None and len(pid_ns) > 1:
                 diag["child_start_ns"] = int(pid_ns[1])
             if child and child_obs is not None:
-                child_before_cancel(child_pidfile, killer, child_obs)
+                child_before_cancel(child_pidfile, killer, child_obs, child == "exit")
             cancel_seq = p5_ledger.add("cancel_start")
             if diag is not None:
                 diag["cancel_start_ns"] = time.perf_counter_ns()
@@ -1326,6 +1335,30 @@ def main_m9g2(worktree: Path, runs: int = 20) -> None:
     emit("status_ok", 1)
 
 
+class _StreamCount:
+    """Streaming count of a fixed byte string (no whole-stream buffer, PR-gate #708 obj 12).
+
+    Only a ``len(needle) - 1`` byte suffix is carried between chunks so a match split across
+    two reads is still counted, and no match is counted twice.
+    """
+
+    def __init__(self, needle: bytes) -> None:
+        self.needle, self.tail = needle, b""
+        self.count = self.nbytes = 0
+        self.eof = self.failed = False
+
+    def feed(self, chunk: bytes) -> None:
+        self.nbytes += len(chunk)
+        data = self.tail + chunk
+        self.count += data.count(self.needle)
+        keep = len(self.needle) - 1
+        last = data.rfind(self.needle)
+        cut = max(0, len(data) - keep)
+        if last >= 0:
+            cut = max(cut, last + len(self.needle))  # never re-scan bytes of a counted match
+        self.tail = data[cut:] if keep > 0 else b""
+
+
 @contextlib.contextmanager
 def fd2_text_count(text: str, out: dict[str, int]) -> Any:
     """Count ``text`` on this process's fd 2 while the block runs; ``out["count"]`` gets it.
@@ -1339,10 +1372,24 @@ def fd2_text_count(text: str, out: dict[str, int]) -> Any:
     saved = os.dup(2)
     os.dup2(wfd, 2)
     os.close(wfd)
-    buf = io.BytesIO()
-    reader = threading.Thread(
-        target=lambda: buf.write(b"".join(iter(lambda: os.read(rfd, 65536), b""))), daemon=True
-    )
+    st = _StreamCount(text.encode("utf-8"))
+
+    def read_all() -> None:
+        # The reader owns rfd through completion and closes it itself (PR-gate #708 obj 7).
+        try:
+            while True:
+                chunk = os.read(rfd, 65536)
+                if not chunk:
+                    st.eof = True
+                    return
+                st.feed(chunk)
+        except Exception:
+            st.failed = True
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(rfd)
+
+    reader = threading.Thread(target=read_all, daemon=True)
     reader.start()
     out["captured"] = 0
     try:
@@ -1351,12 +1398,10 @@ def fd2_text_count(text: str, out: dict[str, int]) -> Any:
         os.dup2(saved, 2)
         os.close(saved)
         reader.join(timeout=10)
-        done = not reader.is_alive()
-        os.close(rfd)
-        out["count"] = buf.getvalue().decode("utf-8", "replace").count(text)
-        out["bytes"] = len(buf.getvalue())  # a length only: shows the channel carried output
-        out["captured"] = int(done)
-        buf = io.BytesIO()
+        out["count"] = st.count
+        out["bytes"] = st.nbytes  # a length only: shows the channel carried output
+        # Captured only on a clean EOF: a reader failure or an unfinished reader is unobserved.
+        out["captured"] = int(st.eof and not st.failed and not reader.is_alive())
 
 
 def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
@@ -1464,7 +1509,12 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
     emit("m9h_e4_pass_runs", passes)
     est, v, o = one("m9h_e4_control", child="exit")
     emit("m9h_e4_control_alive_before_cancel", int(o.get("alive_before_cancel", 0)))
-    emit("m9h_e4_control_counted_as_pass", child_pass(est, v, o))
+    # The negative control is valid only when its self-exit before the cancel was established
+    # on a retained handle; otherwise it is unestablished (-1), never a successful control.
+    ctl_ok = o.get("ready") == 1 and o.get("handle_opened") == 1 and o.get("self_exit") == 1
+    emit("m9h_e4_control_self_exit", int(o.get("self_exit", -1)))
+    emit("m9h_e4_control_established", ctl_ok)
+    emit("m9h_e4_control_counted_as_pass", child_pass(est, v, o) if ctl_ok else -1)
 
     emit("m9h_e6_runs", 3)
     for i in range(1, 4):

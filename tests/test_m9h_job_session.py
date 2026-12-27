@@ -592,3 +592,119 @@ def test_ack_publication_failure_aborts_in_order(tmp_path: Path) -> None:
     assert k.capture_fail == "ack_failed" and not k.acked
     assert [op for op, _ in ops.log if op.startswith("dup_")] == ["dup_job", "dup_cli"]
     _aborted_in_order(ops, k)
+
+
+# ------------------------------------------- capture(): the SDK-facing entry (PR-gate #708 obj 9)
+
+SRC_V = 55
+
+
+class _SrcHandle(int):
+    closed = False
+
+
+class CaptureOps(FakeOps):
+    """FakeOps that also duplicates the launcher's own handle from this process."""
+
+    def __init__(self, launcher_pid: int, **fail: bool) -> None:
+        super().__init__(**fail)
+        self.launcher_pid = launcher_pid
+
+    def duplicate_from(self, src: int | None, value: int) -> int:
+        if src is None and value == SRC_V:
+            if self.fail.get("dup_launcher"):
+                raise OSError("dup")
+            self.log.append(("dup_launcher", LAUNCHER))
+            self.pids[LAUNCHER] = self.launcher_pid
+            return LAUNCHER
+        return super().duplicate_from(src, value)
+
+
+class _Transport:
+    def __init__(self, popen: Any) -> None:
+        self.popen = popen
+
+    def get_extra_info(self, name: str) -> Any:
+        return self.popen if name == "subprocess" else None
+
+
+def _anyio_shaped(popen: Any) -> Any:
+    """The shape capture() reads: anyio_process._process._transport.get_extra_info(...)."""
+    inner = type("P", (), {})()
+    inner._transport = _Transport(popen)
+    outer = type("A", (), {})()
+    outer._process = inner
+    return outer
+
+
+@pytest.fixture
+def popen() -> Any:
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    saved = getattr(p, "_handle", None)
+    p._handle = _SrcHandle(SRC_V)  # type: ignore[attr-defined]
+    try:
+        yield p
+    finally:
+        if saved is not None:
+            p._handle = saved  # type: ignore[attr-defined]
+        else:
+            del p._handle  # type: ignore[attr-defined]
+        p.kill()
+        p.wait()
+
+
+def _sdk_killer(tmp_path: Path, ops: Any) -> Any:
+    clock = Clock()
+    return js.JobKiller(
+        js.LauncherTrial(tmp_path),
+        ops=ops,
+        platform="win32",
+        now=clock,
+        sync_sleep=clock.sleep,
+        sleep=clock.asleep,
+    )
+
+
+def test_capture_through_the_transport_takes_over(tmp_path: Path, popen: Any) -> None:
+    ops = CaptureOps(popen.pid)
+    k = _sdk_killer(tmp_path, ops)
+    _record(k, launcher_pid=popen.pid)
+    _accepted(k)
+    assert k.capture(_anyio_shaped(popen))
+    assert k.capture_fail == "" and k.accepted
+    assert k.launcher == LAUNCHER and k.launcher_pid == popen.pid
+    assert ops.log[0] == ("dup_launcher", LAUNCHER)
+
+
+def test_capture_refuses_a_closed_source_handle(tmp_path: Path, popen: Any) -> None:
+    popen._handle.closed = True
+    ops = CaptureOps(popen.pid)
+    k = _sdk_killer(tmp_path, ops)
+    assert not k.capture(_anyio_shaped(popen))
+    assert k.capture_fail == "source_closed" and ops.log == []
+
+
+def test_capture_refuses_a_reaped_process(tmp_path: Path, popen: Any) -> None:
+    ops = CaptureOps(popen.pid)
+    k = _sdk_killer(tmp_path, ops)
+    popen.returncode = 0
+    try:
+        assert not k.capture(_anyio_shaped(popen))
+    finally:
+        popen.returncode = None
+    assert k.capture_fail == "reaped" and ops.log == []
+
+
+def test_capture_refuses_a_failed_launcher_duplicate(tmp_path: Path, popen: Any) -> None:
+    ops = CaptureOps(popen.pid, dup_launcher=True)
+    k = _sdk_killer(tmp_path, ops)
+    assert not k.capture(_anyio_shaped(popen))
+    assert k.capture_fail == "launcher_dup_failed" and k.launcher is None
+
+
+def test_capture_refuses_a_launcher_identity_mismatch(tmp_path: Path, popen: Any) -> None:
+    ops = CaptureOps(popen.pid + 1)
+    k = _sdk_killer(tmp_path, ops)
+    assert not k.capture(_anyio_shaped(popen))
+    assert k.capture_fail == "launcher_identity"
+    assert not any(op in ("dup_job", "dup_cli") for op, _ in ops.log)
