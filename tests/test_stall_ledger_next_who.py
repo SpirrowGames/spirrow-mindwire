@@ -7,9 +7,7 @@ be named: no cause, a cause whose step is unknown, or causes that name different
 
 from __future__ import annotations
 
-import ast
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,7 +27,6 @@ from spirrow_mindwire.stall_ledger.reasons import StateFiles
 from spirrow_mindwire.stall_ledger.scope import LoopScope
 
 NOW = datetime(2026, 12, 27, 4, 0, tzinfo=UTC)
-PKG = Path(__file__).resolve().parent.parent / "src" / "spirrow_mindwire" / "stall_ledger"
 
 
 def _code(who: Who | None) -> str:
@@ -219,16 +216,45 @@ def test_an_unwoken_stop_carries_its_who() -> None:
     assert _row(stop)["next_who"] == _expect("blocked_on_unwoken")
 
 
-def test_every_open_stop_made_from_a_diagnosis_passes_its_who() -> None:
-    """Every ``OpenStop(...)`` that takes ``next_action=diagnosis.next_action`` also takes
-    ``next_who=diagnosis.next_who``: a forgotten one would hide behind the ``None`` default."""
-    sites = 0
-    for path in (PKG / "notify.py", PKG / "standing.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "OpenStop"):
-                continue
-            kw = {k.arg: ast.unparse(k.value) for k in node.keywords}
-            if kw.get("next_action") == "diagnosis.next_action":
-                sites += 1
-                assert kw.get("next_who") == "diagnosis.next_who", f"{path.name}:{node.lineno}"
-    assert sites == 8
+def _sole_wire(stop: OpenStop) -> str:
+    """The wire token the stop's causes agree on; the test is void unless they agree on one."""
+    whos = {PLAYBOOK[code].who for code in stop.causes}
+    assert len(whos) == 1, stop.causes
+    (who,) = whos
+    assert who is not None, stop.causes
+    return who.wire
+
+
+def test_a_held_back_thread_stop_carries_its_who() -> None:
+    """early_thread_stops, first path: a ``thread:`` row of ``launch-deferred.json``."""
+    since = (NOW - timedelta(hours=1)).isoformat()
+    files = _files(
+        launch_deferred={"thread:p/T-a": {"cause": "git_sync", "since": since, "detail": "x"}}
+    )
+    (stop,) = standing.early_thread_stops(files, {}, scope=LoopScope((), ()), now=NOW)
+    assert stop.notice_id.startswith("thread:p/T-a@deferred:")
+    assert _row(stop)["next_who"] == _sole_wire(stop)
+
+
+def test_a_machine_park_stop_carries_its_who() -> None:
+    """early_thread_stops, second path: a machine park in ``head_skip.json`` on the same head."""
+    files = StateFiles(
+        quarantine={},
+        retry_pending={},
+        dirty_clones={},
+        head_skip={
+            "T-a": {"terminal_stop_reason": "stalled_to_human", "terminal_head_msg_id": "msg-9"}
+        },
+        inflight={},
+    )
+    heads = {
+        "thread:p/T-a": {
+            "last_msg_id": "msg-9",
+            "posted_at": (NOW - timedelta(hours=1)).isoformat(),
+            "group": "D",
+            "next_token": "human",
+        }
+    }
+    (stop,) = standing.early_thread_stops(files, heads, scope=LoopScope((), ()), now=NOW)
+    assert stop.notice_id == "thread:p/T-a@park:msg-9"
+    assert _row(stop)["next_who"] == _sole_wire(stop)

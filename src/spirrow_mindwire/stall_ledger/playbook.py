@@ -506,11 +506,12 @@ def diagnose(findings: Sequence[Finding], *, unknown_facts: Iterable[str] = ()) 
         return Diagnosis(UNKNOWN_REASON, unknown_step(unknown_facts), ())
     reasons: list[str] = []
     steps: list[str] = []
+    whos: set[Who | None] = set()
     for finding in findings:
         play = PLAYBOOK[finding.code]
         reasons.append(_fill(play.reason, finding.params))
         steps.append(step_line(play, finding.params))
-    whos = {PLAYBOOK[f.code].who for f in findings}
+        whos.add(play.who)
     # Mixed or unknown -> None: the receiver counts such a row as undecidable (msg-3854); the
     # sender does not invent a precedence between who's.
     sole = next(iter(whos)) if len(whos) == 1 else None
