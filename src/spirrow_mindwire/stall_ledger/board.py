@@ -40,6 +40,21 @@ def _z(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _stop_row(s: OpenStop) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "unit": s.unit,
+        "since": _z(s.since),
+        "next": s.next_token,
+        "reason": s.reason,
+        "next_action": s.next_action,
+    }
+    # Optional key (msg-3854): left out when unknown or mixed, so the receiver counts it as
+    # undecidable rather than reading a guess.
+    if s.next_who is not None:
+        row["next_who"] = s.next_who.wire
+    return row
+
+
 def payload(
     stops: Sequence[OpenStop],
     blind: Mapping[str, tuple[str, datetime]],
@@ -51,16 +66,7 @@ def payload(
         "schema": SCHEMA,
         "generated_at": _z(now),
         "stale_after_seconds": int(STALE_AFTER.total_seconds()),
-        "stops": [
-            {
-                "unit": s.unit,
-                "since": _z(s.since),
-                "next": s.next_token,
-                "reason": s.reason,
-                "next_action": s.next_action,
-            }
-            for s in stops
-        ],
+        "stops": [_stop_row(s) for s in stops],
         "blind": [
             {
                 "source": name,

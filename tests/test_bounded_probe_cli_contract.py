@@ -103,7 +103,18 @@ def test_every_call_site_was_found() -> None:
     # -m spirrow_mindwire.decision_request.operator_material: thirty-one.
     # T-conductor-pushes-ownership-evidence B4 adds the per-interval ownership-push ->
     # -m spirrow_mindwire.cli ownership-push: thirty-two.
-    assert len(_SITES) == 32, _SITES
+    # T-decision-composer-prompt-v4-question-etiquette PR-C (PR #770 gate round 1, objection 3)
+    # adds Invoke-ReferBackTickCli -> -m spirrow_mindwire.decision_request.refer_back_tick:
+    # thirty-three.
+    assert len(_SITES) == 33, _SITES
+
+
+def test_refer_back_tick_call_site_resolves_to_its_module() -> None:
+    sites = {label: (target, flags) for label, target, flags in _SITES}
+    assert sites.get("'refer-back-tick'") == (
+        "-m spirrow_mindwire.decision_request.refer_back_tick",
+        ["--state-dir", "--prompt-version"],
+    )
 
 
 def test_operator_material_call_site_resolves_to_its_module() -> None:

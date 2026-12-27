@@ -1325,3 +1325,130 @@ def test_identity_claim_disabled_gate_calls_nothing(tmp_path: Any) -> None:
     _run_with_identity_gate(chat, disp, gate)
     assert mk.calls == []
     assert (Role.IMPLEMENTER, "Heisenberg", None) in disp.spawns
+
+
+def _conductor_with_identity_gate(chat: _Chatroom, disp: Any, gate: Any) -> Conductor:
+    return Conductor(
+        mcp=chat,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        identity_claim_gate=gate,
+    )
+
+
+def test_held_claim_kept_for_the_run_without_proof_when_spawned(tmp_path: Any) -> None:
+    # T48 A1: a claim whose spawn went ahead carries no "not started" proof.
+    import asyncio
+
+    from spirrow_mindwire.identity.claim_gate import held_notice_kind
+
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    gate, _ = _identity_gate(tmp_path, {"state": "active", "claim_id": "c-1"})
+    conductor = _conductor_with_identity_gate(chat, disp, gate)
+    asyncio.run(conductor.run())
+    held = list(conductor._held_claims.values())
+    assert len(held) == len(disp.spawns) >= 1
+    assert all(h.not_started is None for h in held)
+    assert all(
+        held_notice_kind(not_started=h.not_started, exit_confirmed=None).value == "exit_unconfirmed"
+        for h in held
+    )
+
+
+def test_held_claim_records_refused_before_start_on_first_attempt(tmp_path: Any) -> None:
+    import asyncio
+
+    from spirrow_mindwire.exceptions import SpawnRefusedBeforeStart
+    from spirrow_mindwire.identity.claim_gate import NotStartedProof
+
+    class _Refusing(_Dispatcher):
+        async def spawn_instance(self, *args: Any, **kwargs: Any) -> SessionHandle:
+            raise SpawnRefusedBeforeStart("pre-start check failed")
+
+    chat = _human_to_implementer()
+    disp = _Refusing(chat, _REPLIES)
+    gate, _ = _identity_gate(tmp_path, {"state": "active", "claim_id": "c-1"})
+    conductor = _conductor_with_identity_gate(chat, disp, gate)
+    with pytest.raises(SpawnRefusedBeforeStart):
+        asyncio.run(conductor.run())
+    held = list(conductor._held_claims.values())
+    assert [h.not_started for h in held] == [NotStartedProof.REFUSED_BEFORE_START]
+
+
+def test_held_claim_records_board_refused_when_the_board_refuses(tmp_path: Any) -> None:
+    # PR #769 gate round 1 Obj-1-1: an accepted identity claim, then a board refusal (another live
+    # row for the same identity). The retained claim carries BOARD_REFUSED and nothing starts.
+    import asyncio
+
+    from spirrow_mindwire.identity.claim_gate import NotStartedProof
+
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    other = {
+        "cc_session_uuid": _OTHER,
+        "thread_id": _THREAD,
+        "identity": "Heisenberg",
+        "ended_at": None,
+        "source": "hook",
+    }
+    board = SessionBoard(
+        _BoardMcp(others=[other]),
+        project="spirrow-mindwire",
+        uuid_factory=lambda: _UUID,
+        token_factory=lambda: _TOKEN,
+    )
+    gate, mk = _identity_gate(tmp_path, {"state": "active", "claim_id": "c-1"})
+    conductor = Conductor(
+        mcp=chat,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        session_board=board,
+        identity_claim_gate=gate,
+    )
+    outcome = asyncio.run(conductor.run())
+    assert outcome.stop_reason is StopReason.CLAIM_REFUSED
+    assert mk.calls  # the identity claim was taken first
+    assert disp.spawns == []
+    held = list(conductor._held_claims.values())
+    assert [h.not_started for h in held] == [NotStartedProof.BOARD_REFUSED]
+
+
+def test_held_claim_has_no_proof_after_timeout_then_refusal(tmp_path: Any) -> None:
+    # PR #769 gate round 1 Obj-1-2: attempt 1 timed out (its process may exist), attempt 2 was
+    # refused before start. The refusal proves nothing about attempt 1, so no proof is recorded
+    # and the claim classifies as EXIT_UNCONFIRMED without exit evidence. Pins ``attempt == 1``.
+    import asyncio
+
+    from spirrow_mindwire.exceptions import AdapterSpawnTimeoutError
+    from spirrow_mindwire.identity.claim_gate import NoticeKind, held_notice_kind
+
+    attempts: list[int] = []
+
+    class _TimeoutThenRefuse(_Dispatcher):
+        async def spawn_instance(self, *args: Any, **kwargs: Any) -> SessionHandle:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise AdapterSpawnTimeoutError(
+                    "adapter.spawn_timeout: test", adapter_id="fault-injection", timeout_s=60.0
+                )
+            raise SpawnRefusedBeforeStart("pre-start check refused")
+
+    chat = _human_to_implementer()
+    disp = _TimeoutThenRefuse(chat, _REPLIES)
+    gate, _ = _identity_gate(tmp_path, {"state": "active", "claim_id": "c-1"})
+    conductor = _conductor_with_identity_gate(chat, disp, gate)
+    with pytest.raises(SpawnRefusedBeforeStart):
+        asyncio.run(conductor.run())
+    assert len(attempts) == 2
+    held = list(conductor._held_claims.values())
+    assert len(held) == 1
+    assert held[0].not_started is None
+    assert (
+        held_notice_kind(not_started=held[0].not_started, exit_confirmed=None)
+        is NoticeKind.EXIT_UNCONFIRMED
+    )
