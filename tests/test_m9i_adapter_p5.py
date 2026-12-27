@@ -230,3 +230,62 @@ def test_adapter_session_rejects_an_unknown_kind(tmp_path: Path) -> None:
                 launcher_path=tmp_path,
             )
         )
+
+
+# --------------------------------------------------------------- M-9i D2-r gate record (msg-14538)
+
+h = _load("m9e_session_harness")
+
+
+def _gate_inputs() -> list[dict[str, Any]]:
+    return [
+        {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "a"}},
+        {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__x__y", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "NoSuchTool", "tool_input": {}},
+    ]
+
+
+def test_record_gate_passes_verdict_through() -> None:
+    """Wrapping the P5 gate changes neither its verdict nor its exception; it only records."""
+    import asyncio
+
+    plain = h.hooks_with(h.Ledger(), "m", redact=False)["PreToolUse"]
+    lg = h.Ledger()
+    h.GATE_EVENTS.clear()
+    rec = h.hooks_with(lg, "m", redact=False, gate_record=True)["PreToolUse"]
+    assert [(m.matcher, m.timeout, len(m.hooks)) for m in rec] == [
+        (m.matcher, m.timeout, len(m.hooks)) for m in plain
+    ]
+    calls = 0
+    for pm, rm in zip(plain, rec, strict=True):
+        for pcb, rcb in zip(pm.hooks, rm.hooks, strict=True):
+            assert rcb is not pcb
+            for i, data in enumerate(_gate_inputs()):
+                want = asyncio.run(pcb(data, f"t{i}", None))
+                got = asyncio.run(rcb(data, f"t{i}", None))
+                assert got == want
+                calls += 1
+    assert calls and len(lg.of("gate_start")) == calls == len(lg.of("gate_end"))
+    assert [k for k, _t, _n in h.GATE_EVENTS].count("start") == calls
+
+    async def boom(_d: Any, _t: Any, _c: Any) -> Any:
+        raise _StopError
+
+    lg2 = h.Ledger()
+    h.GATE_EVENTS.clear()
+    with pytest.raises(_StopError):
+        asyncio.run(h.record_gate(boom, lg2)({}, "tx", None))
+    assert [n for _s, n in lg2.of("gate_end")] == [{"raised": 1}]
+    assert [k for k, t, _n in h.GATE_EVENTS if t == "tx"] == ["start", "raise"]
+
+
+def test_gate_fired_on_x() -> None:
+    """Counted only when X's own tool_use_id has both a gate start and an end."""
+    x = {"tool_use_sent_ns": [("X", 1), ("Y", 2)]}
+    assert h.gate_fired_on_x({**x, "gate_hooks": [("start", "X", 1), ("return", "X", 2)]}) == 1
+    assert h.gate_fired_on_x({**x, "gate_hooks": [("start", "X", 1), ("raise", "X", 2)]}) == 1
+    assert h.gate_fired_on_x({**x, "gate_hooks": [("start", "Y", 1), ("return", "Y", 2)]}) == 0
+    assert h.gate_fired_on_x({**x, "gate_hooks": [("start", "X", 1)]}) == 0
+    assert h.gate_fired_on_x({**x}) == 0
+    assert h.gate_fired_on_x({"gate_hooks": [("start", "X", 1), ("return", "X", 2)]}) == 0

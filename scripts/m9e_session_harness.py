@@ -389,6 +389,9 @@ _VERDICT = {"shape_mismatch": 1, "internal_error": 2}
 CHILD_MS: list[float] = []
 #: M-9g: (kind, tool_use_id, perf_counter_ns) for each shim callback start / return / raise.
 HOOK_EVENTS: list[tuple[str, str, int]] = []
+#: M-9i D2-r (msg-14538 §2-1): (kind, tool_use_id, perf_counter_ns) for each P5 PreToolUse gate
+#: callback start / return / raise. Only the P5 gate is wrapped, never the production guard.
+GATE_EVENTS: list[tuple[str, str, int]] = []
 #: M-9f P1: per tool name, the JSON skeleton (keys and leaf types, never values) of tool_response.
 SHAPES: dict[str, Any] = {}
 
@@ -441,6 +444,30 @@ def wrap(cb: Any, ledger: Ledger, marker: str, killer: CliKiller | None = None) 
     return wrapper
 
 
+def record_gate(cb: Any, ledger: Ledger) -> Any:
+    """Record-only wrapper around the P5 PreToolUse gate callback (M-9i D2-r, msg-14538 §2-1).
+
+    Writes ``gate_start`` / ``gate_end`` to the ledger and :data:`GATE_EVENTS` keyed by the
+    tool_use_id, and hands back the gate's own return value or exception unchanged
+    (pinned by tests/test_m9i_adapter_p5.py::test_record_gate_passes_verdict_through).
+    """
+
+    async def wrapper(data: Any, tid: str | None, ctx: Any) -> Any:
+        ledger.add("gate_start")
+        GATE_EVENTS.append(("start", str(tid), time.perf_counter_ns()))
+        raised = 0
+        try:
+            return await cb(data, tid, ctx)
+        except BaseException:
+            raised = 1
+            raise
+        finally:
+            GATE_EVENTS.append(("raise" if raised else "return", str(tid), time.perf_counter_ns()))
+            ledger.add("gate_end", raised=raised)
+
+    return wrapper
+
+
 def hooks_with(
     ledger: Ledger,
     marker: str,
@@ -450,11 +477,21 @@ def hooks_with(
     redact: bool = True,
     mcp: tuple[str, ...] = (),
     killer: CliKiller | None = None,
+    gate_record: bool = False,
 ) -> dict[Any, list[HookMatcher]]:
     h: dict[Any, list[HookMatcher]] = {}
     base = redaction_hooks(mcp, body_argv=body_argv)
     if gate:
         h["PreToolUse"] = base["PreToolUse"]
+        if gate_record:  # M-9i D2-r: wrap the P5 gate only, matcher and timeout unchanged
+            h["PreToolUse"] = [
+                HookMatcher(
+                    matcher=m.matcher,
+                    hooks=[record_gate(cb, ledger) for cb in m.hooks],
+                    timeout=m.timeout,
+                )
+                for m in base["PreToolUse"]
+            ]
     if redact:
         inner = shim_mod.make_redaction_shim(body_argv)
         h["PostToolUse"] = [
@@ -938,6 +975,7 @@ def p5_case(
         ledger=p5_ledger, marker=marker, script=script, needles=needles, diag=diag is not None
     )
     HOOK_EVENTS.clear()
+    GATE_EVENTS.clear()
     p5_srv = make_stub(p5_st)
     threading.Thread(target=p5_srv.serve_forever, daemon=True).start()
     p5_out: dict[str, float] = {}
@@ -956,7 +994,9 @@ def p5_case(
                 "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
             }
-            p5_hooks = hooks_with(p5_ledger, marker, body_argv=p5_body, killer=killer)
+            p5_hooks = hooks_with(
+                p5_ledger, marker, body_argv=p5_body, killer=killer, gate_record=True
+            )
             if adapter:
                 import m9i_adapter_p5 as ap
 
@@ -1073,6 +1113,7 @@ def p5_case(
         diag["reqs"] = list(p5_st.reqs)
         diag["tool_use_sent_ns"] = list(p5_st.tool_use_sent_ns)
         diag["hooks"] = list(HOOK_EVENTS)
+        diag["gate_hooks"] = list(GATE_EVENTS)
         diag["hook_end"] = [n for _s, n in p5_ledger.of("hook_end")]
     return p5_out
 
@@ -1113,6 +1154,20 @@ def emit_p5(prefix: str, p5_out: dict[str, float]) -> None:
 M9G_REP = {"g1c": 1, "g1": 2, "g2": 3, "h4": 4, "u": 5, "g3": 6}
 #: child result kinds (msg-12119 record item 2)
 _KIND = {3: 1, 1: 2, 2: 3}  # wrapper verdict -> 1 replacement, 2 shape_mismatch, 3 internal_error
+
+
+def gate_fired_on_x(diag: dict[str, Any]) -> int:
+    """1 when the P5 gate recorded both a start and an end for X, the stub's first tool_use.
+
+    Paired on X's tool_use_id (Einstein Obj-44-1), so a gate call on another tool use does not
+    count; 0 when X is unknown (pinned by tests/test_m9i_adapter_p5.py::test_gate_fired_on_x).
+    """
+    sent = diag.get("tool_use_sent_ns") or []
+    if not sent:
+        return 0
+    x_tid = str(sent[0][0])
+    kinds = {k for k, t, _ns in diag.get("gate_hooks") or [] if t == x_tid}
+    return int("start" in kinds and bool(kinds & {"return", "raise"}))
 
 
 def m9g_judge(prefix: str, diag: dict[str, Any]) -> int:
@@ -1444,6 +1499,7 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5, adapter: str =
     if not adapter:
         p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9h_p1")
     routed: list[int] = []
+    gated: list[int] = []  # M-9i D2-r: runs whose X had a P5 gate start AND end
 
     def emit_bg(prefix: str, seen: dict[str, int]) -> None:
         # -1 = unobserved (the capture did not finish), never folded into "did not appear"
@@ -1484,6 +1540,9 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5, adapter: str =
             **via,
         )
         routed.append(int(bool(k.job_before_spawn) and bool(k.cli_in_job)))
+        fired = gate_fired_on_x(diag)
+        gated.append(fired)
+        emit(f"{prefix}_gate_fired", fired)
         est, verdict = m9g2_run(prefix, out, diag, k)
         emit(f"{prefix}_k_capture_m9h", CAPTURE.get(k.capture_fail, 99))
         emit(f"{prefix}_e1_job_before_spawn", k.job_before_spawn)
@@ -1506,6 +1565,7 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5, adapter: str =
     emit(f"{pre}_e3_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
     emit(f"{pre}_e3_eval", evaluate(rows, runs))
     emit(f"{pre}_e3_route_confirmed_runs", sum(routed))
+    emit(f"{pre}_e3_gate_fired_runs", sum(gated))
 
     def child_pass(est: bool, v: int, o: dict[str, Any]) -> bool:
         return bool(
@@ -1522,6 +1582,7 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5, adapter: str =
     emit(f"{pre}_e4_runs", child_runs)
     passes = 0
     routed.clear()
+    gated.clear()
     for i in range(1, child_runs + 1):
         est, v, o = one(f"{pre}_e4_r{i}", child="sleep")
         for key in ("ready", "handle_opened", "alive_before_cancel", "in_job", "child_ended"):
@@ -1532,6 +1593,7 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5, adapter: str =
         emit(f"{pre}_e4_r{i}_pass", ok)
     emit(f"{pre}_e4_pass_runs", passes)
     emit(f"{pre}_e4_route_confirmed_runs", sum(routed))
+    emit(f"{pre}_e4_gate_fired_runs", sum(gated))
     if adapter:  # D2 excludes the control run and E6 (msg-14157)
         emit("status_ok", 1)
         return
