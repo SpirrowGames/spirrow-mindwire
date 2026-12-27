@@ -566,7 +566,7 @@ function Start-DaemonPython {
         Status = 'lock-busy'; Sha = $null; Check = $null; Marker = $null; Process = $null
         StdoutTask = $null; StderrTask = $null; Argv = $null; LockHeldWaiting = $false
         KillAttempted = $false; KillConfirmed = $false; MarkerWritten = $false; MarkerError = $null
-        Error = $null
+        Error = $null; StdinError = $null
     }
     $abandoned = $false
     $lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName -Abandoned ([ref]$abandoned)
@@ -610,7 +610,7 @@ function Start-DaemonPython {
                 $proc.StandardInput.BaseStream.Flush()
             }
         }
-        catch { $out.Error = "stdin write failed: $($_.Exception.Message)" }
+        catch { $out.StdinError = "stdin write failed: $($_.Exception.Message)"; $out.Error = $out.StdinError }
         finally { try { $proc.StandardInput.Close() } catch { } }
         $out.Process = $proc
         $out.Status = 'started'
@@ -726,8 +726,13 @@ function Invoke-DaemonPythonBounded {
             $sw.Stop()
             $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
             if (-not $result.killConfirmed) { & $Log "KILL-UNCONFIRMED pid=$($result.pid) label=$Label status=$($s.Status) marker_written=$($s.MarkerWritten)" }
-            & $Log "TIMEOUT label=$Label elapsed=$($result.elapsedSec)s pid=$($result.pid) (bound ${TimeoutSeconds}s, process tree killed)"
-            $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; its exit could not be confirmed and the update marker was written ($($s.Error))" } else { "timed out after ${TimeoutSeconds}s (process tree killed)" }
+            # Gate PR-b r1 #5: the wording is built from the final results. killConfirmed means the
+            # ROOT process exited; descendant cleanup is not verified and is not claimed.
+            $rootWord = if ($result.killConfirmed) { 'kill requested, root process exit confirmed' } else { 'kill requested, root process exit NOT confirmed' }
+            & $Log "TIMEOUT label=$Label elapsed=$($result.elapsedSec)s pid=$($result.pid) (bound ${TimeoutSeconds}s, $rootWord)"
+            $markerWord = if ($s.MarkerWritten) { 'the update marker was written and verified' } else { "the update marker was NOT written ($($s.MarkerError))" }
+            $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; $rootWord after one more ${KillGraceMs}ms wait; $markerWord" } else { "timed out after ${TimeoutSeconds}s ($rootWord)" }
+            if ($s.StdinError) { $result.error = "$($result.error); $($s.StdinError)" }
             return $result
         }
         $result.code = $proc.ExitCode
@@ -744,6 +749,13 @@ function Invoke-DaemonPythonBounded {
         }
         $result.stdout = $s.StdoutTask.Result
         $result.stderr = $s.StderrTask.Result
+        # Gate PR-b r1 #3: a child that did not receive its whole input is not a success, whatever
+        # its exit code and output.
+        if ($s.StdinError) {
+            & $Log "STDIN-FAILED label=$Label pid=$($result.pid) exit=$($result.code)"
+            $result.error = $s.StdinError
+            return $result
+        }
         $result.ok = $true
         return $result
     }

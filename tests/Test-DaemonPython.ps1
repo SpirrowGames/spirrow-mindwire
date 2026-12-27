@@ -402,6 +402,15 @@ try {
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
     Check "bounded: a hung process times out" $true $r.timedOut
     Check "bounded: the kill is confirmed" $true $r.killConfirmed
+    CheckTrue "bounded: timeout text claims root exit only, not a tree kill (gate PR-b r1 #5)" (("$($r.error)" -like '*root process exit confirmed*') -and ("$($r.error)" -notlike '*tree killed*')) $r.error
+    # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
+    # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
+    # is still in progress when the child closes its end.
+    $big = New-Object byte[] (4MB)
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import os, sys, time; os.close(0); time.sleep(1); sys.stdout.write("{}")') `
+        -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList -StdinBytes $big
+    Check "bounded: stdin delivery failed -> not ok, though exit 0" 'False|0' "$($r.ok)|$($r.code)"
+    CheckTrue "bounded: stdin delivery failed -> error says so" ("$($r.error)" -like 'stdin write failed*') $r.error
     Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 30 -MutexName $mutexName -Lister $noList
     Check "bounded: the update marker refuses (nothing started)" 'update-marker-present|False|' "$($r.status)|$($r.ok)|$($r.pid)"
