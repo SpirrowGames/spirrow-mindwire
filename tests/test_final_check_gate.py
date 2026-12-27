@@ -104,6 +104,8 @@ class _GitHub:
         }
         self.files = {("a.py", M): "x = 1\n", ("a.py", L): "x = 2\n", ("a.py", H): "x = 3\n"}
         self.pr_body = "## Gate objections round 6\nObj-6-1: 採用=min — set x to 3\n"
+        self.statuses: dict[tuple[str, str], str] = {}
+        self.binary = False
 
     async def fetch_ci_status(self, pr: PrRef) -> CiStatus:
         return self.ci
@@ -124,7 +126,7 @@ class _GitHub:
         return BASE, self.ci.head_sha or ""
 
     async def fetch_compare_status(self, owner: str, repo: str, base: str, head: str) -> str:
-        return "ahead"
+        return self.statuses.get((base, head), "ahead")
 
     async def fetch_compare_facts(
         self, owner: str, repo: str, base_ref: str, head_sha: str
@@ -135,7 +137,13 @@ class _GitHub:
             raise GitHubHTTPError("not configured", status_code=404) from None
 
     async def fetch_compare_diff(self, owner: str, repo: str, base_ref: str, head: str) -> str:
-        return _plain_diff("a.py", "x = 1", "x = 2" if head == L else "x = 3")
+        diff = _plain_diff("a.py", "x = 1", "x = 2" if head == L else "x = 3")
+        if self.binary:  # Latchkey#19's shape: one path binary in both PR diffs
+            diff += (
+                "diff --git a/m.uasset b/m.uasset\nindex 1..2 100644\n"
+                "Binary files a/m.uasset and b/m.uasset differ\n"
+            )
+        return diff
 
     async def fetch_file_at(self, pr: PrRef, *, path: str, ref: str) -> str | None:
         return self.files.get((path, ref))
@@ -302,6 +310,7 @@ async def test_base_moved_goes_human_without_model(
     tmp_path: Path, codex_backend: list[str]
 ) -> None:
     gh, lx = _GitHub(now_base=M2), _Lexora(_approve_answer())
+    gh.statuses[(M, M2)] = "diverged"  # the old merge-base is not an ancestor of the new one
     driver = _driver(gh, lx, _outbox(tmp_path))
     outcome = await driver.review(_pr(), post_critique=_post)
     assert outcome.verdict is ReviewEvent.COMMENT and lx.calls == []
@@ -364,3 +373,38 @@ async def test_below_cap_runs_normal_review(tmp_path: Path, codex_backend: list[
 def test_naysayer_tier_allows_only_codex() -> None:
     """v4 §5: the final check compares the backend to CODEX_BACKEND; the tier list must agree."""
     assert TIER_ALLOWED_BACKENDS[NAYSAYER_MODEL_TIER] == frozenset({CODEX_BACKEND})
+
+
+async def test_advanced_base_without_conflict_reaches_the_model(
+    tmp_path: Path, codex_backend: list[str]
+) -> None:
+    """v13 §1: the merge-base moved forward and did not touch a.py, so L's change carries over
+    and the delta is judged; the card names the move."""
+    gh, lx = _GitHub(now_base=M2), _Lexora(_approve_answer())
+    gh.files[("a.py", M2)] = "x = 1\n"
+    outcome = await _driver(gh, lx, _outbox(tmp_path)).review(_pr(), post_critique=_post)
+    assert len(lx.calls) == 1
+    assert outcome.verdict is ReviewEvent.APPROVE
+
+
+async def test_advanced_base_with_conflict_goes_human(
+    tmp_path: Path, codex_backend: list[str]
+) -> None:
+    """magickit#197's shape: base and L edit the same lines, the 3-way carry conflicts, and the
+    card says so instead of base_moved."""
+    gh, lx = _GitHub(now_base=M2), _Lexora(_approve_answer())
+    gh.files[("a.py", M2)] = "x = 9\n"
+    outcome = await _driver(gh, lx, _outbox(tmp_path)).review(_pr(), post_critique=_post)
+    assert outcome.verdict is ReviewEvent.COMMENT and lx.calls == []
+    body = gh.submitted[-1][1]
+    assert fc.R_DELTA_UNREADABLE in body and "patch-does-not-apply (a.py)" in body
+
+
+async def test_binary_on_both_sides_goes_human(tmp_path: Path, codex_backend: list[str]) -> None:
+    """Latchkey#19's shape: a path binary in both PR diffs never reaches the prompt."""
+    gh, lx = _GitHub(), _Lexora(_approve_answer())
+    gh.binary = True
+    outcome = await _driver(gh, lx, _outbox(tmp_path)).review(_pr(), post_critique=_post)
+    assert outcome.verdict is ReviewEvent.COMMENT and lx.calls == []
+    body = gh.submitted[-1][1]
+    assert fc.R_DELTA_UNREADABLE in body and "m.uasset" in body

@@ -150,6 +150,63 @@ Answer with ONE JSON object and nothing else:
 Every objection id and every hunk ref below must appear exactly once."""
 
 
+def _objections_json(objections: Sequence[OpenObjection], evidence: dict[str, str]) -> str:
+    objs = [
+        {
+            "obj_id": o.obj_id,
+            "evidence": evidence.get(o.obj_id, ""),
+            "fix_min": o.fix_min,
+            "fix_cut": o.fix_cut,
+        }
+        for o in objections
+    ]
+    return json.dumps(objs, ensure_ascii=False, indent=1)
+
+
+def _user_prompt(
+    pr_slug: str, ledger: str, objections_json: str, hunks: Sequence[tuple[str, str]]
+) -> str:
+    parts = [
+        f"PR: {pr_slug}",
+        "## Ledger of earlier rounds (context only)",
+        ledger,
+        "## Open blocking objections",
+        objections_json,
+        "## Delta hunks",
+    ]
+    parts += [f"### {ref}\n{text}" for ref, text in hunks]
+    return "\n\n".join(parts)
+
+
+def _bytes(text: str) -> int:
+    return len(text.encode("utf-8", "surrogateescape"))
+
+
+def prompt_size_summary(
+    *,
+    pr_slug: str,
+    ledger: str,
+    objections: Sequence[OpenObjection],
+    evidence: dict[str, str],
+    hunks: Sequence[tuple[str, str]],
+) -> str:
+    """The prompt's parts in UTF-8 bytes, for the card's facts (v12/v13 §2(b)): instructions,
+    ledger, objections, hunks (with their count), and the total :func:`build_prompt` compares with
+    :data:`FINAL_CHECK_PROMPT_MAX_BYTES`. Only called once a prompt is built; a check that ends
+    before that records no sizes (unmeasured, Einstein round 13 advisory 4). The total is pinned
+    to build_prompt's own count by
+    tests/test_final_check_material.py::test_prompt_size_summary_total_matches_budget_count."""
+    objections_json = _objections_json(objections, evidence)
+    user = _user_prompt(pr_slug, ledger, objections_json, hunks)
+    total = _bytes(FINAL_CHECK_INSTRUCTIONS) + _bytes(user)
+    hunk_bytes = sum(_bytes(f"### {ref}\n{text}") for ref, text in hunks)
+    return (
+        f"instructions={_bytes(FINAL_CHECK_INSTRUCTIONS)} ledger={_bytes(ledger)}"
+        f" objections={_bytes(objections_json)} hunks={hunk_bytes} (n={len(hunks)})"
+        f" total={total} max={FINAL_CHECK_PROMPT_MAX_BYTES}"
+    )
+
+
 def build_prompt(
     *,
     pr_slug: str,
@@ -161,25 +218,7 @@ def build_prompt(
     """``(system, user)``, or :data:`~.final_check.R_PROMPT_OVER_BUDGET` when the two together
     exceed :data:`FINAL_CHECK_PROMPT_MAX_BYTES` (pinned by
     tests/test_final_check_material.py::test_prompt_over_budget_is_refused)."""
-    objs = [
-        {
-            "obj_id": o.obj_id,
-            "evidence": evidence.get(o.obj_id, ""),
-            "fix_min": o.fix_min,
-            "fix_cut": o.fix_cut,
-        }
-        for o in objections
-    ]
-    parts = [
-        f"PR: {pr_slug}",
-        "## Ledger of earlier rounds (context only)",
-        ledger,
-        "## Open blocking objections",
-        json.dumps(objs, ensure_ascii=False, indent=1),
-        "## Delta hunks",
-    ]
-    parts += [f"### {ref}\n{text}" for ref, text in hunks]
-    user = "\n\n".join(parts)
+    user = _user_prompt(pr_slug, ledger, _objections_json(objections, evidence), hunks)
     size = len(FINAL_CHECK_INSTRUCTIONS.encode("utf-8")) + len(user.encode("utf-8"))
     if size > FINAL_CHECK_PROMPT_MAX_BYTES:
         return R_PROMPT_OVER_BUDGET
@@ -193,5 +232,6 @@ __all__ = [
     "build_prompt",
     "ledger_refusal",
     "open_objection_set",
+    "prompt_size_summary",
     "split_hunks",
 ]
