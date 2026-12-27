@@ -5656,12 +5656,12 @@ class Conductor:
             )
             if not decision.may_spawn:
                 return SpawnClaimRefused(claim=None, identity_decision=decision)
-            held: HeldClaim | None = None
+            held_claim: HeldClaim | None = None
             if decision.request is not None:
-                held = HeldClaim(decision=decision)
-                self._held_claims[decision.request.request_id] = held
+                held_claim = HeldClaim(decision=decision)
+                self._held_claims[decision.request.request_id] = held_claim
         else:
-            held = None
+            held_claim = None
         board_dispatcher = self._board_dispatcher
         if (
             self._session_board is not None
@@ -5670,8 +5670,8 @@ class Conductor:
         ):
             claim = await self._session_board.claim(self._thread_ref.thread_id, identity)
             if not claim.may_spawn:
-                if held is not None:
-                    held.not_started = NotStartedProof.BOARD_REFUSED
+                if held_claim is not None:
+                    held_claim.not_started = NotStartedProof.BOARD_REFUSED
                 return SpawnClaimRefused(claim=claim)
             self._board_claims[identity] = claim
             self._board_refused.discard(identity)
@@ -5692,9 +5692,9 @@ class Conductor:
                     self._stop_slot.naysayer_held = held
                 raise
             except SpawnRefusedBeforeStart as refused:
-                if attempt == 1 and held is not None:
+                if attempt == 1 and held_claim is not None:
                     # First attempt: no earlier timeout, so no process exists under this claim.
-                    held.not_started = NotStartedProof.REFUSED_BEFORE_START
+                    held_claim.not_started = NotStartedProof.REFUSED_BEFORE_START
                 if attempt == 1 and identity in self._board_claims:
                     # No earlier attempt of this claim timed out, so no process exists under it.
                     self._board_refused.add(identity)
