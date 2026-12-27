@@ -36,7 +36,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from spirrow_mindwire.stall_ledger.playbook import UNKNOWN_STEP, blind_step
+from spirrow_mindwire.stall_ledger.playbook import UNKNOWN_STEP, Who, blind_step
 from spirrow_mindwire.stall_ledger.reasons import StateFiles, explain
 from spirrow_mindwire.stall_ledger.scope import LoopScope
 from spirrow_mindwire.stall_ledger.store import utc_iso
@@ -128,6 +128,8 @@ class OpenStop:
     next_action: str = UNKNOWN_STEP
     #: The playbook codes behind ``reason`` (empty = unknown); kept in the resolution log.
     causes: tuple[str, ...] = ()
+    #: Who moves next (:attr:`Diagnosis.next_who`); ``None`` = unknown or mixed causes.
+    next_who: Who | None = None
 
 
 def _parse(raw: object) -> datetime | None:
@@ -171,6 +173,7 @@ def open_stops(
                 next_token=next_token if isinstance(next_token, str) else None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )

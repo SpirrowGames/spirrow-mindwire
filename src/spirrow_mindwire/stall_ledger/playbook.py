@@ -29,6 +29,14 @@ class Who(StrEnum):
     DIRECT = "tomtebo の直接セッション"
     LOOP = "ループ"
 
+    @property
+    def wire(self) -> str:
+        """The fixed token the board PUT carries; the display value above may change freely."""
+        return _WIRE[self]
+
+
+_WIRE: dict[Who, str] = {Who.TAKAHITO: "takahito", Who.DIRECT: "direct_session", Who.LOOP: "loop"}
+
 
 @dataclass(frozen=True)
 class Play:
@@ -467,6 +475,8 @@ class Diagnosis:
     reason: str
     next_action: str
     causes: tuple[str, ...]
+    #: Who moves next, when every cause names the same one; ``None`` = unknown or mixed.
+    next_who: Who | None = None
 
 
 class _Fields(dict[str, object]):
@@ -500,10 +510,15 @@ def diagnose(findings: Sequence[Finding], *, unknown_facts: Iterable[str] = ()) 
         play = PLAYBOOK[finding.code]
         reasons.append(_fill(play.reason, finding.params))
         steps.append(step_line(play, finding.params))
+    whos = {PLAYBOOK[f.code].who for f in findings}
+    # Mixed or unknown -> None: the receiver counts such a row as undecidable (msg-3854); the
+    # sender does not invent a precedence between who's.
+    sole = next(iter(whos)) if len(whos) == 1 else None
     return Diagnosis(
         " / ".join(dict.fromkeys(reasons)),
         " / ".join(dict.fromkeys(steps)),
         tuple(dict.fromkeys(f.code for f in findings)),
+        next_who=sole,
     )
 
 
