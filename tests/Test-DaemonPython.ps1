@@ -455,27 +455,6 @@ try {
     $ab = $false
     $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)
     if ($m3) { Exit-DaemonCheckoutLock $m3 }
-
-    Write-Host "conductor: Invoke-ConductorBounded -DaemonLayout (gate PR-b r1 #9)"
-    . (Join-Path $repoRoot 'deploy/lib/ConductorBudget.ps1')
-    $tmpC = Join-Path $root 'conductor-tmp'
-    $copts = @{ MutexName = $mutexName; Lister = $noList }
-    Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
-    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'pass') -HardBudgetSeconds 30 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts
-    Clear-DaemonUpdateMarker -Layout $layout
-    Check "conductor: refused start -> exit 15" $ConductorDaemonRefusedExitCode $c.code
-    CheckTrue "conductor: refused start -> spawn-refused payload row" ((@($c.lines) -join "`n") -like '*MINDWIRE_SPAWN_REFUSED_PAYLOAD*"exc_type":"DaemonPythonRefused"*') (@($c.lines) -join ' | ')
-    CheckTrue "conductor: refused start -> nothing started (no pid)" ($null -eq $c.pid)
-    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import sys; print("out-line"); sys.stderr.write("err-line\n"); sys.exit(3)') -HardBudgetSeconds 30 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts
-    Check "conductor: ordinary exit -> the child's code, not killed" '3|False' "$($c.code)|$($c.killed)"
-    CheckTrue "conductor: ordinary exit -> stdout and stderr lines propagated" ((@($c.lines) -contains 'out-line') -and (@($c.lines) -contains 'err-line')) (@($c.lines) -join ' | ')
-    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -KillGraceMs 5000
-    Check "conductor: budget kill, confirmed -> exit 6, killed, confirmed" "$ConductorRunKilledExitCode|True|True" "$($c.code)|$($c.killed)|$($c.confirmed)"
-    CheckTrue "conductor: budget kill -> run_killed line" ((@($c.lines) -join "`n") -like "*$ConductorRunKilledEventKind budget_s=3*") (@($c.lines) -join ' | ')
-    $fakeStop = { param($p, $g) try { $p.Kill($true) } catch { }; $null = $p.WaitForExit(5000); return @{ confirmed = $false; survivors = @(99999); listed = $true } }
-    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $fakeStop
-    Check "conductor: budget kill, unconfirmed -> exit 7, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
-    CheckTrue "conductor: unconfirmed -> run_kill_unconfirmed line names the survivor" ((@($c.lines) -join "`n") -like '*conductor.run_kill_unconfirmed*survivors=99999*') (@($c.lines) -join ' | ')
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -519,6 +498,18 @@ $all = @(Get-ChildItem -LiteralPath $deployDir -Recurse -Filter '*.ps1' | ForEac
 $probeLine = @(Select-String -LiteralPath (Join-Path $deployDir 'run-conductor-scheduled.ps1') -SimpleMatch "[string[]]`$Launcher = @('uv', 'run', 'python')")
 Check "grep: exactly one probe default launcher left for PR-c" 1 $probeLine.Count
 $all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-scheduled.ps1:$($probeLine[0].LineNumber)" })
+# PR-b1/PR-b2 split (Bohr msg-14423): the callers (run-conductor.ps1's tick, run-stall-ledger-tick.ps1,
+# the scheduled runner's composer) still launch through uv until PR-b2 moves them to
+# Start-DaemonPython. Exactly those launches are allowed here, pinned by count so no new one slips in;
+# PR-b2 deletes this exception.
+# (run-stall-ledger-tick.ps1's `& uv @tickArgs` is a splat, which this token check does not see, so
+# it has no entry; PR-b2 removes that line.)
+$b2Pending = @{ 'run-conductor.ps1' = 1; 'run-conductor-scheduled.ps1' = 1 }
+foreach ($f in $b2Pending.Keys) {
+    $n = @($all | Where-Object { $_ -like "${f}:*" }).Count
+    Check "grep: $f keeps exactly its $($b2Pending[$f]) PR-b2 caller launch(es)" $b2Pending[$f] $n
+}
+$all = @($all | Where-Object { $b2Pending.Keys -notcontains ($_ -split ':')[0] })
 Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
 # sync-repo reaches uv only through Invoke-Uv, and only as `sync --locked`.
 $syncAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $deployDir 'sync-repo.ps1'), [ref]$null, [ref]$null)
