@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from spirrow_mindwire.decider.etiquette_canonical import CanonicalPerTick, CanonicalText
 from spirrow_mindwire.decider.etiquette_factory import (
     EtiquetteDepsFactory,
@@ -119,3 +121,114 @@ def test_load_pass_record(tmp_path: Path) -> None:
     assert load_pass_record(tmp_path) is None
     p.write_text(json.dumps({"tier": "light", "backend": "b"}), encoding="utf-8")
     assert load_pass_record(tmp_path) == PassRecord("light", "b")
+
+
+# --- lexora_infer through a fake transport (Bohr msg-14517 / msg-14519 / msg-14522) ---------
+
+_CANON = CanonicalText("d" * 40, "sd", "# T\n## 2. 手段の決め方\nbody\n")
+_VIOLATES = json.dumps({"verdict": "violates", "requirement": "2. 手段の決め方", "span": "a"})
+_HEAD = "ASK: a\nTIER-C: goal\nNEXT: human"
+
+
+def _client(calls: list[int], body: Any = None, *, error: bool = False) -> Any:
+    import httpx
+
+    from spirrow_mindwire.lexora.client import LexoraClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if error:
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200, json=body)
+
+    return LexoraClient("http://lexora.test", transport=httpx.MockTransport(handler))
+
+
+def _ok_body(backend: str = "light") -> dict[str, Any]:
+    return {
+        "choices": [{"message": {"role": "assistant", "content": _VIOLATES}}],
+        "lexora": {"backend": backend, "backend_type": "vllm"},
+    }
+
+
+async def _stage(
+    tmp_path: Path, client: Any, *, pass_record: PassRecord | None, trip: bool = False
+) -> Any:
+    from spirrow_mindwire.decider.etiquette_factory import lexora_infer
+    from spirrow_mindwire.decider.etiquette_stage import run_etiquette
+
+    halt = EtiquetteHalt(tmp_path / "halt.json")
+    if trip:
+        halt.trip("test")
+    f = EtiquetteDepsFactory(
+        tierc_mode="bounce",
+        tier="light",
+        runner=EtiquetteRunner(halt=halt, notify=_notify),
+        canonical=CanonicalPerTick(lambda: _CANON),
+        infer=lexora_infer(client, tier="light"),
+        pass_record=lambda: pass_record,
+        tick_key=lambda: 1,
+    )
+    deps = f()
+    assert deps is not None
+    return await run_etiquette(
+        deps,
+        etiquette_mode="bounce",
+        first_stage_confirmed_to_human=True,
+        head=_HEAD,
+        ask="a",
+    )
+
+
+_PASS = PassRecord(tier="light", backend="light")
+
+
+@pytest.mark.anyio
+async def test_lexora_infer_accepted_response_is_used(tmp_path: Path) -> None:
+    from spirrow_mindwire.decider.etiquette_table import EtiquetteAction
+
+    calls: list[int] = []
+    result = await _stage(tmp_path, _client(calls, _ok_body()), pass_record=_PASS)
+    assert calls == [1]
+    assert result.disposition.row == 5
+    assert result.disposition.action is EtiquetteAction.BOUNCE
+
+
+@pytest.mark.anyio
+async def test_lexora_infer_backend_mismatch_delivers(tmp_path: Path) -> None:
+    from spirrow_mindwire.decider.etiquette_table import EtiquetteAction
+
+    calls: list[int] = []
+    result = await _stage(tmp_path, _client(calls, _ok_body("deep")), pass_record=_PASS)
+    assert calls == [1]
+    assert result.disposition.action is EtiquetteAction.DELIVER
+
+
+@pytest.mark.anyio
+async def test_lexora_infer_transport_error_delivers(tmp_path: Path) -> None:
+    from spirrow_mindwire.decider.etiquette_table import EtiquetteAction
+
+    calls: list[int] = []
+    result = await _stage(tmp_path, _client(calls, error=True), pass_record=_PASS)
+    assert calls == [1]
+    assert result.disposition.action is EtiquetteAction.DELIVER
+
+
+@pytest.mark.anyio
+async def test_no_pass_record_makes_no_call(tmp_path: Path) -> None:
+    from spirrow_mindwire.decider.etiquette_table import EtiquetteAction
+
+    calls: list[int] = []
+    result = await _stage(tmp_path, _client(calls, _ok_body()), pass_record=None)
+    assert calls == []
+    assert result.disposition.action is EtiquetteAction.DELIVER
+
+
+@pytest.mark.anyio
+async def test_halt_tripped_with_pass_record_makes_no_call(tmp_path: Path) -> None:
+    from spirrow_mindwire.decider.etiquette_table import EtiquetteAction
+
+    calls: list[int] = []
+    result = await _stage(tmp_path, _client(calls, _ok_body()), pass_record=_PASS, trip=True)
+    assert calls == []
+    assert result.disposition.action is EtiquetteAction.DELIVER

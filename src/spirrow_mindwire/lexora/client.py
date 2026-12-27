@@ -376,6 +376,31 @@ class LexoraClient:
         off by default: a caller that has not run the §7.3 classification for this payload must
         not declare that it has.
         """
+        payload = await self.chat_completion_raw(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            trace_id=trace_id,
+            n3_routed=n3_routed,
+        )
+        return _parse_completion(payload)
+
+    async def chat_completion_raw(
+        self,
+        *,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int,
+        trace_id: str | None = None,
+        n3_routed: bool = False,
+    ) -> dict[str, Any]:
+        """:meth:`chat_completion`'s request, returning the whole 2xx JSON object unparsed.
+
+        The question-etiquette second stage needs Lexora's top-level ``lexora`` field
+        (:func:`~spirrow_mindwire.decider.etiquette_backend.check_serving_backend`), which
+        :class:`ChatCompletion` does not carry. Same errors as :meth:`chat_completion`, except
+        that a body with no assistant turn is returned rather than raised.
+        """
         body = {
             "model": model,
             "max_tokens": max_tokens,
@@ -414,7 +439,7 @@ class LexoraClient:
             raise LexoraHTTPError(
                 f"/v1/chat/completions ({model}): expected a JSON object, got {kind}"
             )
-        return _parse_completion(payload)
+        return payload
 
     async def decide(self, body: dict[str, Any]) -> dict[str, Any]:
         """``POST /v1/decide`` — the Decider endpoint (T-decider-conductor-hook step 2).

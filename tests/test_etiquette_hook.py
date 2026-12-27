@@ -147,4 +147,6 @@ async def test_stage_wired_logs_bounce_record(
     assert n == 1
     (st,) = [r for r in rows if r.startswith("etiquette_stage ")]
     assert " row=5 " in st and "action=bounce" in st
+    # Record-only in PR-2b: a row-5 bounce with both settings on bounce suppresses no delivery.
+    assert " delivery_suppressed=0" in st
     assert f"etiquette_commit={canon.commit}" in st and "requirement=2. 手段の決め方" in st

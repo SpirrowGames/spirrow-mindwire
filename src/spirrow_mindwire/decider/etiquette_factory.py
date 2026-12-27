@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
+from typing import Any, Protocol
 
+from ..lexora.client import ChatMessage
 from ..question_etiquette import CanonicalDocSource, LoadedDoc
 from .etiquette_calibration import CALIBRATION_RECORD_FILENAME
 from .etiquette_canonical import CanonicalPerTick, CanonicalText
@@ -96,3 +98,31 @@ class EtiquetteDepsFactory:
             canonical=self._canonical.get(self._tick_key()),
             pass_record=self._pass_record(),
         )
+
+
+ETIQUETTE_MAX_TOKENS = 512
+"""Reply budget for one etiquette check: one short JSON object (``SYSTEM_PROMPT``)."""
+
+
+class _RawChat(Protocol):
+    async def chat_completion_raw(
+        self, *, model: str, messages: list[ChatMessage], max_tokens: int
+    ) -> dict[str, Any]: ...
+
+
+def lexora_infer(client: _RawChat, *, tier: str) -> Infer:
+    """The second stage's ``infer``: one Lexora call on *tier*, returning the raw JSON object.
+
+    The raw object is what :func:`check_serving_backend` reads; a transport error propagates and
+    :meth:`EtiquetteRunner.run` turns it into an error outcome that keeps delivery
+    (tests/test_etiquette_factory.py::test_lexora_infer_transport_error_delivers).
+    """
+
+    async def infer(messages: list[dict[str, str]]) -> Mapping[str, Any]:
+        return await client.chat_completion_raw(
+            model=tier,
+            messages=[ChatMessage(role=m["role"], content=m["content"]) for m in messages],
+            max_tokens=ETIQUETTE_MAX_TOKENS,
+        )
+
+    return infer

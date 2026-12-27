@@ -148,7 +148,12 @@ from .config import (
 )
 from .decider.annotation import ANNOTATING_TIERC_MODES
 from .decider.etiquette_canonical import CanonicalPerTick
-from .decider.etiquette_factory import EtiquetteDepsFactory, canonical_fetch, load_pass_record
+from .decider.etiquette_factory import (
+    EtiquetteDepsFactory,
+    canonical_fetch,
+    lexora_infer,
+    load_pass_record,
+)
 from .decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
 from .decider.etiquette_runner import EtiquetteRunner
 from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
@@ -185,6 +190,7 @@ from .github.client import (
     naysayer_github_token,
 )
 from .identity.claim_gate import IdentityClaimGate
+from .lexora.client import LexoraClient
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -649,10 +655,11 @@ def build_etiquette_deps_factory(settings: MindwireSettings) -> EtiquetteDepsFac
 
     One process is one tick (the sweep spawns the daemon per tick), so the tick key is constant
     and the runner and halt live for the process. The canonical text comes from the same clone
-    and fetch interval as :func:`build_question_etiquette`. ``infer`` is ``None``: no inference
-    is sent from here yet.
+    and fetch interval as :func:`build_question_etiquette`. ``infer`` is a Lexora call on
+    ``[decider.tierc] etiquette_tier``; empty tier means no ``infer``.
     """
     data_dir = settings.paths.data_dir
+    tier = settings.decider.tierc.etiquette_tier
     halt = EtiquetteHalt(data_dir / ETIQUETTE_HALT_FILENAME)
 
     async def notify(text: str) -> None:
@@ -665,10 +672,12 @@ def build_etiquette_deps_factory(settings: MindwireSettings) -> EtiquetteDepsFac
     )
     return EtiquetteDepsFactory(
         tierc_mode=settings.decider.tierc.mode,
-        tier=settings.decider.tierc.etiquette_tier,
+        tier=tier,
         runner=EtiquetteRunner(halt=halt, notify=notify),
         canonical=CanonicalPerTick(canonical_fetch(source)),
-        infer=None,
+        # No tier configured → no infer → the factory returns None (row 3). With a tier, inference
+        # still needs a pass record and an untripped halt (check_before_send).
+        infer=lexora_infer(LexoraClient(), tier=tier) if tier else None,
         pass_record=lambda: load_pass_record(data_dir),
         tick_key=lambda: 0,
     )

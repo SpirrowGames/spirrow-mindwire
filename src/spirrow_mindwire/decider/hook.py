@@ -731,7 +731,10 @@ async def _log_etiquette_stage(
     d = result.disposition
     fields = "".join(f" {k}={v}" for k, v in result.record.items())
     logger.info(
-        "etiquette_stage thread=%s msg=%s row=%d action=%s reason=%s%s%s",
+        # ``delivery_suppressed=0``: PR-2b never holds a question back, a row-5 bounce included —
+        # every question here is Decider-confirmed (v1.2 §0/§6, Bohr msg-14519 / msg-14522). The
+        # field states what this code did, not that the human received it (Einstein msg-14520).
+        "etiquette_stage thread=%s msg=%s row=%d action=%s reason=%s delivery_suppressed=0%s%s",
         thread_id,
         head.msg_id,
         d.row,
