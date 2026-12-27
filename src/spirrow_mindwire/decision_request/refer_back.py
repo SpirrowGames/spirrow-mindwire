@@ -78,6 +78,10 @@ class Reservation:
     passed_sending: bool = False
     release_reason: str | None = None
     row: str | None = None
+    project: str | None = None
+    """The thread's project; with ``thread_id`` and ``origin_head`` it keys the
+    reservation's recovery record (PR-C rev.5 (i), msg-14333)."""
+    thread_id: str | None = None
 
 
 @dataclass(frozen=True)

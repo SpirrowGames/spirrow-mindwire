@@ -90,6 +90,42 @@ class NoticeKind(StrEnum):
     EXIT_UNCONFIRMED = "exit_unconfirmed"
 
 
+class NotStartedProof(StrEnum):
+    """Why a held claim is known to have started nothing (T48 v7.1, Einstein msg-14215 obj 1).
+
+    Only these two events prove that no process exists under the claim: the session board
+    refused the declare, or the first spawn attempt raised ``SpawnRefusedBeforeStart``. A claim
+    that merely has no ``SessionHandle`` carries no proof."""
+
+    BOARD_REFUSED = "board_refused"
+    REFUSED_BEFORE_START = "refused_before_start"
+
+
+@dataclass
+class HeldClaim:
+    """A claim taken in this run, kept until the run ends (increment A1). ``not_started`` is set
+    only from one of the :class:`NotStartedProof` events; it is never inferred."""
+
+    decision: ClaimDecision
+    not_started: NotStartedProof | None = None
+
+
+def held_notice_kind(
+    *, not_started: NotStartedProof | None, exit_confirmed: bool | None
+) -> NoticeKind:
+    """The end-of-run notice for one held claim. Pure.
+
+    ``NOT_STARTED`` only with a recorded proof; ``EXIT_CONFIRMED`` only when the adapter's
+    ``exit_confirmed`` is exactly ``True``; everything else, including no session and no proof,
+    is ``EXIT_UNCONFIRMED``. Pinned by
+    ``tests/test_identity_claim_gate.py::test_held_notice_kind_boundaries``."""
+    if not_started is not None:
+        return NoticeKind.NOT_STARTED
+    if exit_confirmed is True:
+        return NoticeKind.EXIT_CONFIRMED
+    return NoticeKind.EXIT_UNCONFIRMED
+
+
 @dataclass(frozen=True)
 class ClaimRequest:
     """One spawn attempt's claim request. ``claim_id`` is ``None`` until Magickit answered
