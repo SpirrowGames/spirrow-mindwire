@@ -351,13 +351,36 @@ async def test_stop_row_written_once_after_reread() -> None:
     conductor, _ = _wired(mcp, disp, sink)
     await conductor.run()
     (row,) = sink.lines
-    assert row["stop_row_v"] == 2
+    assert row["stop_row_v"] == 3
     assert row["inspected"]["whole_thread"] is True
     assert row["observation_missing_reason"] is None
     assert row["common_exclusion_hit"] is False
     assert conductor._pending_stop_row is None
     await conductor._finalize_stop_row()  # no draft: nothing is read or written
     assert len(sink.lines) == 1
+
+
+@pytest.mark.anyio
+async def test_reread_observation_gets_the_conductors_roster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R-stop v3 (msg-14413 §1): the stop-time roster passed to the observation is the
+    # conductor's own roster, so ``roster_role`` is the role at the stop, not at evaluation.
+    from spirrow_mindwire.secretary_shadow import stop_ledger
+
+    seen: list[Any] = []
+    real = stop_ledger.stop_observation
+
+    def spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen.append(kwargs.get("roster"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stop_ledger, "stop_observation", spy)
+    mcp, disp = _seeded()
+    conductor, _ = _wired(mcp, disp, _Sink())
+    await conductor.run()
+    assert seen == [conductor._roster]
+    assert dict(seen[0]) == dict(_ROSTER)
 
 
 @pytest.mark.anyio
