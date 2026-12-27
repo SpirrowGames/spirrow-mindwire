@@ -856,7 +856,10 @@ def child_before_cancel(pidfile: Path, killer: Any, obs: dict[str, Any]) -> None
         return
     obs["handle_opened"], obs["_h"] = 1, h
     obs["alive_check_ns"] = time.perf_counter_ns()
-    obs["alive_before_cancel"] = int(not ops.signaled(h))
+    try:  # signaled() raises on WAIT_FAILED: a failed wait is unavailable (-1), never "alive"
+        obs["alive_before_cancel"] = int(not ops.signaled(h))
+    except Exception:
+        obs["alive_before_cancel"] = -1
     try:
         obs["in_job"] = int(killer.job is not None and ops.in_job(h, killer.job))
     except Exception:
@@ -1481,14 +1484,18 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
         emit_bg(f"m9h_e6_r{i}", seen)
         emit(f"m9h_e6_r{i}_session_timed_out", r.timed_out)
         emit(f"m9h_e6_r{i}_child_ready", pidfile.exists())
-        if pidfile.exists():
+        # Survival is a normal-end observation only when the session completed normally
+        # (exit 0, no timeout, a result and no error result); otherwise it is unobserved (-1).
+        normal_end = r.exit_code == 0 and not r.timed_out and r.results >= 1 and r.result_error == 0
+        emit(f"m9h_e6_r{i}_session_normal_end", normal_end)
+        if pidfile.exists() and normal_end:
             pid = int(pidfile.read_text().split()[0])
             time.sleep(3)
-            alive = psutil.pid_exists(pid)
-            emit(f"m9h_e6_r{i}_child_survives_normal_end", alive)
-            if alive:  # cleanup after the observation
-                with contextlib.suppress(Exception):
-                    psutil.Process(pid).kill()
+            emit(f"m9h_e6_r{i}_child_survives_normal_end", psutil.pid_exists(pid))
+        else:
+            emit(f"m9h_e6_r{i}_child_survives_normal_end", -1)
+        # No cleanup by PID: a reused PID or a substituted pid file would point the kill at an
+        # unrelated process. The sleeper is bounded (bg_child_step "sleep" = 120 s) and expires.
     emit("status_ok", 1)
 
 

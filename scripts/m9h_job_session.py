@@ -49,6 +49,8 @@ from typing import Any
 
 #: TerminateJobObject exit code used by the session (distinct from the launcher's 0xE0Dx codes)
 SESSION_KILL_CODE = 0xE0E1
+WAIT_OBJECT_0 = 0x0
+WAIT_TIMEOUT = 0x102
 CONFIRM_TIMEOUT_S = 5.0
 CONFIRM_POLL_S = 0.002
 RECORD_TIMEOUT_S = 5.0
@@ -150,10 +152,22 @@ class WinJobOps:
         return int(self._k.GetProcessId(h))
 
     def signaled(self, h: int) -> bool:
-        return bool(self._k.WaitForSingleObject(h, 0) == 0)
+        """WAIT_OBJECT_0 -> True, WAIT_TIMEOUT -> False; any other answer (WAIT_FAILED) raises,
+        so a failed wait is never read as a live process."""
+        rc = int(self._k.WaitForSingleObject(h, 0)) & 0xFFFFFFFF
+        if rc == WAIT_OBJECT_0:
+            return True
+        if rc == WAIT_TIMEOUT:
+            return False
+        raise self._err("WaitForSingleObject")
 
     def wait(self, h: int, timeout_s: float) -> bool:
-        return bool(self._k.WaitForSingleObject(h, int(timeout_s * 1000)) == 0)
+        rc = int(self._k.WaitForSingleObject(h, int(timeout_s * 1000))) & 0xFFFFFFFF
+        if rc == WAIT_OBJECT_0:
+            return True
+        if rc == WAIT_TIMEOUT:
+            return False
+        raise self._err("WaitForSingleObject")
 
     def terminate_process(self, h: int, code: int) -> None:
         if not self._k.TerminateProcess(h, code):
@@ -282,7 +296,11 @@ class JobKiller:
         try:
             self.ops.terminate_process(self.launcher, SESSION_KILL_CODE)
         except Exception:
-            if not self.ops.signaled(self.launcher):
+            try:
+                gone = self.ops.signaled(self.launcher)
+            except Exception:
+                gone = False
+            if not gone:
                 self.abort = "terminate_failed"
                 return
         self.abort = "ok" if self.ops.wait(self.launcher, LAUNCHER_WAIT_S) else "wait_timeout"
@@ -291,7 +309,11 @@ class JobKiller:
         end = self.now() + int(timeout_s * 1e9)
         while True:
             got = fn()
-            if got is not None or self.now() >= end:
+            # The deadline is checked on the observation's completion time BEFORE accepting it,
+            # so a first success observed after the deadline is not a success.
+            if self.now() > end:
+                return None
+            if got is not None:
                 return got
             self.sync_sleep(0.005)
 
@@ -335,6 +357,11 @@ class JobKiller:
         self.record = rec
         if rec.get("launcher_pid") != self.launcher_pid or self.inject == "record":
             return self._fail("record_mismatch")
+        # Every field used below is validated BEFORE any duplicate is acquired, so a malformed
+        # record cannot raise past the ordered abort (PR-gate #708 obj 2).
+        fields = ("job_handle", "cli_handle", "cli_pid", "t_job", "t_spawn")
+        if any(type(rec.get(f)) is not int for f in fields):
+            return self._fail("record_malformed")
         try:
             if self.inject == "job_dup":
                 raise OSError("injected")
@@ -369,10 +396,15 @@ class JobKiller:
         if not self.cli_in_job or self.inject == "cli_in_job":
             self.cli_in_job = False
             return self._fail("cli_not_in_job")
-        self.job_before_spawn = int(rec.get("t_job", 0)) < int(rec.get("t_spawn", 0))
+        self.job_before_spawn = rec["t_job"] < rec["t_spawn"]
         self._observe_tree()
         if self.inject != "no_ack":
-            t.place_ack()
+            try:
+                if self.inject == "ack":
+                    raise OSError("injected")
+                t.place_ack()
+            except Exception:
+                return self._fail("ack_failed")
             self.acked = True
         acc = self._poll(lambda: t.read(f"accepted-{t.nonce}.json"), self.accepted_timeout_s)
         if acc is None:
@@ -428,11 +460,16 @@ class JobKiller:
             while True:
                 exited = self.ops.signaled(self.cli)
                 active = self.ops.job_active(self.job)
+                observed_ns = self.now()
                 self.cli_exit_seen, self.job_active_after = exited, active
-                if exited and active == 0:
-                    self.confirm_ns, self.confirm = self.now(), "ok"
+                # Deadline first: an empty job first observed after the deadline is a timeout.
+                if observed_ns > deadline:
+                    self.confirm = "timeout"
                     return
-                if self.now() >= deadline:
+                if exited and active == 0:
+                    self.confirm_ns, self.confirm = observed_ns, "ok"
+                    return
+                if observed_ns >= deadline:
                     self.confirm = "timeout"
                     return
                 await self.sleep(CONFIRM_POLL_S)

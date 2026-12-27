@@ -408,7 +408,9 @@ def _spawn(exe: Path, t: Any, args: list[str], **extra: str) -> subprocess.Popen
 
 @needs_launcher
 @pytest.mark.parametrize(
-    ("fail", "code"), [("job_create", 0xE0D1), ("job_assign", 0xE0D2)], ids=["create", "assign"]
+    ("fail", "code"),
+    [("job_create", 0xE0D1), ("job_assign", 0xE0D2), ("std_inherit", 0xE0D3)],
+    ids=["create", "assign", "std_inherit"],  # std_inherit: PR-gate #708 obj 8
 )
 def test_job_failure_starts_no_cli(exe: Path, tmp_path: Path, fail: str, code: int) -> None:
     t = js.LauncherTrial(tmp_path)
@@ -480,3 +482,113 @@ def test_connect_failure_leaving_the_launcher_is_reclaimed(exe: Path, tmp_path: 
         for h in (cli, child):
             w.close(h)
         p.communicate(timeout=10)
+
+
+# ---------------------------------------------------------------- deadlines and wait results
+
+
+def test_poll_rejects_a_first_success_observed_after_the_deadline(tmp_path: Path) -> None:
+    """PR-gate #708 obj 3: the deadline is checked on the observation, before success."""
+    k = _killer(tmp_path, FakeOps())
+
+    def late() -> str:
+        k.now.t += int(2.1e9)
+        return "accepted"
+
+    assert k._poll(late, 2.0) is None
+
+
+def test_poll_accepts_a_success_observed_within_the_deadline(tmp_path: Path) -> None:
+    k = _killer(tmp_path, FakeOps())
+
+    def on_time() -> str:
+        k.now.t += int(1.9e9)
+        return "accepted"
+
+    assert k._poll(on_time, 2.0) == "accepted"
+
+
+def test_empty_job_first_observed_after_the_deadline_is_a_timeout(tmp_path: Path) -> None:
+    """PR-gate #708 obj 3: a late empty job is not "ok" and is not established."""
+    ops = FakeOps()
+    k = _captured(tmp_path, ops)
+    clock = k.now
+
+    def late_active(job: int) -> int:
+        clock.t += int((k.timeout_s + 0.1) * 1e9)
+        return 0
+
+    ops.job_active = late_active  # type: ignore[method-assign]
+    asyncio.run(k.intervene())
+    assert k.request == "ok" and k.confirm == "timeout"
+    assert k.established(10**15, True)[0] is False
+
+
+class _FakeK32:
+    def __init__(self, rc: int) -> None:
+        self.rc = rc
+
+    def WaitForSingleObject(self, h: int, ms: int) -> int:  # noqa: N802 - kernel32 name
+        return self.rc
+
+
+def _win_ops(rc: int) -> Any:
+    ops = object.__new__(js.WinJobOps)
+    ops._k = _FakeK32(rc)
+    ops._err = lambda name: OSError(name)
+    return ops
+
+
+def test_wait_results_are_distinguished() -> None:
+    """PR-gate #708 obj 4: WAIT_OBJECT_0 / WAIT_TIMEOUT / WAIT_FAILED are three answers."""
+    assert _win_ops(js.WAIT_OBJECT_0).signaled(1) is True
+    assert _win_ops(js.WAIT_TIMEOUT).signaled(1) is False
+    assert _win_ops(js.WAIT_OBJECT_0).wait(1, 0.1) is True
+    assert _win_ops(js.WAIT_TIMEOUT).wait(1, 0.1) is False
+    with pytest.raises(OSError):
+        _win_ops(0xFFFFFFFF).signaled(1)
+    with pytest.raises(OSError):
+        _win_ops(0xFFFFFFFF).wait(1, 0.1)
+
+
+def test_failed_wait_does_not_let_the_cli_termination_proceed(tmp_path: Path) -> None:
+    """PR-gate #708 obj 4: a failed pre-intervention wait is "failed", not a live CLI."""
+    ops = FakeOps()
+    k = _captured(tmp_path, ops)
+
+    def failed(h: int) -> bool:
+        raise OSError("WaitForSingleObject")
+
+    ops.signaled = failed  # type: ignore[method-assign]
+    asyncio.run(k.intervene())
+    assert k.request == "failed"
+    assert ("terminate_job", k.job) not in ops.log
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"t_job": None}, {"t_spawn": "20"}, {"cli_handle": None}, {"job_handle": True}],
+    ids=["t_job_null", "t_spawn_str", "cli_handle_null", "job_handle_bool"],
+)
+def test_malformed_record_aborts_in_order_before_any_duplicate(tmp_path: Path, over: Any) -> None:
+    """PR-gate #708 obj 2: a malformed record is refused before duplication, in order."""
+    ops = FakeOps()
+    k = _killer(tmp_path, ops)
+    _record(k, **over)
+    _accepted(k)
+    assert not k.capture_from_launcher()
+    assert k.capture_fail == "record_malformed"
+    assert not any(op.startswith("dup_") for op, _ in ops.log)
+    _aborted_in_order(ops, k)
+
+
+def test_ack_publication_failure_aborts_in_order(tmp_path: Path) -> None:
+    """PR-gate #708 obj 2: both duplicates held, ack fails -> closed before terminate."""
+    ops = FakeOps()
+    k = _killer(tmp_path, ops, inject="ack")
+    _record(k)
+    _accepted(k)
+    assert not k.capture_from_launcher()
+    assert k.capture_fail == "ack_failed" and not k.acked
+    assert [op for op, _ in ops.log if op.startswith("dup_")] == ["dup_job", "dup_cli"]
+    _aborted_in_order(ops, k)

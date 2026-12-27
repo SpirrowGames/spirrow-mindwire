@@ -270,7 +270,15 @@ public static class M9hLauncher
         foreach (IntPtr h in new[] { si.StartupInfo.hStdInput, si.StartupInfo.hStdOutput, si.StartupInfo.hStdError })
         {
             if (h == IntPtr.Zero || h == (IntPtr)(-1) || std.Contains(h)) continue;
-            if (SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) std.Add(h);
+            // A valid standard handle that cannot be made inheritable is refused before any CLI
+            // exists: the CLI would get an unusable handle while we kept the pipe end open.
+            if (fail == "std_inherit" || !SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            {
+                foreach (IntPtr sh in std) CloseHandle(sh);
+                CloseHandle(h);
+                return EXIT_SPAWN;
+            }
+            std.Add(h);
         }
         IntPtr size = IntPtr.Zero;
         InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
@@ -283,7 +291,10 @@ public static class M9hLauncher
             if (!InitializeProcThreadAttributeList(attrs, 1, 0, ref size)
                 || !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
                     (IntPtr)(IntPtr.Size * std.Count), IntPtr.Zero, IntPtr.Zero))
-            return EXIT_SPAWN;
+            {
+                foreach (IntPtr sh in std) CloseHandle(sh);
+                return EXIT_SPAWN;
+            }
             si.lpAttributeList = attrs;
             flags = EXTENDED_STARTUPINFO_PRESENT;
         }
