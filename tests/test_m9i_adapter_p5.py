@@ -147,3 +147,86 @@ def test_adapter_hooks_stay_first_and_only_p5_is_appended(tmp_path: Path, kind: 
     assert sent.hooks is not got.hooks
     for event in got.hooks:
         assert sent.hooks[event] is not got.hooks[event]
+
+
+class _FakeClient:
+    """Connects without a CLI; records the process env the SDK would have laid options over."""
+
+    def __init__(self) -> None:
+        self.seen_env: str | None = None
+
+    async def connect(self, *_a: Any, **_k: Any) -> None:
+        import os
+
+        self.seen_env = os.environ.get("M9I_TEST_PROC_ENV")
+
+    async def disconnect(self) -> None:
+        return None
+
+    async def query(self, *_a: Any, **_k: Any) -> None:
+        return None
+
+    async def receive_response(self) -> Any:  # pragma: no cover - not driven here
+        if False:
+            yield None
+
+    async def get_server_info(self) -> dict[str, Any]:
+        return {}
+
+
+@pytest.mark.parametrize("kind", ["sdk", "implementer"])
+def test_adapter_session_spawns_through_the_adapter(
+    tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+
+    monkeypatch.delenv("M9I_TEST_PROC_ENV", raising=False)
+    from spirrow_mindwire.adapters import _sdk_job_hook
+
+    installs: list[int] = []
+    monkeypatch.setattr(_sdk_job_hook, "install_hook", lambda: installs.append(1))
+    launcher, cli = _files(tmp_path)
+    fake, transport = _FakeClient(), object()
+    sess = asyncio.run(
+        p5.adapter_session(
+            kind,
+            tmp_path,
+            EXTRA,
+            lambda _o: (fake, transport),
+            process_env={"M9I_TEST_PROC_ENV": "1"},
+            base_url="http://127.0.0.1:9",
+            model="claude-test",
+            cli_path=cli,
+            launcher_path=launcher,
+        )
+    )
+    # the adapter's own spawn called the factory once and connected the client it returned
+    assert len(sess.factory.received) == 1 and sess.client is fake
+    assert sess.transport is transport and sess.handle is not None
+    assert fake.seen_env == "1" and "M9I_TEST_PROC_ENV" not in os.environ
+    sent = sess.factory.sent[0]
+    assert str(sent.cli_path) == str(launcher) and sent.env["M9H_TARGET"] == str(cli)
+    for event, matchers in EXTRA.items():
+        assert sent.hooks[event][-len(matchers) :] == matchers
+    # only the implementer start-up installs the SDK spawn hook (loop_runner.py:545)
+    assert installs == ([1] if kind == "implementer" else [])
+
+
+def test_adapter_session_rejects_an_unknown_kind(tmp_path: Path) -> None:
+    import asyncio
+
+    with pytest.raises(ValueError, match="unknown adapter kind"):
+        asyncio.run(
+            p5.adapter_session(
+                "other",
+                tmp_path,
+                EXTRA,
+                lambda _o: (None, None),
+                process_env={},
+                base_url="",
+                model="m",
+                cli_path=tmp_path,
+                launcher_path=tmp_path,
+            )
+        )

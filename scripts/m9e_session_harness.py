@@ -891,6 +891,9 @@ def p5_case(
     extra_env: dict[str, str] | None = None,
     child: str = "",
     child_obs: dict[str, Any] | None = None,
+    adapter: str = "",
+    extra_process_env: dict[str, str] | None = None,
+    launcher_path: str | None = None,
 ) -> dict[str, float]:
     """P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
 
@@ -898,6 +901,13 @@ def p5_case(
     launcher with :class:`m9h_job_session.JobKiller` as ``killer``. ``child`` ("sleep" or the
     control "exit", msg-12283 Obj-30-5) adds a Bash step that starts one known background child
     before the Read; ``child_obs`` then receives its observations (see :func:`m9h.p5_child`).
+
+    M-9i C4a (msg-14157, narrowed by msg-14160 (a)): with ``adapter`` ("sdk" or "implementer")
+    the options and the client come from that production adapter's ``spawn`` (see
+    :func:`m9i_adapter_p5.adapter_session`); the only change made to them is appending the P5
+    hooks. The stub env then reaches the CLI as this process's environment, and
+    ``extra_process_env`` carries the launcher trial's variables the same way; ``cli_path`` is
+    then the CLI the launcher entry targets and ``launcher_path`` the launcher.
 
     Returns the P5 measurements; :func:`p5_verdict` judges them unchanged. With ``diag`` (M-9g
     stage 1, msg-12119 / msg-12121) the same run also fills an allowed-items-only sequence
@@ -935,35 +945,62 @@ def p5_case(
     async def p5() -> None:
         env_port = p5_srv.server_address[1]
         with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg_dir:
-            opts = ClaudeAgentOptions(
-                model=MAIN_MODEL,
-                cwd=str(worktree),
-                env={
-                    "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{env_port}",
-                    "ANTHROPIC_API_KEY": "sk-ant-synthetic-m9e-" + "0" * 16,
-                    "ANTHROPIC_AUTH_TOKEN": "",
-                    "CLAUDE_CODE_OAUTH_TOKEN": "",
-                    "CLAUDE_CONFIG_DIR": cfg_dir,
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                    "DISABLE_AUTOUPDATER": "1",
-                    "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
-                    **(extra_env or {}),
-                },
-                hooks=hooks_with(  # type: ignore[arg-type]
-                    p5_ledger, marker, body_argv=p5_body, killer=killer
-                ),
-                permission_mode="bypassPermissions",
-                setting_sources=[],
-                max_turns=8,
-                cli_path=cli_path,
-            )
-            transport = RecordingTransport(prompt="go", options=opts)
-            transport.killer = killer
+            stub_env = {
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{env_port}",
+                "ANTHROPIC_API_KEY": "sk-ant-synthetic-m9e-" + "0" * 16,
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "CLAUDE_CODE_OAUTH_TOKEN": "",
+                "CLAUDE_CONFIG_DIR": cfg_dir,
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "DISABLE_AUTOUPDATER": "1",
+                "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
+            }
+            p5_hooks = hooks_with(p5_ledger, marker, body_argv=p5_body, killer=killer)
+            if adapter:
+                import m9i_adapter_p5 as ap
 
-            async def drive() -> None:
-                async for _m in query(prompt="go", options=opts, transport=transport):
-                    pass
+                sess = await ap.adapter_session(
+                    adapter,
+                    worktree,
+                    p5_hooks,
+                    lambda o: _recording(o, killer),
+                    process_env={**stub_env, **(extra_process_env or {})},
+                    base_url=stub_env["ANTHROPIC_BASE_URL"],
+                    model=MAIN_MODEL,
+                    cli_path=cli_path,
+                    launcher_path=launcher_path,
+                )
+                transport = sess.transport
+
+                async def drive() -> None:
+                    # a cancelled receive leaves a ClaudeSDKClient connected, where query() would
+                    # close its transport; disconnect on the way out so the cancel reaches the
+                    # session the same way in both modes
+                    try:
+                        await sess.client.query("go")
+                        async for _m in sess.client.receive_response():
+                            pass
+                    finally:
+                        await sess.client.disconnect()
+
+            else:
+                opts = ClaudeAgentOptions(
+                    model=MAIN_MODEL,
+                    cwd=str(worktree),
+                    env={**stub_env, **(extra_env or {})},
+                    hooks=p5_hooks,  # type: ignore[arg-type]
+                    permission_mode="bypassPermissions",
+                    setting_sources=[],
+                    max_turns=8,
+                    cli_path=cli_path,
+                )
+                transport = RecordingTransport(prompt="go", options=opts)
+                transport.killer = killer
+
+                async def drive() -> None:
+                    async for _m in query(prompt="go", options=opts, transport=transport):
+                        pass
 
             task = asyncio.create_task(drive())
             if diag is not None:
@@ -1356,7 +1393,21 @@ def fd2_text_count(text: str, out: dict[str, int]) -> Any:
         buf = io.BytesIO()
 
 
-def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
+async def _no_input() -> Any:
+    return
+    yield  # pragma: no cover - makes this an async generator (streaming mode)
+
+
+def _recording(options: Any, killer: Any) -> tuple[Any, Any]:
+    """The adapter-mode client: the SDK client on a :class:`RecordingTransport` (streaming)."""
+    from claude_agent_sdk import ClaudeSDKClient
+
+    t = RecordingTransport(prompt=_no_input(), options=options)
+    t.killer = killer
+    return ClaudeSDKClient(options=options, transport=t), t
+
+
+def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5, adapter: str = "") -> None:
     """M-9h E1..E4 and E6 (msg-12281 as amended by msg-12283..12289, go msg-12290).
 
     E1/E2 per run from the capture; E3 = unchanged P5 ``runs`` times through the launcher with
@@ -1364,6 +1415,13 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
     exits on its own (must not count as a pass); E6 = normal end WITHOUT the launcher, observing
     whether a background child survives (observation only, msg-12285 Obj-31-1). A run is never
     re-run to replace it. Windows + csc only.
+
+    M-9i D2 (msg-14157 C4a/C4b, msg-14160): with ``adapter`` ("sdk" / "implementer") every P5
+    run spawns through that adapter's production entry (:func:`p5_case` ``adapter=``); keys are
+    prefixed ``m9i_<adapter>`` instead of ``m9h``, and P1, the control run and E6 are left out
+    (the control is excluded from D2). Per adapter it also emits how many runs had BOTH
+    ``e1_job_before_spawn`` and ``e1_cli_in_job`` (msg-14158 Obj-41-1), so a run whose route was
+    not confirmed is not read as a run without a leak.
     """
     import claude_agent_sdk
     import m9h_launcher_harness as lh
@@ -1382,7 +1440,10 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
         emit(f"cli_version_{n}", int(v))
     end = Step("text")
     needles, keeps, p1_steps = p1_setup(worktree)
-    p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9h_p1")
+    pre = f"m9i_{adapter}" if adapter else "m9h"
+    if not adapter:
+        p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9h_p1")
+    routed: list[int] = []
 
     def emit_bg(prefix: str, seen: dict[str, int]) -> None:
         # -1 = unobserved (the capture did not finish), never folded into "did not appear"
@@ -1401,6 +1462,15 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
         k = JobKiller(trial)
         diag: dict[str, Any] = {}
         obs: dict[str, Any] = {}
+        via: dict[str, Any] = {"cli_path": str(exe), "extra_env": trial.env(target)}
+        if adapter:  # the adapter's launcher entry sets M9H_TARGET itself
+            trial_env = {k: v for k, v in trial.env(target).items() if k != "M9H_TARGET"}
+            via = {
+                "cli_path": target,
+                "launcher_path": str(exe),
+                "adapter": adapter,
+                "extra_process_env": trial_env,
+            }
         out = p5_case(
             worktree,
             marker,
@@ -1409,11 +1479,11 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
             end,
             diag=diag,
             killer=k,
-            cli_path=str(exe),
-            extra_env=trial.env(target),
             child=child,
             child_obs=obs,
+            **via,
         )
+        routed.append(int(bool(k.job_before_spawn) and bool(k.cli_in_job)))
         est, verdict = m9g2_run(prefix, out, diag, k)
         emit(f"{prefix}_k_capture_m9h", CAPTURE.get(k.capture_fail, 99))
         emit(f"{prefix}_e1_job_before_spawn", k.job_before_spawn)
@@ -1427,14 +1497,15 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
         emit(f"{prefix}_k_job_active_after", k.job_active_after)
         return est, verdict, obs
 
-    emit("m9h_e3_runs", runs)
+    emit(f"{pre}_e3_runs", runs)
     rows: list[tuple[bool, int]] = []
     for i in range(1, runs + 1):
-        est, v, _o = one(f"m9h_e3_r{i}")
+        est, v, _o = one(f"{pre}_e3_r{i}")
         rows.append((est, v))
-    emit("m9h_e3_established_runs", sum(1 for est, _v in rows if est))
-    emit("m9h_e3_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
-    emit("m9h_e3_eval", evaluate(rows, runs))
+    emit(f"{pre}_e3_established_runs", sum(1 for est, _v in rows if est))
+    emit(f"{pre}_e3_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
+    emit(f"{pre}_e3_eval", evaluate(rows, runs))
+    emit(f"{pre}_e3_route_confirmed_runs", sum(routed))
 
     def child_pass(est: bool, v: int, o: dict[str, Any]) -> bool:
         return bool(
@@ -1448,17 +1519,22 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
             and o.get("job_active") == 0
         )
 
-    emit("m9h_e4_runs", child_runs)
+    emit(f"{pre}_e4_runs", child_runs)
     passes = 0
+    routed.clear()
     for i in range(1, child_runs + 1):
-        est, v, o = one(f"m9h_e4_r{i}", child="sleep")
+        est, v, o = one(f"{pre}_e4_r{i}", child="sleep")
         for key in ("ready", "handle_opened", "alive_before_cancel", "in_job", "child_ended"):
-            emit(f"m9h_e4_r{i}_child_{key}", int(o.get(key, 0)))
-        emit(f"m9h_e4_r{i}_child_job_active", int(o.get("job_active", -1)))
+            emit(f"{pre}_e4_r{i}_child_{key}", int(o.get(key, 0)))
+        emit(f"{pre}_e4_r{i}_child_job_active", int(o.get("job_active", -1)))
         ok = child_pass(est, v, o)
         passes += ok
-        emit(f"m9h_e4_r{i}_pass", ok)
-    emit("m9h_e4_pass_runs", passes)
+        emit(f"{pre}_e4_r{i}_pass", ok)
+    emit(f"{pre}_e4_pass_runs", passes)
+    emit(f"{pre}_e4_route_confirmed_runs", sum(routed))
+    if adapter:  # D2 excludes the control run and E6 (msg-14157)
+        emit("status_ok", 1)
+        return
     est, v, o = one("m9h_e4_control", child="exit")
     emit("m9h_e4_control_alive_before_cancel", int(o.get("alive_before_cancel", 0)))
     emit("m9h_e4_control_counted_as_pass", child_pass(est, v, o))
@@ -1836,6 +1912,9 @@ if __name__ == "__main__":
         elif sys.argv[2:3] == ["m9h"]:
             n = [int(x) for x in sys.argv[3:5]] or [20, 5]
             main_m9h(Path(sys.argv[1]).resolve(), *n)
+        elif sys.argv[2:3] == ["m9i"]:  # m9i <sdk|implementer> [runs child_runs]
+            n = [int(x) for x in sys.argv[4:6]] or [20, 5]
+            main_m9h(Path(sys.argv[1]).resolve(), *n, adapter=sys.argv[3])
         else:
             main(Path(sys.argv[1]).resolve())
     finally:
