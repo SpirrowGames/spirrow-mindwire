@@ -338,10 +338,13 @@ def effective_tier_c(msg: Mapping[str, Any]) -> bool:
     stored ``tier_c`` field is ``DECLARED`` / ``UNREADABLE``. The body scan is never narrowed
     (msg-12438 condition 1): pinned by
     ``tests/test_control_block_pr_b.py::test_effective_tier_c_combinations``.
+
+    The field is judged first, so an ``UNREADABLE`` field is logged even when the body declares
+    on its own (PR #774 gate round 1): pinned by
+    ``tests/test_control_block_pr_b.py::test_unreadable_field_logged_beside_a_declaring_body``.
     """
-    if declares_tier_c(str(msg.get("content") or "")):
-        return True
-    return field_declares(msg.get("tier_c"), msg_id=str(msg.get("msg_id") or ""))
+    field = field_declares(msg.get("tier_c"), msg_id=str(msg.get("msg_id") or ""))
+    return declares_tier_c(str(msg.get("content") or "")) or field
 
 
 # ---- observation (§D) --------------------------------------------------------------------- #

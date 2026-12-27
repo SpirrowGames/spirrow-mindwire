@@ -55,6 +55,17 @@ def test_unreadable_is_logged_as_error(caplog: pytest.LogCaptureFixture) -> None
     assert any("msg-1" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
 
 
+@pytest.mark.parametrize("bad", UNREADABLE)
+def test_unreadable_field_logged_beside_a_declaring_body(
+    bad: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PR #774 gate round 1: a declaring body does not hide an unreadable field's error."""
+    msg = {"msg_id": "msg-7", "author": "Bohr", "content": BODY_DECL, "tier_c": bad}
+    with caplog.at_level(logging.ERROR):
+        assert effective_tier_c(msg) is True
+    assert any("msg-7" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+
+
 @pytest.mark.parametrize(
     ("body", "field", "expected"),
     [
@@ -150,3 +161,14 @@ def test_head_handoff_forwards_the_stored_field() -> None:
     assert resolve_head_handoff(latest, {}).operator_fault is OperatorFault.TIER_C_CONFLICT
     del latest["tier_c"]
     assert resolve_head_handoff(latest, {}).operator_fault is None
+
+
+def test_head_handoff_logs_the_unreadable_field_with_its_msg_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """PR #774 gate round 1 advisory: the operator path keeps the message identity."""
+    latest = {"msg_id": "msg-9", "author": "Bohr", "content": HUMAN_TASK, "tier_c": UNREADABLE[0]}
+    with caplog.at_level(logging.ERROR):
+        assert resolve_head_handoff(latest, {}).operator_fault is OperatorFault.TIER_C_CONFLICT
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and all("msg-9" in m and "<no msg_id>" not in m for m in errors)

@@ -1065,6 +1065,7 @@ def resolve_head_handoff(latest: Mapping[str, Any], roster: Mapping[str, Role]) 
         next_participant=next_participant_of(latest),
         posted_at=posted_at_of(latest),
         tier_c=latest.get("tier_c"),
+        tier_c_msg_id=str(latest.get("msg_id") or ""),
     )
 
 
@@ -1555,13 +1556,16 @@ def parse_next_token(body: str) -> str | None:
     return _name_from_raw(raw) if raw is not None else None
 
 
-def _field_declares(tier_c: object) -> bool:
-    """:func:`.control_block.field_declares`, imported late (control_block imports this module)."""
+def _field_declares(tier_c: object, msg_id: str = "") -> bool:
+    """:func:`.control_block.field_declares`, imported late (control_block imports this module).
+
+    ``msg_id`` names the stored message in the unreadable-field error log.
+    """
     if tier_c is None:
         return False
     from .control_block import field_declares
 
-    return field_declares(tier_c)
+    return field_declares(tier_c, msg_id=msg_id)
 
 
 def resolve_handoff(
@@ -1574,6 +1578,7 @@ def resolve_handoff(
     none_malformed_after: datetime | None = None,
     operator_malformed_after: datetime | None = None,
     tier_c: object = None,
+    tier_c_msg_id: str = "",
 ) -> Handoff:
     """Parse + resolve the latest ``NEXT:`` directive against the identity→role ``roster``.
 
@@ -1582,6 +1587,8 @@ def resolve_handoff(
     form a ``TIER_C_CONFLICT`` even when the body has no ``TIER-C:`` line; a ``CHECKED_NONE`` or
     absent field changes nothing. Pinned by
     ``tests/test_control_block_pr_b.py::test_human_task_conflict_combinations``.
+    ``tier_c_msg_id`` is the stored message's id, used only to name it in the unreadable-field
+    error log.
 
     **The operator cutoff** (``posted_at`` / ``operator_malformed_after``, default
     :data:`OPERATOR_MALFORMED_AFTER`): a ``NEXT: operator`` -- body or field -- is ``ABSENT`` with
@@ -1669,7 +1676,7 @@ def resolve_handoff(
             body_handoff,
             posted_at=posted_at,
             operator_malformed_after=operator_malformed_after,
-            field_declares=_field_declares(tier_c),
+            field_declares=_field_declares(tier_c, tier_c_msg_id),
         )
         if checked.operator_fault is not None or checked.malformed is not None:
             return checked
@@ -1684,7 +1691,7 @@ def resolve_handoff(
             resolved,
             posted_at=posted_at,
             operator_malformed_after=operator_malformed_after,
-            field_declares=_field_declares(tier_c),
+            field_declares=_field_declares(tier_c, tier_c_msg_id),
         )
     if resolved.kind is HandoffKind.NONE:
         # STOP: disposition (Slice 1, measurement only). Attached AFTER reconciliation so a
