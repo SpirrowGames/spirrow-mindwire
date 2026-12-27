@@ -3,7 +3,7 @@
 # handling live in src/spirrow_mindwire/ownership_push.py (`mindwire ownership-push`); this file only
 # decides WHEN the pass runs and logs its one-line JSON summary.
 #
-# * At most one attempt per -Interval (default 15 min), gated by
+# * At most one attempt per -Interval, gated by
 #   <data_dir>/state/ownership-push.json `last_attempt_started_at`. The stamp is the START of the
 #   attempt and is written BEFORE the run, so a run that fails, times out or throws still counts:
 #   the next attempt is timed from the failed attempt's start (tests/Test-OwnershipPush.ps1,
