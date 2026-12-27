@@ -99,6 +99,7 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -123,6 +124,7 @@ def hold_stops(controls: Mapping[str, ProjectControl | None], *, now: datetime) 
                 reason=diagnosis.reason,
                 remind_every=HOLD_REMIND_EVERY,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -177,6 +179,7 @@ def spawn_refused_stops(
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -253,6 +256,7 @@ def early_thread_stops(
             next_token=None,
             reason=diagnosis.reason,
             next_action=diagnosis.next_action,
+            next_who=diagnosis.next_who,
             causes=diagnosis.causes,
         )
     by_thread: dict[str, list[str]] = {}
@@ -282,6 +286,7 @@ def early_thread_stops(
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
     return sorted(found.values(), key=lambda s: (s.since, s.unit))
@@ -322,6 +327,7 @@ def unwoken_stops(
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -349,6 +355,7 @@ def sweep_deferral_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
