@@ -84,8 +84,12 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 if ($r.stdout) { [System.IO.File]::AppendAllText($outLog, $r.stdout, $utf8) }
 if ($r.stderr) { [System.IO.File]::AppendAllText($errLog, $r.stderr, $utf8) }
 if (-not $r.ok) {
+    # Gate PR-b r1 #8: a tick that started (it has a pid) and then timed out or failed is not
+    # reported as one that never ran.
+    $started = $null -ne $r.pid
     $line = [ordered]@{
-        kind = 'tick_not_run'; at = (Get-Date).ToUniversalTime().ToString('o')
+        kind = $(if ($started) { 'tick_started_not_ok' } else { 'tick_not_run' }); started = $started; pid = $r.pid
+        at = (Get-Date).ToUniversalTime().ToString('o')
         status = "$($r.status)"; timed_out = [bool]$r.timedOut; reason = "$($r.error)"
     } | ConvertTo-Json -Compress
     [System.IO.File]::AppendAllText($outLog, $line + "`n", $utf8)

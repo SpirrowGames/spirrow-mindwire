@@ -120,8 +120,9 @@ function Add-OriginCommit {
     $null = Invoke-Fixture-Git $origin @('commit', '--quiet', '-m', $Msg)
 }
 # Starts sync-repo as its own process with uv sleeping, waits until the marker is written and uv
-# is running, then kills only the pwsh parent (the stub runs inside it, so this is the "parent died
-# mid-update" case as far as the marker is concerned).
+# is running, then tree-kills that pwsh process (Kill($true)). The uv stub runs inside the same pwsh,
+# so this establishes only that the marker survives an abrupt end of the update mid uv sync; it does
+# NOT model a separate native uv process outliving its parent (gate PR-b r1 #14).
 function Invoke-KilledMidSync {
     param([string[]]$Extra = @())
     Reset-UvStub -Sleep 60
@@ -413,6 +414,33 @@ exit $code
     Check "record writable again -> current" 'current' $v.status
     Check "record writable again -> the deploy SHA is recorded" $tgt (Get-RecordedSha)
     CheckTrue "current -> pycache size reported (read-only, Obj-1-8)" ($null -ne $v.pycache_bytes -or $null -ne $v.pycache_notice)
+
+    Write-Host "sync-repo -ClearUpdateMarker - a record write that fails refuses and keeps the marker (gate PR-b r1 #6/#7)"
+    # HEAD == origin/main, the old record differs, and the deploy record cannot be written: recovery
+    # must not clear the marker, and must still answer with structured JSON.
+    Remove-Item -LiteralPath $deployedPath -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $deployedPath -Force | Out-Null
+    Set-DaemonUpdateMarker -Layout $layout -Target $tgt -Phase 'ff'
+    Reset-UvStub
+    $v = Get-SyncVerdict $work @('-ClearUpdateMarker')
+    Check "clear: deploy record unwritable -> refused (JSON verdict)" 'refused' $v.status
+    Check "clear: deploy record unwritable -> exits non-zero" 1 $v.exit_code
+    Check "clear: deploy record unwritable -> marker kept" $true (Test-Marker)
+    Remove-Item -LiteralPath $deployedPath -Recurse -Force
+    # The deps record unwritable during recovery: same contract.
+    $vsBackup = if (Test-Path -LiteralPath $script:venvStatePath) { Get-Content -LiteralPath $script:venvStatePath -Raw } else { $null }
+    Remove-Item -LiteralPath $script:venvStatePath -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $script:venvStatePath -Force | Out-Null
+    Reset-UvStub
+    $v = Get-SyncVerdict $work @('-ClearUpdateMarker')
+    Check "clear: deps record unwritable -> refused (JSON verdict)" 'refused' $v.status
+    Check "clear: deps record unwritable -> marker kept" $true (Test-Marker)
+    Remove-Item -LiteralPath $script:venvStatePath -Recurse -Force
+    if ($null -ne $vsBackup) { Write-Utf8 $script:venvStatePath $vsBackup }
+    Reset-UvStub
+    $v = Get-SyncVerdict $work @('-ClearUpdateMarker')
+    Check "clear: records writable again -> cleared" 'cleared' $v.status
+    Check "clear: records writable again -> deploy SHA recorded" $tgt (Get-RecordedSha)
     Write-Host "sync-repo — an import failure after the pull keeps the marker"
     Add-OriginCommit 'src/spirrow_mindwire/loop_runner.py' "raise ImportError('broken')`n" 'broken module'
     $v = Get-SyncVerdict $work

@@ -542,12 +542,19 @@ function Start-DaemonPython {
         [Parameter(Mandatory)][string[]]$Arguments,
         [string]$WorkingDirectory = '',
         [hashtable]$Environment = @{},
-        # Written to the child's stdin AFTER both output readers have started, then stdin is closed.
+        # Written to the child's stdin AFTER both output readers have started, asynchronously (gate
+        # PR-b r1 #1): the write is started and its task returned as StdinTask, so a child that never
+        # reads cannot block this function while it holds the lock. The CALLER then owns StdinTask
+        # and closing stdin (Invoke-DaemonPythonBounded does both under its deadline).
         # $null: stdin is closed at once (nothing in the tree can block reading it).
         [AllowNull()][byte[]]$StdinBytes = $null,
         [int]$LockTimeoutMs = 30000,
         [int]$VisibleTimeoutSeconds = 120,
         [int]$OriginTimeoutSeconds = 120,
+        # Gate PR-b r1 #2: one call-wide deadline (UTC). When set, the lock wait, the origin check
+        # and the visibility wait each get at most the time left, and nothing is started once it has
+        # passed (Status 'deadline-expired'; pinned by tests/Test-DaemonPython.ps1 "deadline:").
+        [AllowNull()][Nullable[datetime]]$DeadlineUtc = $null,
         [string]$MutexName = $DaemonCheckoutMutexName,
         [scriptblock]$Lister = { Get-DaemonProcessRows },
         # Test seams for the timeout path. Terminator kills the tree and returns $true only when the
@@ -566,11 +573,21 @@ function Start-DaemonPython {
         Status = 'lock-busy'; Sha = $null; Check = $null; Marker = $null; Process = $null
         StdoutTask = $null; StderrTask = $null; Argv = $null; LockHeldWaiting = $false
         KillAttempted = $false; KillConfirmed = $false; MarkerWritten = $false; MarkerError = $null
-        Error = $null
+        Error = $null; StdinError = $null; StdinTask = $null
     }
+    $remainingMs = {
+        if ($null -eq $DeadlineUtc) { return [double][int]::MaxValue }
+        return [Math]::Max(0.0, ($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds)
+    }
+    $expired = { param($stage) $out.Status = 'deadline-expired'; $out.Error = "the call's deadline passed $stage; nothing was started" }
+    if ((& $remainingMs) -le 0) { & $expired 'before the checkout lock'; return $out }
     $abandoned = $false
-    $lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName -Abandoned ([ref]$abandoned)
-    if ($null -eq $lock) { return $out }
+    $lockMs = [int][Math]::Min([double]$LockTimeoutMs, (& $remainingMs))
+    $lock = Enter-DaemonCheckoutLock -TimeoutMs $lockMs -Name $MutexName -Abandoned ([ref]$abandoned)
+    if ($null -eq $lock) {
+        if ($lockMs -lt $LockTimeoutMs -and (& $remainingMs) -le 0) { & $expired 'while waiting for the checkout lock' }
+        return $out
+    }
     try {
         $marker = Get-DaemonUpdateMarker -Layout $Layout
         if ($marker.Present) {
@@ -579,9 +596,12 @@ function Start-DaemonPython {
         }
         $sha = Get-DeployedSha -Layout $Layout
         $out.Sha = $sha
-        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds
+        if ((& $remainingMs) -le 0) { & $expired 'before the readiness check'; return $out }
+        $originS = [int][Math]::Max(1, [Math]::Min([double]$OriginTimeoutSeconds, [Math]::Ceiling((& $remainingMs) / 1000)))
+        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $originS
         $out.Check = $check
         if (-not $check.Ok) { $out.Status = 'not-ready'; return $out }
+        if ((& $remainingMs) -le 0) { & $expired 'during the readiness check'; return $out }
 
         $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $sha) + @($Arguments)
         $out.Argv = $argv
@@ -604,20 +624,32 @@ function Start-DaemonPython {
         # Reading starts before anything waits or writes (B38).
         $out.StdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $out.StderrTask = $proc.StandardError.ReadToEndAsync()
-        try {
-            if ($null -ne $StdinBytes -and $StdinBytes.Length -gt 0) {
-                $proc.StandardInput.BaseStream.Write($StdinBytes, 0, $StdinBytes.Length)
-                $proc.StandardInput.BaseStream.Flush()
+        if ($null -ne $StdinBytes -and $StdinBytes.Length -gt 0) {
+            try { $out.StdinTask = $proc.StandardInput.BaseStream.WriteAsync($StdinBytes, 0, $StdinBytes.Length) }
+            catch {
+                $out.StdinError = "stdin write failed: $($_.Exception.Message)"; $out.Error = $out.StdinError
+                try { $proc.StandardInput.Close() } catch { }
             }
         }
-        catch { $out.Error = "stdin write failed: $($_.Exception.Message)" }
-        finally { try { $proc.StandardInput.Close() } catch { } }
+        else { try { $proc.StandardInput.Close() } catch { } }
         $out.Process = $proc
         $out.Status = 'started'
 
         $deadline = [DateTime]::UtcNow.AddSeconds($VisibleTimeoutSeconds)
+        if ($null -ne $DeadlineUtc -and $DeadlineUtc -lt $deadline) { $deadline = $DeadlineUtc }
         $first = $true
+        $stdinClosed = ($null -eq $out.StdinTask)
         while ($true) {
+            # A finished stdin write is closed here, so a child that reads to EOF before it becomes
+            # visible is not held open by this wait (never blocks: IsCompleted is only polled).
+            if (-not $stdinClosed -and $out.StdinTask.IsCompleted) {
+                if ($out.StdinTask.IsFaulted -or $out.StdinTask.IsCanceled) {
+                    $why = if ($out.StdinTask.Exception) { $out.StdinTask.Exception.GetBaseException().Message } else { 'cancelled' }
+                    $out.StdinError = "stdin write failed: $why"
+                }
+                try { $proc.StandardInput.Close() } catch { if (-not $out.StdinError) { $out.StdinError = "stdin write failed: closing stdin: $($_.Exception.Message)" } }
+                $stdinClosed = $true
+            }
             if ($proc.HasExited) { if ($out.KillAttempted) { $out.KillConfirmed = $true }; break }
             $live = Get-DaemonPythonLiveness -Layout $Layout -Lister $Lister
             if ($live.Ok -and (@($live.Daemon) -contains $proc.Id)) { break }
@@ -662,7 +694,10 @@ function Start-DaemonPython {
 # Start-DaemonPython, then wait for the process within ONE bound counted from the call (the
 # visibility wait inside Start-DaemonPython included), kill the whole tree on expiry, and collect
 # both streams (already being read since the start). After the root exits the stream tasks get at
-# most KillGraceMs; a grandchild still holding the pipe is killed and reported, not waited on.
+# most KillGraceMs. Supervision covers the ROOT process only (gate PR-b r1 #4): a descendant still
+# holding the pipe after the root exited is not killed by this helper; it is reported as
+# cleanupConfirmed = $false with ok = $false (pinned by tests/Test-DaemonPython.ps1 "bounded:
+# inherited pipe").
 #
 # Start-DaemonPython's two process-starting statuses are both handled here (PR-b, Einstein note 3):
 #   started          — waited on within the remaining bound; a visibility-timeout kill that was
@@ -676,6 +711,17 @@ function Start-DaemonPython {
 #   @{ ok; timedOut; killConfirmed; code; stdout; stderr; elapsedSec; pid; error; status }
 #   ok     $true when the process ran to completion within the bound (any exit code)
 #   status Start-DaemonPython's Status
+# Gate PR-b r1 #8: after a timeout or an unclosed stream, whatever output the readers already have is
+# kept. Each task gets at most $GraceMs in total; an unfinished one contributes nothing.
+function Get-DaemonPythonFinishedStreams {
+    param($StdoutTask, $StderrTask, [int]$GraceMs)
+    try { $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $GraceMs) } catch { }
+    $o = ''; $e = ''
+    try { if ($StdoutTask.IsCompletedSuccessfully) { $o = $StdoutTask.Result } } catch { }
+    try { if ($StderrTask.IsCompletedSuccessfully) { $e = $StderrTask.Result } } catch { }
+    return [pscustomobject]@{ Stdout = $o; Stderr = $e }
+}
+
 function Invoke-DaemonPythonBounded {
     param(
         [Parameter(Mandatory)]$Layout,
@@ -694,20 +740,24 @@ function Invoke-DaemonPythonBounded {
     $result = @{
         ok = $false; timedOut = $false; killConfirmed = $false; code = $null
         stdout = ''; stderr = ''; elapsedSec = 0.0; pid = $null; error = $null; status = $null
+        cleanupConfirmed = $true
     }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $callDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $s = Start-DaemonPython -Layout $Layout -Arguments $Arguments -WorkingDirectory $WorkingDirectory `
         -Environment $Environment -StdinBytes $StdinBytes -LockTimeoutMs $LockTimeoutMs `
-        -VisibleTimeoutSeconds $TimeoutSeconds -MutexName $MutexName -Lister $Lister
+        -VisibleTimeoutSeconds $TimeoutSeconds -DeadlineUtc $callDeadline -MutexName $MutexName -Lister $Lister
     $result.status = $s.Status
     if ($s.Status -ne 'started' -and $s.Status -ne 'kill-unconfirmed') {
         $why = switch ($s.Status) {
             'not-ready' { "the daemon checkout failed its readiness check ($($s.Check.Stage): $($s.Check.Reason))" }
             'update-marker-present' { 'an earlier update did not finish (state/daemon-update.json); see "Update marker recovery" in deploy/DaemonPython.ps1' }
             'lock-busy' { 'the checkout lock is busy (sync in progress)' }
+            'deadline-expired' { "the ${TimeoutSeconds}s bound ran out before the start ($($s.Error))" }
             default { "could not start: $($s.Error)" }
         }
         $result.error = "daemon python not started [$($s.Status)]: $why"
+        if ($s.Status -eq 'deadline-expired') { $result.timedOut = $true }
         & $Log "DAEMON-PYTHON-REFUSED label=$Label status=$($s.Status)"
         return $result
     }
@@ -715,8 +765,28 @@ function Invoke-DaemonPythonBounded {
     try {
         $result.pid = $proc.Id
         if ($s.LockHeldWaiting) { & $Log "DAEMON-PYTHON-LOCK-HELD label=$Label pid=$($proc.Id) (alive but not yet visible to the process scan; lock kept until visible or exited)" }
+        # Gate PR-b r1 #1: stdin delivery runs under the same bound as the process. An undelivered
+        # input at the deadline is a timeout; a faulted write is a delivery failure (r1 #3).
+        $stdinTimedOut = $false
+        if ($null -ne $s.StdinTask -and -not $s.KillAttempted) {
+            $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
+            $done = $false
+            try { $done = [bool]$s.StdinTask.Wait($leftMs) } catch { $done = $true }
+            if (-not $done) { $stdinTimedOut = $true }
+            else {
+                if (-not $s.StdinError -and ($s.StdinTask.IsFaulted -or $s.StdinTask.IsCanceled)) {
+                    $why = if ($s.StdinTask.Exception) { $s.StdinTask.Exception.GetBaseException().Message } else { 'cancelled' }
+                    $s.StdinError = "stdin write failed: $why"
+                }
+                try { $proc.StandardInput.Close() }
+                catch { if (-not $s.StdinError) { $s.StdinError = "stdin write failed: closing stdin: $($_.Exception.Message)" } }
+            }
+        }
         $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
-        if ($s.KillAttempted -or -not $proc.WaitForExit($leftMs)) {
+        # Gate PR-b r1 #2: a process whose exit is only observed after the bound is not a success.
+        $exitedInTime = (-not $s.KillAttempted) -and (-not $stdinTimedOut) -and $proc.WaitForExit($leftMs)
+        if ($exitedInTime) { try { if ($proc.ExitTime.ToUniversalTime() -gt $callDeadline) { $exitedInTime = $false } } catch { } }
+        if (-not $exitedInTime) {
             $result.timedOut = $true
             if ($s.KillAttempted -and $s.KillConfirmed) { $result.killConfirmed = $true }
             else {
@@ -726,8 +796,15 @@ function Invoke-DaemonPythonBounded {
             $sw.Stop()
             $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
             if (-not $result.killConfirmed) { & $Log "KILL-UNCONFIRMED pid=$($result.pid) label=$Label status=$($s.Status) marker_written=$($s.MarkerWritten)" }
-            & $Log "TIMEOUT label=$Label elapsed=$($result.elapsedSec)s pid=$($result.pid) (bound ${TimeoutSeconds}s, process tree killed)"
-            $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; its exit could not be confirmed and the update marker was written ($($s.Error))" } else { "timed out after ${TimeoutSeconds}s (process tree killed)" }
+            # Gate PR-b r1 #5: the wording is built from the final results. killConfirmed means the
+            # ROOT process exited; descendant cleanup is not verified and is not claimed.
+            $rootWord = if ($result.killConfirmed) { 'kill requested, root process exit confirmed' } else { 'kill requested, root process exit NOT confirmed' }
+            & $Log "TIMEOUT label=$Label elapsed=$($result.elapsedSec)s pid=$($result.pid) (bound ${TimeoutSeconds}s, $rootWord)"
+            $markerWord = if ($s.MarkerWritten) { 'the update marker was written and verified' } else { "the update marker was NOT written ($($s.MarkerError))" }
+            $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; $rootWord after one more ${KillGraceMs}ms wait; $markerWord" } else { "timed out after ${TimeoutSeconds}s ($rootWord)" }
+            if ($s.StdinError) { $result.error = "$($result.error); $($s.StdinError)" }
+            $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs $KillGraceMs
+            $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
             return $result
         }
         $result.code = $proc.ExitCode
@@ -737,18 +814,28 @@ function Invoke-DaemonPythonBounded {
         $sw.Stop()
         $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
         if (-not $streamsDone) {
-            try { $proc.Kill($true) } catch { }
-            & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code)"
-            $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms"
+            $result.cleanupConfirmed = $false
+            & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code) cleanup=unconfirmed"
+            $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms; a descendant may still hold them and was NOT killed (cleanup unconfirmed)"
+            $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs 0
+            $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
             return $result
         }
         $result.stdout = $s.StdoutTask.Result
         $result.stderr = $s.StderrTask.Result
+        # Gate PR-b r1 #3: a child that did not receive its whole input is not a success, whatever
+        # its exit code and output.
+        if ($s.StdinError) {
+            & $Log "STDIN-FAILED label=$Label pid=$($result.pid) exit=$($result.code)"
+            $result.error = $s.StdinError
+            return $result
+        }
         $result.ok = $true
         return $result
     }
     finally {
         try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch { }
+        try { $proc.StandardInput.Close() } catch { }
         $proc.Dispose()
     }
 }

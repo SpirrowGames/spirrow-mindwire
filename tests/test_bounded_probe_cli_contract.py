@@ -101,7 +101,9 @@ def test_every_call_site_was_found() -> None:
     # Invoke-PrecedentsHealth -> -m spirrow_mindwire.cli precedents-health: thirty.
     # PR-3 of the same thread adds Get-OperatorWorkMaterial ->
     # -m spirrow_mindwire.decision_request.operator_material: thirty-one.
-    assert len(_SITES) == 31, _SITES
+    # T-conductor-pushes-ownership-evidence B4 adds the per-interval ownership-push ->
+    # -m spirrow_mindwire.cli ownership-push: thirty-two.
+    assert len(_SITES) == 32, _SITES
 
 
 def test_operator_material_call_site_resolves_to_its_module() -> None:

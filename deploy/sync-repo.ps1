@@ -279,8 +279,17 @@ if ($ClearUpdateMarker) {
     if ($sync.Code -ne 0) { & $refuse "'uv sync --locked' failed (exit $($sync.Code)): $($sync.Output)" }
     $why = Test-ReadyAndImport -Sha $head
     if ($why) { & $refuse $why }
-    if ($null -ne $depsHash) { Save-DepsHash -Path $StatePath -Hash $depsHash }
-    $recordedSha = Save-DeployedSha -Layout $layout -Head $head -Target $originMain
+    # Gate PR-b r1 #6/#7: a record that cannot be written refuses (marker kept, structured JSON);
+    # a refused save is only acceptable when HEAD is already the persisted deploy SHA.
+    $recordedSha = $false
+    try {
+        if ($null -ne $depsHash) { Save-DepsHash -Path $StatePath -Hash $depsHash }
+        $recordedSha = [bool](Save-DeployedSha -Layout $layout -Head $head -Target $originMain)
+    }
+    catch { & $refuse "could not write the deploy records: $($_.Exception.Message) - the update marker is kept" }
+    if (-not $recordedSha -and (Get-DeployedSha -Layout $layout) -cne $head) {
+        & $refuse "HEAD $head could not be recorded as the deploy SHA and is not the persisted one - the update marker is kept"
+    }
     Clear-DaemonUpdateMarker -Layout $layout
     $script:ExitCode = 0
     Write-Result @{ status = 'cleared'; head = $head; recorded_sha = $recordedSha
@@ -391,7 +400,14 @@ if ($needGit -or $needDeps) {
         }
         Write-Result $result
     }
-    if ($syncedDeps) { Save-DepsHash -Path $StatePath -Hash $depsHash }
+    if ($syncedDeps) {
+        # Gate PR-b r1 #7: a deps record that cannot be written fails with the marker kept.
+        try { Save-DepsHash -Path $StatePath -Hash $depsHash }
+        catch {
+            Write-Result @{ status = 'failed'; branch = $branch; update_marker_present = $true
+                reason = "checked $head but could not record the deps hash: $($_.Exception.Message) - the update marker is kept; $recovery" }
+        }
+    }
     # Gate r1 #2: the marker is cleared, and success reported, only once the record is written.
     $recorded = $false
     $recordError = 'Save-DeployedSha refused (HEAD is not the 40-hex target)'

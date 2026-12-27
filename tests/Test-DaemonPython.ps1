@@ -402,11 +402,80 @@ try {
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
     Check "bounded: a hung process times out" $true $r.timedOut
     Check "bounded: the kill is confirmed" $true $r.killConfirmed
+    CheckTrue "bounded: timeout text claims root exit only, not a tree kill (gate PR-b r1 #5)" (("$($r.error)" -like '*root process exit confirmed*') -and ("$($r.error)" -notlike '*tree killed*')) $r.error
+    # Gate PR-b r1 #8: output flushed before the hang is kept after the timeout kill.
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys, time; sys.stdout.write("before-hang"); sys.stdout.flush(); sys.stderr.write("diag"); sys.stderr.flush(); time.sleep(60)') `
+        -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
+    Check "bounded: timed-out run keeps flushed stdout" 'True|before-hang' "$($r.timedOut)|$($r.stdout)"
+    Check "bounded: timed-out run keeps flushed stderr" 'diag' $r.stderr
+    # Gate PR-b r1 #1: a child that never reads stdin, given far more than a pipe holds, is bounded
+    # by the timeout; the write does not block the call.
+    $swIn = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') `
+        -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList -StdinBytes (New-Object byte[] (4MB))
+    $swIn.Stop()
+    Check "bounded: unread stdin -> timed out" $true $r.timedOut
+    CheckTrue "bounded: unread stdin -> returns within the bound plus grace (< 20s)" ($swIn.Elapsed.TotalSeconds -lt 20) "$($swIn.Elapsed.TotalSeconds)s"
+    # Gate PR-b r1 #4: a grandchild inheriting stdout outlives the root. The helper supervises the
+    # root only, so the result must say cleanup is unconfirmed and not be ok.
+    $gpidFile = Join-Path $root 'grandchild.pid'
+    $gcode = 'import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid))'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', $gcode, $gpidFile) -TimeoutSeconds 20 -KillGraceMs 1000 -MutexName $mutexName -Lister $noList
+    Check "bounded: inherited pipe -> not ok, cleanup unconfirmed" 'False|False' "$($r.ok)|$($r.cleanupConfirmed)"
+    CheckTrue "bounded: inherited pipe -> error does not claim a kill" (("$($r.error)" -like '*NOT killed*')) $r.error
+    if (Test-Path -LiteralPath $gpidFile) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
+    # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
+    # is still in progress when the child closes its end.
+    $big = New-Object byte[] (4MB)
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import os, sys, time; os.close(0); time.sleep(1); sys.stdout.write("{}")') `
+        -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList -StdinBytes $big
+    Check "bounded: stdin delivery failed -> not ok, though exit 0" 'False|0' "$($r.ok)|$($r.code)"
+    CheckTrue "bounded: stdin delivery failed -> error says so" ("$($r.error)" -like 'stdin write failed*') $r.error
     Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 30 -MutexName $mutexName -Lister $noList
     Check "bounded: the update marker refuses (nothing started)" 'update-marker-present|False|' "$($r.status)|$($r.ok)|$($r.pid)"
     CheckTrue "bounded: the refusal says why" ($r.error -like '*Update marker recovery*') $r.error
     Clear-DaemonUpdateMarker -Layout $layout
+
+    Write-Host "deadline: one bound through startup (gate PR-b r1 #2)"
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'pass') -MutexName $mutexName -Lister $noList -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(-1))
+    Check "deadline: already passed -> deadline-expired, nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
+    $holder = Start-Process pwsh -PassThru -ArgumentList @('-NoProfile', '-Command',
+        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Start-Sleep -Seconds 60")
+    Start-Sleep -Seconds 3
+    $swD = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 2 -LockTimeoutMs 30000 -MutexName $mutexName -Lister $noList
+    $swD.Stop()
+    Stop-Process -Id $holder.Id -Force
+    $null = $holder.WaitForExit(10000)
+    Check "deadline: a 2s bound with the lock held elsewhere -> deadline-expired, timed out, not ok" 'deadline-expired|True|False' "$($r.status)|$($r.timedOut)|$($r.ok)"
+    CheckTrue "deadline: ...returns within the bound, not the 30s lock timeout (< 10s)" ($swD.Elapsed.TotalSeconds -lt 10) "$($swD.Elapsed.TotalSeconds)s"
+    # Release the abandoned mutex for the tests below.
+    $ab = $false
+    $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)
+    if ($m3) { Exit-DaemonCheckoutLock $m3 }
+
+    Write-Host "conductor: Invoke-ConductorBounded -DaemonLayout (gate PR-b r1 #9)"
+    . (Join-Path $repoRoot 'deploy/lib/ConductorBudget.ps1')
+    $tmpC = Join-Path $root 'conductor-tmp'
+    $copts = @{ MutexName = $mutexName; Lister = $noList }
+    Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'pass') -HardBudgetSeconds 30 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts
+    Clear-DaemonUpdateMarker -Layout $layout
+    Check "conductor: refused start -> exit 15" $ConductorDaemonRefusedExitCode $c.code
+    CheckTrue "conductor: refused start -> spawn-refused payload row" ((@($c.lines) -join "`n") -like '*MINDWIRE_SPAWN_REFUSED_PAYLOAD*"exc_type":"DaemonPythonRefused"*') (@($c.lines) -join ' | ')
+    CheckTrue "conductor: refused start -> nothing started (no pid)" ($null -eq $c.pid)
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import sys; print("out-line"); sys.stderr.write("err-line\n"); sys.exit(3)') -HardBudgetSeconds 30 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts
+    Check "conductor: ordinary exit -> the child's code, not killed" '3|False' "$($c.code)|$($c.killed)"
+    CheckTrue "conductor: ordinary exit -> stdout and stderr lines propagated" ((@($c.lines) -contains 'out-line') -and (@($c.lines) -contains 'err-line')) (@($c.lines) -join ' | ')
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -KillGraceMs 5000
+    Check "conductor: budget kill, confirmed -> exit 6, killed, confirmed" "$ConductorRunKilledExitCode|True|True" "$($c.code)|$($c.killed)|$($c.confirmed)"
+    CheckTrue "conductor: budget kill -> run_killed line" ((@($c.lines) -join "`n") -like "*$ConductorRunKilledEventKind budget_s=3*") (@($c.lines) -join ' | ')
+    $fakeStop = { param($p, $g) try { $p.Kill($true) } catch { }; $null = $p.WaitForExit(5000); return @{ confirmed = $false; survivors = @(99999); listed = $true } }
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $fakeStop
+    Check "conductor: budget kill, unconfirmed -> exit 7, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
+    CheckTrue "conductor: unconfirmed -> run_kill_unconfirmed line names the survivor" ((@($c.lines) -join "`n") -like '*conductor.run_kill_unconfirmed*survivors=99999*') (@($c.lines) -join ' | ')
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
