@@ -7,6 +7,15 @@
 # TOML literals true / false are accepted; any other value of the setting throws. Pinned by
 # tests/Test-ExecutorRecoverSetting.ps1 and tests/Test-ExecutorRecoverGate.ps1.
 
+# Ordinal string equality. PowerShell's -ceq compares with the invariant culture, which ignores
+# characters such as U+0000 that a TOML escape (\u0000) can put into a quoted key, so a key TOML and
+# Python treat as distinct could match the setting (PR #775 gate round 1, objection 2). Pinned by
+# tests/Test-ExecutorRecoverSetting.ps1 ('escaped NUL in key ...' cases).
+function Test-TomlOrdinalEq {
+    param([string]$A, [string]$B)
+    return [string]::Equals($A, $B, [StringComparison]::Ordinal)
+}
+
 # Index just past the closing delimiter $Q3 of a multi-line string, searching from $From, or -1.
 # In a basic string ("""), a backslash escapes the next character, so \""" does not close it
 # (PR #761 gate round 2, objection 2); up to two quotes directly before the delimiter belong to
@@ -145,9 +154,12 @@ function ConvertFrom-TomlKey {
 }
 
 # The executor_recover member of an inline table `{ k = v, ... }`: its raw value, '' when the
-# table has no such member, or $null when the table is not one this reader decodes (a nested table
-# or array value, a multi-line string, or text that does not parse) and so is left to the Python
-# loader. Member keys are decoded like any key (quoted, escaped, dotted), and quoted string values
+# table has no such member, or $null when the table's structure is not one this reader scans (a
+# nested table or array value, a multi-line string, an unclosed string, a missing `=`, `,` or `}`,
+# a trailing comma) and so is left to the Python loader. This is a structural scan, not TOML
+# validation: string escapes are skipped without being checked and any non-empty bare token is
+# taken as a scalar, so invalid TOML such as `"\q"` can still be read here (PR #775 gate round 1,
+# objection 3); the Python loader still refuses such a file wherever it reads it. Member keys are decoded like any key (quoted, escaped, dotted), and quoted string values
 # are skipped with their escapes, so a string member such as magickit_url does not defer the table
 # (PR #761 gate round 4, objection 4). A dotted member under executor_recover is returned as
 # '{table}', which the caller rejects. Pinned by tests/Test-ExecutorRecoverSetting.ps1 and
@@ -206,10 +218,17 @@ function Read-TomlSimpleInlineRecover {
         elseif ($c -eq '{' -or $c -eq '[') { return $null }
         else {
             while ($i -lt $n -and $Value[$i] -notmatch '[ \t,}#]') { $i++ }
+            # TOML lets one space separate the date and the time of a date-time
+            # (`1979-05-27 07:32:00`); take the time part too (PR #775 gate round 1, objection 1).
+            if ($Value.Substring($v0, $i - $v0) -cmatch '^\d{4}-\d{2}-\d{2}$' -and
+                $Value.Substring($i) -cmatch '^ \d{2}:') {
+                $i++
+                while ($i -lt $n -and $Value[$i] -notmatch '[ \t,}#]') { $i++ }
+            }
         }
         $raw = $Value.Substring($v0, $i - $v0)
         if (-not $raw) { return $null }
-        if ($key[0] -ceq 'executor_recover') {
+        if ((Test-TomlOrdinalEq $key[0] 'executor_recover')) {
             if ($key.Count -eq 1) { $found = $raw } else { return '{table}' }
         }
         $first = $false
@@ -259,7 +278,7 @@ function Get-ExecutorRecoverSetting {
             $h = ConvertFrom-TomlKey -Text $Matches.h
             if ($null -eq $h) { $section = @(); $sectionKnown = $false } else { $section = @($h); $sectionKnown = $true }
             # A header below the setting makes it a table (round 1, objection 3).
-            if ($null -ne $h -and $h.Count -ge 2 -and $h[0] -ceq 'executor_pool' -and $h[1] -ceq 'executor_recover') { throw $bad }
+            if ($null -ne $h -and $h.Count -ge 2 -and (Test-TomlOrdinalEq $h[0] 'executor_pool') -and (Test-TomlOrdinalEq $h[1] 'executor_recover')) { throw $bad }
             continue
         }
         if ($r.eq -lt 0) { continue }
@@ -273,27 +292,27 @@ function Get-ExecutorRecoverSetting {
             continue
         }
         if ($null -eq $k) {
-            if ($section.Count -eq 0 -or ($section.Count -eq 1 -and $section[0] -ceq 'executor_pool')) { $ambiguous = $true }
+            if ($section.Count -eq 0 -or ($section.Count -eq 1 -and (Test-TomlOrdinalEq $section[0] 'executor_pool'))) { $ambiguous = $true }
             continue
         }
         $full = @($section) + @($k)
         # A longer key below the setting (executor_pool.executor_recover.x = ...) makes it a table
         # (round 1, objection 3).
-        if ($full.Count -gt 2 -and $full[0] -ceq 'executor_pool' -and $full[1] -ceq 'executor_recover') { throw $bad }
-        if ($full.Count -eq 2 -and $full[0] -ceq 'executor_pool' -and $full[1] -ceq 'executor_recover') {
-            if ($value -ceq 'true') { $result = 'on' }
-            elseif ($value -ceq 'false') { $result = 'off' }
+        if ($full.Count -gt 2 -and (Test-TomlOrdinalEq $full[0] 'executor_pool') -and (Test-TomlOrdinalEq $full[1] 'executor_recover')) { throw $bad }
+        if ($full.Count -eq 2 -and (Test-TomlOrdinalEq $full[0] 'executor_pool') -and (Test-TomlOrdinalEq $full[1] 'executor_recover')) {
+            if ((Test-TomlOrdinalEq $value 'true')) { $result = 'on' }
+            elseif ((Test-TomlOrdinalEq $value 'false')) { $result = 'off' }
             else { throw $bad }
             continue
         }
-        if ($full.Count -eq 1 -and $full[0] -ceq 'executor_pool') {
+        if ($full.Count -eq 1 -and (Test-TomlOrdinalEq $full[0] 'executor_pool')) {
             # An inline table (PR #761 gate round 3 obj 2, round 4 obj 4): one with scalar and
             # one-line string members is decoded here, so `{}`, an absent member and an explicit
             # false stay off without the CLI; a nested value defers to the Python loader.
             $inline = Read-TomlSimpleInlineRecover -Value $line.Substring($line.IndexOf('=') + 1)
             if ($null -eq $inline) { $ambiguous = $true; continue }
-            if ($inline -ceq 'true') { $result = 'on' }
-            elseif ($inline -ceq 'false' -or $inline -ceq '') { $result = 'off' }
+            if ((Test-TomlOrdinalEq $inline 'true')) { $result = 'on' }
+            elseif ((Test-TomlOrdinalEq $inline 'false') -or (Test-TomlOrdinalEq $inline '')) { $result = 'off' }
             else { throw $bad }
         }
     }
