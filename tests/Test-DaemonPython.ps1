@@ -436,9 +436,11 @@ try {
     CheckTrue "bounded: inherited pipe -> error does not claim a kill" (("$($r.error)" -like '*NOT killed*')) $r.error
     if (Test-Path -LiteralPath $gpidFile) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
     # Gate PR-b r2 #3: the same inherited pipe on the TIMEOUT path. The root hangs and is killed
-    # (root exit confirmed), but the grandchild keeps the pipe, so cleanup is not confirmed.
+    # (root exit confirmed), but an ORPHANED descendant keeps the pipe, so cleanup is not confirmed.
+    # The descendant's own parent exits at once, so it is outside the root's process tree and the
+    # tree kill (`Kill($true)`, which on Linux follows parent links) does not reach it.
     $gpidFile2 = Join-Path $root 'grandchild2.pid'
-    $gcode2 = 'import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid)); time.sleep(60)'
+    $gcode2 = 'import subprocess, sys, time; mid = "import subprocess, sys; p = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(30)\"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], \"w\").write(str(p.pid))"; subprocess.run([sys.executable, "-c", mid, sys.argv[1]], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); time.sleep(60)'
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', $gcode2, $gpidFile2) -TimeoutSeconds 5 -KillGraceMs 1000 -MutexName $mutexName -Lister $noList
     Check "bounded: timeout with an inherited pipe -> cleanup unconfirmed" 'True|True|False' "$($r.timedOut)|$($r.killConfirmed)|$($r.cleanupConfirmed)"
     CheckTrue "bounded: timeout with an inherited pipe -> error says NOT killed" (("$($r.error)" -like '*NOT killed*')) $r.error
