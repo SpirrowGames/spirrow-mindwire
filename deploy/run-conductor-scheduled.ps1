@@ -6379,45 +6379,36 @@ $ReferBackTickTimeoutSeconds = 60
 
 function Get-ReferBackTickArguments {
     param([string]$StateDir, [string]$PromptVersion)
-    return "run --no-sync python -m spirrow_mindwire.decision_request.refer_back_tick --state-dir `"$StateDir`" --prompt-version $PromptVersion"
+    return , @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
 }
 
 # The seam tests override. Returns @{ ok; exitCode; summary; error }: summary is the parsed JSON line
 # (the tick prints ids, states, result classes, exception class names and counts only).
+# Runs through Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3): one bound covers the
+# process exit and both stream drains, and a timeout kills the whole tree (uv -> python), so a stuck
+# tick or a grandchild holding the pipe never holds the sweep. Pinned by
+# tests/Test-DecisionComposerWiring.ps1 ('refer-back tick adapter: ...'), which runs this function
+# with a fake launcher for a hung child, malformed output and a valid summary.
 function Invoke-ReferBackTickCli {
     param(
         [string]$StateDir,
         [string]$PromptVersion = $DecisionComposerPromptVersion,
-        [int]$TimeoutSeconds = $ReferBackTickTimeoutSeconds
+        [int]$TimeoutSeconds = $ReferBackTickTimeoutSeconds,
+        [string[]]$Launcher = @('uv', 'run', '--no-sync', 'python')
     )
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'uv'
-    $psi.Arguments = Get-ReferBackTickArguments -StateDir $StateDir -PromptVersion $PromptVersion
-    $psi.WorkingDirectory = $repoRoot
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit([int]([TimeSpan]::FromSeconds($TimeoutSeconds).TotalMilliseconds))) {
-            try { $proc.Kill() } catch { }
-            return @{ ok = $false; exitCode = $null; summary = $null; error = "timed out after ${TimeoutSeconds}s" }
-        }
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $null = $stderrTask.GetAwaiter().GetResult()
-        $line = ($stdout -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
-        $summary = $null
-        if ($line) { try { $summary = $line | ConvertFrom-Json } catch { $summary = $null } }
-        if ($null -eq $summary) {
-            return @{ ok = $false; exitCode = $proc.ExitCode; summary = $null; error = 'no summary line' }
-        }
-        return @{ ok = ($proc.ExitCode -eq 0); exitCode = $proc.ExitCode; summary = $summary; error = $null }
+    $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
+        -Arguments (Get-ReferBackTickArguments -StateDir $StateDir -PromptVersion $PromptVersion)
+    if (-not $p.ok) {
+        $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } else { 'not run to completion' }
+        return @{ ok = $false; exitCode = $p.code; summary = $null; error = $why }
     }
-    finally { $proc.Dispose() }
+    $line = Get-ProbeJsonLine -Result $p
+    $summary = $null
+    if ($line) { try { $summary = $line | ConvertFrom-Json } catch { $summary = $null } }
+    if ($null -eq $summary) {
+        return @{ ok = $false; exitCode = $p.code; summary = $null; error = 'no summary line' }
+    }
+    return @{ ok = ($p.code -eq 0); exitCode = $p.code; summary = $summary; error = $null }
 }
 
 # One tick, one log line, never throws (I-2).
