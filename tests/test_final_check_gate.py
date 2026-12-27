@@ -385,6 +385,53 @@ async def test_advanced_base_without_conflict_reaches_the_model(
     outcome = await _driver(gh, lx, _outbox(tmp_path)).review(_pr(), post_critique=_post)
     assert len(lx.calls) == 1
     assert outcome.verdict is ReviewEvent.APPROVE
+    card = gh.submitted[-1][1]
+    assert f"{M[:12]} -> {M2[:12]}" in card
+    assert "instructions=" in card and "total=" in card and "(n=1)" in card
+
+
+async def test_advanced_base_clean_same_file_carry_judges_only_the_pr_edit(
+    tmp_path: Path, codex_backend: list[str]
+) -> None:
+    """PR #773 round 1 B1: the base and the PR edit different lines of one file, the carry is
+    clean, and the model sees the PR's new edit but never the base-only edit as a change."""
+    gh, lx = _GitHub(now_base=M2), _Lexora(_approve_answer())
+    rows = ["x = 1", "k1 = 0", "k2 = 0", "mid = 0", "k3 = 0", "k4 = 0", "base_only = 0"]
+
+    def text(**changed: str) -> str:
+        return "".join(f"{changed.get(str(i), r)}\n" for i, r in enumerate(rows))
+
+    gh.files = {
+        ("a.py", M): text(),
+        ("a.py", L): text(**{"0": "x = 2"}),
+        ("a.py", M2): text(**{"6": "base_only = 1"}),
+        ("a.py", H): text(**{"0": "x = 3", "3": "pr_new = 1", "6": "base_only = 1"}),
+    }
+    outcome = await _driver(gh, lx, _outbox(tmp_path)).review(_pr(), post_critique=_post)
+    assert outcome.verdict is ReviewEvent.APPROVE and len(lx.calls) == 1
+    changed = [
+        ln
+        for ln in lx.calls[0][1][1].content.splitlines()
+        if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
+    ]
+    assert "-x = 2" in changed and "+x = 3" in changed
+    assert "-mid = 0" in changed and "+pr_new = 1" in changed
+    assert not any("base_only" in ln for ln in changed)
+
+
+async def test_over_budget_refusal_card_carries_prompt_bytes(
+    tmp_path: Path, codex_backend: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #773 round 1 B2: an over-budget refusal still tells the human which part was big."""
+    import spirrow_mindwire.naysayer.final_check_material as fcm
+
+    monkeypatch.setattr(fcm, "FINAL_CHECK_PROMPT_MAX_BYTES", 10)
+    gh, lx = _GitHub(), _Lexora(_approve_answer())
+    outcome = await _driver(gh, lx, _outbox(tmp_path)).review(_pr(), post_critique=_post)
+    assert outcome.verdict is ReviewEvent.COMMENT and lx.calls == []
+    card = gh.submitted[-1][1]
+    assert fc.R_PROMPT_OVER_BUDGET in card
+    assert "instructions=" in card and "hunks=" in card and "max=10" in card
 
 
 async def test_advanced_base_with_conflict_goes_human(

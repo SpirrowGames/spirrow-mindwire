@@ -219,7 +219,7 @@ def build_prompt(
     exceed :data:`FINAL_CHECK_PROMPT_MAX_BYTES` (pinned by
     tests/test_final_check_material.py::test_prompt_over_budget_is_refused)."""
     user = _user_prompt(pr_slug, ledger, _objections_json(objections, evidence), hunks)
-    size = len(FINAL_CHECK_INSTRUCTIONS.encode("utf-8")) + len(user.encode("utf-8"))
+    size = _bytes(FINAL_CHECK_INSTRUCTIONS) + _bytes(user)  # the summary's own count
     if size > FINAL_CHECK_PROMPT_MAX_BYTES:
         return R_PROMPT_OVER_BUDGET
     return FINAL_CHECK_INSTRUCTIONS, user
