@@ -7,8 +7,10 @@ During the migration the field is a **mechanical copy of the body**, never a sec
 truth. The gateway builds it from the control block (the run of keyword lines directly above the
 final ``NEXT:``), and only from lines the existing G1 predicate already counts, so a field label is
 always a label the body's whole-body scan (:func:`~.handoff.declares_tier_c`) also finds (pinned by
-``tests/test_control_block.py::test_inclusion_property``). Nothing
-here is a routing input yet: G1 / ``TIER_C_CONFLICT`` keep reading the body (PR-B adds the OR).
+``tests/test_control_block.py::test_inclusion_property``). PR-B makes the field a routing
+input only on the closing side: :func:`effective_tier_c` is the body's whole-body scan OR a
+stored field that is ``DECLARED`` / ``UNREADABLE``, so the field can close G1 /
+``TIER_C_CONFLICT`` but never open them (msg-12094 §C PR-B, msg-12438 condition 1).
 
 Shape (msg-12094 §B, ``kind`` dropped per Obj-1-2)::
 
@@ -23,6 +25,7 @@ Shape (msg-12094 §B, ``kind`` dropped per Obj-1-2)::
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -39,6 +42,7 @@ from .handoff import (
     _is_control_candidate,
     _is_stop_done,
     _last_meaningful_line,
+    declares_tier_c,
     normalise_tier_c_label,
 )
 
@@ -300,6 +304,44 @@ def field_state(value: object) -> FieldState:
     if not isinstance(value, Mapping):  # validate_tier_c_field already refused it
         return FieldState.UNREADABLE
     return FieldState.DECLARED if value["labels"] else FieldState.CHECKED_NONE
+
+
+_log = logging.getLogger(__name__)
+
+#: The field states that count as a declaration for G1 / ``TIER_C_CONFLICT`` (msg-12094 §B:
+#: ``UNREADABLE`` closes, the fail-closed side).
+FIELD_DECLARES = frozenset({FieldState.DECLARED, FieldState.UNREADABLE})
+
+
+def field_declares(value: object, *, msg_id: str = "") -> bool:
+    """Does a stored ``tier_c`` value (``None`` = absent) count as a declaration?
+
+    ``UNREADABLE`` counts and is logged as an error, never silently read as "none" (msg-12094
+    §B). ``CHECKED_NONE`` does not count, and it never cancels a body declaration: callers OR
+    this with the body scan (:func:`effective_tier_c`). Pinned by
+    ``tests/test_control_block_pr_b.py::test_field_states_for_g1``.
+    """
+    state = field_state(value)
+    if state is FieldState.UNREADABLE:
+        _log.error(
+            "tier_c field unreadable (%s) on %s; counted as declared",
+            validate_tier_c_field(value),
+            msg_id or "<no msg_id>",
+        )
+    return state in FIELD_DECLARES
+
+
+def effective_tier_c(msg: Mapping[str, Any]) -> bool:
+    """G1 / ``TIER_C_CONFLICT``'s migration reading of one stored message (msg-12094 §C PR-B).
+
+    Declared iff the body's whole-body scan (:func:`~.handoff.declares_tier_c`, unchanged) OR the
+    stored ``tier_c`` field is ``DECLARED`` / ``UNREADABLE``. The body scan is never narrowed
+    (msg-12438 condition 1): pinned by
+    ``tests/test_control_block_pr_b.py::test_effective_tier_c_combinations``.
+    """
+    if declares_tier_c(str(msg.get("content") or "")):
+        return True
+    return field_declares(msg.get("tier_c"), msg_id=str(msg.get("msg_id") or ""))
 
 
 # ---- observation (§D) --------------------------------------------------------------------- #
