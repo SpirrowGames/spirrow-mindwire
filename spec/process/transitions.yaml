@@ -214,6 +214,54 @@ rows:
     needs_human: false
     verified: false
 
+  # ---- post-cap final check (Row request msg-14286 from T-pr-gate-cap-final-closure-check, #724
+  # de74eedb; Bohr msg-14375, msg-14377 Obj-1 cut). The request's first row (pr_gate at the cap ->
+  # final_check) is NOT a Conductor row: entry is decided inside one gate run
+  # (src/spirrow_mindwire/naysayer/pr_review.py `_final_check_gate` / `entry()`), and the final
+  # check runs in that same run (`run_final_check`). The Conductor sees "gate invoked" and the
+  # gate's result only, and does not count reviews (v3 §1 / Obj-2-1). The cap value is not a row
+  # condition. The final-check record stays in #724's sidecar; this table does not record it again.
+  - id: T-FINAL-CHECK-APPROVE
+    from: gate_pending
+    input: EV-FINAL-CHECK-VERDICT
+    condition: >-
+      the gate's capped result on the current head is APPROVE and the sidecar claim for (PR, head)
+      has result approve. Joins the existing merge stage: no merge row of its own; from `approved`
+      the common eligibility check (T-MERGE-ELIGIBLE-AUTO for develop = MERGE-SELF,
+      T-MERGE-ELIGIBLE-HUMAN for main) re-reads head, base, CI and the latest gate verdict on the
+      head from GitHub, so the sidecar alone is never the merge basis (Einstein advisory 2 on
+      msg-14377)
+    to: approved
+    next: none
+    side_effect: none
+    needs_human: false
+    verified: false
+  - id: T-FINAL-CHECK-ESCALATE
+    from: gate_pending
+    input: EV-FINAL-CHECK-VERDICT
+    condition: >-
+      the final check escalated to a person on the current head (sidecar claim for the PR is
+      human-decided; the condition hit and its basis are in the sidecar card), including a re-emit
+      of an escalation already delivered (`revisit_human`)
+    to: awaiting_human
+    hold_kind: tier_c   # Tier-C `dispute`, rule 5 (msg-14286)
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+  - id: T-FINAL-CHECK-UNREADABLE
+    from: gate_pending
+    input: EV-FINAL-CHECK-VERDICT
+    condition: >-
+      the capped result and the sidecar record for (PR, head) do not agree, either cannot be read,
+      or head / CI changed (D-5, fail-closed)
+    to: awaiting_human
+    hold_kind: unknown_evidence
+    next: human
+    side_effect: decision_card
+    needs_human: true
+    verified: false
+
   # ---- approved -> merge ----------------------------------------------------------------------
   - id: T-APPROVE-ADVISORY
     from: approved
@@ -503,6 +551,7 @@ rows:
 # `verified: false` is a separate mark and does not affect the count.
 # `maps_to` rules (msg-14168, Einstein advisory 1 on msg-14168): a non-empty list, and every element
 # is the id of a row in this file. Prose goes in `note`, never in `maps_to`.
+# `maps_to` meaning (msg-14375, Einstein advisory 2 on msg-14264): every row the old rule can lead to, including the rows a verification outcome branches to; a destination written only in `note` is not checked.
 # `pending` vs SC-1 (Einstein advisory 2 on msg-14168): `pending` counts entries whose mapping is
 # undecided or only partly decided; SC-1 (evidence.yaml, members = entries carrying
 # `switch_blocker: SC-1`) is an unresolved condition that blocks the switch. An entry can be
@@ -553,7 +602,7 @@ old_rule_map:
   OLD-R6-ROUTE:
     maps_to: [T-GATE-SAME-HEAD]
   OLD-GATE-RESUME:
-    maps_to: [T-GATE-RC]  # union of the decided r_rows' maps_to (REQUEST_CHANGES only, turn C19)
+    maps_to: [T-GATE-RC, T-FIX-PUSHED, T-UNKNOWN]  # union of the decided r_rows' maps_to (REQUEST_CHANGES only, turns C19, C21)
     partial: true  # 3 of 4 ResumeKind rows undecided; the parent counts once, r_rows are not counted (turn C19)
     note: >-
       Split per ResumeKind value of src/spirrow_mindwire/conductor/gate_resume.py (class
@@ -563,10 +612,24 @@ old_rule_map:
       ALREADY_MERGED (MERGE only) -> proposer. In the new table the stage is held as state, so a
       resume is the original row evaluated again, not a row of its own.
     r_rows:
-      REQUEST_CHANGES: {maps_to: [T-GATE-RC], note: "relay footer event=REQUEST_CHANGES on the current head, re-read from GitHub (REST head.sha + the gate login's latest review on it is CHANGES_REQUESTED). STALE (head moved) is T-FIX-PUSHED; CONTRADICTED is T-UNKNOWN."}
+      REQUEST_CHANGES: {maps_to: [T-GATE-RC, T-FIX-PUSHED, T-UNKNOWN], note: "relay footer event=REQUEST_CHANGES on the current head, re-read from GitHub (REST head.sha + the gate login's latest review on it is CHANGES_REQUESTED). VERIFIED -> T-GATE-RC. STALE -> T-FIX-PUSHED: STALE is set only after a strict read returned a non-empty, normalized PR head that differs from the relay's SHA (gate_resume.py:376-383), i.e. a new head is confirmed, which is T-FIX-PUSHED's condition `PR head changed` (turn C21). D-6 replay difference: today STALE is resume_retry (nothing posted, gate_resume.py:36-37), the new table runs the gate on the new head. CONTRADICTED -> T-UNKNOWN. UNAVAILABLE (a failed read) is not a transition: the same row is evaluated again, as OLD-NONTERMINAL-RETRY."}
       CI_ROUTE: {pending: "the R4 ci-route post (pre-gate CI red -> implementer); depends on OLD-ADMISSION R4, which waits for the pre-gate conditions design (msg-14174)"}
       CONFLICT_ROUTE: {pending: "the R1c post (pre-gate conflict -> implementer); depends on OLD-ADMISSION R1c, same design (msg-14174). T-MERGE-INELIG-CONFLICT covers a conflict only after APPROVE."}
       MERGE: {pending: "left undecided on purpose (#683, msg-14260)", note: "today: a relay heading + exactly one verdict footer event=APPROVE + exactly one column-zero `MERGE-SELF: pr= head=` line whose PR is the heading's and whose head is the footer's (resume_candidate / _merge_candidate); verified by _verify_merge from merge_source + review_source; and the APPROVE footer's objections must parse to NO advisory, else it goes to a person (rules-inventory OLD-GATE-RESUME) — the #683 stop even after the advisory was waived (msg-11838). Inputs: relay author name + body lines (heading, footer, MERGE-SELF line) + GitHub facts."}
+  OLD-FINAL-CHECK:
+    maps_to: [T-FINAL-CHECK-APPROVE, T-FINAL-CHECK-ESCALATE, T-FINAL-CHECK-UNREADABLE]  # union of the decided r_rows' maps_to (turn C21)
+    partial: true  # 1 of 6 result rows undecided (HOLD); the parent counts once, r_rows are not counted (turn C21)
+    note: >-
+      Split per result of src/spirrow_mindwire/naysayer/pr_review.py `_final_check_gate`
+      (L4072-4183) and final_check_driver.py `run_final_check` (turn C21 draft, proposer to
+      confirm). Entry is inside the gate (msg-14377 Obj-1 cut), so there is no ENTER row.
+    r_rows:
+      RAN_APPROVE: {maps_to: [T-FINAL-CHECK-APPROVE], note: "action=ran, outcome approve: result record appended, recheck() saw the same head and CI success, the APPROVE review posted with a trusted fc marker (claim_id, outcome=approve, head_sha). A head/CI move found by recheck() is ran/human instead (ESCALATE)."}
+      RESTORE_APPROVAL: {maps_to: [T-FINAL-CHECK-APPROVE], note: "re-emit of the standing final APPROVE: needs the sidecar claim with a result AND a live trusted APPROVE marker on GitHub whose commit and head are the current head, the latest gate verdict on the head, and CI success now (final_check.py decide_state row 3); otherwise OVERRIDE_HUMAN. An APPROVE intent left only in the outbox is not enough."}
+      ESCALATE: {maps_to: [T-FINAL-CHECK-ESCALATE], note: "ran/human, repost_human, override_human (decide_state rows 2, 4; driver _finish_human / _post_human): a COMMENT with a trusted human fc marker for the claim, and the claim is human-decided in the sidecar."}
+      REVISIT_HUMAN: {maps_to: [T-FINAL-CHECK-ESCALATE], note: "decide_state row 1: decided and already delivered; nothing new is posted (fresh=False). Same awaiting_human hold, no second card."}
+      READ_FAIL: {maps_to: [T-FINAL-CHECK-UNREADABLE], note: "the sidecar or outbox is corrupt / unreadable (SidecarCorruptError), the per-PR lock is not acquired (FinalCheckLockedError) or the strict review read fails: the gate raises and posts nothing (final_check_store.py, pr_review.py _final_check_gate docstring). The new table stops at a person (D-5)."}
+      HOLD: {pending: "COMMENT hold at the cap, head unchanged since an RC (pr_review.py L4163-4170): waits for a fix push; not in the msg-14286 request. Destination undecided; until decided it falls to T-UNKNOWN (D-5)", note: "carries no fc marker and the sidecar holds no claim for the PR (a claim for any head of the PR takes decide_state off ENTRY), which is how a reader tells it from ESCALATE."}
   OLD-NEXT-TOKEN:
     retired: "as input: compared and logged only (msg-12137 §4)"
   OLD-ABSENT-TO-HUMAN:

@@ -546,6 +546,26 @@ entries:
     incidents: []
     maps_to: null
 
+  - id: OLD-FINAL-CHECK
+    source: >-
+      src/spirrow_mindwire/naysayer/pr_review.py (_final_check_gate, L4072-4183),
+      src/spirrow_mindwire/naysayer/final_check_driver.py (run_final_check), #724 de74eedb
+    input_kind: [gh_fact, local_state]
+    condition: >
+      Inside one gate run, before the cap and the head-unchanged skip: decide_state rows 1-5 over
+      the sidecar and trusted fc markers; at the cap with a new head whose last verdict went out
+      through the outbox, one claim and one final check. Results: ran (approve / human),
+      restore_approval, revisit_human, repost / override human, a COMMENT hold (cap, head
+      unchanged after an RC), or a raise on an unreadable sidecar / lock timeout.
+    outcome: >-
+      one GitHub review (APPROVE or COMMENT) or none. No Conductor code reads `rounds_capped`
+      (turn C21 grep); how the relay routes these reviews was not traced in turn C21 (added turn
+      C21, msg-14375 3.2).
+    needs_human: >-
+      yes for escalations (Tier-C dispute, rule 5); no for approve / hold
+    incidents: []
+    maps_to: null
+
   # ---- inventory TODO closed in turn B (2026-12-24) -------------------------------------------
   # OLD-ADMISSION per R-row: r_rows above. head_skip stages: OLD-TERMINAL-STOPS.stages. Weekly
   # cap: OLD-CONTINUE-CAP.weekly_cap (report only, no enforcing code). Not split this turn, by

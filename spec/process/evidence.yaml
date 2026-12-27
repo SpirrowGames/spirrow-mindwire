@@ -68,6 +68,38 @@ kinds:
       - src/spirrow_mindwire/naysayer/pr_review.py
     verified: false
 
+  - id: EV-FINAL-CHECK-VERDICT
+    what: >-
+      Result of the post-cap final check of #724 (de74eedb) on one PR head: approve / human
+      (escalate) / re-emit / hold, read as a pair with #724's sidecar record (msg-14375, msg-14377).
+    issuance: >-
+      The gate's GitHub review on the head carrying a trusted final-check marker (claim_id,
+      outcome, head_sha; `trusted_fc_markers`, fenced markers rejected), and the sidecar
+      `<outbox>.final_check.jsonl` (records claim / result / override, keyed by claim_id with pr
+      and head_sha on the claim). Read by (PR, head) from the sidecar; never from a post filtered
+      by author name.
+    verification: >-
+      The marker's claim_id, outcome and head equal the sidecar claim for (PR, current head), and
+      the review's commit_id is the current head. Disagreement, an unreadable sidecar, or a
+      head / CI change -> T-FINAL-CHECK-UNREADABLE. The sidecar carries no CI and no base: CI is
+      re-read by `recheck()` (head + CI) before the post, base by the material's merge-base
+      compare (`base_moved` -> human), and both again by the merge-eligibility rows.
+    target: [pr, head]
+    expiry: head changes; PR closed; a later gate verdict on the same head (decide_state R_SPENT).
+    on_missing: awaiting_human(unknown_evidence)
+    class: decision_fact
+    source:
+      - src/spirrow_mindwire/naysayer/pr_review.py
+      - src/spirrow_mindwire/naysayer/final_check_driver.py
+      - src/spirrow_mindwire/naysayer/final_check_store.py
+      - src/spirrow_mindwire/naysayer/final_check.py
+    open: >-
+      `PrReviewOutcome.rounds_capped` is not read by any Conductor code (turn C21 grep); the
+      Conductor-side carrier of "this result is a final check" is the marker + sidecar pair above,
+      not the outcome object. A fresh escalate and the hold are both fresh COMMENTs in the outcome
+      object; only the marker / sidecar tells them apart.
+    verified: false
+
   - id: EV-ADVISORY-DISPOSITION
     what: >-
       Per advisory (gate verdict id + 1-based position): pending / address / waive
