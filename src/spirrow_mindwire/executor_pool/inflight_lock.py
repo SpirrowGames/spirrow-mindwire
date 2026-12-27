@@ -19,6 +19,7 @@ other ``OSError`` from the lock call is raised as it is (PR #776 gate round 1, o
 Pinned by (all in ``tests/test_executor_inflight_lock_core.py``):
 ``test_held_lock_times_out_and_ledger_is_unchanged``,
 ``test_lock_freed_after_deadline_is_not_kept``,
+``test_lock_got_by_a_retry_after_the_deadline_is_given_back``,
 ``test_concurrent_ledger_mutations_lose_nothing``,
 ``test_python_holder_blocks_a_fileshare_none_open``,
 ``test_fileshare_none_holder_blocks_python`` and

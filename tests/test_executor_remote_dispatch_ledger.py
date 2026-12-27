@@ -145,3 +145,25 @@ def test_duplicate_members_are_unreadable(tmp_path: Path, text: str) -> None:
     (tmp_path / rdl.LEDGER_FILENAME).write_text(text, encoding="utf-8")
     with pytest.raises(RemoteLedgerUnreadableError):
         RemoteDispatchLedger(tmp_path).load()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        RemoteDispatch("\ud83d\ude00", "e", "T-b"),
+        RemoteDispatch("\ud83d", "e", "T-b"),
+        RemoteDispatch("r9", "e\udc00", "T-b"),
+        RemoteDispatch("r9", "e", "T-b", request_id="\ud800"),
+        RemoteDispatch("r9", "e", "T-b", project="p\udfff"),
+    ],
+)
+def test_surrogate_field_is_refused(tmp_path: Path, bad: RemoteDispatch) -> None:
+    """PR #776 gate round 2, objection 1: "\U0001f600" and its surrogate pair are written the
+    same in JSON, so a surrogate is refused and the ledger stays readable and unchanged."""
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(RemoteDispatch("\U0001f600", "e", "T-a"))
+    before = led.path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        led.add(bad)
+    assert led.path.read_text(encoding="utf-8") == before
+    assert [d.run_id for d in led.load()] == ["\U0001f600"]

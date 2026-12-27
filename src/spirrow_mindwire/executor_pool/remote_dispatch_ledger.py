@@ -132,12 +132,19 @@ class RemoteDispatchLedger:
 
         The new entry is checked with the same rules :meth:`load` applies, so an add that succeeds
         never makes the next load fail; a bad entry raises ``ValueError`` and the file is left as
-        it was (PR #776 gate round 1, objection 1). Pinned by
-        ``tests/test_executor_remote_dispatch_ledger.py::test_invalid_entry_is_refused_and_ledger_kept``."""
+        it was (PR #776 gate round 1, objection 1). A string field holding a surrogate code point is
+        refused too: JSON can write two different such strings the same way, so two run ids that
+        differ here could read back as one (round 2, objection 1). Pinned by
+        ``tests/test_executor_remote_dispatch_ledger.py::test_invalid_entry_is_refused_and_ledger_kept``
+        and ``tests/test_executor_remote_dispatch_ledger.py::test_surrogate_field_is_refused``."""
+        fields = asdict(dispatch)
         try:
-            _entry(asdict(dispatch))
+            _entry(fields)
         except RemoteLedgerUnreadableError as exc:
             raise ValueError(f"invalid dispatch entry: {exc}") from exc
+        for key, value in fields.items():
+            if isinstance(value, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+                raise ValueError(f"invalid dispatch entry: field {key!r} has a surrogate")
         current = self.load()
         if any(d.run_id == dispatch.run_id for d in current):
             raise ValueError(f"run_id {dispatch.run_id!r} is already in the ledger")

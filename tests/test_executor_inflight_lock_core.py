@@ -7,12 +7,14 @@ The tests that need the dispatch / recovery / sweep writers live in
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,6 +23,7 @@ from spirrow_mindwire.executor_pool.inflight_lock import (
     InflightLockTimeoutError,
     inflight_lock,
 )
+from spirrow_mindwire.executor_pool.inflight_lock import _try_lock as il_try_lock
 from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
     RemoteDispatch,
     RemoteDispatchLedger,
@@ -89,6 +92,42 @@ def test_lock_freed_after_deadline_is_not_kept(
         pass
 
 
+def test_lock_got_by_a_retry_after_the_deadline_is_given_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2, objection 2: the retry starts before the deadline and gets the real lock, and the
+    clock passes the deadline while it does. The lock must be given back and the call must raise."""
+    release, held = threading.Event(), threading.Event()
+    t = threading.Thread(target=_hold, args=(tmp_path, release, held))
+    t.start()
+    assert held.wait(5)
+    clock = [0.0]
+    calls = [0]
+    real_try = il_try_lock
+
+    def try_lock(fh: Any) -> bool:
+        calls[0] += 1
+        if calls[0] == 1:
+            return real_try(fh)  # real contention: the holder still has it
+        release.set()
+        t.join()
+        got = real_try(fh)  # the real lock, now free
+        clock[0] = 10.0  # ...and the deadline passes during this attempt
+        return got
+
+    monkeypatch.setattr("spirrow_mindwire.executor_pool.inflight_lock._try_lock", try_lock)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    entered = False
+    with pytest.raises(InflightLockTimeoutError), inflight_lock(tmp_path, timeout_s=1.0):
+        entered = True
+    assert entered is False
+    assert calls[0] == 2
+    monkeypatch.undo()
+    with inflight_lock(tmp_path, timeout_s=0):  # given back: free on the very first attempt
+        pass
+
+
 def test_concurrent_ledger_mutations_lose_nothing(tmp_path: Path) -> None:
     ledger = RemoteDispatchLedger(tmp_path)
     ledger.add(RemoteDispatch("run-0", EXECUTOR, "T-0", "req-0"))
@@ -106,9 +145,14 @@ def test_concurrent_ledger_mutations_lose_nothing(tmp_path: Path) -> None:
     assert {d.run_id for d in ledger.load()} == {f"run-{n}" for n in range(1, 21)}
 
 
-def _ps_open(path: Path, hold_s: float) -> str:
+def _ps_env(path: Path) -> dict[str, str]:
+    # The path goes in through the environment, not the script text (round 2, objection 3).
+    return {**os.environ, "MW_LOCK_PATH": str(path)}
+
+
+def _ps_open(hold_s: float) -> str:
     return (
-        f"try {{ $f = [IO.File]::Open('{path.as_posix()}', 'OpenOrCreate', 'ReadWrite', 'None') }} "
+        "try { $f = [IO.File]::Open($env:MW_LOCK_PATH, 'OpenOrCreate', 'ReadWrite', 'None') } "
         "catch { exit 9 }; [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); "
         f"Start-Sleep -Milliseconds {int(hold_s * 1000)}; $f.Close(); exit 0"
     )
@@ -118,9 +162,13 @@ def _ps_open(path: Path, hold_s: float) -> str:
 def test_python_holder_blocks_a_fileshare_none_open(tmp_path: Path) -> None:
     lock = tmp_path / LOCK_FILENAME
     with inflight_lock(tmp_path):
-        held = subprocess.run([_PWSH, "-NoProfile", "-Command", _ps_open(lock, 0)], check=False)
+        held = subprocess.run(
+            [_PWSH, "-NoProfile", "-Command", _ps_open(0)], check=False, env=_ps_env(lock)
+        )
     assert held.returncode == 9
-    free = subprocess.run([_PWSH, "-NoProfile", "-Command", _ps_open(lock, 0)], check=False)
+    free = subprocess.run(
+        [_PWSH, "-NoProfile", "-Command", _ps_open(0)], check=False, env=_ps_env(lock)
+    )
     assert free.returncode == 0
 
 
@@ -129,7 +177,10 @@ def test_fileshare_none_holder_blocks_python(tmp_path: Path) -> None:
     tmp_path.mkdir(exist_ok=True)
     lock = tmp_path / LOCK_FILENAME
     proc = subprocess.Popen(
-        [_PWSH, "-NoProfile", "-Command", _ps_open(lock, 4)], stdout=subprocess.PIPE, text=True
+        [_PWSH, "-NoProfile", "-Command", _ps_open(4)],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_ps_env(lock),
     )
     try:
         assert proc.stdout is not None
