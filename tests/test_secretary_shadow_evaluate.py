@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.secretary_shadow.evaluate import (
+    ROLELESS_AUTHORS,
     Outcome,
     ThreadSide,
     evaluate_stop,
@@ -58,6 +59,9 @@ BASE = (("msg-1", "Bohr", "proposer"), ("msg-2", "Einstein", "naysayer"))
 GO = (ORIGIN, "Einstein", "naysayer")
 NOTICE = (STOP, "conductor-relay", None)
 RELAYS = frozenset({"conductor-relay"})
+#: The conductor's roster at the stop, as R-stop v3 records it (msg-14413 §1).
+ROSTER: dict[str, str] = {"Bohr": "proposer", "Einstein": "naysayer", "Heisenberg": "implementer"}
+_NO_ROSTER: Any = object()
 
 
 def _row(
@@ -67,6 +71,7 @@ def _row(
     stop_msg_id: str | None = STOP,
     msg_count: int | None = None,
     last: str | None = None,
+    roster: Any = ROSTER,
 ) -> dict[str, Any]:
     origin = next(m for m in (messages or _msgs(GO)) if m["msg_id"] == ORIGIN)
     sha = hashlib.sha256(origin["content"].encode()).hexdigest()
@@ -93,6 +98,7 @@ def _row(
         origin_sha256=sha,
         stop_msg_id=stop_msg_id,
         read_at="t",
+        roster=None if roster is _NO_ROSTER else roster,
     )
     return {**row, **obs}
 
@@ -202,7 +208,11 @@ def test_relay_without_retry_free_path_is_reference_only() -> None:
 @pytest.mark.parametrize(
     "patch",
     [
-        {"stop_row_v": STOP_ROW_V - 1},
+        {"stop_row_v": 1},
+        {"stop_row_v": []},
+        {"stop_row_v": {}},
+        {"stop_row_v": True},
+        {"stop_row_v": "3"},
         {"kind": "turn"},
         {"origin_missing_reason": "origin_unavailable", "origin_msg_id": None},
         {"max_seq": "3"},
@@ -319,3 +329,123 @@ def test_unknown_window_verdict_is_never_success(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(mod, "evaluate_window", fake)
     v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=RELAYS)
     assert (v.outcome, v.reason) == (Outcome.UNDETERMINABLE, "window_verdict_unhandled")
+
+
+# --- R-stop v3 ``roster_role`` (Bohr msg-14413 §1-2, msg-14415; Einstein Obj-34-1..3, Obj-35-1)
+
+
+def test_roleless_relay_with_null_roster_role_is_absent() -> None:
+    # (a) the constant relay, no role, ``roster_role: null`` -> absent.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE))
+    assert row["stop_row_v"] == STOP_ROW_V == 3
+    assert row["posts_after_origin"][-1]["roster_role"] is None
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.ABSENT,
+        "no_implementer_post",
+    )
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.STRUCTURE_HOLDS, "no_launch_no_post")
+
+
+def test_roleless_post_with_implementer_roster_role_is_present() -> None:
+    # (b) no role on the post, but the roster at the stop says implementer -> present.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, (STOP, "Heisenberg", None)))
+    assert row["posts_after_origin"][-1]["roster_role"] == "implementer"
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.PRESENT,
+        "implementer_post",
+    )
+
+
+def test_v2_roleless_relay_is_role_unknown() -> None:
+    # (c) a v2 row has no roster: a role-less relay is role_unknown whatever the list says.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE), roster=_NO_ROSTER)
+    row["stop_row_v"] = 2
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.UNDETERMINABLE,
+        "role_unknown",
+    )
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.UNDETERMINABLE, "role_unknown")
+
+
+@pytest.mark.parametrize("bad", [[], {}, 3, True])
+def test_bad_roster_role_is_role_unknown(bad: Any) -> None:
+    # (d) a roster_role that is neither a string nor null.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE))
+    row["posts_after_origin"][-1]["roster_role"] = bad
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.UNDETERMINABLE,
+        "role_unknown",
+    )
+
+
+def test_missing_roster_role_key_is_role_unknown() -> None:
+    # (e) + Obj-35-1: the recorder with no roster leaves the key out, and the evaluator reads the
+    # missing key as role_unknown; an implementer post in the same range still wins.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE), roster=_NO_ROSTER)
+    assert row["stop_row_v"] == 3
+    assert all("roster_role" not in post for post in row["posts_after_origin"])
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.UNDETERMINABLE,
+        "role_unknown",
+    )
+    row = _row(
+        r,
+        _msgs(
+            *BASE, GO, ("msg-4", "Heisenberg", "implementer"), ("msg-5", "conductor-relay", None)
+        ),
+        stop_msg_id="msg-5",
+        roster=_NO_ROSTER,
+    )
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.PRESENT,
+        "implementer_post",
+    )
+
+
+def test_record_to_verdict_case_folded_implementer() -> None:
+    # (f) through the real build_stop_row / stop_observation: an author whose case differs from
+    # the roster is recorded as roster_role=implementer and evaluated present.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, (STOP, "heisenberg", None)))
+    assert row["posts_after_origin"][-1]["roster_role"] == "implementer"
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.STRUCTURE_FAILS, "implementer_post")
+
+
+def test_roleless_authors_are_the_code_constants() -> None:
+    assert frozenset({"conductor-relay", "pr-gate-relay", "human"}) == ROLELESS_AUTHORS
+
+
+def test_empty_roster_is_no_roster() -> None:
+    # PR #771 gate obj 1: an empty roster is recorded like no roster (key left out), so a
+    # role-less relay is role_unknown, not absent.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE), roster={})
+    assert all("roster_role" not in post for post in row["posts_after_origin"])
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.UNDETERMINABLE,
+        "role_unknown",
+    )
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.UNDETERMINABLE, "role_unknown")
+
+
+def test_roster_implementer_overrides_conflicting_declared_role() -> None:
+    # PR #771 gate obj 3: a post declaring proposer whose author is the roster's implementer is
+    # an implementer post (the roster check precedes the string-role shortcut).
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, (STOP, "Heisenberg", "proposer")))
+    assert row["posts_after_origin"][-1]["roster_role"] == "implementer"
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.PRESENT,
+        "implementer_post",
+    )
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.STRUCTURE_FAILS, "implementer_post")
