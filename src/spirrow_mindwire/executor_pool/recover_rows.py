@@ -10,7 +10,8 @@ the ledger entry, which keeps the verdict at ``10`` and is recovered again on th
 Everything else keeps the run, so the verdict stops launches (msg-13744: a failed read keeps the
 row): an unreadable ledger or inflight file, an entry without ``request_id``, a status call that
 raises or returns ``None``, a row that is not ``done`` with ``completion_auth == "token"``, and an
-inflight row whose ``executor`` differs from the ledger entry's. Pinned by
+inflight row whose ``executor`` or full ``project/thread`` key differs from the ledger entry's, and
+an entry that records no project. Pinned by
 ``tests/test_executor_recover_rows.py``.
 """
 
@@ -57,8 +58,13 @@ def _drop_inflight_row(state_dir: Path, dispatch: RemoteDispatch) -> bool:
     # ``tests/test_executor_recover_rows.py::test_row_of_another_turn_is_kept``.
     if row.get("executor") != dispatch.executor or row.get("transport") != "remote":
         return False
-    key = row.get("key")
-    if not isinstance(key, str) or key.partition("/")[2] != dispatch.thread_id:
+    # The full ``project/thread`` key must match exactly (PR #761 gate round 5, objection 2); an
+    # entry with no recorded project is left for manual recovery. Pinned by
+    # ``tests/test_executor_recover_rows.py::test_row_of_another_project_is_kept`` and
+    # ``::test_entry_without_project_is_kept``.
+    if dispatch.project is None:
+        return False
+    if row.get("key") != f"{dispatch.project}/{dispatch.thread_id}":
         return False
     del data[dispatch.run_id]
     tmp = unique_tmp(path)

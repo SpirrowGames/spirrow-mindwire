@@ -2,10 +2,10 @@
 
 :func:`record_dispatch` writes, in this order, the ``state/remote-dispatch-ledger.json`` entry
 and then the ``state/conductor-inflight.json`` row (``transport=remote``).
-:meth:`.remote.RemoteTurnDriver.start` builds and runs it itself before it saves or creates
-anything (there is no caller-supplied hook), so both are on disk before the turn request is
-created; a failure in either raises and no request is sent. A thread that still has an
-outstanding record is refused, whatever the new run id.
+:meth:`.remote.RemoteTurnDriver.start` calls it directly, with the minted request id as the run
+id, before it saves or creates anything (there is no caller-supplied hook), so both are on
+disk before the turn request is created; a failure in either raises and no request is sent. A
+thread that still has an outstanding record is refused, whatever the new run id.
 
 An interruption after the ledger write, or after the inflight write, leaves a record that
 :func:`.recover_verdict.stop_verdict` answers with ``10``, and a request that was never created
@@ -28,7 +28,12 @@ from .recover_verdict import CONDUCTOR_INFLIGHT_FILENAME
 from .remote_dispatch_ledger import RemoteDispatch, RemoteDispatchLedger
 
 
-def _add_inflight_row(state_dir: Path, run_id: str, row: dict[str, Any]) -> None:
+def _checked_inflight(state_dir: Path, run_id: str, key: str) -> dict[str, Any]:
+    """Read ``conductor-inflight.json`` and apply every refusal condition, writing nothing.
+
+    Run under the writer lock before the ledger entry is written, so a refusal leaves both files
+    unchanged (PR #761 gate round 5, objection 1). Pinned by
+    ``tests/test_executor_remote_dispatch.py::test_inflight_refusal_writes_no_ledger_entry``."""
     path = state_dir / CONDUCTOR_INFLIGHT_FILENAME
     # A missing file is the verdict reader's ``marker-absent`` stop, not an empty store: refuse
     # rather than create it (PR-gate round 1, obj 6). Pinned by
@@ -44,9 +49,13 @@ def _add_inflight_row(state_dir: Path, run_id: str, row: dict[str, Any]) -> None
     if run_id in data:
         raise ValueError(f"{path}: run_id {run_id!r} already has a row")
     for other, existing in data.items():
-        if existing.get("transport") == "remote" and existing.get("key") == row["key"]:
-            raise ValueError(f"{path}: {row['key']} already has a remote row {other!r}")
-    data[run_id] = row
+        if existing.get("transport") == "remote" and existing.get("key") == key:
+            raise ValueError(f"{path}: {key} already has a remote row {other!r}")
+    return data
+
+
+def _write_inflight(state_dir: Path, data: dict[str, Any]) -> None:
+    path = state_dir / CONDUCTOR_INFLIGHT_FILENAME
     tmp = unique_tmp(path)
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
@@ -60,16 +69,13 @@ def record_dispatch(
     thread_id: str,
     executor: str,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> Callable[[str], None]:
-    """Return the recorder :meth:`.remote.RemoteTurnDriver.start` calls with the minted request id:
-    it writes the ledger entry, then the inflight row, under the shared writer lock."""
-
-    def hook(request_id: str) -> None:
-        # Both writes under the shared writer lock (objection 4; see .inflight_lock).
-        with inflight_lock(state_dir):
-            _record(request_id)
-
-    def _record(request_id: str) -> None:
+) -> None:
+    """Record a dispatch whose request id is ``run_id`` (the id
+    :meth:`.remote.RemoteTurnDriver.start` minted; PR #761 gate round 5, advisory 4): the ledger
+    entry, then the inflight row, both under the shared writer lock (objection 4; see
+    .inflight_lock)."""
+    request_id = run_id
+    with inflight_lock(state_dir):
         # Retry exclusion (PR #761 gate round 3, objection 1): the run id is the freshly minted
         # request id, so a duplicate-run check alone would let a retry of an interrupted dispatch
         # through under a new id. Under the lock, refuse while the thread still has an outstanding
@@ -84,36 +90,23 @@ def record_dispatch(
                 f"thread {thread_id!r} has an outstanding dispatch {outstanding[0]!r}; "
                 "not dispatching"
             )
-        # Row-only preflight (PR #761 gate round 4, objection 2): refuse a leftover remote row for
-        # the key before the ledger entry is written, so a refusal leaves both files unchanged.
-        # Pinned by tests/test_executor_remote_dispatch.py::
-        # test_remote_row_for_the_thread_refuses_a_new_dispatch.
+        # Inflight preflight (PR #761 gate round 4 obj 2, round 5 obj 1): every refusal the
+        # inflight file can cause (missing, malformed, a '*' marker, a taken run id, a remote row
+        # for the key) is decided here, before the ledger entry is written, so a refusal leaves
+        # both files unchanged. Pinned by tests/test_executor_remote_dispatch.py::
+        # test_remote_row_for_the_thread_refuses_a_new_dispatch and
+        # ::test_inflight_refusal_writes_no_ledger_entry.
         key = f"{project}/{thread_id}"
-        inflight = state_dir / CONDUCTOR_INFLIGHT_FILENAME
-        if inflight.is_file():
-            rows = json.loads(inflight.read_text(encoding="utf-8"))
-            if isinstance(rows, dict):
-                for other, existing in rows.items():
-                    if (
-                        isinstance(existing, dict)
-                        and existing.get("transport") == "remote"
-                        and existing.get("key") == key
-                    ):
-                        raise ValueError(f"{inflight}: {key} already has a remote row {other!r}")
-        ledger.add_locked(RemoteDispatch(run_id, executor, thread_id, request_id))
-        _add_inflight_row(
-            state_dir,
-            run_id,
-            {
-                "project": project,
-                "key": f"{project}/{thread_id}",
-                "started_at": now().isoformat(),
-                "executor": executor,
-                "transport": "remote",
-            },
-        )
-
-    return hook
+        data = _checked_inflight(state_dir, run_id, key)
+        ledger.add_locked(RemoteDispatch(run_id, executor, thread_id, request_id, project))
+        data[run_id] = {
+            "project": project,
+            "key": key,
+            "started_at": now().isoformat(),
+            "executor": executor,
+            "transport": "remote",
+        }
+        _write_inflight(state_dir, data)
 
 
 def forget_dispatch(state_dir: Path, *, run_id: str, project: str, thread_id: str) -> None:

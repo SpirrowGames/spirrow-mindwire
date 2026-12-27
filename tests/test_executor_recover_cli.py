@@ -97,7 +97,7 @@ def _remote_state(tmp_path: Path) -> Path:
 
     state = tmp_path / "s"
     state.mkdir()
-    RemoteDispatchLedger(state).add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-1"))
+    RemoteDispatchLedger(state).add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-1", "p"))
     (state / "conductor-inflight.json").write_text(
         json.dumps(
             {

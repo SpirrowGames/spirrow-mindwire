@@ -105,3 +105,21 @@ def test_failed_save_leaves_previous_file(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_stop_reason_spelling() -> None:
     assert rdl.STOP_REASON_UNREADABLE == "remote-ledger-unreadable"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"version": 1, "dispatches": [{"run_id": "r1", "executor": "e", "thread_id": "T"}],'
+        ' "dispatches": []}',
+        '{"version": 1, "dispatches": [{"run_id": "r1", "run_id": "r2", "executor": "e",'
+        ' "thread_id": "T"}]}',
+        '{"version": 1, "dispatches": [{"run_id": "r1", "executor": "e", "thread_id": "T",'
+        ' "thread_id": "U"}]}',
+    ],
+)
+def test_duplicate_members_are_unreadable(tmp_path: Path, text: str) -> None:
+    # PR #761 gate round 5, obj 3: a duplicate member must not silently hide a dispatch.
+    (tmp_path / rdl.LEDGER_FILENAME).write_text(text, encoding="utf-8")
+    with pytest.raises(RemoteLedgerUnreadableError):
+        RemoteDispatchLedger(tmp_path).load()

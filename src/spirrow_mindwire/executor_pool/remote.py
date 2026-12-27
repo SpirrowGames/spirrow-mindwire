@@ -497,7 +497,7 @@ class RemoteTurnDriver:
             project=project,
             thread_id=thread_id,
             executor=executor,
-        )(request_id)
+        )
         rec = InflightRemote(
             request_id=request_id,
             project=project,

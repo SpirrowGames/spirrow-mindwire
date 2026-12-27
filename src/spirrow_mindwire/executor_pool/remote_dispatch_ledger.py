@@ -10,7 +10,7 @@ one remote dispatch the Conductor has started and not yet recovered.
 * Never deleted automatically: :meth:`RemoteDispatchLedger.remove` drops one entry and rewrites
   the file; nothing in this module unlinks it.
 * A missing file is the empty ledger. An unreadable file (bad JSON, wrong version, wrong shape)
-  raises :class:`RemoteLedgerUnreadableError`,
+  raises :class:`RemoteLedgerUnreadableError`; so does a JSON object with a duplicate member,
   which the caller maps to the stop reason
   ``remote-ledger-unreadable``. Pinned by
   ``tests/test_executor_remote_dispatch_ledger.py::test_unreadable_ledger_raises``.
@@ -40,6 +40,11 @@ class RemoteDispatch:
     executor: str
     thread_id: str
     request_id: str | None = None
+    # The dispatch's project, so recovery can match the inflight row's full ``project/thread`` key
+    # (PR #761 gate round 5, objection 2). ``None`` (an entry written before this field) is never
+    # recovered automatically. Pinned by
+    # ``tests/test_executor_recover_rows.py::test_row_of_another_project_is_kept``.
+    project: str | None = None
 
 
 def _entry(raw: object) -> RemoteDispatch:
@@ -51,10 +56,25 @@ def _entry(raw: object) -> RemoteDispatch:
     req = raw.get("request_id")
     if req is not None and not isinstance(req, str):
         raise RemoteLedgerUnreadableError("entry field 'request_id' is not a string")
-    extra = set(raw) - {"run_id", "executor", "thread_id", "request_id"}
+    project = raw.get("project")
+    if project is not None and (not isinstance(project, str) or not project):
+        raise RemoteLedgerUnreadableError("entry field 'project' is not a non-empty string")
+    extra = set(raw) - {"run_id", "executor", "thread_id", "request_id", "project"}
     if extra:
         raise RemoteLedgerUnreadableError(f"entry has unknown fields {sorted(extra)}")
-    return RemoteDispatch(raw["run_id"], raw["executor"], raw["thread_id"], req)
+    return RemoteDispatch(raw["run_id"], raw["executor"], raw["thread_id"], req, project)
+
+
+def _no_duplicate_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Python's decoder keeps the last of duplicate members, which could hide an outstanding
+    # dispatch behind a later empty ``dispatches`` (PR #761 gate round 5, objection 3). Pinned by
+    # ``tests/test_executor_remote_dispatch_ledger.py::test_duplicate_members_are_unreadable``.
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate member {key!r}")
+        out[key] = value
+    return out
 
 
 class RemoteDispatchLedger:
@@ -69,7 +89,7 @@ class RemoteDispatchLedger:
         except (OSError, UnicodeDecodeError) as exc:
             raise RemoteLedgerUnreadableError(f"{self.path}: {type(exc).__name__}") from exc
         try:
-            data = json.loads(raw)
+            data = json.loads(raw, object_pairs_hook=_no_duplicate_members)
         except (ValueError, RecursionError) as exc:
             raise RemoteLedgerUnreadableError(f"{self.path}: not JSON") from exc
         version = data.get("version") if isinstance(data, dict) else None

@@ -122,7 +122,7 @@ def test_interrupt_after_ledger_sends_nothing_twice(
     def crash(*_a: Any, **_k: Any) -> None:
         raise CrashError
 
-    monkeypatch.setattr(remote_dispatch, "_add_inflight_row", crash)
+    monkeypatch.setattr(remote_dispatch, "_write_inflight", crash)
     with pytest.raises(CrashError):
         _start(tmp_path, req)
     monkeypatch.undo()
@@ -221,3 +221,37 @@ def test_remote_row_for_the_thread_refuses_a_new_dispatch(tmp_path: Path) -> Non
     _start(tmp_path, req)
     assert req.created == ["r2"]
     assert [d.run_id for d in RemoteDispatchLedger(tmp_path).load()] == ["r2"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        "[]",
+        '{"run-0": 1}',
+        json.dumps({"*": {"project": "*", "reason": "absent"}}),
+        json.dumps({"r1": {"project": "q", "key": "q/T-other", "transport": "local"}}),
+    ],
+)
+def test_inflight_refusal_writes_no_ledger_entry(tmp_path: Path, text: str | None) -> None:
+    # PR #761 gate round 5, obj 1: every inflight refusal (missing file, wrong shape, '*' marker,
+    # a taken run id) is decided before the ledger write, so the ledger stays empty and a retry
+    # after the inflight file is repaired goes through.
+    inflight = tmp_path / CONDUCTOR_INFLIGHT_FILENAME
+    if text is not None:
+        inflight.write_text(text, encoding="utf-8")
+    req = Requests(tmp_path)
+    with pytest.raises(ValueError):
+        _start(tmp_path, req)
+    assert req.created == []
+    assert not (tmp_path / "remote-dispatch-ledger.json").exists()
+    assert RemoteDispatchLedger(tmp_path).load() == []
+    if text is None:
+        assert not inflight.exists()
+    else:
+        assert inflight.read_text(encoding="utf-8") == text
+    _empty_inflight(tmp_path)
+    _start(tmp_path, req)
+    assert req.created == ["r2"]
+    (entry,) = RemoteDispatchLedger(tmp_path).load()
+    assert (entry.run_id, entry.project) == ("r2", "spirrow-playproof")

@@ -32,10 +32,18 @@ class _Client:
         return self.answer  # type: ignore[no-any-return]
 
 
-def _state(tmp_path: Path, *, inflight: object, request_id: str | None = "req-1") -> Path:
+def _state(
+    tmp_path: Path,
+    *,
+    inflight: object,
+    request_id: str | None = "req-1",
+    project: str | None = "p",
+) -> Path:
     state = tmp_path / "s"
     state.mkdir()
-    RemoteDispatchLedger(state).add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", request_id))
+    RemoteDispatchLedger(state).add(
+        RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", request_id, project)
+    )
     text = inflight if isinstance(inflight, str) else json.dumps(inflight)
     (state / "conductor-inflight.json").write_text(text, encoding="utf-8")
     return state
@@ -140,10 +148,30 @@ def test_replacement_during_status_is_kept(tmp_path: Path) -> None:
         async def status(self, request_id: str) -> RequestRow | None:
             ledger = RemoteDispatchLedger(state)
             ledger.remove("run-1")
-            ledger.add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-2"))
+            ledger.add(RemoteDispatch("run-1", "sg-proof-dev-01", "T-x", "req-2", "p"))
             return DONE
 
     assert asyncio.run(recover_completed(state, Swap())) == []  # type: ignore[arg-type]
     (entry,) = RemoteDispatchLedger(state).load()
     assert entry.request_id == "req-2"
     assert "run-1" in json.loads((state / "conductor-inflight.json").read_text(encoding="utf-8"))
+
+
+def test_row_of_another_project_is_kept(tmp_path: Path) -> None:
+    # PR #761 gate round 5, obj 2: same run id, executor, transport and thread, other project.
+    row = {**_row()["run-1"], "project": "q", "key": "q/T-x"}
+    state = _state(tmp_path, inflight={"run-1": row})
+    before = (state / "conductor-inflight.json").read_text(encoding="utf-8")
+    assert _run(state, _Client(DONE)) == []
+    assert (state / "conductor-inflight.json").read_text(encoding="utf-8") == before
+    assert len(RemoteDispatchLedger(state).load()) == 1
+    assert stop_verdict(state).exit_code == 10
+
+
+def test_entry_without_project_is_kept(tmp_path: Path) -> None:
+    # An entry recorded without a project cannot prove the row is its own: manual recovery.
+    state = _state(tmp_path, inflight=_row(), project=None)
+    before = (state / "conductor-inflight.json").read_text(encoding="utf-8")
+    assert _run(state, _Client(DONE)) == []
+    assert (state / "conductor-inflight.json").read_text(encoding="utf-8") == before
+    assert len(RemoteDispatchLedger(state).load()) == 1
