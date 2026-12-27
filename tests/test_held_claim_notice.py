@@ -37,6 +37,46 @@ def test_run_end_route(post: str | None, latest: bool, expected: NoticeRoute) ->
     assert run_end_route(last_role_post=post, role_post_is_latest=latest) is expected
 
 
+@pytest.mark.parametrize(
+    "protected",
+    ["ASK: x", "TIER-C: goal", "HUMAN-TASK: x", "BLOCKED-ON: thread T-x", "STOP: done"],
+)
+def test_each_protected_prefix_overrides_participant_handoff(protected: str) -> None:
+    # Each prefix alone, next to an otherwise POST-eligible handoff, must force LOG.
+    post = f"本文\n\n{protected}\nNEXT: Bohr"
+    assert run_end_route(last_role_post="本文\n\nNEXT: Bohr", role_post_is_latest=True) is (
+        NoticeRoute.POST
+    )
+    assert run_end_route(last_role_post=post, role_post_is_latest=True) is NoticeRoute.LOG
+
+
+def test_notice_lists_every_claim_with_its_guidance() -> None:
+    kinds = [
+        NoticeKind.NOT_STARTED,
+        NoticeKind.EXIT_CONFIRMED,
+        NoticeKind.EXIT_UNCONFIRMED,
+        NoticeKind.EXIT_UNCONFIRMED,
+    ]
+    body = render_held_claims_notice(kinds, last_role_post="NEXT: Bohr")
+    assert "identity claim を 4 件取り" in body
+    items = [line for line in body.splitlines() if line.startswith("- ")]
+    assert items == [
+        "- 未起動: この claim の下では何も起動していない",
+        "- 終了確認済み: adapter が終了を確認した",
+        "- 終了未確認: 実行全体が止まったことを確かめるまで解放しない",
+        "- 終了未確認: 実行全体が止まったことを確かめるまで解放しない",
+    ]
+
+
+def test_quoted_handoff_matches_parse_next_token_on_multiple_next_lines() -> None:
+    # The quoted line and the routing token must come from the same NEXT: occurrence.
+    post = "本文\n\nNEXT: Einstein\n\n追記\n\nNEXT: Bohr"
+    body = render_held_claims_notice([NoticeKind.NOT_STARTED], last_role_post=post)
+    assert parse_next_token(post) == "Bohr"
+    assert "`NEXT: Bohr`" in body
+    assert "`NEXT: Einstein`" not in body
+
+
 @pytest.mark.parametrize("post", ["本文\n\nNEXT: Bohr", _PR])
 def test_notice_ends_on_human_task_and_quotes_handoff_inline(post: str) -> None:
     body = render_held_claims_notice(

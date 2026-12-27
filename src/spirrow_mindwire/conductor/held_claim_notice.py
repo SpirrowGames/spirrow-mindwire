@@ -9,14 +9,20 @@ Design: T48 msg-14601 (Bohr, rules 1-3), Einstein's go that answered it (advisor
   participant or to ``pr-review``. Everything else is LOG, so a Tier-C ask, a ``HUMAN-TASK:``, a
   ``BLOCKED-ON:`` wait, a ``STOP:`` line, a control post written after it (a guard relay), or a
   run with no role post at all is never overwritten. Pinned by
-  ``tests/test_held_claim_notice.py::test_run_end_route``.
+  ``tests/test_held_claim_notice.py::test_run_end_route`` and, per protected prefix next to an
+  otherwise eligible handoff, by
+  ``tests/test_held_claim_notice.py::test_each_protected_prefix_overrides_participant_handoff``.
 - :func:`render_held_claims_notice` puts every held claim of the run in one post, quotes the
   original control line inside a sentence (never at the start of a line) and ends on
   ``HUMAN-TASK:`` / ``TIER-C-CHECK: none`` / ``NEXT: human``. Pinned by
   ``tests/test_held_claim_notice.py::test_notice_ends_on_human_task_and_quotes_handoff_inline``.
-- Neither the notice nor the log line carries a ``request_id`` or ``claim_id``: both take only
-  :class:`NoticeKind` values. Pinned by
-  ``tests/test_held_claim_notice.py::test_notice_and_log_carry_no_ids``.
+- The claim inputs of both functions are :class:`NoticeKind` values only, so no claim record and
+  no ``request_id`` / ``claim_id`` of a claim reaches the notice or the log line. The notice also
+  quotes the role post's last ``NEXT:`` line; text that line itself carries is not filtered.
+  Pinned by ``tests/test_held_claim_notice.py::test_notice_and_log_carry_no_ids``.
+- The quoted ``NEXT:`` line is the last one in the post, the same occurrence
+  :func:`parse_next_token` routes on. Pinned by
+  ``tests/test_held_claim_notice.py::test_quoted_handoff_matches_parse_next_token_on_multiple_next_lines``.
 """
 
 from __future__ import annotations
