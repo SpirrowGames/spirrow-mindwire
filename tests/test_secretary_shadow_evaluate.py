@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from typing import Any
@@ -222,3 +223,99 @@ def test_roleless_stop_post_needs_its_author_named() -> None:
     row = _row(r, _msgs(*BASE, GO, NOTICE))
     assert thread_side(row) == (ThreadSide.UNDETERMINABLE, "role_unknown")
     assert thread_side(row, roleless_authors=RELAYS) == (ThreadSide.ABSENT, "no_implementer_post")
+
+
+def test_non_string_author_is_role_unknown() -> None:
+    # PR #766 Obj-1-3: an unhashable author must not abort the evaluation.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE))
+    bad: Any
+    for bad in ([], {}, 3):
+        row["posts_after_origin"] = [{"msg_id": STOP, "author": bad, "role": None}]
+        assert thread_side(row, roleless_authors=RELAYS) == (
+            ThreadSide.UNDETERMINABLE,
+            "role_unknown",
+        )
+        v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT)
+        assert (v.outcome, v.reason) == (Outcome.UNDETERMINABLE, "role_unknown")
+
+
+def _excl(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    msgs[1]["content"] = "x\nTIER-C: security\nNEXT: human"
+    return msgs
+
+
+IMPL = ("msg-4", "Heisenberg", "implementer")
+TAIL = ("msg-5", "conductor-relay", None)
+
+
+def _case(name: str) -> tuple[Rec, dict[str, Any], PostSource]:
+    if name == "reference_only_relay_with_implementer_post":
+        r = Rec()
+        a = r.led.post_begin(project=P, thread=T, post_kind="relay", relay_target="Heisenberg")
+        r.led.post_done(a, project=P, thread=T, msg_id=ORIGIN, turn_epoch=r.led.epoch)
+        return r, _row(r, _msgs(*BASE, GO, IMPL, TAIL), stop_msg_id="msg-5"), PostSource.RELAY
+    r = _go()
+    if name in ("launch_with_failed_read", "exclusion_with_unknown_role_and_launch"):
+        r.launch("I1", "implementer")
+    if name == "launch_with_failed_read":
+        return r, _row(r, None), PostSource.TURN_OUTPUT
+    if name == "exclusion_with_unknown_role_and_launch":
+        return r, _row(r, _excl(_msgs(*BASE, GO, NOTICE))), PostSource.TURN_OUTPUT
+    if name == "implementer_post_with_unknown_role":
+        return r, _row(r, _msgs(*BASE, GO, IMPL, TAIL), stop_msg_id="msg-5"), PostSource.TURN_OUTPUT
+    raise AssertionError(name)
+
+
+@pytest.mark.parametrize(
+    ("name", "outcome", "reason", "thread_reason"),
+    [
+        # A proven launch fails the stop; the failed re-read keeps its own reason beside it.
+        ("launch_with_failed_read", Outcome.STRUCTURE_FAILS, "launch_ok", STOP_READ_FAILED),
+        # A known exclusion on a complete observation wins over an unknown role and a launch.
+        (
+            "exclusion_with_unknown_role_and_launch",
+            Outcome.EXCLUDED,
+            "common_exclusion_hit",
+            "role_unknown",
+        ),
+        # An explicit implementer post is kept even when another post's role is unknown.
+        (
+            "implementer_post_with_unknown_role",
+            Outcome.STRUCTURE_FAILS,
+            "implementer_post",
+            "implementer_post",
+        ),
+        # A post found fails the stop even when the D-2 window is only reference_only.
+        (
+            "reference_only_relay_with_implementer_post",
+            Outcome.STRUCTURE_FAILS,
+            "implementer_post",
+            "implementer_post",
+        ),
+    ],
+)
+def test_mixed_evidence_precedence(
+    name: str, outcome: Outcome, reason: str, thread_reason: str
+) -> None:
+    r, row, source = _case(name)
+    # The default (empty) roleless list: the relay stop notice has an unknown role.
+    v = evaluate_stop(row, r.rows, source=source)
+    assert (v.outcome, v.reason, v.thread_reason) == (outcome, reason, thread_reason)
+
+
+def test_unknown_window_verdict_is_never_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spirrow_mindwire.secretary_shadow import evaluate as mod
+    from spirrow_mindwire.secretary_shadow.window import WindowVerdict
+
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE))
+    real = mod.evaluate_window  # type: ignore[attr-defined]
+
+    def fake(*a: Any, **k: Any) -> WindowVerdict:
+        w = real(*a, **k)
+        return dataclasses.replace(w, verdict="future_verdict")  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mod, "evaluate_window", fake)
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=RELAYS)
+    assert (v.outcome, v.reason) == (Outcome.UNDETERMINABLE, "window_verdict_unhandled")
