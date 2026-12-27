@@ -6377,11 +6377,6 @@ function Get-ComposerCliArguments {
 $DecisionComposerPromptVersion = '3'
 $ReferBackTickTimeoutSeconds = 60
 
-function Get-ReferBackTickArguments {
-    param([string]$StateDir, [string]$PromptVersion)
-    return , @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
-}
-
 # The seam tests override. Returns @{ ok; exitCode; summary; error }: summary is the parsed JSON line
 # (the tick prints ids, states, result classes, exception class names and counts only).
 # Runs through Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3): one bound covers the
@@ -6397,7 +6392,7 @@ function Invoke-ReferBackTickCli {
         [string[]]$Launcher = @('uv', 'run', '--no-sync', 'python')
     )
     $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
-        -Arguments (Get-ReferBackTickArguments -StateDir $StateDir -PromptVersion $PromptVersion)
+        -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
     if (-not $p.ok) {
         $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } else { 'not run to completion' }
         return @{ ok = $false; exitCode = $p.code; summary = $null; error = $why }

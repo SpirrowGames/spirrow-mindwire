@@ -2208,7 +2208,7 @@ function Write-Log { param([string]$Message) }
 # The wrapper runs the tick once per sweep after the composer step. Lifted from the AST like the
 # rest; Invoke-ReferBackTickCli is the seam, stubbed so uv never runs. The Python side pins the
 # tick's own contract (tests/test_refer_back_tick.py: off creates no DB file, '5' is NotWired).
-foreach ($name in @('Get-ReferBackTickArguments', 'Invoke-ReferBackTickStep')) {
+foreach ($name in @('Invoke-ReferBackTickStep')) {
     $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
     if (-not $fn) { throw "function not found in wrapper: $name" }
     Invoke-Expression $fn.Extent.Text
@@ -2226,9 +2226,7 @@ function Invoke-ReferBackTickCli {
     return $script:tickReturn
 }
 
-Check 'refer-back tick: argument shape' `
-    '-m|spirrow_mindwire.decision_request.refer_back_tick|--state-dir|C:\d\state|--prompt-version|3' `
-    ((Get-ReferBackTickArguments -StateDir 'C:\d\state' -PromptVersion '3') -join '|')
+# The argv itself is pinned against the module's --help by tests/test_bounded_probe_cli_contract.py.
 
 # Off, no DB, an unhandled parked thread: the composer is called as before, then the tick runs once
 # with the off value, and its summary is one log line.
