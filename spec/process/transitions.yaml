@@ -241,7 +241,8 @@ rows:
     input: EV-FINAL-CHECK-VERDICT
     condition: >-
       the final check escalated to a person on the current head (sidecar claim for the PR is
-      human-decided; the condition hit and its basis are in the sidecar card), including a re-emit
+      human-decided; the condition hit and its basis are in the sidecar card) for a reason other
+      than head_moved / ci_changed (those are T-FINAL-CHECK-UNREADABLE, turn C23), including a re-emit
       of an escalation already delivered (`revisit_human`)
     to: awaiting_human
     hold_kind: tier_c   # Tier-C `dispute`, rule 5 (msg-14286)
@@ -623,10 +624,29 @@ old_rule_map:
       Split per result of src/spirrow_mindwire/naysayer/pr_review.py `_final_check_gate`
       (L4072-4183) and final_check_driver.py `run_final_check` (turn C21 draft, proposer to
       confirm). Entry is inside the gate (msg-14377 Obj-1 cut), so there is no ENTER row.
+      Base, per stage (turn C23, msg-14381 advisory 1): decide_state row 3 (restore_approval) and
+      its caller _final_check_gate do NOT read the PR base: row 3 reads the sidecar claim, the
+      trusted markers, the latest verdict id on the head and ci_success only (final_check.py
+      decide_state); the caller passes ci from fetch_ci_status (head + CI state). On the ran path
+      the material compares the merge-base of base..L and base..H (final_check.py L660-682,
+      base_moved -> human) and recheck() re-reads head + CI before the post; neither reads the
+      current base ref. The current base is checked after the gate: the relay's MERGE route
+      re-reads it (orchestrator.py, `_read_base_ref`), MERGE-SELF re-checks baseRefName before
+      merging (per the orchestrator.py comment, not read), and T-MERGE-ELIGIBLE-AUTO requires the current base. So no new row (msg-14383).
+      Relay today (turn C23, msg-14381 advisory 2; code read, not run): the gate's outcome goes
+      through orchestrator.py decide_relay_route (gate_records.py). Every COMMENT routes to the
+      human, so ESCALATE / REVISIT_HUMAN / HOLD all reach a person. An APPROVE routes to MERGE
+      only with a captured base_ref in AUTO_MERGE_BASES and CI SUCCESS; `_final_check_outcome`
+      (pr_review.py) sets no base_ref (PrReviewOutcome.base_ref defaults to None), so a
+      final-check APPROVE goes to the merge wait (a person) even on develop. D-6 replay
+      difference against msg-14286 row 2 (develop: MERGE-SELF). Not traced in turn C23: whether a
+      relay post is written for REVISIT_HUMAN / RESTORE_APPROVAL (no new GitHub review), and what
+      the conductor does when the gate raises (READ_FAIL). REVISIT_HUMAN and READ_FAIL post no new
+      review, so a D-6 replay that compares posts only would miss them.
     r_rows:
-      RAN_APPROVE: {maps_to: [T-FINAL-CHECK-APPROVE], note: "action=ran, outcome approve: result record appended, recheck() saw the same head and CI success, the APPROVE review posted with a trusted fc marker (claim_id, outcome=approve, head_sha). A head/CI move found by recheck() is ran/human instead (ESCALATE)."}
+      RAN_APPROVE: {maps_to: [T-FINAL-CHECK-APPROVE], note: "action=ran, outcome approve: result record appended, recheck() saw the same head and CI success, the APPROVE review posted with a trusted fc marker (claim_id, outcome=approve, head_sha). A head/CI move found by recheck() is ran/human with reason head_moved / ci_changed instead (ESCALATE r_row, T-FINAL-CHECK-UNREADABLE)."}
       RESTORE_APPROVAL: {maps_to: [T-FINAL-CHECK-APPROVE], note: "re-emit of the standing final APPROVE: needs the sidecar claim with a result AND a live trusted APPROVE marker on GitHub whose commit and head are the current head, the latest gate verdict on the head, and CI success now (final_check.py decide_state row 3); otherwise OVERRIDE_HUMAN. An APPROVE intent left only in the outbox is not enough."}
-      ESCALATE: {maps_to: [T-FINAL-CHECK-ESCALATE], note: "ran/human, repost_human, override_human (decide_state rows 2, 4; driver _finish_human / _post_human): a COMMENT with a trusted human fc marker for the claim, and the claim is human-decided in the sidecar."}
+      ESCALATE: {maps_to: [T-FINAL-CHECK-ESCALATE, T-FINAL-CHECK-UNREADABLE], note: "ran/human, repost_human, override_human (decide_state rows 2, 4; driver _finish_human / _post_human): a COMMENT with a trusted human fc marker for the claim, and the claim is human-decided in the sidecar. By the sidecar reason (turn C23): head_moved / ci_changed (recheck() in run_final_check, or decide_state row 3) -> T-FINAL-CHECK-UNREADABLE, msg-14286 row 4 `head/CI changed`; every other reason (judgement, refused material, base_moved, final_check_interrupted, spent, approve_undelivered, ...) -> T-FINAL-CHECK-ESCALATE. base_moved is not named by msg-14286; it is kept on ESCALATE (both stop at a person)."}
       REVISIT_HUMAN: {maps_to: [T-FINAL-CHECK-ESCALATE], note: "decide_state row 1: decided and already delivered; nothing new is posted (fresh=False). Same awaiting_human hold, no second card."}
       READ_FAIL: {maps_to: [T-FINAL-CHECK-UNREADABLE], note: "the sidecar or outbox is corrupt / unreadable (SidecarCorruptError), the per-PR lock is not acquired (FinalCheckLockedError) or the strict review read fails: the gate raises and posts nothing (final_check_store.py, pr_review.py _final_check_gate docstring). The new table stops at a person (D-5)."}
       HOLD: {pending: "COMMENT hold at the cap, head unchanged since an RC (pr_review.py L4163-4170): waits for a fix push; not in the msg-14286 request. Destination undecided; until decided it falls to T-UNKNOWN (D-5)", note: "carries no fc marker and the sidecar holds no claim for the PR (a claim for any head of the PR takes decide_state off ENTRY), which is how a reader tells it from ESCALATE."}
@@ -641,7 +661,7 @@ old_rule_map:
     note: "no row yet (turn C9 draft, proposer to confirm): its inputs are author + body line + local state, and D-3 admits none of the first two. Until a structured continuation record exists, a CONTINUE head falls to T-UNKNOWN (fail-closed; today: ADMIT -> implementer). Expected D-6 replay difference: new_table_gap."
     switch_blocker: SC-1  # provisional mapping for S0 only; release state lives in evidence.yaml SC-1 (msg-14089, msg-14094)
   OLD-STOP-DONE:
-    maps_to: [T-POST-MERGE-DONE]
+    maps_to: [T-POST-MERGE-DONE, T-UNKNOWN]  # T-UNKNOWN added turn C23 (msg-14380): the no-PR case below
     partial: true  # a thread with no PR that finishes has no row yet (msg-14100)
     note: "T-POST-MERGE-DONE for PR threads (input EV-MAGICKIT-RESULT, turn C9). The `STOP: done` body line is retired as an input (D-3). A thread with no PR that finishes has no row yet: it falls to T-UNKNOWN (fail-closed)."
   OLD-BLOCKED-ON:
