@@ -116,7 +116,7 @@ from ..gate_admission import (
 from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
-from ..identity.claim_gate import ClaimDecision, IdentityClaimGate
+from ..identity.claim_gate import ClaimDecision, HeldClaim, IdentityClaimGate, NotStartedProof
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..lexora.hold import NaysayerBackendHeld
@@ -1149,6 +1149,9 @@ class Conductor:
         self._identity_claim_gate = identity_claim_gate
         self._identity_claim_executor = identity_claim_executor
         self._board_claims: dict[str, SessionClaim] = {}
+        # T48 increment A1: every identity claim taken in this run, by request id, with the
+        # proof (if any) that nothing started under it. Read at run end (increment A2).
+        self._held_claims: dict[str, HeldClaim] = {}
         # Identities whose spawn was refused before start on its first attempt: no process was
         # ever started under that claim, so its row can be ended without exit evidence.
         self._board_refused: set[str] = set()
@@ -5676,6 +5679,12 @@ class Conductor:
             )
             if not decision.may_spawn:
                 return SpawnClaimRefused(claim=None, identity_decision=decision)
+            held_claim: HeldClaim | None = None
+            if decision.request is not None:
+                held_claim = HeldClaim(decision=decision)
+                self._held_claims[decision.request.request_id] = held_claim
+        else:
+            held_claim = None
         board_dispatcher = self._board_dispatcher
         if (
             self._session_board is not None
@@ -5684,6 +5693,8 @@ class Conductor:
         ):
             claim = await self._session_board.claim(self._thread_ref.thread_id, identity)
             if not claim.may_spawn:
+                if held_claim is not None:
+                    held_claim.not_started = NotStartedProof.BOARD_REFUSED
                 return SpawnClaimRefused(claim=claim)
             self._board_claims[identity] = claim
             self._board_refused.discard(identity)
@@ -5704,6 +5715,9 @@ class Conductor:
                     self._stop_slot.naysayer_held = held
                 raise
             except SpawnRefusedBeforeStart as refused:
+                if attempt == 1 and held_claim is not None:
+                    # First attempt: no earlier timeout, so no process exists under this claim.
+                    held_claim.not_started = NotStartedProof.REFUSED_BEFORE_START
                 if attempt == 1 and identity in self._board_claims:
                     # No earlier attempt of this claim timed out, so no process exists under it.
                     self._board_refused.add(identity)
