@@ -209,6 +209,10 @@ def test_relay_without_retry_free_path_is_reference_only() -> None:
     "patch",
     [
         {"stop_row_v": 1},
+        {"stop_row_v": []},
+        {"stop_row_v": {}},
+        {"stop_row_v": True},
+        {"stop_row_v": "3"},
         {"kind": "turn"},
         {"origin_missing_reason": "origin_unavailable", "origin_msg_id": None},
         {"max_seq": "3"},
@@ -417,3 +421,31 @@ def test_record_to_verdict_case_folded_implementer() -> None:
 
 def test_roleless_authors_are_the_code_constants() -> None:
     assert frozenset({"conductor-relay", "pr-gate-relay", "human"}) == ROLELESS_AUTHORS
+
+
+def test_empty_roster_is_no_roster() -> None:
+    # PR #771 gate obj 1: an empty roster is recorded like no roster (key left out), so a
+    # role-less relay is role_unknown, not absent.
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, NOTICE), roster={})
+    assert all("roster_role" not in post for post in row["posts_after_origin"])
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.UNDETERMINABLE,
+        "role_unknown",
+    )
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.UNDETERMINABLE, "role_unknown")
+
+
+def test_roster_implementer_overrides_conflicting_declared_role() -> None:
+    # PR #771 gate obj 3: a post declaring proposer whose author is the roster's implementer is
+    # an implementer post (the roster check precedes the string-role shortcut).
+    r = _go()
+    row = _row(r, _msgs(*BASE, GO, (STOP, "Heisenberg", "proposer")))
+    assert row["posts_after_origin"][-1]["roster_role"] == "implementer"
+    assert thread_side(row, roleless_authors=ROLELESS_AUTHORS) == (
+        ThreadSide.PRESENT,
+        "implementer_post",
+    )
+    v = evaluate_stop(row, r.rows, source=PostSource.TURN_OUTPUT, roleless_authors=ROLELESS_AUTHORS)
+    assert (v.outcome, v.reason) == (Outcome.STRUCTURE_FAILS, "implementer_post")

@@ -284,7 +284,9 @@ def _post_entry(message: dict[str, Any], roster: Mapping[str, Any] | None) -> di
         "author": author,
         "role": message.get("role"),
     }
-    if roster is not None and isinstance(author, str):
+    # An empty roster is "no roster" (PR #771 gate obj 1): only a non-empty roster can say an
+    # author is not on it (tests/test_secretary_shadow_evaluate.py::test_empty_roster_is_no_roster).
+    if roster and isinstance(author, str):
         from ..conductor.core import roster_role
 
         found = roster_role(roster, author)
@@ -325,9 +327,9 @@ def stop_observation(
       (``::test_unordered_list_is_order_unverified``).
     * ``roster`` is the conductor's roster at the stop. With one, every post with a string author
       gets ``roster_role`` (its role there, matched as the conductor routes, or ``None``); with
-      ``None`` (no roster available) the key is left out
+      ``None`` or an empty roster (no roster available) the key is left out
       (``tests/test_secretary_shadow_evaluate.py::test_record_to_verdict_case_folded_implementer``
-      / ``::test_missing_roster_role_key_is_role_unknown``).
+      / ``::test_missing_roster_role_key_is_role_unknown`` / ``::test_empty_roster_is_no_roster``).
     """
     empty = dict(EMPTY_OBSERVATION)
     if messages is None:

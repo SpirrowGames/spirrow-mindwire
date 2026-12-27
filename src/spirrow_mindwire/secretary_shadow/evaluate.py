@@ -56,7 +56,9 @@ HUMAN_AUTHOR = "human"
 #: §2): the two relay constants and the human. Code constants, not configuration.
 ROLELESS_AUTHORS: frozenset[str] = frozenset({CONDUCTOR_RELAY_AUTHOR, RELAY_AUTHOR, HUMAN_AUTHOR})
 #: R-stop versions this evaluator reads; v2 has no ``roster_role``.
-_READABLE_ROW_V = frozenset({2, STOP_ROW_V})
+#: A tuple, not a set: membership must not hash a malformed JSON value such as ``[]``
+#: (PR #771 gate obj 2; ``::test_missing_or_old_inputs_are_undeterminable``).
+_READABLE_ROW_V: tuple[int, ...] = (2, STOP_ROW_V)
 
 
 class ThreadSide(StrEnum):
@@ -180,6 +182,11 @@ def thread_side(
     return ThreadSide.ABSENT, "no_implementer_post"
 
 
+def _readable_row_v(value: Any) -> bool:
+    """True only for an ``int`` (not ``bool``) version this evaluator reads."""
+    return isinstance(value, int) and not isinstance(value, bool) and value in _READABLE_ROW_V
+
+
 def evaluate_stop(
     row: dict[str, Any],
     turn_rows: Iterable[dict[str, Any]],
@@ -202,7 +209,7 @@ def evaluate_stop(
     4. ``reference_only`` for D-2 without a retry-free relay path, ``structure_holds`` only on
        an explicit ``not_launched`` window, and any other window verdict is undeterminable.
     """
-    if row.get("kind") != "stop" or row.get("stop_row_v") not in _READABLE_ROW_V:
+    if row.get("kind") != "stop" or not _readable_row_v(row.get("stop_row_v")):
         return _undet("stop_row_v_unsupported")
     if row.get("origin_missing_reason") is not None or not isinstance(
         row.get("origin_msg_id"), str
