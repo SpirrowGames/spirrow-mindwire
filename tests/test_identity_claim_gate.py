@@ -19,7 +19,9 @@ from spirrow_mindwire.identity.claim_gate import (
     IdentityClaimGate,
     IdentityClaimStore,
     NoticeKind,
+    NotStartedProof,
     Phase,
+    held_notice_kind,
     release_notice,
 )
 
@@ -381,3 +383,26 @@ def test_loop_builds_no_gate_regardless_of_switch(tmp_path: Path, enabled: bool)
 
     # gate #759 obj 1-3/5 (fix_cut): the switch cannot enable the incomplete wiring.
     assert build_identity_claim_gate(settings, _Mcp()) is None
+
+
+@pytest.mark.parametrize(
+    ("proof", "exit_confirmed", "expected"),
+    [
+        (NotStartedProof.BOARD_REFUSED, None, NoticeKind.NOT_STARTED),
+        (NotStartedProof.REFUSED_BEFORE_START, None, NoticeKind.NOT_STARTED),
+        (NotStartedProof.REFUSED_BEFORE_START, False, NoticeKind.NOT_STARTED),
+        (None, True, NoticeKind.EXIT_CONFIRMED),
+        (None, False, NoticeKind.EXIT_UNCONFIRMED),
+        # No session and no proof (start state unknown) is never "not started" (msg-14215 obj 1).
+        (None, None, NoticeKind.EXIT_UNCONFIRMED),
+    ],
+)
+def test_held_notice_kind_boundaries(
+    proof: NotStartedProof | None, exit_confirmed: bool | None, expected: NoticeKind
+) -> None:
+    assert held_notice_kind(not_started=proof, exit_confirmed=exit_confirmed) is expected
+
+
+@pytest.mark.parametrize("truthy", [1, "true", "yes"])
+def test_held_notice_kind_needs_exact_true(truthy: Any) -> None:
+    assert held_notice_kind(not_started=None, exit_confirmed=truthy) is NoticeKind.EXIT_UNCONFIRMED

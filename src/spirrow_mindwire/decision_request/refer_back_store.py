@@ -23,15 +23,18 @@ A ``post()`` error does not update the reservation (rev.2, Obj-28-2 cut): the ro
 stays as committed by R4 and the S1-S3 lookups and the deadline settle it. The
 driver never writes ``send_failed`` itself.
 
-Nothing in ``src/`` or ``deploy/`` calls this module yet; PR-C connects it.
+PR-C (rev.5, msg-14333) adds the ``project`` / ``thread_id`` columns, ``list_by_state``
+and the ``recovery_records`` table; :mod:`spirrow_mindwire.decision_request.refer_back_tick`
+is the only caller.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from spirrow_mindwire.decision_request.refer_back import (
     Observation,
@@ -52,9 +55,58 @@ CREATE TABLE IF NOT EXISTS reservations (
     state TEXT NOT NULL,
     passed_sending INTEGER NOT NULL,
     release_reason TEXT,
-    row TEXT
+    row TEXT,
+    project TEXT,
+    thread_id TEXT
+);
+CREATE TABLE IF NOT EXISTS recovery_records (
+    project TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    head_msg_id TEXT NOT NULL,
+    recovery_class TEXT NOT NULL,
+    recovery_detail TEXT NOT NULL,
+    cleared_reason TEXT,
+    PRIMARY KEY (project, thread_id, head_msg_id)
 )
 """
+
+_RESERVATION_COLUMNS = (
+    "id",
+    "origin_head",
+    "created_tick",
+    "state",
+    "passed_sending",
+    "release_reason",
+    "row",
+    "project",
+    "thread_id",
+)
+
+CLEAR_REASONS = frozenset({"head_moved", "recovered_ok"})
+"""The only two ways a recovery record is cleared (rev.5 conditions, PR-C rev.2 §2)."""
+
+
+class StoreSchemaError(RuntimeError):
+    """The database holds a ``reservations`` table without the PR-C columns.
+
+    ``CREATE TABLE IF NOT EXISTS`` does not add columns to an existing table, so a file
+    created by the PR-B schema is refused rather than read wrongly (Einstein round 34,
+    Obj-34-1; pinned by
+    ``tests/test_refer_back_tick.py::test_old_schema_database_is_refused``). The file is
+    not deleted or altered.
+    """
+
+
+@dataclass(frozen=True)
+class RecoveryRecord:
+    """One recovery record, keyed by (project, thread_id, head_msg_id)."""
+
+    project: str
+    thread_id: str
+    head_msg_id: str
+    recovery_class: str
+    recovery_detail: str
+    cleared_reason: str | None = None
 
 
 class ReservationNotFoundError(LookupError):
@@ -117,11 +169,18 @@ class ReservationStore:
         conn = sqlite3.connect(self.path, isolation_level=None, timeout=self.busy_timeout_ms / 1000)
         try:
             conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+            # Checked before any PRAGMA that writes or any DDL, so a refused file keeps
+            # its schema and journal mode (pinned by
+            # tests/test_refer_back_tick.py::test_old_schema_database_is_refused).
+            have = {r[1] for r in conn.execute("PRAGMA table_info(reservations)")}
+            missing = [c for c in _RESERVATION_COLUMNS if c not in have]
+            if have and missing:
+                raise StoreSchemaError(f"reservations table lacks columns {missing}")
             mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             if str(mode).lower() != "wal":
                 raise sqlite3.OperationalError(f"journal_mode is {mode!r}, not 'wal'")
             conn.execute("PRAGMA synchronous=FULL")
-            conn.execute(_SCHEMA)
+            conn.executescript(_SCHEMA)
         except BaseException:
             conn.close()
             raise
@@ -133,7 +192,8 @@ class ReservationStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
-                    "INSERT INTO reservations VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    f"INSERT INTO reservations ({', '.join(_RESERVATION_COLUMNS)})"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         res.reservation_id,
                         res.origin_head,
@@ -142,6 +202,8 @@ class ReservationStore:
                         int(res.passed_sending),
                         res.release_reason,
                         res.row,
+                        res.project,
+                        res.thread_id,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -158,15 +220,108 @@ class ReservationStore:
         finally:
             conn.close()
 
+    def list_by_state(self, states: Iterable[PostState]) -> list[Reservation]:
+        """Every reservation whose state is in ``states``, ordered by id; a plain read."""
+        wanted = sorted({PostState(s).value for s in states})
+        if not wanted:
+            return []
+        conn = self.connect()
+        try:
+            marks = ", ".join("?" for _ in wanted)
+            rows = conn.execute(
+                f"SELECT {', '.join(_RESERVATION_COLUMNS)} FROM reservations"
+                f" WHERE state IN ({marks}) ORDER BY id",
+                wanted,
+            ).fetchall()
+        finally:
+            conn.close()
+        return [_from_row(r) for r in rows]
+
+    def ensure_recovery(self, record: RecoveryRecord) -> bool:
+        """Write ``record`` unless a row for its key exists; True when it was written.
+
+        A key that was cleared keeps its row (``cleared_reason`` set), so a later repair
+        cannot bring it back (pinned by
+        ``tests/test_refer_back_tick.py::test_cleared_record_is_not_restored``).
+        """
+        return self._write_one(
+            "INSERT OR IGNORE INTO recovery_records (project, thread_id, head_msg_id,"
+            " recovery_class, recovery_detail, cleared_reason) VALUES (?, ?, ?, ?, ?, NULL)",
+            (
+                record.project,
+                record.thread_id,
+                record.head_msg_id,
+                record.recovery_class,
+                record.recovery_detail,
+            ),
+        )
+
+    def clear_recovery(self, project: str, thread_id: str, head_msg_id: str, reason: str) -> bool:
+        """Mark the key cleared for one of :data:`CLEAR_REASONS`; True when it changed.
+
+        A key with no row gets a cleared row, so a repair after the clearing does not
+        create it.
+        """
+        if reason not in CLEAR_REASONS:
+            raise ValueError(f"unknown clear reason {reason!r}")
+        return self._write_one(
+            "INSERT INTO recovery_records (project, thread_id, head_msg_id, recovery_class,"
+            " recovery_detail, cleared_reason) VALUES (?, ?, ?, '', '', ?)"
+            " ON CONFLICT (project, thread_id, head_msg_id) DO UPDATE"
+            " SET cleared_reason=excluded.cleared_reason WHERE cleared_reason IS NULL",
+            (project, thread_id, head_msg_id, reason),
+        )
+
+    def recovery_keys(self) -> set[tuple[str, str, str]]:
+        """Every recovery key with a row, active or cleared; a plain read."""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT project, thread_id, head_msg_id FROM recovery_records"
+            ).fetchall()
+        finally:
+            conn.close()
+        return {(str(a), str(b), str(c)) for a, b, c in rows}
+
+    def active_recovery(self) -> list[RecoveryRecord]:
+        """The records not cleared: the source the material and annotations rebuild from."""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT project, thread_id, head_msg_id, recovery_class, recovery_detail,"
+                " cleared_reason FROM recovery_records WHERE cleared_reason IS NULL"
+                " ORDER BY project, thread_id, head_msg_id"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [RecoveryRecord(*r) for r in rows]
+
+    def _write_one(self, sql: str, params: tuple[object, ...]) -> bool:
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = conn.execute(sql, params).rowcount
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+        return changed == 1
+
 
 def _read(conn: sqlite3.Connection, reservation_id: str) -> Reservation | None:
     row = conn.execute(
-        "SELECT id, origin_head, created_tick, state, passed_sending, release_reason, row"
-        " FROM reservations WHERE id=?",
+        f"SELECT {', '.join(_RESERVATION_COLUMNS)} FROM reservations WHERE id=?",
         (reservation_id,),
     ).fetchone()
     if row is None:
         return None
+    return _from_row(row)
+
+
+def _from_row(row: tuple[Any, ...]) -> Reservation:
     return Reservation(
         reservation_id=row[0],
         origin_head=row[1],
@@ -175,6 +330,8 @@ def _read(conn: sqlite3.Connection, reservation_id: str) -> Reservation | None:
         passed_sending=bool(row[4]),
         release_reason=row[5],
         row=row[6],
+        project=row[7],
+        thread_id=row[8],
     )
 
 
@@ -253,10 +410,13 @@ def advance(
 
 __all__ = [
     "BUSY_TIMEOUT_MS",
+    "CLEAR_REASONS",
     "Advanced",
     "Busy",
+    "RecoveryRecord",
     "ReferPostError",
     "ReservationNotFoundError",
     "ReservationStore",
+    "StoreSchemaError",
     "advance",
 ]
