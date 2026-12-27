@@ -1,0 +1,98 @@
+"""Run-end notice for identity claims held in a run: where it goes and what it says (T48 A2a).
+
+Pure functions only; the conductor wiring that calls them at run end is increment A2b.
+
+Design: T48 msg-14601 (Bohr, rules 1-3), Einstein's go that answered it (advisories 1-2).
+
+- :func:`run_end_route` decides POST or LOG from the run's last role post. A post is allowed only
+  when that post is still the newest message of the thread and its last control line hands to a
+  participant or to ``pr-review``. Everything else is LOG, so a Tier-C ask, a ``HUMAN-TASK:``, a
+  ``BLOCKED-ON:`` wait, a ``STOP:`` line, a control post written after it (a guard relay), or a
+  run with no role post at all is never overwritten. Pinned by
+  ``tests/test_held_claim_notice.py::test_run_end_route`` and, per protected prefix next to an
+  otherwise eligible handoff, by
+  ``tests/test_held_claim_notice.py::test_each_protected_prefix_overrides_participant_handoff``.
+- :func:`render_held_claims_notice` puts every held claim of the run in one post, quotes the
+  original control line inside a sentence (never at the start of a line) and ends on
+  ``HUMAN-TASK:`` / ``TIER-C-CHECK: none`` / ``NEXT: human``. Pinned by
+  ``tests/test_held_claim_notice.py::test_notice_ends_on_human_task_and_quotes_handoff_inline``.
+- The claim inputs of both functions are :class:`NoticeKind` values only, so no claim record and
+  no ``request_id`` / ``claim_id`` of a claim reaches the notice or the log line. The notice also
+  quotes the role post's last ``NEXT:`` line; text that line itself carries is not filtered.
+  Pinned by ``tests/test_held_claim_notice.py::test_notice_and_log_carry_no_ids``.
+- The quoted ``NEXT:`` line is the last one in the post, the same occurrence
+  :func:`parse_next_token` routes on. Pinned by
+  ``tests/test_held_claim_notice.py::test_quoted_handoff_matches_parse_next_token_on_multiple_next_lines``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Sequence
+from enum import StrEnum
+
+from ..identity.claim_gate import NoticeKind
+from .handoff import HUMAN_TOKEN, parse_next_token
+
+
+class NoticeRoute(StrEnum):
+    """Where the run-end notice goes."""
+
+    POST = "post"
+    LOG = "log"
+
+
+# A post carrying any of these is a human decision, hand work, a wait or a stop: kept as the
+# newest message, so the notice goes to the log only (msg-14601 rule 2).
+_KEEP_PREFIXES = ("TIER-C:", "ASK:", "HUMAN-TASK:", "BLOCKED-ON:", "STOP:")
+_NEXT_LINE = re.compile(r"^NEXT:.*$", re.MULTILINE)
+
+_KIND_TEXT = {
+    NoticeKind.NOT_STARTED: "未起動: この claim の下では何も起動していない",
+    NoticeKind.EXIT_CONFIRMED: "終了確認済み: adapter が終了を確認した",
+    NoticeKind.EXIT_UNCONFIRMED: "終了未確認: 実行全体が止まったことを確かめるまで解放しない",
+}
+
+
+def _last_next_line(body: str) -> str | None:
+    lines = _NEXT_LINE.findall(body)
+    return lines[-1].strip() if lines else None
+
+
+def run_end_route(*, last_role_post: str | None, role_post_is_latest: bool) -> NoticeRoute:
+    """POST only when the run's last role post is the newest message and hands to a participant
+    or ``pr-review``; LOG otherwise (msg-14601 rules 1-2; Einstein's go on it, advisory 1)."""
+    if last_role_post is None or not role_post_is_latest:
+        return NoticeRoute.LOG
+    for line in last_role_post.splitlines():
+        if line.strip().startswith(_KEEP_PREFIXES):
+            return NoticeRoute.LOG
+    token = parse_next_token(last_role_post)
+    if token is None or token in (HUMAN_TOKEN, "none"):
+        return NoticeRoute.LOG
+    return NoticeRoute.POST
+
+
+def render_held_claims_notice(kinds: Sequence[NoticeKind], *, last_role_post: str) -> str:
+    """One post for every held claim of the run (msg-14601 rule 3). Call only on POST."""
+    original = _last_next_line(last_role_post) or ""
+    items = "\n".join(f"- {_KIND_TEXT[k]}" for k in kinds)
+    return (
+        "Conductor notice — identity claim held at run end\n\n"
+        f"この run では identity claim を {len(kinds)} 件取り、run の終わりにまだ残っています。\n\n"
+        f"{items}\n\n"
+        f"この run の最後の handoff は `{original}` でした。"
+        "claim を片付けたら、そこから再開してください。\n\n"
+        "HUMAN-TASK: この run の identity claim を確かめ、解放してよいものを解放してから、"
+        "上に書いた handoff からスレッドを再開する\n"
+        "TIER-C-CHECK: none\n"
+        f"NEXT: {HUMAN_TOKEN}"
+    )
+
+
+def held_claims_log_line(kinds: Sequence[NoticeKind]) -> str:
+    """The one log line that stands in for the notice. Counts per kind only, no IDs."""
+    counts = Counter(kinds)
+    parts = " ".join(f"{k.value}={counts.get(k, 0)}" for k in NoticeKind)
+    return f"identity_claim.held_at_run_end {parts}"
