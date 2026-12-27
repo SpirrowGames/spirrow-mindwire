@@ -92,7 +92,7 @@ function New-InflightSentinelRow {
 # of <dir>/conductor-inflight.lock, retried until $TimeoutMs. Returns the open stream, or $null on
 # timeout. The OS releases it if the process dies; the lock file is never deleted.
 # Pinned by tests/Test-HoldAckViaPark.ps1 ("held writer lock: update refused, file unchanged") and
-# tests/test_executor_inflight_lock.py::test_python_holder_blocks_the_sweep_writer.
+# tests/test_executor_inflight_lock_core.py::test_python_holder_blocks_the_sweep_writer.
 function Open-InflightWriterLock {
     param([Parameter(Mandatory)][string]$Path, [int]$TimeoutMs = 10000)
     $dir = Split-Path -Parent $Path

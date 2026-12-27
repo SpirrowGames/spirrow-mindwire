@@ -101,6 +101,28 @@ def test_failed_save_leaves_previous_file(tmp_path: Path, monkeypatch: pytest.Mo
         led.add(D2)
     assert led.path.read_text(encoding="utf-8") == before
     assert led.load() == [D1]
+    # PR #776 gate round 1, objection 4: the failed writer's temp file is not left behind
+    assert sorted(p.name for p in tmp_path.iterdir() if ".tmp-" in p.name) == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        RemoteDispatch("r9", "", "T-a"),
+        RemoteDispatch("", "e", "T-a"),
+        RemoteDispatch("r9", "e", ""),
+        RemoteDispatch("r9", "e", "T-a", project=""),
+    ],
+)
+def test_invalid_entry_is_refused_and_ledger_kept(tmp_path: Path, bad: RemoteDispatch) -> None:
+    """PR #776 gate round 1, objection 1: an add that succeeds never makes the next load fail."""
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(D1)
+    before = led.path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        led.add(bad)
+    assert led.path.read_text(encoding="utf-8") == before
+    assert led.load() == [D1]
 
 
 def test_stop_reason_spelling() -> None:
@@ -123,3 +145,25 @@ def test_duplicate_members_are_unreadable(tmp_path: Path, text: str) -> None:
     (tmp_path / rdl.LEDGER_FILENAME).write_text(text, encoding="utf-8")
     with pytest.raises(RemoteLedgerUnreadableError):
         RemoteDispatchLedger(tmp_path).load()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        RemoteDispatch("\ud83d\ude00", "e", "T-b"),
+        RemoteDispatch("\ud83d", "e", "T-b"),
+        RemoteDispatch("r9", "e\udc00", "T-b"),
+        RemoteDispatch("r9", "e", "T-b", request_id="\ud800"),
+        RemoteDispatch("r9", "e", "T-b", project="p\udfff"),
+    ],
+)
+def test_surrogate_field_is_refused(tmp_path: Path, bad: RemoteDispatch) -> None:
+    """PR #776 gate round 2, objection 1: "\U0001f600" and its surrogate pair are written the
+    same in JSON, so a surrogate is refused and the ledger stays readable and unchanged."""
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(RemoteDispatch("\U0001f600", "e", "T-a"))
+    before = led.path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        led.add(bad)
+    assert led.path.read_text(encoding="utf-8") == before
+    assert [d.run_id for d in led.load()] == ["\U0001f600"]

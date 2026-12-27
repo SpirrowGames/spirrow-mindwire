@@ -1,11 +1,13 @@
-"""PR #761 gate round 1, objection 4: one writer at a time (dispatch, recovery, sweep)."""
+"""PR #761 gate round 1, objection 4: one writer at a time (dispatch, recovery).
+
+The lock on its own, the direct ledger add/remove race and the sweep's PowerShell writer are
+pinned in ``tests/test_executor_inflight_lock_core.py``.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -21,11 +23,9 @@ from spirrow_mindwire.executor_pool.recover_verdict import CONDUCTOR_INFLIGHT_FI
 from spirrow_mindwire.executor_pool.remote import RequestRow
 from spirrow_mindwire.executor_pool.remote_dispatch import record_dispatch
 from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
-    RemoteDispatch,
     RemoteDispatchLedger,
 )
 
-REPO = Path(__file__).resolve().parent.parent
 EXECUTOR = "sg-proof-dev-01"
 
 
@@ -85,40 +85,3 @@ class _NotOthers:
         if request_id != "run-0":
             return None
         return RequestRow("run-0", "completed", state="done", completion_auth="token")
-
-
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
-def test_python_holder_blocks_the_sweep_writer(tmp_path: Path) -> None:
-    path = tmp_path / CONDUCTOR_INFLIGHT_FILENAME
-    path.write_text("{}", encoding="utf-8")
-    lib = (REPO / "deploy" / "lib" / "InflightLedger.ps1").as_posix()
-    script = (
-        f". '{lib}'; $r = Update-InflightLedger -Path '{path.as_posix()}' -NowIso "
-        "'2026-12-26T00:00:00Z' -LockTimeoutMs 300 -Mutate { param($rows) "
-        "$rows['x'] = [ordered]@{ project = 'p' } }; if ($r.ok) { exit 0 } else { exit 9 }"
-    )
-    with inflight_lock(tmp_path):
-        held = subprocess.run(["pwsh", "-NoProfile", "-Command", script], check=False)
-    assert held.returncode == 9
-    assert path.read_text(encoding="utf-8") == "{}"
-    free = subprocess.run(["pwsh", "-NoProfile", "-Command", script], check=False)
-    assert free.returncode == 0
-    assert "x" in _inflight(tmp_path)
-
-
-def test_concurrent_direct_ledger_mutations_lose_nothing(tmp_path: Path) -> None:
-    """PR #761 gate round 2, obj 5: the public add/remove take the writer lock themselves."""
-    ledger = RemoteDispatchLedger(tmp_path)
-    ledger.add(RemoteDispatch("run-0", EXECUTOR, "T-0", "req-0"))
-    threads = [
-        threading.Thread(
-            target=lambda n=n: ledger.add(RemoteDispatch(f"run-{n}", EXECUTOR, f"T-{n}", None))
-        )
-        for n in range(1, 21)
-    ]
-    threads.append(threading.Thread(target=lambda: ledger.remove("run-0")))
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert {d.run_id for d in ledger.load()} == {f"run-{n}" for n in range(1, 21)}

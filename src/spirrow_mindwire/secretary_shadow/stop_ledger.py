@@ -16,6 +16,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -30,7 +31,11 @@ _log = logging.getLogger(__name__)
 #: (``ask_score`` is the one source). The producer of this version has no S2 switch, so
 #: ``s2_applied`` is always ``false``; the PR that brings S2 bumps this version and wires
 #: ``s2_applied`` to the switch itself. A row of an older version is not filled in later.
-STOP_ROW_V = 2
+#: v3 (Bohr msg-14413 §1, msg-14415): each ``posts_after_origin`` entry may carry
+#: ``roster_role`` — the role the post's author had in the conductor's roster when the stop was
+#: observed (``null`` when the roster was read and the author is not on it). The key is left out
+#: when no roster was available or the author is not a string, never filled from an empty roster.
+STOP_ROW_V = 3
 STOP_LEDGER_FILENAME = "stop_ledger.jsonl"
 #: ``origin_missing_reason`` when the stop's ``last_msg_id`` is neither the head saved this round
 #: nor a post the conductor made in this round, or that head cannot be hashed (msg-13483 §2,
@@ -272,6 +277,23 @@ def _hits_common_exclusion(body: str) -> bool:
     return any(re.match(_SECURITY_BASIS_RE, line, re.IGNORECASE) for line in body.splitlines())
 
 
+def _post_entry(message: dict[str, Any], roster: Mapping[str, Any] | None) -> dict[str, Any]:
+    author = message.get("author")
+    entry: dict[str, Any] = {
+        "msg_id": str(message.get("msg_id", "")),
+        "author": author,
+        "role": message.get("role"),
+    }
+    # An empty roster is "no roster" (PR #771 gate obj 1): only a non-empty roster can say an
+    # author is not on it (tests/test_secretary_shadow_evaluate.py::test_empty_roster_is_no_roster).
+    if roster and isinstance(author, str):
+        from ..conductor.core import roster_role
+
+        found = roster_role(roster, author)
+        entry["roster_role"] = None if found is None else str(getattr(found, "value", found))
+    return entry
+
+
 def stop_observation(
     messages: list[dict[str, Any]] | None,
     *,
@@ -281,8 +303,9 @@ def stop_observation(
     origin_sha256: str | None,
     stop_msg_id: str | None,
     read_at: str | None,
+    roster: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The R-stop v2 fields computed from the one re-read made after the stop (msg-13890 §1).
+    """The R-stop v3 fields computed from the one re-read made after the stop (msg-13890 §1).
 
     Only results and ids are returned, never message text
     (``tests/test_secretary_shadow_stop_observation.py::test_no_body_fragment_in_row``).
@@ -302,6 +325,11 @@ def stop_observation(
       trailing numbers (``msg-<n>``) of the list are not strictly increasing: the server's ordering
       guarantee is not readable from this repository, so the order is checked, not assumed
       (``::test_unordered_list_is_order_unverified``).
+    * ``roster`` is the conductor's roster at the stop. With one, every post with a string author
+      gets ``roster_role`` (its role there, matched as the conductor routes, or ``None``); with
+      ``None`` or an empty roster (no roster available) the key is left out
+      (``tests/test_secretary_shadow_evaluate.py::test_record_to_verdict_case_folded_implementer``
+      / ``::test_missing_roster_role_key_is_role_unknown`` / ``::test_empty_roster_is_no_roster``).
     """
     empty = dict(EMPTY_OBSERVATION)
     if messages is None:
@@ -355,12 +383,7 @@ def stop_observation(
         "common_exclusion_hit": bool(hit_ids),
         "exclusion_hit_ids": hit_ids,
         "posts_after_origin": [
-            {
-                "msg_id": str(m.get("msg_id", "")),
-                "author": m.get("author"),
-                "role": m.get("role"),
-            }
-            for m in messages[origin_at + 1 : boundary_at + 1]
+            _post_entry(m, roster) for m in messages[origin_at + 1 : boundary_at + 1]
         ],
         "after_stop_count": len(messages) - (boundary_at + 1),
     }
