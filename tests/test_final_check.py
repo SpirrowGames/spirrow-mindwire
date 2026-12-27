@@ -428,13 +428,43 @@ def test_delta_refusals(over: dict[str, Any], reason: str) -> None:
     assert got is not None and got[0] == reason
 
 
-def test_delta_base_moved_wins_even_when_files_examined() -> None:
-    # Einstein round 5 B3: base-derived and PR changes in the same file — a moved base never
-    # reaches the automatic judgement, however the files line up.
-    got = fc.check_delta(
-        _facts(now_merge_base="d" * 40), interdiff_text="diff", examined=frozenset({"a.py"})
+def test_delta_base_moved_without_ancestry_is_base_moved() -> None:
+    # Einstein round 5 B3 / v13 §1: a moved base reaches the automatic judgement only when the
+    # old merge-base is shown to be an ancestor of the new one, however the files line up.
+    for advanced in (None, False):
+        got = fc.check_delta(
+            _facts(now_merge_base="d" * 40, base_advanced=advanced),
+            interdiff_text="diff",
+            examined=frozenset({"a.py"}),
+        )
+        assert got is not None and got[0] == fc.R_BASE_MOVED
+
+
+def test_delta_advanced_base_with_built_interdiff_is_judgeable() -> None:
+    # v13 §1: L...H also holds the base's own changes (b.py), which the same-base-only
+    # ``L...H ⊆ examined`` check would refuse.
+    facts = _facts(
+        now_merge_base="d" * 40, base_advanced=True, range_files=frozenset({"a.py", "b.py"})
     )
-    assert got is not None and got[0] == fc.R_BASE_MOVED
+    assert fc.check_delta(facts, interdiff_text="diff", examined=frozenset({"a.py"})) is None
+
+
+def test_delta_advanced_base_conflict_names_the_builder_reason() -> None:
+    facts = _facts(now_merge_base="d" * 40, base_advanced=True)
+    got = fc.check_delta(
+        facts,
+        interdiff_text=None,
+        examined=frozenset(),
+        interdiff_reason="patch-does-not-apply (a.py)",
+    )
+    assert got == (fc.R_DELTA_UNREADABLE, "interdiff not built: patch-does-not-apply (a.py)")
+
+
+def test_delta_advanced_base_still_needs_complete_lists_and_no_binary() -> None:
+    for over in ({"lists_complete": False}, {"special_changes": ("m.uasset",)}):
+        facts = _facts(now_merge_base="d" * 40, base_advanced=True, **over)
+        got = fc.check_delta(facts, interdiff_text="diff", examined=frozenset({"a.py"}))
+        assert got is not None and got[0] == fc.R_DELTA_UNREADABLE
 
 
 def test_delta_unbuilt_interdiff_refused() -> None:

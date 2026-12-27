@@ -116,6 +116,7 @@ from .final_check_material import (
     build_prompt,
     ledger_refusal,
     open_objection_set,
+    prompt_size_summary,
     split_hunks,
 )
 from .final_check_store import FinalCheckStore
@@ -126,7 +127,7 @@ from .gate_input.capacity import (
     require_within_capacity,
 )
 from .gate_input.syntax_client import SyntaxUnitsClient
-from .interdiff import Interdiff, build_interdiff, special_changes_differ
+from .interdiff import Interdiff, build_interdiff, special_changes
 from .n3_routing import (
     N3Request,
     TierDecision,
@@ -3628,7 +3629,7 @@ class NaysayerPrReviewDriver:
         except GitHubHTTPError as exc:
             logger.warning("naysayer round: PR diffs unreadable for %s (%s)", pr.slug, exc)
             return fallback("compare unreadable")
-        special = special_changes_differ(then_diff, now_diff)
+        special = special_changes(then_diff, now_diff)
         if special:
             return fallback(f"file mode, type or binary change ({', '.join(special[:3])})")
 
@@ -4241,7 +4242,7 @@ class NaysayerPrReviewDriver:
             elif obj.obj_id in answers:
                 author = f"採用={answers[obj.obj_id].adoption}"
             else:
-                author = "回答なし"
+                author = "PR 本文に回答なし"
             facts[obj.obj_id] = f"gate: {gate_side} / author: {author}"
         try:
             ledger = build_ledger(
@@ -4258,15 +4259,34 @@ class NaysayerPrReviewDriver:
         assert ledger_text is not None
         text = interdiff.text if interdiff is not None else None
         examined = interdiff.examined if interdiff is not None else frozenset()
-        bad = check_delta(delta_facts, interdiff_text=text, examined=examined)
+        bad = check_delta(
+            delta_facts,
+            interdiff_text=text,
+            examined=examined,
+            interdiff_reason=interdiff.reason if interdiff is not None else "",
+        )
         if bad is not None:
             return Refused(bad[0], dict(facts, delta=bad[1]))
+        if delta_facts.prev_merge_base != delta_facts.now_merge_base:
+            old_mb = (delta_facts.prev_merge_base or "")[:12]
+            new_mb = (delta_facts.now_merge_base or "")[:12]
+            facts["base"] = (
+                f"{old_mb} -> {new_mb} (old merge-base is an ancestor of the new one;"
+                " L's change carried over by 3-way merge)"
+            )
         assert text is not None
         hunks, hunkless = split_hunks(text)
         if hunkless or not hunks:
             detail = f"no hunk: {', '.join(hunkless[:5])}" if hunkless else "no hunk"
             return Refused(FC_R_DELTA_UNREADABLE, dict(facts, delta=detail))
         prompt = build_prompt(
+            pr_slug=pr.slug,
+            ledger=ledger_text,
+            objections=oset.objections,
+            evidence=oset.evidence,
+            hunks=hunks,
+        )
+        facts["prompt bytes"] = prompt_size_summary(
             pr_slug=pr.slug,
             ledger=ledger_text,
             objections=oset.objections,
@@ -4293,11 +4313,20 @@ class NaysayerPrReviewDriver:
             range_files=frozenset(span.paths),
             special_changes=(),
         )
-        if facts.prev_merge_base != facts.now_merge_base or not facts.lists_complete:
+        if facts.prev_merge_base is None or facts.now_merge_base is None:
             return facts, None  # check_delta names the reason; nothing more is read
+        if facts.prev_merge_base != facts.now_merge_base:
+            advanced = await self._github.fetch_compare_status(
+                pr.owner, pr.repo, facts.prev_merge_base, facts.now_merge_base
+            )
+            facts = replace(facts, base_advanced=advanced == "ahead")
+            if not facts.base_advanced:
+                return facts, None
+        if not facts.lists_complete:
+            return facts, None
         then_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, last)
         now_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, head)
-        facts = replace(facts, special_changes=special_changes_differ(then_diff, now_diff))
+        facts = replace(facts, special_changes=special_changes(then_diff, now_diff))
 
         async def read_at(path: str, ref: str) -> str | None:
             return await self._github.fetch_file_at(pr, path=path, ref=ref)
@@ -4311,7 +4340,7 @@ class NaysayerPrReviewDriver:
             prev_paths=then.paths,
             now_paths=now.paths,
         )
-        return facts, (built if built.text is not None else None)
+        return facts, built
 
     async def _final_check_call(self, system_prompt: str, user_prompt: str) -> ModelReply:
         """One call to the naysayer tier, no retry, no fallback (msg-12781), and the backend that
