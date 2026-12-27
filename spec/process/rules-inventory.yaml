@@ -503,6 +503,31 @@ entries:
     incidents: []
     maps_to: null
 
+  - id: OLD-REVIEW-REQUEST-1D
+    source: >-
+      src/spirrow_mindwire/pr_event_advance/auto_gate/request.py (docstring table M1-M8, pure
+      half), src/spirrow_mindwire/pr_event_advance/auto_gate/request_runner.py (run_request_pass,
+      _handle, _judge_and_fire, _open, _post, _notice). Called from auto_gate/runner.py run_pass
+      before 1c's loop, on 1c's shared budget (added turn C29, msg-14555).
+    input_kind: [gh_fact, body_text, structured, author, next_line]
+    condition: >
+      An open listed PR whose requested_reviewers name the gate's review login (requests_gate).
+      In code order, first match wins: timeline read fails -> notice; no review_requested event
+      for the login -> notice; PR project unresolved -> wait (incomplete, under an hour from the
+      event) or notice; M1 requester a bot or the review login -> notice; M2 `Gate: hold` ->
+      notice; receiving thread `T-gate-request-<repo>-<n>` unreadable -> skip; M4 a relay
+      marker for this (repo, pr, event) -> noop; thread resolved -> notice; M6 daily cap ->
+      notice, tick slots out -> wait; M7 tail is someone else's turn -> wait, a person's turn ->
+      notice; M8 otherwise -> open the thread with the fire post or post into it. M3 (draft /
+      base / bot author) is deliberately not read.
+    outcome: >-
+      writes the fire post ending `NEXT: pr-review <ref>` into the PR's own receiving thread
+      (never the `Thread:` thread), or a PR comment notice, or nothing.
+    needs_human: >-
+      no (a member asked on GitHub; notices go to the PR)
+    incidents: []
+    maps_to: null
+
   - id: OLD-PARK-WAKE
     source: >-
       src/spirrow_mindwire/park_wake/decide.py (arms thread / pr / deploy / queue-empty)
