@@ -6,11 +6,13 @@ from dataclasses import dataclass
 
 from spirrow_mindwire.naysayer import final_check as fc
 from spirrow_mindwire.naysayer.final_check_material import (
+    FINAL_CHECK_INSTRUCTIONS,
     FINAL_CHECK_PROMPT_MAX_BYTES,
     PARTIAL_REVIEW_MARK,
     build_prompt,
     ledger_refusal,
     open_objection_set,
+    prompt_size_summary,
     split_hunks,
 )
 
@@ -87,3 +89,16 @@ def test_split_hunks_numbers_across_files() -> None:
     )
     hunks, _ = split_hunks(text)
     assert [r for r, _ in hunks] == ["H1", "H2", "H3"] and hunks[2][1].startswith("file: b")
+
+
+def test_prompt_size_summary_total_matches_budget_count() -> None:
+    """v12/v13 §2(b): the recorded total is the same count build_prompt compares to the cap."""
+    objs = [fc.OpenObjection("Obj-6-1", "m", "c")]
+    hunks = [("H1", "+あ"), ("H2", "-x")]
+    kw = {"pr_slug": "o/r#7", "ledger": "led", "objections": objs, "evidence": {"Obj-6-1": "e"}}
+    built = build_prompt(hunks=hunks, **kw)  # type: ignore[arg-type]
+    assert isinstance(built, tuple)
+    total = len(built[0].encode("utf-8")) + len(built[1].encode("utf-8"))
+    summary = prompt_size_summary(hunks=hunks, **kw)  # type: ignore[arg-type]
+    assert f"total={total} " in summary and "(n=2)" in summary and "ledger=3 " in summary
+    assert f"instructions={len(FINAL_CHECK_INSTRUCTIONS.encode())} " in summary
