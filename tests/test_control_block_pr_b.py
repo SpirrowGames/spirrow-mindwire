@@ -170,5 +170,9 @@ def test_head_handoff_logs_the_unreadable_field_with_its_msg_id(
     latest = {"msg_id": "msg-9", "author": "Bohr", "content": HUMAN_TASK, "tier_c": UNREADABLE[0]}
     with caplog.at_level(logging.ERROR):
         assert resolve_head_handoff(latest, {}).operator_fault is OperatorFault.TIER_C_CONFLICT
-    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    errors = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and r.name == "spirrow_mindwire.conductor.control_block"
+    ]
     assert errors and all("msg-9" in m and "<no msg_id>" not in m for m in errors)
