@@ -239,9 +239,14 @@ try {
     CheckTrue "lock: acquired" ($null -ne $m1)
     Exit-DaemonCheckoutLock $m1
     # Another process holds it and dies without releasing: we get it, flagged abandoned.
+    # Gate PR-b r2 #6: the holder signals once it owns the mutex; the test waits for that signal
+    # (bounded) instead of assuming a fixed startup delay.
+    $readyFile = Join-Path $root ('mutex-holder-' + [guid]::NewGuid().ToString('N') + '.ready')
     $holder = Start-Process pwsh -PassThru -ArgumentList @('-NoProfile', '-Command',
-        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Start-Sleep -Seconds 60")
-    Start-Sleep -Seconds 3
+        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Set-Content -LiteralPath '$readyFile' -Value ok; Start-Sleep -Seconds 60")
+    $swReady = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $readyFile) -and $swReady.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+    CheckTrue "lock fixture: the mutex holder signalled it owns the lock (within 60s)" (Test-Path -LiteralPath $readyFile)
     $busy = Enter-DaemonCheckoutLock -TimeoutMs 200 -Name $mutexName
     Check "lock: held elsewhere -> not acquired" $true ($null -eq $busy)
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'print(1)') -LockTimeoutMs 200 -MutexName $mutexName -Lister { @() }
@@ -403,6 +408,11 @@ try {
     Check "bounded: a hung process times out" $true $r.timedOut
     Check "bounded: the kill is confirmed" $true $r.killConfirmed
     Check "bounded: a clean timeout kill -> cleanup confirmed (gate PR-b r2 #3)" $true $r.cleanupConfirmed
+    # Gate PR-b r2 #3 / Einstein msg-14657 advisory 2: the decision itself, all four rows.
+    Check "cleanup decision: root exit confirmed, streams closed -> confirmed" $true (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $true -StreamsClosed $true)
+    Check "cleanup decision: root exit confirmed, a stream open -> unconfirmed" $false (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $true -StreamsClosed $false)
+    Check "cleanup decision: root exit NOT confirmed, streams closed -> unconfirmed" $false (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $false -StreamsClosed $true)
+    Check "cleanup decision: neither -> unconfirmed" $false (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $false -StreamsClosed $false)
     CheckTrue "bounded: timeout text claims root exit only, not a tree kill (gate PR-b r1 #5)" (("$($r.error)" -like '*root process exit confirmed*') -and ("$($r.error)" -notlike '*tree killed*')) $r.error
     # Gate PR-b r1 #8: output flushed before the hang is kept after the timeout kill.
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys, time; sys.stdout.write("before-hang"); sys.stdout.flush(); sys.stderr.write("diag"); sys.stderr.flush(); time.sleep(60)') `
@@ -450,9 +460,14 @@ try {
     Write-Host "deadline: one bound through startup (gate PR-b r1 #2)"
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'pass') -MutexName $mutexName -Lister $noList -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(-1))
     Check "deadline: already passed -> deadline-expired, nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
+    # Gate PR-b r2 #6: the holder signals once it owns the mutex; the test waits for that signal
+    # (bounded) instead of assuming a fixed startup delay.
+    $readyFile = Join-Path $root ('mutex-holder-' + [guid]::NewGuid().ToString('N') + '.ready')
     $holder = Start-Process pwsh -PassThru -ArgumentList @('-NoProfile', '-Command',
-        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Start-Sleep -Seconds 60")
-    Start-Sleep -Seconds 3
+        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Set-Content -LiteralPath '$readyFile' -Value ok; Start-Sleep -Seconds 60")
+    $swReady = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $readyFile) -and $swReady.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+    CheckTrue "lock fixture: the mutex holder signalled it owns the lock (within 60s)" (Test-Path -LiteralPath $readyFile)
     $swD = [System.Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 2 -LockTimeoutMs 30000 -MutexName $mutexName -Lister $noList
     $swD.Stop()
@@ -460,6 +475,19 @@ try {
     $null = $holder.WaitForExit(10000)
     Check "deadline: a 2s bound with the lock held elsewhere -> deadline-expired, timed out, not ok" 'deadline-expired|True|False' "$($r.status)|$($r.timedOut)|$($r.ok)"
     CheckTrue "deadline: ...returns within the bound, not the 30s lock timeout (< 10s)" ($swD.Elapsed.TotalSeconds -lt 10) "$($swD.Elapsed.TotalSeconds)s"
+    # Gate PR-b r2 #2: the deadline runs out DURING readiness and the check then fails. The result is
+    # deadline-expired, not not-ready, and the origin stage was offered no more than the remainder.
+    $realReady = (Get-Item function:Test-DaemonImportReady).ScriptBlock
+    $script:seenOriginMs = $null
+    function Test-DaemonImportReady { param($Layout, $ExpectedSha, $OriginTimeoutSeconds, $OriginTimeoutMs)
+        $script:seenOriginMs = $OriginTimeoutMs; Start-Sleep -Milliseconds 800
+        return New-DaemonCheck $false 'origin' 'origin probe failed: timed out' }
+    try {
+        $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'pass') -MutexName $mutexName -Lister $noList -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(400))
+    }
+    finally { Set-Item function:Test-DaemonImportReady -Value $realReady }
+    Check "deadline: expiry during readiness -> deadline-expired (not not-ready), nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
+    CheckTrue "deadline: expiry during readiness -> origin offered at most the remainder (<= 400ms, not 1s)" ($null -ne $script:seenOriginMs -and $script:seenOriginMs -le 400) "$($script:seenOriginMs)"
     # Release the abandoned mutex for the tests below.
     $ab = $false
     $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)

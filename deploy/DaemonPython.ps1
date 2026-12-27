@@ -275,12 +275,13 @@ function Test-DaemonOrigin {
     param(
         [Parameter(Mandatory)]$Layout,
         [Parameter(Mandatory)][string]$Sha,
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        [int]$TimeoutMs = 0
     )
     $expected = Join-Path (Join-Path $Layout.Src $DaemonPackageName) '__init__.py'
     $code = "import importlib.util as u; s = u.find_spec('$DaemonPackageName'); print('ORIGIN=' + str(s.origin if s else ''))"
     $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $Sha) + @('-c', $code)
-    $r = Invoke-DaemonProcessCaptured -FilePath $Layout.Python -Arguments $argv -WorkingDirectory $Layout.Checkout -TimeoutSeconds $TimeoutSeconds
+    $r = Invoke-DaemonProcessCaptured -FilePath $Layout.Python -Arguments $argv -WorkingDirectory $Layout.Checkout -TimeoutSeconds $TimeoutSeconds -TimeoutMs $TimeoutMs
     if (-not $r.Ok) { return New-DaemonCheck $false 'origin' "origin probe failed: $($r.Error)" }
     $line = @($r.Stdout -split "`r?`n" | Where-Object { $_.StartsWith('ORIGIN=') } | Select-Object -Last 1)
     $origin = if ($line.Count) { $line[0].Substring(7) } else { '' }
@@ -294,13 +295,14 @@ function Test-DaemonImportReady {
     param(
         [Parameter(Mandatory)]$Layout,
         [AllowNull()][string]$ExpectedSha,
-        [int]$OriginTimeoutSeconds = 120
+        [int]$OriginTimeoutSeconds = 120,
+        [int]$OriginTimeoutMs = 0
     )
     $static = Test-DaemonStaticPth -Layout $Layout
     if (-not $static.Ok) { return $static }
     $commit = Test-DaemonCheckoutClean -Layout $Layout -ExpectedSha $ExpectedSha
     if (-not $commit.Ok) { return $commit }
-    return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds
+    return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds -TimeoutMs $OriginTimeoutMs
 }
 
 # Runs one short process to completion with both streams read asynchronously from the start and a
@@ -310,9 +312,14 @@ function Invoke-DaemonProcessCaptured {
         [Parameter(Mandatory)][string]$FilePath,
         [string[]]$Arguments = @(),
         [string]$WorkingDirectory = '',
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        # Gate PR-b r2 #2: when > 0, the whole call (process and stream collection) is bounded by
+        # this many milliseconds instead of TimeoutSeconds, so a caller can pass its exact remainder.
+        [int]$TimeoutMs = 0
     )
-    $res = [pscustomobject]@{ Ok = $false; Code = $null; Stdout = ''; Stderr = ''; Error = $null }
+    $res = [pscustomobject]@{ Ok = $false; Code = $null; Stdout = ''; Stderr = ''; Error = $null; TimedOut = $false }
+    $boundMs = if ($TimeoutMs -gt 0) { $TimeoutMs } else { $TimeoutSeconds * 1000 }
+    $swCap = [System.Diagnostics.Stopwatch]::StartNew()
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
@@ -329,12 +336,14 @@ function Invoke-DaemonProcessCaptured {
         try { $p.StandardInput.Close() } catch { }
         $o = $p.StandardOutput.ReadToEndAsync()
         $e = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+        if (-not $p.WaitForExit($boundMs)) {
             try { $p.Kill($true) } catch { }
-            $res.Error = "timed out after ${TimeoutSeconds}s"
+            $res.TimedOut = $true
+            $res.Error = "timed out after ${boundMs}ms"
             return $res
         }
-        $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), 5000)
+        $streamMs = if ($TimeoutMs -gt 0) { [int][Math]::Max(0, [Math]::Min(5000, $boundMs - $swCap.ElapsedMilliseconds)) } else { 5000 }
+        $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $streamMs)
         $res.Code = $p.ExitCode
         if ($o.IsCompleted) { $res.Stdout = $o.Result }
         if ($e.IsCompleted) { $res.Stderr = $e.Result }
@@ -597,11 +606,15 @@ function Start-DaemonPython {
         $sha = Get-DeployedSha -Layout $Layout
         $out.Sha = $sha
         if ((& $remainingMs) -le 0) { & $expired 'before the readiness check'; return $out }
-        $originS = [int][Math]::Max(1, [Math]::Min([double]$OriginTimeoutSeconds, [Math]::Ceiling((& $remainingMs) / 1000)))
-        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $originS
+        # Gate PR-b r2 #2: the origin stage gets the exact millisecond remainder (never rounded up to
+        # a second), and running out of time is classified before a readiness failure, so a check
+        # that failed because the bound ran out reports deadline-expired, not not-ready (pinned by
+        # tests/Test-DaemonPython.ps1 "deadline: expiry during readiness").
+        $originMs = [int][Math]::Max(1, [Math]::Min([double]$OriginTimeoutSeconds * 1000, (& $remainingMs)))
+        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds -OriginTimeoutMs $originMs
         $out.Check = $check
-        if (-not $check.Ok) { $out.Status = 'not-ready'; return $out }
         if ((& $remainingMs) -le 0) { & $expired 'during the readiness check'; return $out }
+        if (-not $check.Ok) { $out.Status = 'not-ready'; return $out }
 
         $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $sha) + @($Arguments)
         $out.Argv = $argv
@@ -616,6 +629,8 @@ function Start-DaemonPython {
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         foreach ($k in $Environment.Keys) { $psi.Environment[[string]$k] = [string]$Environment[$k] }
+        # Gate PR-b r2 #2: the last deadline check sits directly before the spawn.
+        if ((& $remainingMs) -le 0) { & $expired 'before the process start'; return $out }
         try { $proc = [System.Diagnostics.Process]::Start($psi) }
         catch {
             $out.Status = 'start-failed'; $out.Error = $_.Exception.Message
@@ -725,6 +740,13 @@ function Get-DaemonPythonFinishedStreams {
     return [pscustomobject]@{ Stdout = $o; Stderr = $e; AllDone = $allDone }
 }
 
+# Gate PR-b r2 #3: a timeout's cleanup is confirmed only when the root exit is confirmed AND both
+# output streams closed (truth table pinned by tests/Test-DaemonPython.ps1 "cleanup decision").
+function Get-DaemonTimeoutCleanupConfirmed {
+    param([bool]$KillConfirmed, [bool]$StreamsClosed)
+    return [bool]($KillConfirmed -and $StreamsClosed)
+}
+
 function Invoke-DaemonPythonBounded {
     param(
         [Parameter(Mandatory)]$Layout,
@@ -811,7 +833,7 @@ function Invoke-DaemonPythonBounded {
             # Gate PR-b r2 #3: on a timeout, cleanup is confirmed only when the root exit is confirmed
             # AND both output streams closed (pinned by tests/Test-DaemonPython.ps1 "bounded: timeout
             # with an inherited pipe -> cleanup unconfirmed").
-            $result.cleanupConfirmed = [bool]($result.killConfirmed -and $got.AllDone)
+            $result.cleanupConfirmed = Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $result.killConfirmed -StreamsClosed $got.AllDone
             if (-not $got.AllDone) {
                 & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) after timeout cleanup=unconfirmed"
                 $result.error = "$($result.error); output streams did not close within ${KillGraceMs}ms, a descendant may still hold them and was NOT killed (cleanup unconfirmed)"
