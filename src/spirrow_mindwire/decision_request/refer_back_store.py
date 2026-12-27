@@ -67,6 +67,20 @@ CREATE TABLE IF NOT EXISTS recovery_records (
     recovery_detail TEXT NOT NULL,
     cleared_reason TEXT,
     PRIMARY KEY (project, thread_id, head_msg_id)
+);
+CREATE TABLE IF NOT EXISTS compose_progress (
+    project TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    head_msg_id TEXT NOT NULL,
+    progress_json TEXT NOT NULL,
+    envelope_json TEXT,
+    PRIMARY KEY (project, thread_id, head_msg_id)
+);
+CREATE TABLE IF NOT EXISTS refer_back_bodies (
+    reservation_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    goal_msg_id TEXT,
+    reason TEXT NOT NULL
 )
 """
 
@@ -191,21 +205,7 @@ class ReservationStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    f"INSERT INTO reservations ({', '.join(_RESERVATION_COLUMNS)})"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        res.reservation_id,
-                        res.origin_head,
-                        res.created_tick,
-                        res.state.value,
-                        int(res.passed_sending),
-                        res.release_reason,
-                        res.row,
-                        res.project,
-                        res.thread_id,
-                    ),
-                )
+                create_conn(conn, res)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.rollback()
@@ -244,17 +244,7 @@ class ReservationStore:
         cannot bring it back (pinned by
         ``tests/test_refer_back_tick.py::test_cleared_record_is_not_restored``).
         """
-        return self._write_one(
-            "INSERT OR IGNORE INTO recovery_records (project, thread_id, head_msg_id,"
-            " recovery_class, recovery_detail, cleared_reason) VALUES (?, ?, ?, ?, ?, NULL)",
-            (
-                record.project,
-                record.thread_id,
-                record.head_msg_id,
-                record.recovery_class,
-                record.recovery_detail,
-            ),
-        )
+        return self._in_txn(lambda conn: ensure_recovery_conn(conn, record))
 
     def clear_recovery(self, project: str, thread_id: str, head_msg_id: str, reason: str) -> bool:
         """Mark the key cleared for one of :data:`CLEAR_REASONS`; True when it changed.
@@ -262,14 +252,8 @@ class ReservationStore:
         A key with no row gets a cleared row, so a repair after the clearing does not
         create it.
         """
-        if reason not in CLEAR_REASONS:
-            raise ValueError(f"unknown clear reason {reason!r}")
-        return self._write_one(
-            "INSERT INTO recovery_records (project, thread_id, head_msg_id, recovery_class,"
-            " recovery_detail, cleared_reason) VALUES (?, ?, ?, '', '', ?)"
-            " ON CONFLICT (project, thread_id, head_msg_id) DO UPDATE"
-            " SET cleared_reason=excluded.cleared_reason WHERE cleared_reason IS NULL",
-            (project, thread_id, head_msg_id, reason),
+        return self._in_txn(
+            lambda conn: clear_recovery_conn(conn, project, thread_id, head_msg_id, reason)
         )
 
     def recovery_keys(self) -> set[tuple[str, str, str]]:
@@ -296,19 +280,140 @@ class ReservationStore:
             conn.close()
         return [RecoveryRecord(*r) for r in rows]
 
-    def _write_one(self, sql: str, params: tuple[object, ...]) -> bool:
+    def _in_txn(self, fn: Callable[[sqlite3.Connection], bool]) -> bool:
         conn = self.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                changed = conn.execute(sql, params).rowcount
+                changed = fn(conn)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.rollback()
                 raise
         finally:
             conn.close()
-        return changed == 1
+        return changed
+
+
+# --- writes that join a transaction the caller already holds (PR-G rev.3 G-1'') -------------
+# Each takes a connection inside an open ``BEGIN IMMEDIATE`` and neither begins nor commits,
+# so a result's progress row and its route effect commit together. The public store methods
+# above are thin wrappers that open their own transaction around them.
+
+
+def create_conn(conn: sqlite3.Connection, res: Reservation) -> None:
+    """Insert one reservation."""
+    conn.execute(
+        f"INSERT INTO reservations ({', '.join(_RESERVATION_COLUMNS)})"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            res.reservation_id,
+            res.origin_head,
+            res.created_tick,
+            res.state.value,
+            int(res.passed_sending),
+            res.release_reason,
+            res.row,
+            res.project,
+            res.thread_id,
+        ),
+    )
+
+
+def insert_body_conn(
+    conn: sqlite3.Connection,
+    reservation_id: str,
+    kind: str,
+    goal_msg_id: str | None,
+    reason: str,
+) -> None:
+    """Insert the text row of one reservation (G-5''): ``kind`` and ``goal_msg_id`` build the
+    fixed post text, ``reason`` is the model's text and is kept only here (G-4')."""
+    conn.execute(
+        "INSERT INTO refer_back_bodies (reservation_id, kind, goal_msg_id, reason)"
+        " VALUES (?, ?, ?, ?)",
+        (reservation_id, kind, goal_msg_id, reason),
+    )
+
+
+def read_body_conn(
+    conn: sqlite3.Connection, reservation_id: str
+) -> tuple[str, str | None, str] | None:
+    """The (kind, goal_msg_id, reason) of one reservation, or None when it has no text row."""
+    row = conn.execute(
+        "SELECT kind, goal_msg_id, reason FROM refer_back_bodies WHERE reservation_id=?",
+        (reservation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row[0]), None if row[1] is None else str(row[1]), str(row[2])
+
+
+def ensure_recovery_conn(conn: sqlite3.Connection, record: RecoveryRecord) -> bool:
+    """Write ``record`` unless a row for its key exists; True when it was written."""
+    return (
+        conn.execute(
+            "INSERT OR IGNORE INTO recovery_records (project, thread_id, head_msg_id,"
+            " recovery_class, recovery_detail, cleared_reason) VALUES (?, ?, ?, ?, ?, NULL)",
+            (
+                record.project,
+                record.thread_id,
+                record.head_msg_id,
+                record.recovery_class,
+                record.recovery_detail,
+            ),
+        ).rowcount
+        == 1
+    )
+
+
+def clear_recovery_conn(
+    conn: sqlite3.Connection, project: str, thread_id: str, head_msg_id: str, reason: str
+) -> bool:
+    """Mark the key cleared for one of :data:`CLEAR_REASONS`; True when it changed."""
+    if reason not in CLEAR_REASONS:
+        raise ValueError(f"unknown clear reason {reason!r}")
+    return (
+        conn.execute(
+            "INSERT INTO recovery_records (project, thread_id, head_msg_id, recovery_class,"
+            " recovery_detail, cleared_reason) VALUES (?, ?, ?, '', '', ?)"
+            " ON CONFLICT (project, thread_id, head_msg_id) DO UPDATE"
+            " SET cleared_reason=excluded.cleared_reason WHERE cleared_reason IS NULL",
+            (project, thread_id, head_msg_id, reason),
+        ).rowcount
+        == 1
+    )
+
+
+def read_progress_conn(
+    conn: sqlite3.Connection, key: tuple[str, str, str]
+) -> tuple[str, str | None] | None:
+    """The (progress_json, envelope_json) stored for a request key, or None."""
+    row = conn.execute(
+        "SELECT progress_json, envelope_json FROM compose_progress"
+        " WHERE project=? AND thread_id=? AND head_msg_id=?",
+        key,
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row[0]), None if row[1] is None else str(row[1])
+
+
+def write_progress_conn(
+    conn: sqlite3.Connection,
+    key: tuple[str, str, str],
+    progress_json: str,
+    envelope_json: str | None = None,
+) -> None:
+    """Upsert a request's progress; ``envelope_json`` is kept once written (O-2 replay)."""
+    conn.execute(
+        "INSERT INTO compose_progress (project, thread_id, head_msg_id, progress_json,"
+        " envelope_json) VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT (project, thread_id, head_msg_id) DO UPDATE"
+        " SET progress_json=excluded.progress_json,"
+        " envelope_json=COALESCE(excluded.envelope_json, compose_progress.envelope_json)",
+        (*key, progress_json, envelope_json),
+    )
 
 
 def _read(conn: sqlite3.Connection, reservation_id: str) -> Reservation | None:
@@ -419,4 +524,11 @@ __all__ = [
     "ReservationStore",
     "StoreSchemaError",
     "advance",
+    "clear_recovery_conn",
+    "create_conn",
+    "ensure_recovery_conn",
+    "insert_body_conn",
+    "read_body_conn",
+    "read_progress_conn",
+    "write_progress_conn",
 ]
