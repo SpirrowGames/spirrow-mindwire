@@ -437,6 +437,45 @@ try {
     Check "bounded: the update marker refuses (nothing started)" 'update-marker-present|False|' "$($r.status)|$($r.ok)|$($r.pid)"
     CheckTrue "bounded: the refusal says why" ($r.error -like '*Update marker recovery*') $r.error
     Clear-DaemonUpdateMarker -Layout $layout
+
+    Write-Host "deadline: one bound through startup (gate PR-b r1 #2)"
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'pass') -MutexName $mutexName -Lister $noList -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(-1))
+    Check "deadline: already passed -> deadline-expired, nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
+    $holder = Start-Process pwsh -PassThru -ArgumentList @('-NoProfile', '-Command',
+        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Start-Sleep -Seconds 60")
+    Start-Sleep -Seconds 3
+    $swD = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 2 -LockTimeoutMs 30000 -MutexName $mutexName -Lister $noList
+    $swD.Stop()
+    Stop-Process -Id $holder.Id -Force
+    $null = $holder.WaitForExit(10000)
+    Check "deadline: a 2s bound with the lock held elsewhere -> deadline-expired, timed out, not ok" 'deadline-expired|True|False' "$($r.status)|$($r.timedOut)|$($r.ok)"
+    CheckTrue "deadline: ...returns within the bound, not the 30s lock timeout (< 10s)" ($swD.Elapsed.TotalSeconds -lt 10) "$($swD.Elapsed.TotalSeconds)s"
+    # Release the abandoned mutex for the tests below.
+    $ab = $false
+    $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)
+    if ($m3) { Exit-DaemonCheckoutLock $m3 }
+
+    Write-Host "conductor: Invoke-ConductorBounded -DaemonLayout (gate PR-b r1 #9)"
+    . (Join-Path $repoRoot 'deploy/lib/ConductorBudget.ps1')
+    $tmpC = Join-Path $root 'conductor-tmp'
+    $copts = @{ MutexName = $mutexName; Lister = $noList }
+    Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'pass') -HardBudgetSeconds 30 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts
+    Clear-DaemonUpdateMarker -Layout $layout
+    Check "conductor: refused start -> exit 15" $ConductorDaemonRefusedExitCode $c.code
+    CheckTrue "conductor: refused start -> spawn-refused payload row" ((@($c.lines) -join "`n") -like '*MINDWIRE_SPAWN_REFUSED_PAYLOAD*"exc_type":"DaemonPythonRefused"*') (@($c.lines) -join ' | ')
+    CheckTrue "conductor: refused start -> nothing started (no pid)" ($null -eq $c.pid)
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import sys; print("out-line"); sys.stderr.write("err-line\n"); sys.exit(3)') -HardBudgetSeconds 30 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts
+    Check "conductor: ordinary exit -> the child's code, not killed" '3|False' "$($c.code)|$($c.killed)"
+    CheckTrue "conductor: ordinary exit -> stdout and stderr lines propagated" ((@($c.lines) -contains 'out-line') -and (@($c.lines) -contains 'err-line')) (@($c.lines) -join ' | ')
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -KillGraceMs 5000
+    Check "conductor: budget kill, confirmed -> exit 6, killed, confirmed" "$ConductorRunKilledExitCode|True|True" "$($c.code)|$($c.killed)|$($c.confirmed)"
+    CheckTrue "conductor: budget kill -> run_killed line" ((@($c.lines) -join "`n") -like "*$ConductorRunKilledEventKind budget_s=3*") (@($c.lines) -join ' | ')
+    $fakeStop = { param($p, $g) try { $p.Kill($true) } catch { }; $null = $p.WaitForExit(5000); return @{ confirmed = $false; survivors = @(99999); listed = $true } }
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $fakeStop
+    Check "conductor: budget kill, unconfirmed -> exit 7, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
+    CheckTrue "conductor: unconfirmed -> run_kill_unconfirmed line names the survivor" ((@($c.lines) -join "`n") -like '*conductor.run_kill_unconfirmed*survivors=99999*') (@($c.lines) -join ' | ')
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

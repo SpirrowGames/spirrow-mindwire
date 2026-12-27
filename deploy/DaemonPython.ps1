@@ -551,6 +551,10 @@ function Start-DaemonPython {
         [int]$LockTimeoutMs = 30000,
         [int]$VisibleTimeoutSeconds = 120,
         [int]$OriginTimeoutSeconds = 120,
+        # Gate PR-b r1 #2: one call-wide deadline (UTC). When set, the lock wait, the origin check
+        # and the visibility wait each get at most the time left, and nothing is started once it has
+        # passed (Status 'deadline-expired'; pinned by tests/Test-DaemonPython.ps1 "deadline:").
+        [AllowNull()][Nullable[datetime]]$DeadlineUtc = $null,
         [string]$MutexName = $DaemonCheckoutMutexName,
         [scriptblock]$Lister = { Get-DaemonProcessRows },
         # Test seams for the timeout path. Terminator kills the tree and returns $true only when the
@@ -571,9 +575,19 @@ function Start-DaemonPython {
         KillAttempted = $false; KillConfirmed = $false; MarkerWritten = $false; MarkerError = $null
         Error = $null; StdinError = $null; StdinTask = $null
     }
+    $remainingMs = {
+        if ($null -eq $DeadlineUtc) { return [double][int]::MaxValue }
+        return [Math]::Max(0.0, ($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds)
+    }
+    $expired = { param($stage) $out.Status = 'deadline-expired'; $out.Error = "the call's deadline passed $stage; nothing was started" }
+    if ((& $remainingMs) -le 0) { & $expired 'before the checkout lock'; return $out }
     $abandoned = $false
-    $lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName -Abandoned ([ref]$abandoned)
-    if ($null -eq $lock) { return $out }
+    $lockMs = [int][Math]::Min([double]$LockTimeoutMs, (& $remainingMs))
+    $lock = Enter-DaemonCheckoutLock -TimeoutMs $lockMs -Name $MutexName -Abandoned ([ref]$abandoned)
+    if ($null -eq $lock) {
+        if ($lockMs -lt $LockTimeoutMs -and (& $remainingMs) -le 0) { & $expired 'while waiting for the checkout lock' }
+        return $out
+    }
     try {
         $marker = Get-DaemonUpdateMarker -Layout $Layout
         if ($marker.Present) {
@@ -582,9 +596,12 @@ function Start-DaemonPython {
         }
         $sha = Get-DeployedSha -Layout $Layout
         $out.Sha = $sha
-        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds
+        if ((& $remainingMs) -le 0) { & $expired 'before the readiness check'; return $out }
+        $originS = [int][Math]::Max(1, [Math]::Min([double]$OriginTimeoutSeconds, [Math]::Ceiling((& $remainingMs) / 1000)))
+        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $originS
         $out.Check = $check
         if (-not $check.Ok) { $out.Status = 'not-ready'; return $out }
+        if ((& $remainingMs) -le 0) { & $expired 'during the readiness check'; return $out }
 
         $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $sha) + @($Arguments)
         $out.Argv = $argv
@@ -619,6 +636,7 @@ function Start-DaemonPython {
         $out.Status = 'started'
 
         $deadline = [DateTime]::UtcNow.AddSeconds($VisibleTimeoutSeconds)
+        if ($null -ne $DeadlineUtc -and $DeadlineUtc -lt $deadline) { $deadline = $DeadlineUtc }
         $first = $true
         $stdinClosed = ($null -eq $out.StdinTask)
         while ($true) {
@@ -725,18 +743,21 @@ function Invoke-DaemonPythonBounded {
         cleanupConfirmed = $true
     }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $callDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $s = Start-DaemonPython -Layout $Layout -Arguments $Arguments -WorkingDirectory $WorkingDirectory `
         -Environment $Environment -StdinBytes $StdinBytes -LockTimeoutMs $LockTimeoutMs `
-        -VisibleTimeoutSeconds $TimeoutSeconds -MutexName $MutexName -Lister $Lister
+        -VisibleTimeoutSeconds $TimeoutSeconds -DeadlineUtc $callDeadline -MutexName $MutexName -Lister $Lister
     $result.status = $s.Status
     if ($s.Status -ne 'started' -and $s.Status -ne 'kill-unconfirmed') {
         $why = switch ($s.Status) {
             'not-ready' { "the daemon checkout failed its readiness check ($($s.Check.Stage): $($s.Check.Reason))" }
             'update-marker-present' { 'an earlier update did not finish (state/daemon-update.json); see "Update marker recovery" in deploy/DaemonPython.ps1' }
             'lock-busy' { 'the checkout lock is busy (sync in progress)' }
+            'deadline-expired' { "the ${TimeoutSeconds}s bound ran out before the start ($($s.Error))" }
             default { "could not start: $($s.Error)" }
         }
         $result.error = "daemon python not started [$($s.Status)]: $why"
+        if ($s.Status -eq 'deadline-expired') { $result.timedOut = $true }
         & $Log "DAEMON-PYTHON-REFUSED label=$Label status=$($s.Status)"
         return $result
     }
@@ -762,7 +783,10 @@ function Invoke-DaemonPythonBounded {
             }
         }
         $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
-        if ($s.KillAttempted -or $stdinTimedOut -or -not $proc.WaitForExit($leftMs)) {
+        # Gate PR-b r1 #2: a process whose exit is only observed after the bound is not a success.
+        $exitedInTime = (-not $s.KillAttempted) -and (-not $stdinTimedOut) -and $proc.WaitForExit($leftMs)
+        if ($exitedInTime) { try { if ($proc.ExitTime.ToUniversalTime() -gt $callDeadline) { $exitedInTime = $false } } catch { } }
+        if (-not $exitedInTime) {
             $result.timedOut = $true
             if ($s.KillAttempted -and $s.KillConfirmed) { $result.killConfirmed = $true }
             else {
