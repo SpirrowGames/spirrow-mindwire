@@ -169,15 +169,18 @@ class ReservationStore:
         conn = sqlite3.connect(self.path, isolation_level=None, timeout=self.busy_timeout_ms / 1000)
         try:
             conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+            # Checked before any PRAGMA that writes or any DDL, so a refused file keeps
+            # its schema and journal mode (pinned by
+            # tests/test_refer_back_tick.py::test_old_schema_database_is_refused).
+            have = {r[1] for r in conn.execute("PRAGMA table_info(reservations)")}
+            missing = [c for c in _RESERVATION_COLUMNS if c not in have]
+            if have and missing:
+                raise StoreSchemaError(f"reservations table lacks columns {missing}")
             mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             if str(mode).lower() != "wal":
                 raise sqlite3.OperationalError(f"journal_mode is {mode!r}, not 'wal'")
             conn.execute("PRAGMA synchronous=FULL")
             conn.executescript(_SCHEMA)
-            have = {r[1] for r in conn.execute("PRAGMA table_info(reservations)")}
-            missing = [c for c in _RESERVATION_COLUMNS if c not in have]
-            if missing:
-                raise StoreSchemaError(f"reservations table lacks columns {missing}")
         except BaseException:
             conn.close()
             raise
@@ -189,7 +192,8 @@ class ReservationStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
-                    "INSERT INTO reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    f"INSERT INTO reservations ({', '.join(_RESERVATION_COLUMNS)})"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         res.reservation_id,
                         res.origin_head,
@@ -241,7 +245,8 @@ class ReservationStore:
         ``tests/test_refer_back_tick.py::test_cleared_record_is_not_restored``).
         """
         return self._write_one(
-            "INSERT OR IGNORE INTO recovery_records VALUES (?, ?, ?, ?, ?, NULL)",
+            "INSERT OR IGNORE INTO recovery_records (project, thread_id, head_msg_id,"
+            " recovery_class, recovery_detail, cleared_reason) VALUES (?, ?, ?, ?, ?, NULL)",
             (
                 record.project,
                 record.thread_id,
@@ -260,11 +265,23 @@ class ReservationStore:
         if reason not in CLEAR_REASONS:
             raise ValueError(f"unknown clear reason {reason!r}")
         return self._write_one(
-            "INSERT INTO recovery_records VALUES (?, ?, ?, '', '', ?)"
+            "INSERT INTO recovery_records (project, thread_id, head_msg_id, recovery_class,"
+            " recovery_detail, cleared_reason) VALUES (?, ?, ?, '', '', ?)"
             " ON CONFLICT (project, thread_id, head_msg_id) DO UPDATE"
             " SET cleared_reason=excluded.cleared_reason WHERE cleared_reason IS NULL",
             (project, thread_id, head_msg_id, reason),
         )
+
+    def recovery_keys(self) -> set[tuple[str, str, str]]:
+        """Every recovery key with a row, active or cleared; a plain read."""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT project, thread_id, head_msg_id FROM recovery_records"
+            ).fetchall()
+        finally:
+            conn.close()
+        return {(str(a), str(b), str(c)) for a, b, c in rows}
 
     def active_recovery(self) -> list[RecoveryRecord]:
         """The records not cleared: the source the material and annotations rebuild from."""

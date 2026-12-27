@@ -91,7 +91,9 @@ def _windows_drive_type(root: str) -> int:
 
 def refuse_network_path(path: Path, drive_type: DriveType = _windows_drive_type) -> None:
     """Raise :class:`NetworkPathError` for a UNC path or a ``DRIVE_REMOTE`` drive."""
-    text = str(path.resolve()) if path.exists() else str(path.absolute())
+    # resolve(strict=False) follows the links of the components that exist even when the
+    # file itself is absent, so a local-looking alias of a share is checked at its target.
+    text = str(path.resolve(strict=False))
     if any(t.startswith(("\\\\", "//")) for t in (str(path), text)):
         raise NetworkPathError("UNC path")
     drive = Path(text).drive
@@ -177,9 +179,14 @@ def run_tick(
             elif isinstance(got, Advanced):
                 summary.entries.append(_entry(res, "advanced", got.reservation.state))
     terminal = [s for s in PostState if s not in NON_TERMINAL]
+    settled = store.recovery_keys()
     for res in store.list_by_state(terminal):
         out = outcome(res)
         if out is None or out.recovery is None:
+            continue
+        # A key that already has a row (active or cleared) needs no repair, so it is not
+        # observed again; ensure_recovery's INSERT OR IGNORE still guards a race.
+        if (res.project, res.thread_id, res.origin_head) in settled:
             continue
         try:
             if res.project is None or res.thread_id is None:

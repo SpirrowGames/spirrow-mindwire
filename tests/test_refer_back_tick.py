@@ -108,12 +108,39 @@ def test_old_schema_database_is_refused(tmp_path: Path) -> None:
     )
     conn.commit()
     conn.close()
+
+    def snapshot() -> tuple[object, ...]:
+        c = sqlite3.connect(path)
+        try:
+            schema = c.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+            return (tuple(schema), c.execute("PRAGMA journal_mode").fetchone()[0])
+        finally:
+            c.close()
+
+    before = snapshot()
+    assert before[1] != "wal"
     with pytest.raises(StoreSchemaError):
         ReservationStore(path).connect()
     out = io.StringIO()
     assert main(["--state-dir", str(tmp_path)], drive_type=_local, out=out) == 1
     assert json.loads(out.getvalue())["error_class"] == "StoreSchemaError"
     assert path.exists()
+    # Refusal changes neither the schema (no recovery_records) nor the journal mode.
+    assert snapshot() == before
+
+
+def test_inserts_name_their_columns_so_physical_order_does_not_matter(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE reservations (thread_id TEXT, project TEXT, row TEXT, release_reason TEXT,"
+        " passed_sending INTEGER NOT NULL, state TEXT NOT NULL, created_tick INTEGER NOT NULL,"
+        " origin_head TEXT NOT NULL, id TEXT PRIMARY KEY)"
+    )
+    conn.commit()
+    conn.close()
+    store = _store(tmp_path, _res())
+    assert store.get("r1") == _res()
 
 
 def test_ensure_recovery_is_idempotent(tmp_path: Path) -> None:
@@ -277,6 +304,33 @@ def test_repair_does_not_revive_after_same_head_recovered_ok(tmp_path: Path) -> 
     assert world.posts == []
 
 
+def test_repair_does_not_observe_keys_that_already_have_a_row(tmp_path: Path) -> None:
+    store = _store(tmp_path, _res())
+    advance(store, "r1", Observation(tick=1, head="msg-1", eligible=True), lambda: None)
+    advance(
+        store,
+        "r1",
+        Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
+        lambda: None,
+    )
+    world = _World()
+    _tick(store, world, 4)
+    assert len(store.active_recovery()) == 1
+    calls: list[str] = []
+
+    def failing_observe(res: Reservation, tick: int) -> Observation:
+        calls.append(res.reservation_id)
+        raise RuntimeError("observer down")
+
+    for clear in (False, True):
+        if clear:
+            store.clear_recovery("p", "T-1", "msg-1", "recovered_ok")
+        s = run_tick(store, True, failing_observe, world.post_for, 5, drive_type=_local)
+        assert calls == []
+        assert s.result == "ok"
+        assert s.entries == []
+
+
 # --- off ---------------------------------------------------------------------------
 
 
@@ -348,6 +402,24 @@ def test_cli_prompt_version_5_is_not_wired(tmp_path: Path, with_db: bool) -> Non
 def test_unc_path_is_refused() -> None:
     with pytest.raises(NetworkPathError):
         refuse_network_path(Path("\\\\server\\share\\refer-back.sqlite3"), _local)
+
+
+def test_absent_file_under_a_remote_alias_is_checked_at_its_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file does not exist; the check still uses the resolved (link-followed) path."""
+    target = tmp_path / "alias" / DB_FILENAME
+    assert not target.exists()
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == target:
+            return Path("\\\\server\\share\\" + DB_FILENAME)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    with pytest.raises(NetworkPathError):
+        refuse_network_path(target, _local)
 
 
 def test_remote_drive_is_refused(tmp_path: Path) -> None:
