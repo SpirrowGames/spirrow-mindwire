@@ -34,3 +34,14 @@ def test_conductor_factory_error_is_row3() -> None:
 def test_conductor_passes_factory_result() -> None:
     sentinel = object()
     assert _kwargs("shadow", lambda: sentinel)["etiquette"] is sentinel
+
+
+def test_conductor_off_never_calls_factory() -> None:
+    calls: list[int] = []
+
+    def factory() -> Any:
+        calls.append(1)
+        return object()
+
+    assert _kwargs("off", factory) == {}
+    assert calls == []

@@ -147,6 +147,10 @@ from .config import (
     resolve_turn_ref_snapshot_dir,
 )
 from .decider.annotation import ANNOTATING_TIERC_MODES
+from .decider.etiquette_canonical import CanonicalPerTick
+from .decider.etiquette_factory import EtiquetteDepsFactory, canonical_fetch, load_pass_record
+from .decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
+from .decider.etiquette_runner import EtiquetteRunner
 from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
 from .design_conditions import DesignConditionsPolicy
@@ -637,6 +641,36 @@ def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
             docs_path=ETIQUETTE_DOCS_PATH,
             fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
         )
+    )
+
+
+def build_etiquette_deps_factory(settings: MindwireSettings) -> EtiquetteDepsFactory:
+    """The Conductor's ``etiquette_deps`` factory (T-question-etiquette step 2, msg-14360).
+
+    One process is one tick (the sweep spawns the daemon per tick), so the tick key is constant
+    and the runner and halt live for the process. The canonical text comes from the same clone
+    and fetch interval as :func:`build_question_etiquette`. ``infer`` is ``None``: no inference
+    is sent from here yet.
+    """
+    data_dir = settings.paths.data_dir
+    halt = EtiquetteHalt(data_dir / ETIQUETTE_HALT_FILENAME)
+
+    async def notify(text: str) -> None:
+        logger.warning("etiquette notification: %s", text)
+
+    source = CanonicalDocSource(
+        clone=resolve_tierc_docs_clone(settings),
+        docs_path=ETIQUETTE_DOCS_PATH,
+        fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
+    )
+    return EtiquetteDepsFactory(
+        tierc_mode=settings.decider.tierc.mode,
+        tier=settings.decider.tierc.etiquette_tier,
+        runner=EtiquetteRunner(halt=halt, notify=notify),
+        canonical=CanonicalPerTick(canonical_fetch(source)),
+        infer=None,
+        pass_record=lambda: load_pass_record(data_dir),
+        tick_key=lambda: 0,
     )
 
 
@@ -1623,9 +1657,14 @@ def build_conductor(
             retry_of=retry_of,
             # Tier-C admission gate, enforced (DECIDED 2e-1b); ``None`` under mode="off".
             tierc_gate=tierc_gate,
-            # T-question-etiquette-obligations-and-jev step 2: the setting only. No deps factory is
-            # wired yet, so a non-off mode stops at D-3b row 3 and keeps the existing delivery.
+            # T-question-etiquette-obligations-and-jev step 2 (msg-14360): the setting and the deps
+            # factory. The inference function is not wired (production inference stays off until
+            # condition 1 and the Lexora deploy are confirmed), so the factory returns ``None`` and
+            # a non-off mode stops at D-3b row 3, existing delivery kept.
             etiquette_mode=dec_cfg.tierc.etiquette,
+            etiquette_deps=(
+                build_etiquette_deps_factory(settings) if dec_cfg.tierc.etiquette != "off" else None
+            ),
             # §2.6 decision log extraction (T-tier-c-admission-gate U4a): always wired, in every
             # [tierc_gate] mode — it records proposer / implementer choices, not gate decisions.
             decisions_log_path=resolve_tier_c_decisions_log_path(settings),
