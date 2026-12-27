@@ -101,6 +101,28 @@ def test_failed_save_leaves_previous_file(tmp_path: Path, monkeypatch: pytest.Mo
         led.add(D2)
     assert led.path.read_text(encoding="utf-8") == before
     assert led.load() == [D1]
+    # PR #776 gate round 1, objection 4: the failed writer's temp file is not left behind
+    assert sorted(p.name for p in tmp_path.iterdir() if ".tmp-" in p.name) == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        RemoteDispatch("r9", "", "T-a"),
+        RemoteDispatch("", "e", "T-a"),
+        RemoteDispatch("r9", "e", ""),
+        RemoteDispatch("r9", "e", "T-a", project=""),
+    ],
+)
+def test_invalid_entry_is_refused_and_ledger_kept(tmp_path: Path, bad: RemoteDispatch) -> None:
+    """PR #776 gate round 1, objection 1: an add that succeeds never makes the next load fail."""
+    led = RemoteDispatchLedger(tmp_path)
+    led.add(D1)
+    before = led.path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        led.add(bad)
+    assert led.path.read_text(encoding="utf-8") == before
+    assert led.load() == [D1]
 
 
 def test_stop_reason_spelling() -> None:

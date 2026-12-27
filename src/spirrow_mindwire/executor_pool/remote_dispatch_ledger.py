@@ -107,13 +107,18 @@ class RemoteDispatchLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         body = {"version": LEDGER_VERSION, "dispatches": [asdict(d) for d in dispatches]}
         tmp = unique_tmp(self.path)
-        tmp.write_text(json.dumps(body, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, self.path)
+        try:
+            tmp.write_text(json.dumps(body, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self.path)
+        finally:
+            # Only this writer's own temp file; after a successful replace it is gone already
+            # (PR #776 gate round 1, objection 4).
+            tmp.unlink(missing_ok=True)
 
     def add(self, dispatch: RemoteDispatch) -> None:
         """Record a dispatch before its inflight row and request, under the shared writer lock
         (PR #761 gate round 2 objection 5). Raises on any failure. Pinned by
-        ``tests/test_executor_inflight_lock.py::test_concurrent_direct_ledger_mutations_lose_nothing``."""
+        ``tests/test_executor_inflight_lock_core.py::test_concurrent_ledger_mutations_lose_nothing``."""
         with inflight_lock(self.path.parent):
             self.add_locked(dispatch)
 
@@ -123,7 +128,16 @@ class RemoteDispatchLedger:
             self.remove_locked(run_id)
 
     def add_locked(self, dispatch: RemoteDispatch) -> None:
-        """:meth:`add` for a caller that already holds :func:`.inflight_lock.inflight_lock`."""
+        """:meth:`add` for a caller that already holds :func:`.inflight_lock.inflight_lock`.
+
+        The new entry is checked with the same rules :meth:`load` applies, so an add that succeeds
+        never makes the next load fail; a bad entry raises ``ValueError`` and the file is left as
+        it was (PR #776 gate round 1, objection 1). Pinned by
+        ``tests/test_executor_remote_dispatch_ledger.py::test_invalid_entry_is_refused_and_ledger_kept``."""
+        try:
+            _entry(asdict(dispatch))
+        except RemoteLedgerUnreadableError as exc:
+            raise ValueError(f"invalid dispatch entry: {exc}") from exc
         current = self.load()
         if any(d.run_id == dispatch.run_id for d in current):
             raise ValueError(f"run_id {dispatch.run_id!r} is already in the ledger")
