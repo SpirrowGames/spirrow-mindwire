@@ -112,6 +112,7 @@ def test_lock_got_by_a_retry_after_the_deadline_is_given_back(
         release.set()
         t.join()
         got = real_try(fh)  # the real lock, now free
+        assert got  # round 3 advisory: this attempt really took the lock
         clock[0] = 10.0  # ...and the deadline passes during this attempt
         return got
 
