@@ -715,11 +715,14 @@ function Start-DaemonPython {
 # kept. Each task gets at most $GraceMs in total; an unfinished one contributes nothing.
 function Get-DaemonPythonFinishedStreams {
     param($StdoutTask, $StderrTask, [int]$GraceMs)
-    try { $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $GraceMs) } catch { }
+    $allDone = $false
+    try { $allDone = [bool][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $GraceMs) } catch { $allDone = $false }
     $o = ''; $e = ''
     try { if ($StdoutTask.IsCompletedSuccessfully) { $o = $StdoutTask.Result } } catch { }
     try { if ($StderrTask.IsCompletedSuccessfully) { $e = $StderrTask.Result } } catch { }
-    return [pscustomobject]@{ Stdout = $o; Stderr = $e }
+    # Gate PR-b r2 #3: AllDone says whether both streams closed within the grace, so a caller can
+    # report an inherited pipe on every return path.
+    return [pscustomobject]@{ Stdout = $o; Stderr = $e; AllDone = $allDone }
 }
 
 function Invoke-DaemonPythonBounded {
@@ -805,6 +808,14 @@ function Invoke-DaemonPythonBounded {
             if ($s.StdinError) { $result.error = "$($result.error); $($s.StdinError)" }
             $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs $KillGraceMs
             $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
+            # Gate PR-b r2 #3: on a timeout, cleanup is confirmed only when the root exit is confirmed
+            # AND both output streams closed (pinned by tests/Test-DaemonPython.ps1 "bounded: timeout
+            # with an inherited pipe -> cleanup unconfirmed").
+            $result.cleanupConfirmed = [bool]($result.killConfirmed -and $got.AllDone)
+            if (-not $got.AllDone) {
+                & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) after timeout cleanup=unconfirmed"
+                $result.error = "$($result.error); output streams did not close within ${KillGraceMs}ms, a descendant may still hold them and was NOT killed (cleanup unconfirmed)"
+            }
             return $result
         }
         $result.code = $proc.ExitCode

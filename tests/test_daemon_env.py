@@ -1,4 +1,8 @@
-"""T-daemon-venv-editable-install-points-at-slot r14: the daemon refuses a venv-selecting env."""
+"""T-daemon-venv-editable-install-points-at-slot r14: the venv-selecting env detector.
+
+Detector only: in PR-b1 (#767) no conductor calls it, so nothing is refused yet; PR-b2 adds the
+production caller (the loop_runner refusal) and its tests.
+"""
 
 from __future__ import annotations
 

@@ -402,6 +402,7 @@ try {
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
     Check "bounded: a hung process times out" $true $r.timedOut
     Check "bounded: the kill is confirmed" $true $r.killConfirmed
+    Check "bounded: a clean timeout kill -> cleanup confirmed (gate PR-b r2 #3)" $true $r.cleanupConfirmed
     CheckTrue "bounded: timeout text claims root exit only, not a tree kill (gate PR-b r1 #5)" (("$($r.error)" -like '*root process exit confirmed*') -and ("$($r.error)" -notlike '*tree killed*')) $r.error
     # Gate PR-b r1 #8: output flushed before the hang is kept after the timeout kill.
     $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys, time; sys.stdout.write("before-hang"); sys.stdout.flush(); sys.stderr.write("diag"); sys.stderr.flush(); time.sleep(60)') `
@@ -424,6 +425,14 @@ try {
     Check "bounded: inherited pipe -> not ok, cleanup unconfirmed" 'False|False' "$($r.ok)|$($r.cleanupConfirmed)"
     CheckTrue "bounded: inherited pipe -> error does not claim a kill" (("$($r.error)" -like '*NOT killed*')) $r.error
     if (Test-Path -LiteralPath $gpidFile) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    # Gate PR-b r2 #3: the same inherited pipe on the TIMEOUT path. The root hangs and is killed
+    # (root exit confirmed), but the grandchild keeps the pipe, so cleanup is not confirmed.
+    $gpidFile2 = Join-Path $root 'grandchild2.pid'
+    $gcode2 = 'import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid)); time.sleep(60)'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', $gcode2, $gpidFile2) -TimeoutSeconds 5 -KillGraceMs 1000 -MutexName $mutexName -Lister $noList
+    Check "bounded: timeout with an inherited pipe -> cleanup unconfirmed" 'True|True|False' "$($r.timedOut)|$($r.killConfirmed)|$($r.cleanupConfirmed)"
+    CheckTrue "bounded: timeout with an inherited pipe -> error says NOT killed" (("$($r.error)" -like '*NOT killed*')) $r.error
+    if (Test-Path -LiteralPath $gpidFile2) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile2 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
     # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
     # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
     # is still in progress when the child closes its end.
@@ -504,23 +513,24 @@ $all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-
 # PR-b2 deletes this exception.
 # (run-stall-ledger-tick.ps1's `& uv @tickArgs` is a splat, which this token check does not see, so
 # it has no entry; PR-b2 removes that line.)
-# run-conductor-scheduled.ps1 has 2: the composer launch, and the refer-back tick's default launcher
-# `@('uv', 'run', '--no-sync', 'python')` that came in from develop with the refer-back tick
-# (develop bbf60cd6). PR-b2 moves both.
-$b2Pending = @{ 'run-conductor.ps1' = 1; 'run-conductor-scheduled.ps1' = 2 }
-foreach ($f in $b2Pending.Keys) {
-    $n = @($all | Where-Object { $_ -like "${f}:*" }).Count
-    Check "grep: $f keeps exactly its $($b2Pending[$f]) PR-b2 caller launch(es)" $b2Pending[$f] $n
+# Gate PR-b r2 #5: each allowed launch is pinned to its own source line (exactly one match in its
+# file), and only that line is exempt, so a new uv launch elsewhere in the same file still fails.
+# run-conductor-scheduled.ps1 has 2: the composer launch (`$psi.FileName = 'uv'`), and the refer-back
+# tick's default launcher that came in from develop (bbf60cd6). PR-b2 moves all three.
+$b2Pending = @(
+    @{ File = 'run-conductor.ps1'; Line = "`$run = Invoke-ConductorBounded -FilePath 'uv' ``" }
+    @{ File = 'run-conductor-scheduled.ps1'; Line = "[string[]]`$Launcher = @('uv', 'run', '--no-sync', 'python')" }
+    @{ File = 'run-conductor-scheduled.ps1'; Line = "`$psi.FileName = 'uv'" }
+)
+foreach ($p in $b2Pending) {
+    $hit = @(Select-String -LiteralPath (Join-Path $deployDir $p.File) -SimpleMatch $p.Line)
+    Check "grep: $($p.File) has exactly one PR-b2 caller launch line '$($p.Line)'" 1 $hit.Count
+    if ($hit.Count -eq 1) { $all = @($all | Where-Object { $_ -ne "$($p.File):$($hit[0].LineNumber)" }) }
 }
-$all = @($all | Where-Object { $b2Pending.Keys -notcontains ($_ -split ':')[0] })
 Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
-# sync-repo reaches uv only through Invoke-Uv, and only as `sync --locked`.
-$syncAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $deployDir 'sync-repo.ps1'), [ref]$null, [ref]$null)
-$uvCalls = @($syncAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Uv' }, $true))
-CheckTrue "grep: sync-repo calls Invoke-Uv at least once" ($uvCalls.Count -ge 1)
-foreach ($c in $uvCalls) { Check "grep: sync-repo's uv call is sync --locked" "Invoke-Uv @('sync', '--locked')" $c.Extent.Text }
-$uvInvocations = @($syncAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.CommandElements[0].Extent.Text -eq '$Uv' }, $true))
-Check "grep: sync-repo runs `$Uv in one place (Invoke-Uv)" 1 $uvInvocations.Count
+# The sync-repo checks (it reaches uv only through Invoke-Uv, only as `sync --locked`) move to PR-b2
+# with sync-repo's change (Bohr r8): in PR-b1 sync-repo.ps1 is develop's, which still runs its
+# import check through `Invoke-Uv @('run', ...)`.
 
 if ($script:failures -gt 0) { Write-Host "$script:failures check(s) FAILED"; exit 1 }
 Write-Host "all checks passed"
