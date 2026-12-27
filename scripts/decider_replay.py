@@ -506,7 +506,98 @@ _SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "eval" / "tierc" / "rul
 """Default ``--rules-snapshot-dir``: ``eval/tierc/rules/`` in this repository (msg-4382)."""
 
 
+_ETIQUETTE_EVAL_SET = (
+    Path(__file__).resolve().parent.parent / "eval" / "etiquette" / "eval_set.jsonl"
+)
+"""Default ``--etiquette-eval-set``: the pre-registered D-3f 40-item set (msg-12875)."""
+
+
+def etiquette_calibrate_main(argv: list[str]) -> int:
+    """``--etiquette-calibrate``: the D-3l calibration entry (msg-12903 / msg-12905 / msg-12909).
+
+    It resolves the data_dir, tier and canonical clone with the same functions as the production
+    Conductor (``load_settings`` / ``resolve_tierc_docs_clone``), so the halt flag and the pass
+    record it writes are the ones production reads. An empty ``[decider.tierc] etiquette_tier``
+    refuses to start, and so does an eval set of any shape but D-3f's.
+    It calls the real Lexora (40 calls per run). Do not run it until condition 1 and the
+    production deployment of Lexora ``6a9af5d`` are confirmed and the Article 1 cost check is
+    done: a person decides if the extra calls, including this calibration's 40, are estimated at
+    500 yen a month or more, or cannot be estimated (msg-12789, Einstein msg-14526 advisory 3).
+    """
+    from spirrow_mindwire.config import load_settings, resolve_tierc_docs_clone
+    from spirrow_mindwire.decider.etiquette_calibration import CalibrationNotStartedError
+    from spirrow_mindwire.decider.etiquette_eval import (
+        EvalSetError,
+        load_eval_set,
+        run_calibration,
+    )
+    from spirrow_mindwire.decider.etiquette_factory import canonical_fetch, lexora_infer
+    from spirrow_mindwire.decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
+    from spirrow_mindwire.question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource
+
+    parser = argparse.ArgumentParser(prog="decider_replay.py --etiquette-calibrate")
+    parser.add_argument("--etiquette-calibrate", action="store_true", required=True)
+    parser.add_argument("--etiquette-eval-set", type=Path, default=_ETIQUETTE_EVAL_SET)
+    parser.add_argument("--config", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    settings = load_settings(args.config)
+    tier = settings.decider.tierc.etiquette_tier
+    if not tier:
+        print(
+            "decider_replay: [decider.tierc] etiquette_tier is empty; not calibrating",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        items, sha = load_eval_set(args.etiquette_eval_set)
+    except (OSError, EvalSetError) as exc:
+        print(f"decider_replay: eval set refused: {exc}", file=sys.stderr)
+        return 2
+    canonical = canonical_fetch(
+        CanonicalDocSource(
+            clone=resolve_tierc_docs_clone(settings),
+            docs_path=ETIQUETTE_DOCS_PATH,
+            fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
+        )
+    )()
+    if canonical is None:
+        print("decider_replay: canonical etiquette text unavailable", file=sys.stderr)
+        return 2
+    data_dir = settings.paths.data_dir
+    try:
+        result = asyncio.run(
+            run_calibration(
+                data_dir=data_dir,
+                halt=EtiquetteHalt(data_dir / ETIQUETTE_HALT_FILENAME),
+                tier=tier,
+                canonical=canonical,
+                infer=lexora_infer(LexoraClient(), tier=tier),
+                items=items,
+                eval_set_sha256=sha,
+            )
+        )
+    except CalibrationNotStartedError as exc:
+        print(f"decider_replay: calibration not started: {exc.refusal}", file=sys.stderr)
+        return 3
+    print(
+        json.dumps(
+            {
+                "outcome": str(result.outcome),
+                "inferences": result.inferences,
+                "detail": result.detail,
+                "score": result.score.as_dict(),
+            }
+        )
+    )
+    return 0 if result.published else 1
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--etiquette-calibrate" in argv:
+        return etiquette_calibrate_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--track",
