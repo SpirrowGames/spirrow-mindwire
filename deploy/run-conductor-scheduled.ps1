@@ -6359,6 +6359,76 @@ function Get-ComposerCliArguments {
     return "run --no-sync python -m spirrow_mindwire.decision_request.cli --backend $Backend --identity `"$Identity`"$tailArg"
 }
 
+# --- refer-back tick (T-decision-composer-prompt-v4-question-etiquette, PR-C rev.5 msg-14333) ----
+# Once per sweep, AFTER every Send-HumanParkAlert and the state saves, the wrapper runs
+# `python -m spirrow_mindwire.decision_request.refer_back_tick` once and logs its summary. All of the
+# tick's rules (on/off, eligibility, store access, recovery repair) live in Python; this side only
+# passes the state dir and the prompt version and logs the result. It never decides anything and
+# never opens the database.
+#   * The composer start path is unchanged (rev.4): the composer has already run for this sweep when
+#     the tick starts, and the tick's result is not read by anything else.
+#   * I-2: a failed tick (non-zero exit, timeout, unparsable output, a throw) is one log line and
+#     never stops the sweep or a notification (pinned by tests/Test-DecisionComposerWiring.ps1
+#     ('refer-back tick: ...')).
+#   * One switch (rev.2 §1 / rev.3 (a)): the tick is on only for prompt version '5'. The composer
+#     call above passes no --prompt-version yet, so it runs the CLI default '3'; this value is that
+#     same '3'. Turning v5 on (F) changes this one variable and passes it to the composer as well.
+#     Until PR-G wires the tick's ports, '5' makes the tick exit 2 with NotWired.
+$DecisionComposerPromptVersion = '3'
+$ReferBackTickTimeoutSeconds = 60
+
+# The seam tests override. Returns @{ ok; exitCode; summary; error }: summary is the parsed JSON line
+# (the tick prints ids, states, result classes, exception class names and counts only).
+# Runs through Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3): one bound covers the
+# process exit and both stream drains, and a timeout kills the whole tree (uv -> python), so a stuck
+# tick or a grandchild holding the pipe never holds the sweep. Pinned by
+# tests/Test-DecisionComposerWiring.ps1 ('refer-back tick adapter: ...'), which runs this function
+# with a fake launcher for a hung child, malformed output and a valid summary.
+function Invoke-ReferBackTickCli {
+    param(
+        [string]$StateDir,
+        [string]$PromptVersion = $DecisionComposerPromptVersion,
+        [int]$TimeoutSeconds = $ReferBackTickTimeoutSeconds,
+        [string[]]$Launcher = @('uv', 'run', '--no-sync', 'python')
+    )
+    $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
+        -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
+    if (-not $p.ok) {
+        $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } else { 'not run to completion' }
+        return @{ ok = $false; exitCode = $p.code; summary = $null; error = $why }
+    }
+    $line = Get-ProbeJsonLine -Result $p
+    $summary = $null
+    if ($line) { try { $summary = $line | ConvertFrom-Json } catch { $summary = $null } }
+    if ($null -eq $summary) {
+        return @{ ok = $false; exitCode = $p.code; summary = $null; error = 'no summary line' }
+    }
+    return @{ ok = ($p.code -eq 0); exitCode = $p.code; summary = $summary; error = $null }
+}
+
+# One tick, one log line, never throws (I-2).
+function Invoke-ReferBackTickStep {
+    param([string]$StateDir, [string]$PromptVersion = $DecisionComposerPromptVersion)
+    try {
+        $r = Invoke-ReferBackTickCli -StateDir $StateDir -PromptVersion $PromptVersion
+        $s = $r.summary
+        if ($null -ne $s) {
+            $counts = if ($s.counts) { ($s.counts | ConvertTo-Json -Compress -Depth 3) } else { '{}' }
+            $entries = @($s.entries).Where({ $null -ne $_ }).Count
+            $text = "refer-back tick: exit=$($r.exitCode) result=$($s.result) enabled=$($s.enabled) error_class=$($s.error_class) counts=$counts entries=$entries"
+        }
+        else {
+            $text = "refer-back tick: exit=$($r.exitCode) result=error error=$($r.error)"
+        }
+        if (-not $r.ok) { Confirm-LogWorthKeeping }
+        Write-Log (ConvertTo-SingleLogLine $text)
+    }
+    catch {
+        Confirm-LogWorthKeeping
+        Write-Log (ConvertTo-SingleLogLine "refer-back tick: FAILED (wrapper error) $($_.Exception.GetType().Name) — sweep continues")
+    }
+}
+
 # Invoke the CLI with the input JSON on stdin, return @{ ok; envelope; error }. This is the seam
 # tests override: replacing the function with a stub lets the wiring be exercised without spawning
 # uv. On success `ok=$true` and `envelope` holds the parsed hash; on any failure `ok=$false` and
@@ -10494,6 +10564,9 @@ try {
     Save-JsonState -Path $notifyStatePath -State $notifyState
     Save-JsonState -Path $pendingDecisionsPath -State $pendingDecisionsState
     Save-JsonState -Path $materialMissingPath -State $materialMissingState
+    # PR-C: the refer-back tick, once per sweep, after the composer step and the saves (see
+    # Invoke-ReferBackTickStep; it never throws).
+    Invoke-ReferBackTickStep -StateDir (Join-Path $dataDir 'state')
 }
 catch {
     $exitCode = 1
