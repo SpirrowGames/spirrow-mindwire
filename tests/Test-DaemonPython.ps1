@@ -504,7 +504,10 @@ $all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-
 # PR-b2 deletes this exception.
 # (run-stall-ledger-tick.ps1's `& uv @tickArgs` is a splat, which this token check does not see, so
 # it has no entry; PR-b2 removes that line.)
-$b2Pending = @{ 'run-conductor.ps1' = 1; 'run-conductor-scheduled.ps1' = 1 }
+# run-conductor-scheduled.ps1 has 2: the composer launch, and the refer-back tick's default launcher
+# `@('uv', 'run', '--no-sync', 'python')` that came in from develop with the refer-back tick
+# (develop bbf60cd6). PR-b2 moves both.
+$b2Pending = @{ 'run-conductor.ps1' = 1; 'run-conductor-scheduled.ps1' = 2 }
 foreach ($f in $b2Pending.Keys) {
     $n = @($all | Where-Object { $_ -like "${f}:*" }).Count
     Check "grep: $f keeps exactly its $($b2Pending[$f]) PR-b2 caller launch(es)" $b2Pending[$f] $n
