@@ -38,8 +38,14 @@ try {
             @{ n = 'inline false'; body = "executor_pool = { executor_recover = false }`n"; want = 'off' },
             @{ n = 'inline empty'; body = "executor_pool = {} # empty`n"; want = 'off' },
             @{ n = 'inline true'; body = "executor_pool = { executor_recover = true }`n"; want = 'on' },
-            @{ n = 'inline quoted key'; body = "executor_pool = { `"executor_recover`" = true }`n"; want = 'ambiguous' },
-            @{ n = 'inline quoted value'; body = "executor_pool = { magickit_url = `"http://x`", executor_recover = true }`n"; want = 'ambiguous' })) {
+            # PR #761 gate round 4, objection 4: quoted member keys and string values are decoded.
+            @{ n = 'inline quoted key'; body = "executor_pool = { `"executor_recover`" = true }`n"; want = 'on' },
+            @{ n = 'inline escaped quoted key + false'; body = "executor_pool = { 'a' = 1, `"executor\u005frecover`" = false }`n"; want = 'off' },
+            @{ n = 'inline quoted value + true'; body = "executor_pool = { magickit_url = `"http://x`", executor_recover = true }`n"; want = 'on' },
+            @{ n = 'inline quoted value + false'; body = "executor_pool = { magickit_url = `"http://x`", executor_recover = false }`n"; want = 'off' },
+            @{ n = 'inline quoted value, recover absent'; body = "executor_pool = { magickit_url = `"http://x`" } # don't`n"; want = 'off' },
+            @{ n = 'inline string holding the key, a comma and a brace'; body = "executor_pool = { note = `"executor_recover = true, }\`"`", x = 'y,}' }`n"; want = 'off' },
+            @{ n = 'inline nested value'; body = "executor_pool = { a = { b = 1 }, executor_recover = false }`n"; want = 'ambiguous' })) {
         Set-Content -LiteralPath $cfg -Value $case.body -NoNewline
         $got = Get-ExecutorRecoverSetting -ConfigPath $cfg
         Check "$($case.n) reads $($case.want)" ($got -eq $case.want) "got=$got"
@@ -48,6 +54,8 @@ try {
             "[executor_pool]`nexecutor_recover = `"true`"`n",
             "[executor_pool]`nexecutor_recover = True`n",
             "executor_pool = { executor_recover = 1 }`n",
+            "executor_pool = { magickit_url = `"http://x`", executor_recover = `"false`" }`n",
+            "executor_pool = { executor_recover.enabled = true }`n",
             "[executor_pool.executor_recover]`nenabled = true`n",
             "executor_pool.executor_recover.enabled = true`n",
             "[executor_pool]`nexecutor_recover.enabled = true`n")) {

@@ -207,7 +207,17 @@ def test_remote_row_for_the_thread_refuses_a_new_dispatch(tmp_path: Path) -> Non
         ),
         encoding="utf-8",
     )
+    inflight = tmp_path / CONDUCTOR_INFLIGHT_FILENAME
+    before = inflight.read_text(encoding="utf-8")
     req = Requests(tmp_path)
     with pytest.raises(ValueError, match="already has a remote row 'old'"):
         _start(tmp_path, req)
     assert req.created == []
+    # Round 4, obj 2: the refusal writes nothing — no ledger entry for the refused id, the inflight
+    # file byte-for-byte unchanged — so clearing the original row lets the next dispatch through.
+    assert RemoteDispatchLedger(tmp_path).load() == []
+    assert inflight.read_text(encoding="utf-8") == before
+    _empty_inflight(tmp_path)
+    _start(tmp_path, req)
+    assert req.created == ["r2"]
+    assert [d.run_id for d in RemoteDispatchLedger(tmp_path).load()] == ["r2"]

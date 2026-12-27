@@ -84,6 +84,22 @@ def record_dispatch(
                 f"thread {thread_id!r} has an outstanding dispatch {outstanding[0]!r}; "
                 "not dispatching"
             )
+        # Row-only preflight (PR #761 gate round 4, objection 2): refuse a leftover remote row for
+        # the key before the ledger entry is written, so a refusal leaves both files unchanged.
+        # Pinned by tests/test_executor_remote_dispatch.py::
+        # test_remote_row_for_the_thread_refuses_a_new_dispatch.
+        key = f"{project}/{thread_id}"
+        inflight = state_dir / CONDUCTOR_INFLIGHT_FILENAME
+        if inflight.is_file():
+            rows = json.loads(inflight.read_text(encoding="utf-8"))
+            if isinstance(rows, dict):
+                for other, existing in rows.items():
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("transport") == "remote"
+                        and existing.get("key") == key
+                    ):
+                        raise ValueError(f"{inflight}: {key} already has a remote row {other!r}")
         ledger.add_locked(RemoteDispatch(run_id, executor, thread_id, request_id))
         _add_inflight_row(
             state_dir,

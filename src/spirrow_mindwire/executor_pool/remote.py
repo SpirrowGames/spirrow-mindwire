@@ -533,8 +533,12 @@ class RemoteTurnDriver:
                 # The id is another request's: park, so no tick withdraws, polls or acks it.
                 # Pinned by
                 # tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws.
-                # Nothing of ours was created, so this dispatch's records are dropped too.
-                self._forget(rec)
+                # Nothing of ours was created, so this dispatch's records are dropped too — but
+                # only after the parked state is saved (PR #761 gate round 4, objection 3): a
+                # cleanup that raises leaves ``parked``, never ``creating``, so no later tick
+                # withdraws, polls or acks the other request; the records it failed to drop
+                # keep stopping launches until reconciled. Pinned by tests/test_executor_remote.py::
+                # test_request_id_mismatch_cleanup_failure_never_withdraws.
                 return await self._finish(
                     rec,
                     "parked",
@@ -547,6 +551,7 @@ class RemoteTurnDriver:
                         "body": None,
                     },
                     acked=True,
+                    after_save=lambda: self._forget(rec),
                 )
             raise
         self._store.save(replace(rec, state="sent"))
@@ -824,13 +829,17 @@ class RemoteTurnDriver:
         outcome: Mapping[str, Any],
         *,
         acked: bool,
+        after_save: Callable[[], None] | None = None,
     ) -> StepOutcome:
-        """Save the terminal outcome first, then deliver it (:meth:`_terminal`)."""
+        """Save the terminal outcome first, then run ``after_save`` (if any), then deliver it
+        (:meth:`_terminal`)."""
         terminal = replace(rec, state=state, outcome=dict(outcome), acked=acked)
         problem = record_problem(terminal)
         if problem is not None:  # a bug in this module, never a remote input
             raise AssertionError(f"remote turn {rec.request_id}: {problem}")
         self._store.save(terminal)
+        if after_save is not None:
+            after_save()
         return await self._terminal(terminal)
 
     async def _terminal(self, rec: InflightRemote) -> StepOutcome:

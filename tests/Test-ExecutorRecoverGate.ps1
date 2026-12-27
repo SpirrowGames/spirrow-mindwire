@@ -101,7 +101,11 @@ try {
     # the CLI even when the CLI would fail; explicit true is on and keeps its mismatch check.
     foreach ($off in @("schema_version = 1`nexecutor_pool = { executor_recover = false }`n",
             "executor_pool = {} # empty`n",
-            "executor_pool = { executor_poll_s = 5 }`n")) {
+            "executor_pool = { executor_poll_s = 5 }`n",
+            # Round 4 obj 4: string members and quoted keys no longer defer to the CLI.
+            "executor_pool = { magickit_url = `"http://x`", executor_recover = false }`n",
+            "executor_pool = { magickit_url = `"http://x`" }`n",
+            "executor_pool = { magickit_url = 'http://x', `"executor_recover`" = false }`n")) {
         Set-Content -LiteralPath $cfg -Value $off -NoNewline
         $calls.Clear()
         $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 3 'boom')
@@ -111,11 +115,11 @@ try {
     Check 'simple inline true reads on' ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'on')
     $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 0 '{"status": "not_configured"}')
     Check 'simple inline on + CLI not_configured is a mismatch stop' ((-not $g.Allowed) -and $g.Reason -eq 'config-mismatch')
-    # A quoted member key would look bare in the masked view: it must not be read as "no member".
-    Set-Content -LiteralPath $cfg -Value "executor_pool = { `"executor_recover`" = true }`n" -NoNewline
-    Check 'inline table with a quoted key reads as ambiguous' ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'ambiguous')
-    # What this reader still cannot decode (an inline table with a quoted value) defers to the Python loader.
-    Set-Content -LiteralPath $cfg -Value "executor_pool = { magickit_url = `"http://x`", executor_recover = true }`n" -NoNewline
+    # A quoted member key and a string member are decoded (round 4 obj 4).
+    Set-Content -LiteralPath $cfg -Value "executor_pool = { magickit_url = `"http://x`", `"executor_recover`" = true }`n" -NoNewline
+    Check 'inline table with a quoted key and a string member reads on' ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'on')
+    # What this reader still cannot decode (an inline table with a nested value) defers to the Python loader.
+    Set-Content -LiteralPath $cfg -Value "executor_pool = { a = [1], executor_recover = true }`n" -NoNewline
     Check 'inline table reads as ambiguous' ((Get-ExecutorRecoverSetting -ConfigPath $cfg) -eq 'ambiguous')
     $calls.Clear()
     $g = Invoke-ExecutorRecoverGate -ConfigPath $cfg -StateDir $tmp -Invoke (& $fake 10 'stop-reason=marker-absent')

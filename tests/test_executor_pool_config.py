@@ -299,12 +299,19 @@ def test_escaped_triple_quote_before_enabled_setting(tmp_path: Path, projects: s
         ("executor_pool = { executor_recover = false }\n", False),
         ("executor_pool = {}\n", False),
         ("executor_pool = { executor_recover = true }\n", True),
+        # Round 4 obj 4: string members and quoted keys, decoded by the sweep too.
+        ('executor_pool = { magickit_url = "http://x", executor_recover = false }\n', False),
+        ('executor_pool = { magickit_url = "http://x" }\n', False),
+        ("executor_pool = { magickit_url = 'http://x', \"executor_recover\" = false }\n", False),
+        ('executor_pool = { magickit_url = "http://x", "executor_recover" = true }\n', True),
     ],
 )
 def test_simple_inline_table_reads_like_the_sweep(
     tmp_path: Path, body: str, expected: bool
 ) -> None:
-    """PR #761 gate round 3, obj 2: the simple inline tables tests/Test-ExecutorRecoverGate.ps1
-    decodes itself (explicit false and ``{}`` off without the CLI, true on) read the same here."""
+    """PR #761 gate round 3 obj 2 / round 4 obj 4: the inline tables
+    tests/Test-ExecutorRecoverGate.ps1 decodes itself (explicit false, ``{}`` and an absent member
+    off without the CLI, true on, with or without string members and quoted keys) read the same
+    here."""
     pool = _load(tmp_path, body).executor_pool
     assert (pool.executor_recover if pool is not None else False) is expected

@@ -144,28 +144,84 @@ function ConvertFrom-TomlKey {
     }
 }
 
-# The executor_recover member of a simple inline table `{ k = v, ... }`: its raw value, '' when the
-# table has no such member, or $null when the table is not simple (a quote, a nested table or
-# array, or a member that is not `bare-key = value`) and so is left to the Python loader.
+# The executor_recover member of an inline table `{ k = v, ... }`: its raw value, '' when the
+# table has no such member, or $null when the table is not one this reader decodes (a nested table
+# or array value, a multi-line string, or text that does not parse) and so is left to the Python
+# loader. Member keys are decoded like any key (quoted, escaped, dotted), and quoted string values
+# are skipped with their escapes, so a string member such as magickit_url does not defer the table
+# (PR #761 gate round 4, objection 4). A dotted member under executor_recover is returned as
+# '{table}', which the caller rejects. Pinned by tests/Test-ExecutorRecoverSetting.ps1 and
+# tests/Test-ExecutorRecoverGate.ps1.
 function Read-TomlSimpleInlineRecover {
     param([string]$Value)
-    # $Value is the raw text after `=` (string values are masked in the code view, so a quoted key
-    # there would look bare). With no quote before it, a `#` can only start the trailing comment.
-    # A quote after the first `#` sits in the trailing comment and does not count (PR #765 gate
-    # round 1, objection 2); a quote before it does, and defers the table to the loader.
-    $hash = $Value.IndexOf('#')
-    $quote = $Value.IndexOfAny([char[]]@('"', "'"))
-    if ($quote -ge 0 -and ($hash -lt 0 -or $quote -lt $hash)) { return $null }
-    if ($hash -ge 0) { $Value = $Value.Substring(0, $hash) }
-    $Value = $Value.Trim()
-    if ($Value -notmatch '^\{(?<body>[^{}\[\]]*)\}$') { return $null }
-    $body = $Matches.body
-    if (-not $body.Trim()) { return '' }
+    $n = $Value.Length
+    $i = 0
+    while ($i -lt $n -and $Value[$i] -match '[ \t]') { $i++ }
+    if ($i -ge $n -or $Value[$i] -ne '{') { return $null }
+    $i++
     $found = ''
-    foreach ($member in $body.Split(',')) {
-        if ($member -notmatch '^\s*(?<k>[A-Za-z0-9_-]+)\s*=\s*(?<v>\S+)\s*$') { return $null }
-        if ($Matches.k -ceq 'executor_recover') { $found = $Matches.v }
+    $first = $true
+    while ($true) {
+        while ($i -lt $n -and $Value[$i] -match '[ \t]') { $i++ }
+        if ($i -ge $n) { return $null }
+        if ($Value[$i] -eq '}') {
+            if (-not $first) { return $null }  # `{ a = 1, }`: a trailing comma is not TOML
+            $i++
+            break
+        }
+        # The member key: up to the first '=' outside quotes.
+        $k0 = $i
+        while ($i -lt $n -and $Value[$i] -ne '=') {
+            $c = $Value[$i]
+            if ($c -eq '"') {
+                $i++
+                while ($i -lt $n -and $Value[$i] -ne '"') { if ($Value[$i] -eq '\') { $i++ }; $i++ }
+            }
+            elseif ($c -eq "'") {
+                $i++
+                while ($i -lt $n -and $Value[$i] -ne "'") { $i++ }
+            }
+            if ($i -ge $n) { return $null }
+            $i++
+        }
+        if ($i -ge $n) { return $null }
+        $key = ConvertFrom-TomlKey -Text $Value.Substring($k0, $i - $k0)
+        if ($null -eq $key) { return $null }
+        $i++
+        while ($i -lt $n -and $Value[$i] -match '[ \t]') { $i++ }
+        if ($i -ge $n) { return $null }
+        # The member value: a one-line string, or a bare scalar; anything else defers.
+        $v0 = $i
+        $c = $Value[$i]
+        if ($c -eq '"' -or $c -eq "'") {
+            if ($i + 3 -le $n -and $Value.Substring($i, 3) -eq ([string]$c) * 3) { return $null }
+            $i++
+            while ($i -lt $n -and $Value[$i] -ne $c) {
+                if ($c -eq '"' -and $Value[$i] -eq '\') { $i++ }
+                $i++
+            }
+            if ($i -ge $n) { return $null }
+            $i++
+        }
+        elseif ($c -eq '{' -or $c -eq '[') { return $null }
+        else {
+            while ($i -lt $n -and $Value[$i] -notmatch '[ \t,}#]') { $i++ }
+        }
+        $raw = $Value.Substring($v0, $i - $v0)
+        if (-not $raw) { return $null }
+        if ($key[0] -ceq 'executor_recover') {
+            if ($key.Count -eq 1) { $found = $raw } else { return '{table}' }
+        }
+        $first = $false
+        while ($i -lt $n -and $Value[$i] -match '[ \t]') { $i++ }
+        if ($i -ge $n) { return $null }
+        if ($Value[$i] -eq ',') { $i++; continue }
+        if ($Value[$i] -ne '}') { return $null }
+        $i++
+        break
     }
+    $rest = $Value.Substring($i).Trim()
+    if ($rest -and -not $rest.StartsWith('#')) { return $null }
     return $found
 }
 
@@ -174,8 +230,8 @@ function Read-TomlSimpleInlineRecover {
 # headers are decoded exactly (quotes, escapes, dots), so a quoted or escaped spelling of the
 # setting is read like the plain one and an unrelated quoted key changes nothing (round 1 obj 2,
 # round 2 obj 3). 'ambiguous' — the sweep then lets the Python loader decide — only for what can
-# still define the setting without being decoded here: an `executor_pool` inline table that is not
-# simple (see Read-TomlSimpleInlineRecover; round 3 obj 2), or a key
+# still define the setting without being decoded here: an `executor_pool` inline table with a
+# nested or multi-line value (see Read-TomlSimpleInlineRecover; round 3 obj 2, round 4 obj 4), or a key
 # or header that does not parse while it could be the setting. Throws when the setting carries
 # anything but true/false, including a table defined below it by a header or a longer key. Pinned by tests/Test-ExecutorRecoverGate.ps1 and
 # tests/test_executor_pool_config.py::test_executor_recover_reads_like_the_sweep.
@@ -231,9 +287,9 @@ function Get-ExecutorRecoverSetting {
             continue
         }
         if ($full.Count -eq 1 -and $full[0] -ceq 'executor_pool') {
-            # An inline table (PR #761 gate round 3, objection 2): a simple one — bare keys and
-            # quote-free scalar values only — is decoded here, so `{}` and an explicit false stay
-            # off without the CLI; anything else defers to the Python loader.
+            # An inline table (PR #761 gate round 3 obj 2, round 4 obj 4): one with scalar and
+            # one-line string members is decoded here, so `{}`, an absent member and an explicit
+            # false stay off without the CLI; a nested value defers to the Python loader.
             $inline = Read-TomlSimpleInlineRecover -Value $line.Substring($line.IndexOf('=') + 1)
             if ($null -eq $inline) { $ambiguous = $true; continue }
             if ($inline -ceq 'true') { $result = 'on' }
