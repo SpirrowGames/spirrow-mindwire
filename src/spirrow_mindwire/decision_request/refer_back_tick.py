@@ -208,6 +208,9 @@ def run_tick(
             summary.result = "error"
             summary.error_class = type(err).__name__
             continue
+        # The key now has a row (written here or by another writer), so a later reservation
+        # with the same key in this pass is not observed again.
+        settled.add((res.project, res.thread_id, res.origin_head))
         if written:
             summary.entries.append(_entry(res, "restored"))
     summary.counts = _count(store)

@@ -331,6 +331,31 @@ def test_repair_does_not_observe_keys_that_already_have_a_row(tmp_path: Path) ->
         assert s.entries == []
 
 
+def test_repair_observes_a_shared_key_once_per_pass(tmp_path: Path) -> None:
+    store = _store(tmp_path, _res("r1"), _res("r2"))
+    for rid in ("r1", "r2"):
+        advance(store, rid, Observation(tick=1, head="msg-1", eligible=True), lambda: None)
+        advance(
+            store,
+            rid,
+            Observation(tick=3, head="msg-1", eligible=True, lookup=Lookup.NOT_FOUND),
+            lambda: None,
+        )
+    world = _World()
+    calls: list[str] = []
+
+    def observe_once(res: Reservation, tick: int) -> Observation:
+        calls.append(res.reservation_id)
+        if len(calls) > 1:
+            raise RuntimeError("redundant observation")
+        return world.observe(res, tick)
+
+    s = run_tick(store, True, observe_once, world.post_for, 4, drive_type=_local)
+    assert len(calls) == 1
+    assert s.result == "ok"
+    assert len(store.active_recovery()) == 1
+
+
 # --- off ---------------------------------------------------------------------------
 
 
