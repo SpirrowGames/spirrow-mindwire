@@ -233,12 +233,29 @@ def cmd_send(cid: str, mode: str, results: Path, model: str, max_tokens: int) ->
 COMPLETION_MARKER = "<!-- mindwire:objections v1 -->"
 
 
-VERDICT_LINE = re.compile(r"VERDICT: (?:APPROVE|REQUEST_CHANGES)")
+# What may follow the decoded objections array, matched against the original suffix (line
+# boundaries and indentation kept, Obj-3-1/3-2). ``_FENCE_CLOSE`` closes an opening fence on its
+# own column-zero line. A PR review then has exactly one column-zero ``VERDICT:`` line and
+# nothing after it; a design review has only column-zero control lines (``TIER-C-CHECK:``,
+# ``NEXT:`` and the like). Blank lines between them are allowed; same-line suffixes are not.
+_FENCE_CLOSE = re.compile(r"[ \t]*\r?\n(?:[ \t]*\r?\n)*```[ \t]*")
+_PR_TAIL = re.compile(
+    r"[ \t]*\r?\n(?:[ \t]*\r?\n)*VERDICT: (?:APPROVE|REQUEST_CHANGES)[ \t]*(?:\r?\n[ \t]*)*\Z"
+)
+_CONTROL = r"(?:TIER-C-CHECK|TIER-C|ASK|SECURITY-BASIS|HUMAN-TASK|BLOCKED-ON|CONTINUE|NEXT|STOP)"
+_DESIGN_TAIL = re.compile(
+    r"(?:[ \t]*\r?\n(?:[ \t]*\r?\n)*" + _CONTROL + r": [^\r\n]*\S[ \t]*)*(?:\r?\n[ \t]*)*\Z"
+)
 
 
 def review_format_ok(content: str, kind: str) -> bool:
     """The terminal review format: the objections marker followed by a decodable JSON array
-    (optionally fenced) and, for a PR review, a final ``VERDICT:`` line after that array."""
+    (optionally fenced, the closing fence on its own line) and then, on the original suffix,
+    exactly one column-zero ``VERDICT:`` line for a PR review, or only column-zero control lines
+    for a design review. Pinned by ``tests/test_attach_trial_script.py::
+    test_marker_without_terminal_format_is_incomplete``,
+    ``::test_design_review_with_malformed_suffix_is_incomplete`` and
+    ``::test_terminal_format_is_finished``."""
     idx = content.rfind(COMPLETION_MARKER)
     if idx < 0:
         return False
@@ -255,15 +272,14 @@ def review_format_ok(content: str, kind: str) -> bool:
         return False
     if not isinstance(data, list):
         return False
-    tail = rest[end:].strip()
+    tail = rest[end:]
     if fenced:
-        if not tail.startswith("```"):
+        m = _FENCE_CLOSE.match(tail)
+        if m is None:
             return False
-        tail = tail[3:].strip()
-    if kind == "design_review":
-        return True
-    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
-    return bool(lines) and VERDICT_LINE.fullmatch(lines[-1]) is not None
+        tail = tail[m.end() :]
+    pattern = _DESIGN_TAIL if kind == "design_review" else _PR_TAIL
+    return pattern.match(tail) is not None
 
 
 def score_reply(reply: dict[str, Any], kind: str = "pr_gate") -> dict[str, Any]:

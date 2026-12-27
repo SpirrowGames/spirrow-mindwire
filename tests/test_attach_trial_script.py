@@ -229,6 +229,12 @@ M = "<!-- mindwire:objections v1 -->"
         f"r\n{M}\n[]\nVERDICT: APPROVE\ntrailing prose",
         f"VERDICT: APPROVE\n{M}\n[]",
         f"r\n{M}\n```json\n[]\nVERDICT: APPROVE",
+        # Obj-3-1: the verdict must be its own, single, column-zero line right after the array.
+        f"r\n{M}\n[]VERDICT: APPROVE",
+        f"r\n{M}\n[]\n    VERDICT: APPROVE",
+        f"r\n{M}\n[]\narbitrary intervening prose\nVERDICT: APPROVE",
+        f"r\n{M}\n[]\nVERDICT: REQUEST_CHANGES\nVERDICT: APPROVE",
+        f"r\n{M}\n```json\n[]```\nVERDICT: APPROVE",
     ],
 )
 def test_marker_without_terminal_format_is_incomplete(content: str) -> None:
@@ -238,11 +244,30 @@ def test_marker_without_terminal_format_is_incomplete(content: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "content",
+    [
+        # Obj-3-2: a design review may end only in control lines after the array.
+        f"review\n{M}\n[]this is malformed",
+        f'review\n{M}\n[]\n[{{"class":',
+        f"review\n{M}\n[]\nsome prose\nTIER-C-CHECK: none",
+        f"review\n{M}\n[]\n  TIER-C-CHECK: none",
+        f"review\n{M}\n[]\nTIER-C-CHECK:",
+    ],
+)
+def test_design_review_with_malformed_suffix_is_incomplete(content: str) -> None:
+    reply = {"content": content, "finish_reason": "stop"}
+    assert trial.score_reply(reply, "design_review")["status"] == "incomplete"
+
+
+@pytest.mark.parametrize(
     ("content", "kind"),
     [
         (f"r\n{M}\n[]\nVERDICT: REQUEST_CHANGES", "pr_gate"),
         (f"r\n{M}\n```json\n[]\n```\nVERDICT: APPROVE", "pr_gate"),
         (f"r\n{M}\n[]\nTIER-C-CHECK: none", "design_review"),
+        (f"r\n{M}\n[]", "design_review"),
+        (f"r\n{M}\n[]\n\nTIER-C-CHECK: none\nNEXT: Bohr\n", "design_review"),
+        (f"r\n{M}\n[]\n\nVERDICT: APPROVE\n", "pr_gate"),
     ],
 )
 def test_terminal_format_is_finished(content: str, kind: str) -> None:
