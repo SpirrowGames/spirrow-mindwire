@@ -2204,6 +2204,140 @@ CheckTrue 'one line: multi-line stderr -> text kept' ("$($g.error)" -match '^exi
 Check 'one line: ConvertTo-SingleLogLine' 'a b c d e' (ConvertTo-SingleLogLine "a`r`nb`nc`u{0085}d`u{2028}`u{2029}e")
 function Write-Log { param([string]$Message) }
 
+# --- refer-back tick (PR-C rev.5, msg-14333; Einstein round 34 Obj-34-3) ------------------------
+# The wrapper runs the tick once per sweep after the composer step. Lifted from the AST like the
+# rest; Invoke-ReferBackTickCli is the seam, stubbed so uv never runs. The Python side pins the
+# tick's own contract (tests/test_refer_back_tick.py: off creates no DB file, '5' is NotWired).
+foreach ($name in @('Invoke-ReferBackTickStep')) {
+    $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $fn) { throw "function not found in wrapper: $name" }
+    Invoke-Expression $fn.Extent.Text
+}
+$script:DecisionComposerPromptVersion = '3'
+$script:logLines = [System.Collections.Generic.List[string]]::new()
+function Write-Log { param([string]$Message) $script:logLines.Add($Message) }
+$script:tickCalls = [System.Collections.Generic.List[hashtable]]::new()
+$script:tickReturn = $null
+$script:tickThrow = $false
+function Invoke-ReferBackTickCli {
+    param([string]$StateDir, [string]$PromptVersion = $DecisionComposerPromptVersion, [int]$TimeoutSeconds = 60)
+    $script:tickCalls.Add(@{ StateDir = $StateDir; PromptVersion = $PromptVersion })
+    if ($script:tickThrow) { throw [System.IO.IOException]::new('secret detail') }
+    return $script:tickReturn
+}
+
+# The argv itself is pinned against the module's --help by tests/test_bounded_probe_cli_contract.py.
+
+# Off, no DB, an unhandled parked thread: the composer is called as before, then the tick runs once
+# with the off value, and its summary is one log line.
+$script:composerCallCount = 0
+$script:composerReturn = @{ ok = $false; envelope = $null; error = 'stub' }
+$tickNotify = @{}
+Send-HumanParkAlert -PendingDecisionsState @{} -NotifyState $tickNotify -Key 'p/T-tick' `
+    -Project 'p' -ThreadId 'T-tick' -Signature 'sig-tick' -LastMsgId 'msg-1' `
+    -StopReason 'next_human' -Rounds 1 -RawFallback 'raw ping'
+$script:tickReturn = @{ ok = $true; exitCode = 0; error = $null;
+    summary = [pscustomobject]@{ enabled = $false; result = 'ok'; error_class = $null; counts = [pscustomobject]@{}; entries = @() } }
+Invoke-ReferBackTickStep -StateDir 'C:\d\state'
+CheckTrue 'refer-back tick: composer still called before the tick' ($script:composerCallCount -ge 1) "$($script:composerCallCount)"
+Check 'refer-back tick: ran once' 1 $script:tickCalls.Count
+Check 'refer-back tick: off value passed' '3' $script:tickCalls[0].PromptVersion
+CheckTrue 'refer-back tick: summary logged' ($script:logLines -match '^refer-back tick: exit=0 result=ok enabled=False').Count "$($script:logLines -join ' || ')"
+
+# NotWired (exit 2) and a throwing seam: logged, never thrown, no message text in the log.
+$script:logLines.Clear()
+$script:tickReturn = @{ ok = $false; exitCode = 2; error = $null;
+    summary = [pscustomobject]@{ enabled = $true; result = 'error'; error_class = 'NotWired'; counts = [pscustomobject]@{}; entries = @() } }
+$threw = $false
+try { Invoke-ReferBackTickStep -StateDir 'C:\d\state' -PromptVersion '5' } catch { $threw = $true }
+CheckTrue 'refer-back tick: NotWired does not throw' (-not $threw) ''
+CheckTrue 'refer-back tick: NotWired logged' ($script:logLines -match 'exit=2 result=error enabled=True error_class=NotWired').Count "$($script:logLines -join ' || ')"
+$script:logLines.Clear()
+$script:tickThrow = $true
+$threw = $false
+try { Invoke-ReferBackTickStep -StateDir 'C:\d\state' } catch { $threw = $true }
+$script:tickThrow = $false
+CheckTrue 'refer-back tick: wrapper error does not throw' (-not $threw) ''
+CheckTrue 'refer-back tick: wrapper error logged by class only' (($script:logLines -match 'FAILED \(wrapper error\) IOException').Count -and -not ($script:logLines -match 'secret detail').Count) "$($script:logLines -join ' || ')"
+# The wrapper calls the step exactly once, in the production sweep block, after its last
+# Save-JsonState and outside any loop or function (PR #770 gate round 1, objection 4).
+$tickCallSites = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-ReferBackTickStep' }, $true))
+Check 'refer-back tick: one call site in the wrapper' 1 @($tickCallSites).Count
+$site = $tickCallSites[0]
+$enclosing = @()
+for ($n = $site.Parent; $null -ne $n; $n = $n.Parent) {
+    if ($n -is [System.Management.Automation.Language.LoopStatementAst] -or
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+        $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $enclosing += $n.GetType().Name }
+}
+Check 'refer-back tick: call site is not inside a loop, function or script block' '' ($enclosing -join ',')
+$siteBlock = $site.Parent.Parent
+$saves = @($siteBlock.Statements | Where-Object { $_.Extent.Text -match '^Save-JsonState\b' })
+CheckTrue 'refer-back tick: same block holds the sweep saves' ($saves.Count -ge 3) "$($saves.Count)"
+CheckTrue 'refer-back tick: call site is after every save in its block' (@($saves | Where-Object { $_.Extent.StartOffset -gt $site.Extent.StartOffset }).Count -eq 0 -and $saves.Count -gt 0) ''
+$parkCalls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Send-HumanParkAlert' }, $true) |
+    Where-Object { $_.Extent.StartOffset -gt $site.Extent.StartOffset })
+Check 'refer-back tick: no Send-HumanParkAlert call after the tick' 0 $parkCalls.Count
+
+# The real adapter (objection 4): Invoke-ReferBackTickCli through the real Invoke-BoundedUvProbe,
+# with a fake launcher (pwsh -File) in place of uv, for a hung child, malformed output and a summary.
+Remove-Item Function:\Invoke-ReferBackTickCli -ErrorAction SilentlyContinue
+foreach ($name in @('Get-BoundedProbeCommandLine', 'Invoke-BoundedUvProbe', 'Get-ProbeJsonLine', 'Invoke-ReferBackTickCli')) {
+    $fn = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $fn) { throw "function not found in wrapper: $name" }
+    Invoke-Expression $fn.Extent.Text
+}
+$ProbeKillGraceMs = 3000
+$ReferBackTickTimeoutSeconds = 60
+$tickScratch = Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-refer-tick-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tickScratch | Out-Null
+$repoRoot = $tickScratch
+$pwshExe = (Get-Process -Id $PID).Path
+try {
+    # Each fake script ignores the tick's argv ('-m ... --prompt-version V') and plays one child.
+    $hang = Join-Path $tickScratch 'hang.ps1'
+    Set-Content -LiteralPath $hang -Value 'Start-Sleep -Seconds 120'
+    $junk = Join-Path $tickScratch 'junk.ps1'
+    Set-Content -LiteralPath $junk -Value "Write-Output 'Traceback: not json'; exit 1"
+    $good = Join-Path $tickScratch 'good.ps1'
+    Set-Content -LiteralPath $good -Value "Write-Output 'uv noise'; Write-Output '{`"enabled`": false, `"result`": `"ok`", `"error_class`": null, `"counts`": {}, `"entries`": []}'"
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 3 -Launcher @($pwshExe, '-NoProfile', '-NonInteractive', '-File', $hang)
+    $sw.Stop()
+    CheckTrue 'refer-back tick adapter: hung child is bounded' ($sw.Elapsed.TotalSeconds -lt 30) "$($sw.Elapsed.TotalSeconds)s"
+    Check 'refer-back tick adapter: hung child -> not ok' $false $r.ok
+    Check 'refer-back tick adapter: hung child -> timeout reported' 'timed out after 3s' $r.error
+
+    $r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 30 -Launcher @($pwshExe, '-NoProfile', '-NonInteractive', '-File', $junk)
+    Check 'refer-back tick adapter: malformed output -> not ok' $false $r.ok
+    Check 'refer-back tick adapter: malformed output -> no summary line' 'no summary line' $r.error
+    Check 'refer-back tick adapter: malformed output -> exit code kept' 1 $r.exitCode
+
+    $r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 30 -Launcher @($pwshExe, '-NoProfile', '-NonInteractive', '-File', $good)
+    Check 'refer-back tick adapter: summary -> ok' $true $r.ok
+    Check 'refer-back tick adapter: summary parsed' 'ok' "$($r.summary.result)"
+
+    # And the step on top of the real adapter: a hung child is one log line, never a throw.
+    $script:logLines.Clear()
+    $realTickCli = ${function:Invoke-ReferBackTickCli}
+    $script:hangLauncher = @($pwshExe, '-NoProfile', '-NonInteractive', '-File', $hang)
+    function Invoke-ReferBackTickCli {
+        param([string]$StateDir, [string]$PromptVersion = '3')
+        & $realTickCli -StateDir $StateDir -PromptVersion $PromptVersion -TimeoutSeconds 3 -Launcher $script:hangLauncher
+    }
+    $threw = $false
+    try { Invoke-ReferBackTickStep -StateDir 'C:\d\state' }
+    catch { $threw = $true }
+    finally { ${function:Invoke-ReferBackTickCli} = $realTickCli }
+    CheckTrue 'refer-back tick adapter: step over a hung child does not throw' (-not $threw) ''
+    CheckTrue 'refer-back tick adapter: step logs the timeout' ($script:logLines -match '^refer-back tick: exit= result=error error=timed out after 3s$').Count "$($script:logLines -join ' || ')"
+}
+finally {
+    Remove-Item -LiteralPath $tickScratch -Recurse -Force -ErrorAction SilentlyContinue
+}
+function Write-Log { param([string]$Message) }
+
 Write-Host ''
 if ($script:failures -gt 0) {
     Write-Host "decision-composer wiring: $($script:failures) check(s) FAILED"
