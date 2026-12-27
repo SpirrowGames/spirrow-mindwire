@@ -120,8 +120,9 @@ function Add-OriginCommit {
     $null = Invoke-Fixture-Git $origin @('commit', '--quiet', '-m', $Msg)
 }
 # Starts sync-repo as its own process with uv sleeping, waits until the marker is written and uv
-# is running, then kills only the pwsh parent (the stub runs inside it, so this is the "parent died
-# mid-update" case as far as the marker is concerned).
+# is running, then tree-kills that pwsh process (Kill($true)). The uv stub runs inside the same pwsh,
+# so this establishes only that the marker survives an abrupt end of the update mid uv sync; it does
+# NOT model a separate native uv process outliving its parent (gate PR-b r1 #14).
 function Invoke-KilledMidSync {
     param([string[]]$Extra = @())
     Reset-UvStub -Sleep 60
