@@ -14,6 +14,14 @@ R-turn rows is ``undeterminable`` with a reason, and a failed re-read keeps its 
 ``tests/test_secretary_shadow_evaluate.py``.
 
 Nothing here reads message text: the R-stop row carries only ids, authors, roles and results.
+
+Limits (Einstein Obj-33-2, Bohr msg-14413 §4). A post's ``author`` is not authenticated: any
+author string is accepted by the chatroom (``conductor/gate_resume.py``), so the relay / human
+names in :data:`ROLELESS_AUTHORS` can be spoofed. A spoofed name cannot hide an implementer
+*launch* only when that launch falls in the evaluated window and the R-turn ledger is shown
+complete (``evaluate_window``); the thread half is supporting evidence, not an authenticated
+proof of absence. These verdicts feed the stage-S shadow aggregate only and must not be used by
+any stage-E decision that enables a write.
 """
 
 from __future__ import annotations
@@ -23,17 +31,34 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from ..conductor.core import CONDUCTOR_RELAY_AUTHOR
+from ..conductor.gate_records import RELAY_AUTHOR
 from .stop_ledger import STOP_ROW_V
 from .turn_ledger import LedgerSnapshot
 from .window import PostSource, Verdict, evaluate_window
 
 __all__ = [
+    "HUMAN_AUTHOR",
+    "ROLELESS_AUTHORS",
     "Outcome",
     "StopVerdict",
     "ThreadSide",
     "evaluate_stop",
     "thread_side",
 ]
+
+
+#: The human's ``author`` as the chatroom stores it (``value_objects.py`` message ``author``;
+#: the role-less ``human`` posts of T-secretary-guard-carveout, msg-14253). ADR-25 renames the
+#: *role*, not stored authors, so ``product_owner`` is not added here (Einstein Obj-33-3).
+HUMAN_AUTHOR = "human"
+#: Authors that post without a role and never as the implementer (Bohr msg-14410 §1, msg-14413
+#: §2): the two relay constants and the human. Code constants, not configuration.
+ROLELESS_AUTHORS: frozenset[str] = frozenset({CONDUCTOR_RELAY_AUTHOR, RELAY_AUTHOR, HUMAN_AUTHOR})
+#: R-stop versions this evaluator reads; v2 has no ``roster_role``.
+#: A tuple, not a set: membership must not hash a malformed JSON value such as ``[]``
+#: (PR #771 gate obj 2; ``::test_missing_or_old_inputs_are_undeterminable``).
+_READABLE_ROW_V: tuple[int, ...] = (2, STOP_ROW_V)
 
 
 class ThreadSide(StrEnum):
@@ -118,25 +143,48 @@ def thread_side(
       role-less post is ``role_unknown`` unless the caller names its author
       (``tests/test_secretary_shadow_evaluate.py::test_post_without_role_is_undeterminable``);
       an author that is not a string is ``role_unknown`` too
-      (``tests/test_secretary_shadow_evaluate.py::test_non_string_author_is_role_unknown``).
+      (``tests/test_secretary_shadow_evaluate.py::test_non_string_author_is_role_unknown``);
+    * v3 rows (msg-14413 §2, msg-14415): a post whose ``roster_role`` is the implementer role is
+      ``present``; a role-less post counts as not the implementer only when its ``roster_role``
+      key is present and ``null`` and its author is in ``roleless_authors`` — a missing key (no
+      roster at the stop) or a non-string, non-null value is ``role_unknown``
+      (``::test_missing_roster_role_key_is_role_unknown`` /
+      ``::test_bad_roster_role_is_role_unknown``);
+    * v2 rows carry no roster, so every role-less post is ``role_unknown`` whatever
+      ``roleless_authors`` says (``::test_v2_roleless_relay_is_role_unknown``).
     """
     incomplete = _incomplete(row)
     if incomplete is not None:
         return ThreadSide.UNDETERMINABLE, incomplete
+    has_roster = row.get("stop_row_v") == STOP_ROW_V
     unknown = False
     for post in row["posts_after_origin"]:
         role = post.get("role")
         if role == implementer_role:
             return ThreadSide.PRESENT, "implementer_post"
+        if has_roster and post.get("roster_role") == implementer_role:
+            return ThreadSide.PRESENT, "implementer_post"
         if isinstance(role, str):
             continue
         author = post.get("author")
-        if role is None and isinstance(author, str) and author in roleless_authors:
+        if (
+            has_roster
+            and role is None
+            and "roster_role" in post
+            and post["roster_role"] is None
+            and isinstance(author, str)
+            and author in roleless_authors
+        ):
             continue
         unknown = True
     if unknown:
         return ThreadSide.UNDETERMINABLE, "role_unknown"
     return ThreadSide.ABSENT, "no_implementer_post"
+
+
+def _readable_row_v(value: Any) -> bool:
+    """True only for an ``int`` (not ``bool``) version this evaluator reads."""
+    return isinstance(value, int) and not isinstance(value, bool) and value in _READABLE_ROW_V
 
 
 def evaluate_stop(
@@ -161,7 +209,7 @@ def evaluate_stop(
     4. ``reference_only`` for D-2 without a retry-free relay path, ``structure_holds`` only on
        an explicit ``not_launched`` window, and any other window verdict is undeterminable.
     """
-    if row.get("kind") != "stop" or row.get("stop_row_v") != STOP_ROW_V:
+    if row.get("kind") != "stop" or not _readable_row_v(row.get("stop_row_v")):
         return _undet("stop_row_v_unsupported")
     if row.get("origin_missing_reason") is not None or not isinstance(
         row.get("origin_msg_id"), str
