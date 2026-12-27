@@ -563,6 +563,7 @@ class RemoteTurnDriver:
             run_id=rec.request_id,
             project=rec.project,
             thread_id=rec.thread_id,
+            executor=rec.executor,
         )
 
     async def step(self) -> StepOutcome:
@@ -620,7 +621,12 @@ class RemoteTurnDriver:
             executor=rec.executor,
         )
         if outcome == "withdrawn":
+            # A definitive withdrawal: the request never runs, so its dispatch records go too
+            # (PR #761 gate round 6, objection 4), or they would refuse every later start for the
+            # thread and stop the sweep. Pinned by tests/test_executor_remote_dispatch.py::
+            # test_withdrawal_clears_records_and_allows_a_fresh_start.
             self._store.save(None)
+            self._forget(rec)
             return Reselect(f"request {rec.request_id} withdrawn ({why})")
         if outcome == "claimed":
             self._store.save(replace(rec, state="claimed"))
@@ -642,7 +648,11 @@ class RemoteTurnDriver:
                 return await self._withdraw_and_follow(rec, f"{rec.executor} offline before claim")
             return Pending(f"request {rec.request_id} pending on {rec.executor}")
         if row.status == "rejected":
+            # Rejected before claim never runs either; same cleanup as a withdrawal (round 6,
+            # objection 4). Pinned by tests/test_executor_remote_dispatch.py::
+            # test_rejection_and_foreign_withdrawal_clear_records.
             self._store.save(None)
+            self._forget(rec)
             return Reselect(
                 f"request {rec.request_id} rejected by {rec.executor} before claim: "
                 f"{row.reject_reason or '-'}"
@@ -654,6 +664,7 @@ class RemoteTurnDriver:
                 rec.request_id,
             )
             self._store.save(None)
+            self._forget(rec)
             return Reselect(f"request {rec.request_id} withdrawn by someone else")
         if row.status == "claimed":
             self._store.save(replace(rec, state="claimed"))

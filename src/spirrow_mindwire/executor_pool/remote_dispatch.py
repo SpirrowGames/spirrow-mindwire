@@ -109,28 +109,41 @@ def record_dispatch(
         _write_inflight(state_dir, data)
 
 
-def forget_dispatch(state_dir: Path, *, run_id: str, project: str, thread_id: str) -> None:
-    """Drop the records :func:`record_dispatch` wrote for ``run_id`` when Magickit refused the
-    create and wrote nothing (``executor_reserved``, ``request_id_mismatch``; PR #761 gate round 3,
-    objection 1), so the thread is not held by a request that does not exist. Under the shared
-    writer lock: the inflight row (only a remote row for this thread's key), then the ledger entry
-    (only the one whose request id is ``run_id``); an interruption between the two leaves the
-    ledger entry, which still stops launches. Pinned by
-    ``tests/test_executor_remote.py::test_reserved_executor_clears_and_reselects`` and
-    ``tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws``."""
+def forget_dispatch(
+    state_dir: Path, *, run_id: str, project: str, thread_id: str, executor: str
+) -> None:
+    """Drop the records :func:`record_dispatch` wrote for ``run_id`` once the request definitely
+    never ran: Magickit refused the create and wrote nothing (``executor_reserved``,
+    ``request_id_mismatch``; PR #761 gate round 3, objection 1), or the request was definitively
+    withdrawn or rejected before claim (round 6, objection 4). The thread is then not held by a
+    request that does not exist.
+
+    Under the shared writer lock, ownership is checked before anything is deleted (round 6,
+    objection 3): the ledger must still hold exactly this dispatch (run id, executor, thread,
+    request id = run id, project), and the inflight row for ``run_id``, if any, must be the one
+    this dispatch wrote (:func:`.recover_rows.row_owned_by`). Otherwise both files are left
+    unchanged for manual reconciliation. Then the inflight row, then the ledger entry; an
+    interruption between the two leaves the ledger entry, which still stops launches. Pinned by
+    ``tests/test_executor_remote.py::test_reserved_executor_clears_and_reselects``,
+    ``tests/test_executor_remote.py::test_request_id_mismatch_parks_and_never_withdraws`` and
+    ``tests/test_executor_remote_dispatch.py::test_forget_keeps_a_replacement_dispatch``."""
+    from .recover_rows import row_owned_by  # recover_rows imports .remote, which imports us
+
+    expected = RemoteDispatch(run_id, executor, thread_id, run_id, project)
     with inflight_lock(state_dir):
+        ledger = RemoteDispatchLedger(state_dir)
+        if expected not in ledger.load():
+            return
         path = state_dir / CONDUCTOR_INFLIGHT_FILENAME
         data = json.loads(path.read_text(encoding="utf-8"))
-        row = data.get(run_id) if isinstance(data, dict) else None
-        if (
-            isinstance(row, dict)
-            and row.get("transport") == "remote"
-            and row.get("key") == f"{project}/{thread_id}"
-        ):
+        if not isinstance(data, dict):
+            return
+        row = data.get(run_id)
+        if row is not None:
+            if not isinstance(row, dict) or not row_owned_by(row, expected):
+                return
             del data[run_id]
             tmp = unique_tmp(path)
             tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
-        ledger = RemoteDispatchLedger(state_dir)
-        if any(d.run_id == run_id and d.request_id == run_id for d in ledger.load()):
-            ledger.remove_locked(run_id)
+        ledger.remove_locked(run_id)

@@ -42,6 +42,24 @@ def _load_inflight(path: Path) -> dict[str, Any] | None:
     return data
 
 
+def row_owned_by(row: dict[str, object], dispatch: RemoteDispatch) -> bool:
+    """``True`` only for the inflight row ``dispatch`` wrote.
+
+    Same executor, remote transport, project and full ``project/thread`` key (PR-gate round 1
+    obj 5, PR #761 round 5 obj 2, round 6 obj 2); a row with any of them missing or different is
+    left for manual recovery. Pinned by ``tests/test_executor_recover_rows.py``
+    ``::test_row_of_another_turn_is_kept``, ``::test_row_of_another_project_is_kept`` and
+    ``::test_row_with_contradictory_project_is_kept``.
+    """
+    return (
+        dispatch.project is not None
+        and row.get("executor") == dispatch.executor
+        and row.get("transport") == "remote"
+        and row.get("project") == dispatch.project
+        and row.get("key") == f"{dispatch.project}/{dispatch.thread_id}"
+    )
+
+
 def _drop_inflight_row(state_dir: Path, dispatch: RemoteDispatch) -> bool:
     """Remove ``dispatch``'s inflight row. ``True`` when the row is gone (already, or now)."""
     path = state_dir / CONDUCTOR_INFLIGHT_FILENAME
@@ -50,21 +68,15 @@ def _drop_inflight_row(state_dir: Path, dispatch: RemoteDispatch) -> bool:
     data = _load_inflight(path)
     if data is None:
         return False
+    # An entry with no recorded project is left for manual recovery, whether or not its inflight
+    # row still exists (PR #761 gate round 5 obj 2, round 6 obj 1). Pinned by
+    # ``tests/test_executor_recover_rows.py::test_entry_without_project_is_kept``.
+    if dispatch.project is None:
+        return False
     row = data.get(dispatch.run_id)
     if row is None:
         return True
-    # Delete only the row this dispatch wrote: same executor, remote transport and thread
-    # (PR-gate round 1, obj 5); anything else is left for manual recovery. Pinned by
-    # ``tests/test_executor_recover_rows.py::test_row_of_another_turn_is_kept``.
-    if row.get("executor") != dispatch.executor or row.get("transport") != "remote":
-        return False
-    # The full ``project/thread`` key must match exactly (PR #761 gate round 5, objection 2); an
-    # entry with no recorded project is left for manual recovery. Pinned by
-    # ``tests/test_executor_recover_rows.py::test_row_of_another_project_is_kept`` and
-    # ``::test_entry_without_project_is_kept``.
-    if dispatch.project is None:
-        return False
-    if row.get("key") != f"{dispatch.project}/{dispatch.thread_id}":
+    if not row_owned_by(row, dispatch):
         return False
     del data[dispatch.run_id]
     tmp = unique_tmp(path)

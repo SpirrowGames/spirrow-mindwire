@@ -14,8 +14,16 @@ from spirrow_mindwire.executor_pool.recover_verdict import (
     CONDUCTOR_INFLIGHT_FILENAME,
     stop_verdict,
 )
-from spirrow_mindwire.executor_pool.remote import InflightStore, RemoteTurnDriver
-from spirrow_mindwire.executor_pool.remote_dispatch_ledger import RemoteDispatchLedger
+from spirrow_mindwire.executor_pool.remote import (
+    InflightStore,
+    RemoteTurnDriver,
+    RequestRow,
+    TurnRequestUnreachableError,
+)
+from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
+    RemoteDispatch,
+    RemoteDispatchLedger,
+)
 
 EXECUTOR = "sg-proof-dev-01"
 START_KW: dict[str, Any] = {
@@ -255,3 +263,98 @@ def test_inflight_refusal_writes_no_ledger_entry(tmp_path: Path, text: str | Non
     assert req.created == ["r2"]
     (entry,) = RemoteDispatchLedger(tmp_path).load()
     assert (entry.run_id, entry.project) == ("r2", "spirrow-playproof")
+
+
+# --- PR #761 gate round 6, objections 3 and 4 ------------------------------------------------
+
+
+class _Withdrawing(Requests):
+    """The create goes unanswered; the next step's withdraw is definitive."""
+
+    async def create(self, *, request_id: str, **kw: Any) -> Any:
+        await super().create(request_id=request_id, **kw)
+        raise TurnRequestUnreachableError("no answer")
+
+    async def withdraw(self, *, request_id: str, **_: Any) -> Any:
+        return "withdrawn", RequestRow(request_id, "withdrawn")
+
+
+def _inflight(state_dir: Path) -> dict[str, Any]:
+    return json.loads((state_dir / CONDUCTOR_INFLIGHT_FILENAME).read_text())  # type: ignore[no-any-return]
+
+
+def test_withdrawal_clears_records_and_allows_a_fresh_start(tmp_path: Path) -> None:
+    _empty_inflight(tmp_path)
+    req = _Withdrawing(tmp_path)
+    driver = _driver(tmp_path, req)
+    asyncio.run(driver.start(**START_KW))
+    assert stop_verdict(tmp_path).exit_code == 10  # recorded while the create is unknown
+    asyncio.run(driver.step())  # definitive withdrawal
+    assert RemoteDispatchLedger(tmp_path).load() == []
+    assert _inflight(tmp_path) == {}
+    assert stop_verdict(tmp_path).exit_code == 0
+    asyncio.run(driver.start(**START_KW))  # the thread is no longer held
+    assert req.created == ["r1", "r2"]
+
+
+class _Polled(Requests):
+    def __init__(self, state_dir: Path, status: str) -> None:
+        super().__init__(state_dir)
+        self.answer = status
+
+    async def status(self, request_id: str) -> RequestRow | None:
+        return RequestRow(request_id, self.answer)
+
+
+@pytest.mark.parametrize("status", ["rejected", "withdrawn"])
+def test_rejection_and_foreign_withdrawal_clear_records(tmp_path: Path, status: str) -> None:
+    _empty_inflight(tmp_path)
+    req = _Polled(tmp_path, status)
+    driver = _driver(tmp_path, req)
+    asyncio.run(driver.start(**START_KW))
+    asyncio.run(driver.step())  # sent -> never ran
+    assert RemoteDispatchLedger(tmp_path).load() == []
+    assert _inflight(tmp_path) == {}
+    assert stop_verdict(tmp_path).exit_code == 0
+
+
+ROW = {
+    "project": "spirrow-playproof",
+    "key": "spirrow-playproof/T-canary",
+    "executor": EXECUTOR,
+    "transport": "remote",
+}
+
+
+@pytest.mark.parametrize(
+    ("entry", "row"),
+    [
+        # same run id and thread key, another request id: a replacement dispatch
+        (RemoteDispatch(RUN, EXECUTOR, "T-canary", "other-req", "spirrow-playproof"), ROW),
+        # same run/request id, another project
+        (RemoteDispatch(RUN, EXECUTOR, "T-canary", RUN, "q"), ROW),
+        # same run/request id, another executor
+        (RemoteDispatch(RUN, "sg-voxel-dev-01", "T-canary", RUN, "spirrow-playproof"), ROW),
+        # our ledger entry, but the inflight row's ownership fields contradict it
+        (
+            RemoteDispatch(RUN, EXECUTOR, "T-canary", RUN, "spirrow-playproof"),
+            {**ROW, "project": "q"},
+        ),
+        (
+            RemoteDispatch(RUN, EXECUTOR, "T-canary", RUN, "spirrow-playproof"),
+            {**ROW, "executor": "sg-voxel-dev-01"},
+        ),
+    ],
+    ids=["other-request", "other-project", "other-executor", "row-project", "row-executor"],
+)
+def test_forget_keeps_a_replacement_dispatch(
+    tmp_path: Path, entry: RemoteDispatch, row: dict[str, Any]
+) -> None:
+    RemoteDispatchLedger(tmp_path).add(entry)
+    (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).write_text(json.dumps({RUN: row}), encoding="utf-8")
+    before = (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text(encoding="utf-8")
+    remote_dispatch.forget_dispatch(
+        tmp_path, run_id=RUN, project="spirrow-playproof", thread_id="T-canary", executor=EXECUTOR
+    )
+    assert (tmp_path / CONDUCTOR_INFLIGHT_FILENAME).read_text(encoding="utf-8") == before
+    assert RemoteDispatchLedger(tmp_path).load() == [entry]

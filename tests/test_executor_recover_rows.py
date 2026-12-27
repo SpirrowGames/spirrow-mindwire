@@ -168,10 +168,26 @@ def test_row_of_another_project_is_kept(tmp_path: Path) -> None:
     assert stop_verdict(state).exit_code == 10
 
 
-def test_entry_without_project_is_kept(tmp_path: Path) -> None:
-    # An entry recorded without a project cannot prove the row is its own: manual recovery.
-    state = _state(tmp_path, inflight=_row(), project=None)
+@pytest.mark.parametrize("inflight", [_row(), {}], ids=["row-present", "ledger-only"])
+def test_entry_without_project_is_kept(tmp_path: Path, inflight: dict[str, Any]) -> None:
+    # An entry recorded without a project cannot prove the row is its own: manual recovery,
+    # also when its inflight row is already gone (PR #761 gate round 6, objection 1).
+    state = _state(tmp_path, inflight=inflight, project=None)
     before = (state / "conductor-inflight.json").read_text(encoding="utf-8")
     assert _run(state, _Client(DONE)) == []
     assert (state / "conductor-inflight.json").read_text(encoding="utf-8") == before
     assert len(RemoteDispatchLedger(state).load()) == 1
+
+
+@pytest.mark.parametrize("project", ["q", None], ids=["contradictory", "missing"])
+def test_row_with_contradictory_project_is_kept(tmp_path: Path, project: str | None) -> None:
+    # PR #761 gate round 6, obj 2: the key matches but the row's own project field does not.
+    row = {**_row()["run-1"], "project": project}
+    if project is None:
+        del row["project"]
+    state = _state(tmp_path, inflight={"run-1": row})
+    before = (state / "conductor-inflight.json").read_text(encoding="utf-8")
+    assert _run(state, _Client(DONE)) == []
+    assert (state / "conductor-inflight.json").read_text(encoding="utf-8") == before
+    assert len(RemoteDispatchLedger(state).load()) == 1
+    assert stop_verdict(state).exit_code == 10
