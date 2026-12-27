@@ -41,6 +41,15 @@ try {
             # PR #761 gate round 4, objection 4: quoted member keys and string values are decoded.
             @{ n = 'inline quoted key'; body = "executor_pool = { `"executor_recover`" = true }`n"; want = 'on' },
             @{ n = 'inline escaped quoted key + false'; body = "executor_pool = { 'a' = 1, `"executor\u005frecover`" = false }`n"; want = 'off' },
+            # PR #775 gate round 1, objection 4: the true counterpart tells recognition from absence.
+            @{ n = 'inline escaped quoted key + true'; body = "executor_pool = { 'a' = 1, `"executor\u005frecover`" = true }`n"; want = 'on' },
+            # Objection 2: an escaped NUL makes a different key; ordinal comparison keeps it apart.
+            @{ n = 'escaped NUL in inline key is another key'; body = "executor_pool = { `"executor\u0000_recover`" = true }`n"; want = 'off' },
+            @{ n = 'escaped NUL in key is another key'; body = "[executor_pool]`n`"executor\u0000_recover`" = true`n"; want = 'off' },
+            @{ n = 'escaped NUL in header is another table'; body = "[`"executor\u0000_pool`"]`nexecutor_recover = true`n"; want = 'off' },
+            # Objection 1: a date-time with a space separator is a scalar, not a parse failure.
+            @{ n = 'inline date-time with space + false'; body = "executor_pool = { stamp = 1979-05-27 07:32:00, executor_recover = false }`n"; want = 'off' },
+            @{ n = 'inline date-time with space + true'; body = "executor_pool = { stamp = 1979-05-27 07:32:00Z, executor_recover = true }`n"; want = 'on' },
             @{ n = 'inline quoted value + true'; body = "executor_pool = { magickit_url = `"http://x`", executor_recover = true }`n"; want = 'on' },
             @{ n = 'inline quoted value + false'; body = "executor_pool = { magickit_url = `"http://x`", executor_recover = false }`n"; want = 'off' },
             @{ n = 'inline quoted value, recover absent'; body = "executor_pool = { magickit_url = `"http://x`" } # don't`n"; want = 'off' },
