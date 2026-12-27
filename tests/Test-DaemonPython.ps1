@@ -416,6 +416,14 @@ try {
     $swIn.Stop()
     Check "bounded: unread stdin -> timed out" $true $r.timedOut
     CheckTrue "bounded: unread stdin -> returns within the bound plus grace (< 20s)" ($swIn.Elapsed.TotalSeconds -lt 20) "$($swIn.Elapsed.TotalSeconds)s"
+    # Gate PR-b r1 #4: a grandchild inheriting stdout outlives the root. The helper supervises the
+    # root only, so the result must say cleanup is unconfirmed and not be ok.
+    $gpidFile = Join-Path $root 'grandchild.pid'
+    $gcode = 'import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid))'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', $gcode, $gpidFile) -TimeoutSeconds 20 -KillGraceMs 1000 -MutexName $mutexName -Lister $noList
+    Check "bounded: inherited pipe -> not ok, cleanup unconfirmed" 'False|False' "$($r.ok)|$($r.cleanupConfirmed)"
+    CheckTrue "bounded: inherited pipe -> error does not claim a kill" (("$($r.error)" -like '*NOT killed*')) $r.error
+    if (Test-Path -LiteralPath $gpidFile) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
     # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
     # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
     # is still in progress when the child closes its end.

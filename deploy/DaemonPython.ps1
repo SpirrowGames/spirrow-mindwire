@@ -676,7 +676,10 @@ function Start-DaemonPython {
 # Start-DaemonPython, then wait for the process within ONE bound counted from the call (the
 # visibility wait inside Start-DaemonPython included), kill the whole tree on expiry, and collect
 # both streams (already being read since the start). After the root exits the stream tasks get at
-# most KillGraceMs; a grandchild still holding the pipe is killed and reported, not waited on.
+# most KillGraceMs. Supervision covers the ROOT process only (gate PR-b r1 #4): a descendant still
+# holding the pipe after the root exited is not killed by this helper; it is reported as
+# cleanupConfirmed = $false with ok = $false (pinned by tests/Test-DaemonPython.ps1 "bounded:
+# inherited pipe").
 #
 # Start-DaemonPython's two process-starting statuses are both handled here (PR-b, Einstein note 3):
 #   started          — waited on within the remaining bound; a visibility-timeout kill that was
@@ -719,6 +722,7 @@ function Invoke-DaemonPythonBounded {
     $result = @{
         ok = $false; timedOut = $false; killConfirmed = $false; code = $null
         stdout = ''; stderr = ''; elapsedSec = 0.0; pid = $null; error = $null; status = $null
+        cleanupConfirmed = $true
     }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $s = Start-DaemonPython -Layout $Layout -Arguments $Arguments -WorkingDirectory $WorkingDirectory `
@@ -786,9 +790,9 @@ function Invoke-DaemonPythonBounded {
         $sw.Stop()
         $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
         if (-not $streamsDone) {
-            try { $proc.Kill($true) } catch { }
-            & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code)"
-            $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms"
+            $result.cleanupConfirmed = $false
+            & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code) cleanup=unconfirmed"
+            $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms; a descendant may still hold them and was NOT killed (cleanup unconfirmed)"
             $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs 0
             $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
             return $result

@@ -355,7 +355,17 @@ function Invoke-ConductorBoundedDaemon {
         foreach ($t in @($s.StderrTask, $s.StdoutTask)) {
             if ($t.IsCompleted -and -not $t.IsFaulted) { $lines += @(($t.Result -split "`r?`n") | Where-Object { $_ -ne '' }) }
         }
-        if (-not $done) { $lines += 'WARNING: conductor output streams did not close after exit; output may be incomplete' }
+        if (-not $done) {
+            # Gate PR-b r1 #4: the root has exited, so a descendant holding the pipe cannot be
+            # reclaimed through it. Cleanup is reported unconfirmed (fail-closed), never as the
+            # root's own exit code.
+            $lines += 'WARNING: conductor output streams did not close after exit; output may be incomplete'
+            if (-not $result.killed) {
+                $result.confirmed = $false
+                $result.code = $ConductorKillUnconfirmedExitCode
+                $lines += "conductor.run_cleanup_unconfirmed pid=$($result.pid) reason=streams_unclosed_after_exit"
+            }
+        }
         if ($result.killed) {
             $lines += "$ConductorRunKilledEventKind budget_s=$HardBudgetSeconds pid=$($result.pid)"
             if (-not $result.confirmed) {
