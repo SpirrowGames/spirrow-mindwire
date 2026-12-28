@@ -311,8 +311,8 @@ function Test-DaemonImportReady {
 
 # Collects a captured call's two reader tasks within WaitMs (gate PR-b r4 #2). Done is false only
 # when WaitAll returned false (a stream still open: a timeout). A reader that faulted or was
-# cancelled is reported in Fault, whether or not its peer has finished (r5 #1), never as a timeout, and only successfully completed reads are
-# taken, so a good peer stream is kept (pinned by tests/Test-DaemonPython.ps1 "captured streams: ...").
+# cancelled is reported in Fault, whether or not its peer has finished (r5 #1), never as a
+# timeout, and only successfully completed reads are taken, so a good peer stream is kept (pinned by tests/Test-DaemonPython.ps1 "captured streams: ...").
 function Get-DaemonCapturedStreams {
     param([Parameter(Mandatory)]$StdoutTask, [Parameter(Mandatory)]$StderrTask, [int]$WaitMs = 5000)
     $out = [pscustomobject]@{ Done = $true; Fault = $null; Stdout = ''; Stderr = '' }
@@ -322,17 +322,17 @@ function Get-DaemonCapturedStreams {
     # and its peer is still open, so each task is inspected on its own as well. A known reader
     # failure is kept even while the peer is pending (Done stays false; the caller reports Fault
     # first). Pinned by tests/Test-DaemonPython.ps1 "captured streams: faulted + pending ...".
-    if ($null -eq $out.Fault) {
-        $faults = @()
-        foreach ($pair in @(@('stdout', $StdoutTask), @('stderr', $StderrTask))) {
-            $t = $pair[1]
-            if ($t.IsFaulted) {
-                $msg = if ($null -ne $t.Exception) { $t.Exception.GetBaseException().Message } else { 'faulted' }
-                $faults += "$($pair[0]) reader faulted: $msg"
-            } elseif ($t.IsCanceled) { $faults += "$($pair[0]) reader was cancelled" }
-        }
-        if ($faults.Count -gt 0) { $out.Fault = $faults -join '; ' }
+    # r6 advisory: the per-reader text (stream name + reason) is used whether or not WaitAll threw,
+    # so the same failure reads the same; the bare WaitAll message stays only as a fallback.
+    $faults = @()
+    foreach ($pair in @(@('stdout', $StdoutTask), @('stderr', $StderrTask))) {
+        $t = $pair[1]
+        if ($t.IsFaulted) {
+            $msg = if ($null -ne $t.Exception) { $t.Exception.GetBaseException().Message } else { 'faulted' }
+            $faults += "$($pair[0]) reader faulted: $msg"
+        } elseif ($t.IsCanceled) { $faults += "$($pair[0]) reader was cancelled" }
     }
+    if ($faults.Count -gt 0) { $out.Fault = $faults -join '; ' }
     try { if ($StdoutTask.IsCompletedSuccessfully) { $out.Stdout = $StdoutTask.Result } } catch { }
     try { if ($StderrTask.IsCompletedSuccessfully) { $out.Stderr = $StderrTask.Result } } catch { }
     return $out

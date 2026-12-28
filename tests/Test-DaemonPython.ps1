@@ -535,7 +535,8 @@ try {
     $okTask = [System.Threading.Tasks.Task]::FromResult([string]'ORIGIN=ok')
     $badTask = [System.Threading.Tasks.Task]::FromException[string]([System.IO.IOException]::new('pipe broke'))
     $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $badTask -WaitMs 1000
-    Check "captured streams: faulted stderr reader -> fault reported, stdout kept" 'True|pipe broke|ORIGIN=ok|' "$($g.Done)|$($g.Fault)|$($g.Stdout)|$($g.Stderr)"
+    # r6 advisory: the same per-reader text as the faulted + pending case below.
+    Check "captured streams: faulted stderr reader -> fault reported, stdout kept" 'True|stderr reader faulted: pipe broke|ORIGIN=ok|' "$($g.Done)|$($g.Fault)|$($g.Stdout)|$($g.Stderr)"
     $tcs = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
     $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $tcs.Task -WaitMs 200
     Check "captured streams: an open stream -> not done, no fault, stdout kept" 'False||ORIGIN=ok' "$($g.Done)|$($g.Fault)|$($g.Stdout)"
