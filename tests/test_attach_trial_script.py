@@ -339,3 +339,81 @@ def test_attached_carries_the_rules_and_today_does_not(case: Path, tmp_path: Pat
     assert measure["callers"]["spans_surviving"] == measure["callers"]["spans_selected"]
     base = [[m["role"], m["content"]] for m in json.loads(case.read_text("utf-8"))["messages"]]
     assert measure["baseline"]["today_prompt_sha256"] == trial._sha256(json.dumps(base))
+
+
+def test_an_already_ruled_baseline_is_refused(case: Path, tmp_path: Path) -> None:
+    # PR #779 gate objection 1: the repo-read preamble contains the plain one, so a baseline
+    # that already carries the rules must be refused rather than ruled twice.
+    ruled = f"{trial.build_repo_read_preamble()}\n\ntask"
+    with pytest.raises(ValueError):
+        trial.with_repo_read_rules([trial.ChatMessage("system", ruled)])
+    data = json.loads(case.read_text(encoding="utf-8"))
+    data["messages"][0]["content"] = ruled
+    case.write_text(json.dumps(data), encoding="utf-8")
+    assert trial.main(["--results", str(tmp_path / "out"), "build", str(case)]) == 2
+    assert not (tmp_path / "out" / "c1" / "today.prompt.json").exists()
+
+
+def test_harness_commit_is_the_scripts_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR #779 gate objection 2: run from an unrelated checkout, the recorded commit is still
+    # the harness checkout's HEAD.
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    (other / "x").write_text("x", encoding="utf-8")
+    _git(other, "add", ".")
+    _git(other, "commit", "-qm", "x")
+    here = Path(__file__).resolve().parents[1] / "scripts"
+    expected = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    monkeypatch.chdir(other)
+    got = trial._harness_commit()
+    assert got == expected and got != _git(other, "rev-parse", "HEAD")
+
+
+def _caller_case(case: Path) -> Path:
+    # Two files whose f() calls sit far apart, so each caller span is a separate long span.
+    data = json.loads(case.read_text(encoding="utf-8"))
+    r = Path(data["git_dir"]).parent
+    pad = "".join(f"# padding line {i:03d} {'x' * 60}\n" for i in range(30))
+    (r / "b.py").write_text(f"{pad}f()\n{pad}", encoding="utf-8")
+    (r / "c.py").write_text(f"{pad}f()\n{pad}", encoding="utf-8")
+    _git(r, "add", ".")
+    _git(r, "commit", "-qm", "callers")
+    data["sha"] = _git(r, "rev-parse", "HEAD")
+    case.write_text(json.dumps(data), encoding="utf-8")
+    return case
+
+
+def test_caller_counts_after_fitting_drops_callers(
+    case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR #779 gate objection 3: the surviving count is measured after fitting, not copied
+    # from the selected count.
+    _caller_case(case)
+    full = tmp_path / "full"
+    assert trial.main(["--results", str(full), "build", str(case)]) == 0
+    m_full = json.loads((full / "c1" / "measure.json").read_text(encoding="utf-8"))
+    # f() is hit at a.py L1 and L4, b.py L31 and c.py L31: four caller spans, all fit.
+    assert m_full["callers"]["spans_selected"] == 4
+    assert m_full["callers"]["spans_surviving"] == 4
+    assert m_full["callers"]["grep_capped"] == []
+    # One character under the full prompt: fitting drops the last-added caller span (CALLER is
+    # the lowest kept priority here), and a long caller span frees far more than one character.
+    limit = m_full["attached"]["chars"] - 1
+    real = trial.at.fit_prompt
+    monkeypatch.setattr(
+        trial.at, "fit_prompt", lambda r, g, **kw: real(r, g, **{**kw, "limit": limit})
+    )
+    # A capped search that still returns its spans records the note (cap below the 4 hits).
+    monkeypatch.setattr(trial.at, "GREP_MAX_HITS", 2)
+    short = tmp_path / "short"
+    assert trial.main(["--results", str(short), "build", str(case)]) == 0
+    m = json.loads((short / "c1" / "measure.json").read_text(encoding="utf-8"))
+    assert m["callers"]["spans_selected"] == 4
+    assert m["callers"]["spans_surviving"] == 3
+    assert m["callers"]["grep_capped"] == ["grep 'f()': 4 hits, only the first 2 were considered"]
+    assert m["attached"]["not_attached"] == {"over_limit": 1}

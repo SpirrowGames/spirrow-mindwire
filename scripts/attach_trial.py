@@ -116,19 +116,33 @@ def with_repo_read_rules(base: Sequence[ChatMessage]) -> list[ChatMessage]:
     msg-13974 §1A / msg-14746 §3: the attached mode carries rules 1-14 after the principles, as
     :func:`build_repo_read_preamble` renders them; today's mode keeps the plain preamble. A system
     message without the plain preamble cannot take the rules in the agreed place, so it raises
-    (``tests/test_attach_trial_script.py::test_rules_need_the_plain_preamble``).
+    (``tests/test_attach_trial_script.py::test_rules_need_the_plain_preamble``). A baseline that
+    already carries the rules would give today the rules and attached a second copy, so it raises
+    too (``tests/test_attach_trial_script.py::test_an_already_ruled_baseline_is_refused``).
     """
     plain = build_preamble()
+    rules_text, _version = load_repo_read_rules()
     msgs = list(base)
     first = msgs[0]
     if first.role != "system" or plain not in first.content:
         raise ValueError("system message does not carry the principles preamble")
+    if any(rules_text in m.content for m in msgs):
+        raise ValueError("baseline already carries the repo-read rules")
     msgs[0] = ChatMessage("system", first.content.replace(plain, build_repo_read_preamble(), 1))
     return msgs
 
 
 def _harness_commit() -> str:
-    res = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    """HEAD of the checkout this script lives in, not of the caller's working directory.
+
+    Pinned by ``tests/test_attach_trial_script.py::test_harness_commit_is_the_scripts_checkout``.
+    """
+    res = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parent,
+    )
     return res.stdout.strip() if res.returncode == 0 else "unknown"
 
 
@@ -217,7 +231,7 @@ def cmd_build(case_path: Path, results: Path) -> int:
         "sha256": _sha256(rules_text),
         "harness_commit": _harness_commit(),
         "in_attached": bool(attached.messages) and rules_text in attached.messages[0].content,
-        "in_today": rules_text in base[0].content,
+        "in_today": bool(today.messages) and rules_text in today.messages[0].content,
     }
     measure["callers"] = {
         "symbols": list(case.get("symbols", [])),
@@ -226,7 +240,7 @@ def cmd_build(case_path: Path, results: Path) -> int:
         "grep_capped": capped,
     }
     measure["baseline"] = {
-        "today_prompt_sha256": _sha256(json.dumps([[m.role, m.content] for m in base])),
+        "today_prompt_sha256": _sha256(json.dumps([[m.role, m.content] for m in today.messages])),
         "reconstruction": case.get("reconstruction", ""),
     }
     for mode, res in (("today", today), ("attached", attached)):
