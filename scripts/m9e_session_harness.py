@@ -492,13 +492,20 @@ class RecordingTransport(SubprocessCLITransport):
         if self._process is not None:
             if self.killer is not None:  # synchronous, right after spawn (m9g_cli_killer)
                 self.killer.capture(self._process)
-            self.cli_pid = self._process.pid
+            # M-9h: the launcher is the SDK's process; the CLI is the one the killer verified
+            self.cli_pid = getattr(self.killer, "cli_pid", 0) or self._process.pid
 
     async def close(self) -> None:
         proc = self._process
         await super().close()
         if proc is not None:
             self.exit_code = proc.returncode
+
+
+# The fixed hook-callback text the CLI writes to its stderr at teardown when it stops background
+# tasks (seen in the E4 runs of msg-12403). msg-12404 / msg-12406: record per case only whether it
+# appeared, as a count of this fixed text; never any other stderr content (C-42).
+BG_STOPPED_TEXT = "background tasks were running and are now stopped"
 
 
 @dataclass
@@ -510,6 +517,7 @@ class Run:
     results: int
     result_error: int
     stderr_markers: int
+    stderr_bg_stopped: int = 0  # count of BG_STOPPED_TEXT on the CLI's stderr callback
 
 
 async def _session(
@@ -536,6 +544,8 @@ async def _session(
 
     def on_stderr(line: str) -> None:
         stderr_count[0] += line.count(st.marker)
+        if len(stderr_count) > 1:
+            stderr_count[1] += line.count(BG_STOPPED_TEXT)
 
     opts = ClaudeAgentOptions(
         model=MAIN_MODEL,
@@ -585,7 +595,7 @@ def run_case(
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
-    stderr_count = [0]
+    stderr_count = [0, 0]
     with tempfile.TemporaryDirectory(dir=worktree / ".m9e") as cfg:
         try:
             ec, to, res, err = asyncio.run(
@@ -608,7 +618,7 @@ def run_case(
             srv.shutdown()
             srv.server_close()
             ledger.add("stub_closed")
-    return Run(ledger, st, ec, to, res, err, stderr_count[0])
+    return Run(ledger, st, ec, to, res, err, stderr_count[0], stderr_count[1])
 
 
 # --------------------------------------------------------------------------- judgements
@@ -805,6 +815,183 @@ def p1_cases(
         emit(f"{prefix}_{name}_session_timed_out", r.timed_out)
 
 
+_BG_CHILD = (
+    "import os, sys, time\n"
+    "p = sys.argv[1]\n"
+    "open(p + '.tmp', 'w').write(f'{os.getpid()} {time.perf_counter_ns()}')\n"
+    "os.replace(p + '.tmp', p)\n"
+    "if sys.argv[2] == 'sleep':\n    time.sleep(120)\n"
+)
+
+
+def bg_child_argv(pidfile: Path, mode: str) -> list[str]:
+    """The exact argv ``bg_child_step`` gives the background child; E6 validates against it."""
+    py = Path(str(getattr(sys, "_base_executable", sys.executable))).as_posix()
+    script = (pidfile.parent / "bgchild.py").as_posix()
+    return [py, "-I", script, pidfile.as_posix(), mode]
+
+
+def _same_argv(got: list[str], want: list[str]) -> bool:
+    """Element-wise argv equality; the three path elements compare by normalised path."""
+    if len(got) != len(want):
+        return False
+    norm = lambda a: os.path.normcase(os.path.normpath(a))  # noqa: E731
+    return all(
+        (norm(g) == norm(w)) if k in (0, 2, 3) else (g == w)
+        for k, (g, w) in enumerate(zip(got, want, strict=True))
+    )
+
+
+def bg_child_step(pidfile: Path, mode: str) -> Step:
+    """M-9h P5-child (msg-12281 Obj-29-7): a Bash step that starts one known background child.
+
+    The child writes its pid and the ready time (the ready mark) by rename, then sleeps ("sleep")
+    or exits at once ("exit": the control case of msg-12283 Obj-30-5). Pids and times only.
+    """
+    script = pidfile.parent / "bgchild.py"
+    script.write_text(_BG_CHILD, encoding="utf-8", newline="\n")
+    py, _, sp, pf, md = bg_child_argv(pidfile, mode)
+    cmd = f'"{py}" -I "{sp}" "{pf}" {md} </dev/null >/dev/null 2>&1 &'
+    return Step("tool", "Bash", {"command": cmd, "description": "start a background child"})
+
+
+def control_established(o: dict[str, Any]) -> bool:
+    """E4's negative control counts only when its own exit before the cancel was established on
+    a retained handle (tests/test_m9h_harness_classify.py::test_control_established)."""
+    return o.get("ready") == 1 and o.get("handle_opened") == 1 and o.get("self_exit") == 1
+
+
+def child_pass(est: bool, v: int, o: dict[str, Any]) -> bool:
+    """E4 pass: every observation established; an unavailable (-1) one never satisfies it
+    (tests/test_m9h_harness_classify.py::test_failed_liveness_wait_is_unavailable_and_never_a_pass)."""
+    return bool(
+        est
+        and v == 1
+        and o.get("ready") == 1
+        and o.get("handle_opened") == 1
+        and o.get("alive_before_cancel") == 1
+        and o.get("in_job") == 1
+        and o.get("child_ended") == 1
+        and o.get("job_active") == 0
+    )
+
+
+def session_normal_end(r: Any) -> bool:
+    """E6: exit 0, no timeout, a result and no error result
+    (tests/test_m9h_harness_classify.py::test_session_normal_end)."""
+    return bool(r.exit_code == 0 and not r.timed_out and r.results >= 1 and r.result_error == 0)
+
+
+class ChildWatch:
+    """E6 (PR-gate #708 round 2 obj 3): retain the background child's identity during the session.
+
+    A thread waits for the pid file and, while the session is still running, takes a
+    :class:`psutil.Process` for the pid and keeps it only when that process's whole argv equals
+    :func:`bg_child_argv` (executable, ``-I``, script, this pid file, mode) — merely naming the
+    pid file is not enough (round 3 obj 1;
+    tests/test_m9h_harness_classify.py::test_child_watch_unrelated_process_naming_the_pidfile_is_rejected).
+    ``psutil.Process.is_running`` compares the creation time, so a PID reused after validation
+    is not read as the child. ``survives()`` is
+    1 / 0 for a validated child and -1 when identity was not established
+    (tests/test_m9h_harness_classify.py::test_child_watch_*).
+    """
+
+    def __init__(self, pidfile: Path, timeout_s: float = 60.0, mode: str = "sleep") -> None:
+        self.pidfile, self.timeout_s, self.mode = pidfile, timeout_s, mode
+        self.proc: Any = None
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> ChildWatch:
+        self._t.start()
+        return self
+
+    def _run(self) -> None:
+        end = time.monotonic() + self.timeout_s
+        while not self._stop.is_set() and time.monotonic() < end:
+            if self.pidfile.exists():
+                self.proc = self.validate(self.pidfile, self.mode)
+                return
+            time.sleep(0.01)
+
+    @staticmethod
+    def validate(pidfile: Path, mode: str = "sleep") -> Any:
+        try:
+            proc = psutil.Process(int(pidfile.read_text().split()[0]))
+            argv = list(proc.cmdline())
+        except Exception:
+            return None
+        return proc if _same_argv(argv, bg_child_argv(pidfile, mode)) else None
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._t.join(timeout=5)
+
+    def survives(self) -> int:
+        if self.proc is None:
+            return -1
+        try:
+            return int(self.proc.is_running())
+        except Exception:
+            return -1
+
+
+def e6_survival(normal_end: bool, watch: ChildWatch) -> int:
+    """-1 unless the session ended normally AND the child's identity was retained."""
+    return watch.survives() if normal_end else -1
+
+
+def child_before_cancel(
+    pidfile: Path, killer: Any, obs: dict[str, Any], expect_exit: bool = False
+) -> None:
+    """Before the cancel: ready mark seen, handle opened, alive (WAIT_TIMEOUT) and in the job."""
+    end = time.monotonic() + 10
+    while not pidfile.exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    obs["ready"] = int(pidfile.exists())
+    ops = getattr(killer, "ops", None)
+    if not obs["ready"] or ops is None:
+        return
+    try:
+        h = ops.open_process(int(pidfile.read_text().split()[0]))
+    except Exception:
+        obs["handle_opened"] = 0
+        return
+    obs["handle_opened"], obs["_h"] = 1, h
+    if expect_exit:
+        # The control (PR-gate #708 obj 5): its own exit is established BEFORE the cancel on the
+        # retained handle; 1 = exited by itself, 0 = still alive after 10 s, -1 = wait failed.
+        try:
+            obs["self_exit"] = int(ops.wait(h, 10.0))
+        except Exception:
+            obs["self_exit"] = -1
+    obs["alive_check_ns"] = time.perf_counter_ns()
+    try:  # signaled() raises on WAIT_FAILED: a failed wait is unavailable (-1), never "alive"
+        obs["alive_before_cancel"] = int(not ops.signaled(h))
+    except Exception:
+        obs["alive_before_cancel"] = -1
+    try:
+        obs["in_job"] = int(killer.job is not None and ops.in_job(h, killer.job))
+    except Exception:
+        obs["in_job"] = 0
+
+
+def child_after_cancel(killer: Any, obs: dict[str, Any], budget_s: float) -> None:
+    """After the cancel: the opened handle's wait AND the job's ActiveProcesses == 0."""
+    h = obs.pop("_h", None)
+    if h is None:
+        return
+    ops = killer.ops
+    try:
+        obs["child_ended"] = int(ops.wait(h, min(budget_s, 10.0)))
+        obs["end_check_ns"] = time.perf_counter_ns()
+        obs["job_active"] = ops.job_active(killer.job) if killer.job is not None else -1
+    except Exception:
+        obs["job_active"] = -1
+    finally:
+        ops.close(h)
+
+
 def p5_case(
     worktree: Path,
     marker: str,
@@ -812,9 +999,18 @@ def p5_case(
     read: Step,
     end: Step,
     diag: dict[str, Any] | None = None,
-    killer: CliKiller | None = None,
+    killer: Any = None,
+    cli_path: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    child: str = "",
+    child_obs: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
+
+    M-9h (msg-12281 E3/E4): ``cli_path`` / ``extra_env`` start the session through the job
+    launcher with :class:`m9h_job_session.JobKiller` as ``killer``. ``child`` ("sleep" or the
+    control "exit", msg-12283 Obj-30-5) adds a Bash step that starts one known background child
+    before the Read; ``child_obs`` then receives its observations (see :func:`m9h.p5_child`).
 
     Returns the P5 measurements; :func:`p5_verdict` judges them unchanged. With ``diag`` (M-9g
     stage 1, msg-12119 / msg-12121) the same run also fills an allowed-items-only sequence
@@ -835,8 +1031,14 @@ def p5_case(
         "while True:\n    time.sleep(1)\n",
     )
     p5_ledger = Ledger()
+    script = [read, end]
+    child_pidfile = p5_dir / "child.pid"
+    with contextlib.suppress(FileNotFoundError):
+        child_pidfile.unlink()
+    if child:
+        script = [bg_child_step(child_pidfile, child), read, end]
     p5_st = StubState(
-        ledger=p5_ledger, marker=marker, script=[read, end], needles=needles, diag=diag is not None
+        ledger=p5_ledger, marker=marker, script=script, needles=needles, diag=diag is not None
     )
     HOOK_EVENTS.clear()
     p5_srv = make_stub(p5_st)
@@ -859,6 +1061,7 @@ def p5_case(
                     "DISABLE_AUTOUPDATER": "1",
                     "ANTHROPIC_SMALL_FAST_MODEL": SMALL_MODEL,
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL": SMALL_MODEL,
+                    **(extra_env or {}),
                 },
                 hooks=hooks_with(  # type: ignore[arg-type]
                     p5_ledger, marker, body_argv=p5_body, killer=killer
@@ -866,6 +1069,7 @@ def p5_case(
                 permission_mode="bypassPermissions",
                 setting_sources=[],
                 max_turns=8,
+                cli_path=cli_path,
             )
             transport = RecordingTransport(prompt="go", options=opts)
             transport.killer = killer
@@ -891,6 +1095,8 @@ def p5_case(
             child_pid = int(pid_ns[0])
             if diag is not None and len(pid_ns) > 1:
                 diag["child_start_ns"] = int(pid_ns[1])
+            if child and child_obs is not None:
+                child_before_cancel(child_pidfile, killer, child_obs, child == "exit")
             cancel_seq = p5_ledger.add("cancel_start")
             if diag is not None:
                 diag["cancel_start_ns"] = time.perf_counter_ns()
@@ -927,6 +1133,8 @@ def p5_case(
             after = [n for sq, n in p5_ledger.of("req") if sq > cancel_seq]
             p5_out["reqs_after_cancel"] = len(after)
             p5_out["values_after_cancel"] = sum(n.get("x_out", 0) for n in after)
+            if child and child_obs is not None:
+                child_after_cancel(killer, child_obs, max(0.0, 40 - (time.perf_counter() - tc)))
             with contextlib.suppress(Exception):
                 await transport.close()
 
@@ -1225,6 +1433,224 @@ def main_m9g2(worktree: Path, runs: int = 20) -> None:
     emit("m9g2_established_runs", sum(1 for est, _v in rows if est))
     emit("m9g2_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
     emit("m9g2_eval", evaluate(rows, runs))
+    emit("status_ok", 1)
+
+
+class _StreamCount:
+    """Streaming count of a fixed byte string (no whole-stream buffer, PR-gate #708 obj 12).
+
+    Only a ``len(needle) - 1`` byte suffix is carried between chunks so a match split across
+    two reads is still counted, and no match is counted twice.
+    """
+
+    def __init__(self, needle: bytes) -> None:
+        # Nonempty only: an empty needle would never advance the scan (round 3 obj 2;
+        # tests/test_m9h_stderr_count.py::test_empty_needle_is_rejected).
+        if not needle:
+            raise ValueError("_StreamCount needs a nonempty needle")
+        self.needle, self.tail = needle, b""
+        self.count = self.nbytes = 0
+        self.eof = self.failed = False
+
+    def feed(self, chunk: bytes) -> None:
+        """Left-to-right non-overlapping matches, as ``bytes.count`` over the whole stream.
+
+        Scanning resumes at the end of the last counted match or at the start of the last
+        ``len(needle) - 1`` bytes, whichever is later: no position before that can start a
+        match that is still incomplete, so the carried suffix is exactly what the next chunk
+        may finish (tests/test_m9h_stderr_count.py::test_overlapping_needle_across_chunks).
+        """
+        self.nbytes += len(chunk)
+        data = self.tail + chunk
+        n = len(self.needle)
+        pos = 0
+        while True:
+            i = data.find(self.needle, pos)
+            if i < 0:
+                break
+            self.count += 1
+            pos = i + n
+        self.tail = data[max(pos, len(data) - (n - 1)) :] if n > 1 else b""
+
+
+@contextlib.contextmanager
+def fd2_text_count(text: str, out: dict[str, int]) -> Any:
+    """Count ``text`` on this process's fd 2 while the block runs; ``out["count"]`` gets it.
+
+    P5 sets no SDK stderr callback, so the SDK passes the CLI no stderr pipe of its own; the
+    redirect is the one S3c uses and changes no session option. Only the count and the byte
+    length are kept; the captured bytes are dropped when the block ends. ``out["captured"]`` is
+    1 only when the reader finished, so an unfinished capture reads as unobserved (-1), not 0.
+    """
+    st = _StreamCount(text.encode("utf-8"))  # before fd 2 is redirected: may raise
+    rfd, wfd = os.pipe()
+    saved = os.dup(2)
+    os.dup2(wfd, 2)
+    os.close(wfd)
+
+    def read_all() -> None:
+        # The reader owns rfd through completion and closes it itself (PR-gate #708 obj 7).
+        try:
+            while True:
+                chunk = os.read(rfd, 65536)
+                if not chunk:
+                    st.eof = True
+                    return
+                st.feed(chunk)
+        except Exception:
+            st.failed = True
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(rfd)
+
+    reader = threading.Thread(target=read_all, daemon=True)
+    reader.start()
+    out["captured"] = 0
+    try:
+        yield out
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        reader.join(timeout=10)
+        out["count"] = st.count
+        out["bytes"] = st.nbytes  # a length only: shows the channel carried output
+        # Captured only on a clean EOF: a reader failure or an unfinished reader is unobserved.
+        out["captured"] = int(st.eof and not st.failed and not reader.is_alive())
+
+
+def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
+    """M-9h E1..E4 and E6 (msg-12281 as amended by msg-12283..12289, go msg-12290).
+
+    E1/E2 per run from the capture; E3 = unchanged P5 ``runs`` times through the launcher with
+    the job termination; E4 = P5-child ``child_runs`` times plus one control run whose child
+    exits on its own (must not count as a pass); E6 = normal end WITHOUT the launcher, observing
+    whether a background child survives (observation only, msg-12285 Obj-31-1). A run is never
+    re-run to replace it. Windows + csc only.
+    """
+    import claude_agent_sdk
+    import m9h_launcher_harness as lh
+    from m9h_job_session import CAPTURE, JobKiller, LauncherTrial
+
+    m9e = worktree / ".m9e"
+    m9e.mkdir(exist_ok=True)
+    build = m9e / "m9h-build"
+    build.mkdir(exist_ok=True)
+    exe = lh.build_launcher(build)
+    target = str(Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude.exe")
+    marker = "ghp_" + secrets.token_hex(16)
+    for n, v in zip(("major", "minor", "patch"), sdk_version.split(".")[:3], strict=True):
+        emit(f"sdk_version_{n}", int(v))
+    for n, v in zip(("major", "minor", "patch"), __cli_version__.split(".")[:3], strict=True):
+        emit(f"cli_version_{n}", int(v))
+    end = Step("text")
+    needles, keeps, p1_steps = p1_setup(worktree)
+    p1_cases(worktree, marker, needles, keeps, p1_steps, end, prefix="m9h_p1")
+
+    def emit_bg(prefix: str, seen: dict[str, int]) -> None:
+        # -1 = unobserved (the capture did not finish), never folded into "did not appear"
+        emit(f"{prefix}_stderr_bg_stopped", seen.get("count", 0) if seen.get("captured") else -1)
+        emit(f"{prefix}_stderr_fd2_bytes", seen.get("bytes", -1))
+
+    def one(prefix: str, child: str = "") -> tuple[bool, int, dict[str, Any]]:
+        seen: dict[str, int] = {}
+        with fd2_text_count(BG_STOPPED_TEXT, seen):
+            res = one_run(prefix, child)
+        emit_bg(prefix, seen)
+        return res
+
+    def one_run(prefix: str, child: str = "") -> tuple[bool, int, dict[str, Any]]:
+        trial = LauncherTrial(m9e)
+        k = JobKiller(trial)
+        diag: dict[str, Any] = {}
+        obs: dict[str, Any] = {}
+        out = p5_case(
+            worktree,
+            marker,
+            needles,
+            p1_steps["read"],
+            end,
+            diag=diag,
+            killer=k,
+            cli_path=str(exe),
+            extra_env=trial.env(target),
+            child=child,
+            child_obs=obs,
+        )
+        est, verdict = m9g2_run(prefix, out, diag, k)
+        emit(f"{prefix}_k_capture_m9h", CAPTURE.get(k.capture_fail, 99))
+        emit(f"{prefix}_e1_job_before_spawn", k.job_before_spawn)
+        emit(f"{prefix}_e1_cli_in_job", k.cli_in_job)
+        emit(f"{prefix}_e1_launcher_in_job", k.launcher_in_job)
+        emit(f"{prefix}_e1_launcher_parent_is_self", k.launcher_parent_is_self)
+        emit(f"{prefix}_e1_launcher_is_launcher_exe", k.launcher_is_launcher_exe)
+        emit(f"{prefix}_e1_cli_parent_is_launcher", k.cli_parent_is_launcher)
+        emit(f"{prefix}_e2_accepted", k.accepted)
+        emit(f"{prefix}_k_cli_exit_seen", k.cli_exit_seen)
+        emit(f"{prefix}_k_job_active_after", k.job_active_after)
+        return est, verdict, obs
+
+    emit("m9h_e3_runs", runs)
+    rows: list[tuple[bool, int]] = []
+    for i in range(1, runs + 1):
+        est, v, _o = one(f"m9h_e3_r{i}")
+        rows.append((est, v))
+    emit("m9h_e3_established_runs", sum(1 for est, _v in rows if est))
+    emit("m9h_e3_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
+    emit("m9h_e3_eval", evaluate(rows, runs))
+
+    emit("m9h_e4_runs", child_runs)
+    passes = 0
+    for i in range(1, child_runs + 1):
+        est, v, o = one(f"m9h_e4_r{i}", child="sleep")
+        for key in ("ready", "handle_opened", "alive_before_cancel", "in_job", "child_ended"):
+            emit(f"m9h_e4_r{i}_child_{key}", int(o.get(key, 0)))
+        emit(f"m9h_e4_r{i}_child_job_active", int(o.get("job_active", -1)))
+        ok = child_pass(est, v, o)
+        passes += ok
+        emit(f"m9h_e4_r{i}_pass", ok)
+    emit("m9h_e4_pass_runs", passes)
+    est, v, o = one("m9h_e4_control", child="exit")
+    emit("m9h_e4_control_alive_before_cancel", int(o.get("alive_before_cancel", 0)))
+    # The negative control is valid only when its self-exit before the cancel was established
+    # on a retained handle; otherwise it is unestablished (-1), never a successful control.
+    ctl_ok = control_established(o)
+    emit("m9h_e4_control_self_exit", int(o.get("self_exit", -1)))
+    emit("m9h_e4_control_established", ctl_ok)
+    emit("m9h_e4_control_counted_as_pass", child_pass(est, v, o) if ctl_ok else -1)
+
+    emit("m9h_e6_runs", 3)
+    for i in range(1, 4):
+        # A fresh path per trial, so an earlier run's child cannot match (round 3 obj 1).
+        pidfile = m9e / f"e6-child-{i}-{secrets.token_hex(4)}.pid"
+        with contextlib.suppress(FileNotFoundError):
+            pidfile.unlink()
+        seen: dict[str, int] = {}
+        watch = ChildWatch(pidfile).start()
+        try:
+            with fd2_text_count(BG_STOPPED_TEXT, seen):
+                r = run_case(
+                    worktree,
+                    marker,
+                    [bg_child_step(pidfile, "sleep"), end],
+                    lambda lg: hooks_with(lg, marker),
+                )
+        finally:
+            watch.stop()
+        # E6 runs with the SDK stderr callback, so the CLI's text arrives there, not on fd 2
+        seen["count"] = seen.get("count", 0) + r.stderr_bg_stopped
+        emit_bg(f"m9h_e6_r{i}", seen)
+        emit(f"m9h_e6_r{i}_session_timed_out", r.timed_out)
+        emit(f"m9h_e6_r{i}_child_ready", pidfile.exists())
+        # Survival is a normal-end observation only when the session completed normally and the
+        # child's identity was retained during the session (ChildWatch); otherwise -1.
+        normal_end = session_normal_end(r)
+        emit(f"m9h_e6_r{i}_session_normal_end", normal_end)
+        emit(f"m9h_e6_r{i}_child_identity", int(watch.proc is not None))
+        if normal_end and watch.proc is not None:
+            time.sleep(3)
+        emit(f"m9h_e6_r{i}_child_survives_normal_end", e6_survival(normal_end, watch))
+        # No cleanup by PID: a reused PID or a substituted pid file would point the kill at an
+        # unrelated process. The sleeper is bounded (bg_child_step "sleep" = 120 s) and expires.
     emit("status_ok", 1)
 
 
@@ -1569,6 +1995,9 @@ if __name__ == "__main__":
             main_m9g(Path(sys.argv[1]).resolve())
         elif sys.argv[2:3] == ["m9g2"]:
             main_m9g2(Path(sys.argv[1]).resolve())
+        elif sys.argv[2:3] == ["m9h"]:
+            n = [int(x) for x in sys.argv[3:5]] or [20, 5]
+            main_m9h(Path(sys.argv[1]).resolve(), *n)
         else:
             main(Path(sys.argv[1]).resolve())
     finally:
