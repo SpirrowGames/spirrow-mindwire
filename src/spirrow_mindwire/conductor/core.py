@@ -115,7 +115,14 @@ from ..gate_admission import (
 from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
-from ..identity.claim_gate import ClaimDecision, HeldClaim, IdentityClaimGate, NotStartedProof
+from ..identity.claim_gate import (
+    ClaimDecision,
+    HeldClaim,
+    IdentityClaimGate,
+    NoticeKind,
+    NotStartedProof,
+    held_notice_kind,
+)
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..lexora.hold import NaysayerBackendHeld
@@ -472,6 +479,9 @@ class _CleanupSnapshot:
     claims: dict[str, SessionClaim]
     refused: frozenset[str]
     states: dict[str, _CleanupClaimState]
+    # T48 increment A2b-1b: the ``exit_confirmed`` each claim's end read, by identity. The run's
+    # own dict object, so an attempt that ends after its run never writes a later run's record.
+    exits: dict[str, bool | None]
 
 
 class ConductorDispatcher(Protocol):
@@ -1143,6 +1153,15 @@ class Conductor:
         # T48 increment A1: every identity claim taken in this run, by request id, with the
         # proof (if any) that nothing started under it. Read at run end (increment A2).
         self._held_claims: dict[str, HeldClaim] = {}
+        # T48 increment A2b-1b: the identity each held claim was taken for (by request id), the
+        # ``exit_confirmed`` the board end read for each identity, and the notice kind of each
+        # held claim computed at run end. Read at run end (increment A2b-2). Read at e8696925 on
+        # 2026-12-28 (msg-14759 advisory 1): an identity was spawned only while it had no session,
+        # no code removed a session mid-run, and a spawn that returned no handle ended the run,
+        # so one identity took at most one claim per run and a plain dict was enough.
+        self._held_identities: dict[str, str] = {}
+        self._run_exits: dict[str, bool | None] = {}
+        self._held_claim_kinds: dict[str, NoticeKind] = {}
         # T48 increment A2b-1a: the msg id of the last role post this run itself caused, and the
         # head a role was last dispatched on with the identity it was dispatched to (``None`` once
         # that dispatch's reply was looked for). Run-scoped, not round-scoped: :meth:`_begin_round`
@@ -1254,6 +1273,8 @@ class Conductor:
         self._last_role_post_id = None
         self._role_dispatch_head = None
         self._role_dispatch_identity = None
+        self._run_exits = {}
+        self._held_claim_kinds = {}
         try:
             try:
                 outcome = await self._run_rounds(sessions)
@@ -1277,9 +1298,11 @@ class Conductor:
                     self._thread_ref.thread_id,
                     type(cleanup_exc).__name__,
                 )
+            self._record_held_claim_kinds()
             raise orig
         try:
             await self._end_board_sessions(sessions)
+            self._record_held_claim_kinds()
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
         finally:
@@ -1289,6 +1312,31 @@ class Conductor:
             self._flush_stop_row_unread()
             self._report_unresolved_claims()
         return outcome
+
+    def _record_held_claim_kinds(self) -> None:
+        """Classify every held claim of this run once, from the board end's ``exit_confirmed``.
+
+        A claim with no identity record, no board session or no exit read gets
+        ``exit_confirmed=None`` and so ``EXIT_UNCONFIRMED`` (:func:`held_notice_kind`). Anything
+        this raises is logged and swallowed, so on a raised run the run's own exception is the
+        one re-raised (pinned by
+        tests/test_conductor_held_claim_kinds.py::test_kind_failure_keeps_original_exception).
+        """
+        try:
+            kinds: dict[str, NoticeKind] = {}
+            for request_id, held in self._held_claims.items():
+                identity = self._held_identities.get(request_id)
+                confirmed = self._run_exits.get(identity) if identity is not None else None
+                kinds[request_id] = held_notice_kind(
+                    not_started=held.not_started, exit_confirmed=confirmed
+                )
+            self._held_claim_kinds = kinds
+        except Exception as exc:
+            logger.error(
+                "identity_claim.kinds_failed thread=%s (%s)",
+                self._thread_ref.thread_id,
+                type(exc).__name__,
+            )
 
     async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
         """The end attempt of a run whose rounds raised (D-1).
@@ -1330,7 +1378,9 @@ class Conductor:
         claims = dict(self._board_claims)
         refused = frozenset(self._board_refused)
         states = dict.fromkeys(claims, _CleanupClaimState.PENDING)
-        snapshot = _CleanupSnapshot(claims=claims, refused=refused, states=states)
+        snapshot = _CleanupSnapshot(
+            claims=claims, refused=refused, states=states, exits=self._run_exits
+        )
         coro = self._end_board_sessions(sessions, snapshot=snapshot)
         try:
             task = asyncio.create_task(coro)
@@ -5671,6 +5721,7 @@ class Conductor:
             if decision.request is not None:
                 held_claim = HeldClaim(decision=decision)
                 self._held_claims[decision.request.request_id] = held_claim
+                self._held_identities[decision.request.request_id] = identity
         else:
             held_claim = None
         board_dispatcher = self._board_dispatcher
@@ -5795,14 +5846,21 @@ class Conductor:
             refused_set = snapshot.refused
             todo = snapshot.claims
             states: dict[str, _CleanupClaimState] | None = snapshot.states
+            exits = snapshot.exits
         else:
             refused_set = frozenset(self._board_refused)
             todo = self._board_claims
             states = None
+            exits = self._run_exits
         for identity, claim in list(todo.items()):
             try:
                 state = await self._end_board_session(
-                    board, dispatcher, sessions.get(identity), identity in refused_set, claim
+                    board,
+                    dispatcher,
+                    sessions.get(identity),
+                    identity in refused_set,
+                    claim,
+                    exits=exits,
                 )
             except Exception as exc:
                 if states is None:
@@ -5826,8 +5884,15 @@ class Conductor:
         handle: SessionHandle | None,
         refused: bool,
         claim: SessionClaim,
+        *,
+        exits: dict[str, bool | None] | None = None,
     ) -> _CleanupClaimState:
-        """One claim of :meth:`_end_board_sessions`: end its row, or report it left open."""
+        """One claim of :meth:`_end_board_sessions`: end its row, or report it left open.
+
+        The returned cleanup state is unchanged by T48 A2b-1b. Separately, the ``exit_confirmed``
+        read from the session's health (``None`` when the read raised) is written into ``exits``
+        under the claim's identity; a claim with no session writes nothing.
+        """
         identity = claim.identity
         confirmed: bool | None = None
         if handle is None:
@@ -5857,6 +5922,8 @@ class Conductor:
                     type(exc).__name__,
                     exc,
                 )
+            if exits is not None:
+                exits[identity] = confirmed
         if confirmed is not True:
             board.report_row_open(claim, ROW_OPEN_EXIT_UNCONFIRMED, confirmed)
             return _CleanupClaimState.LEFT_OPEN_UNCONFIRMED
