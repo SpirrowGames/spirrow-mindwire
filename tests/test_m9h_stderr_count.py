@@ -44,6 +44,24 @@ def test_stream_count_never_counts_a_match_twice() -> None:
     assert st.count == 1  # non-overlapping, as bytes.count on the whole stream
 
 
+def test_overlapping_needle_across_chunks() -> None:
+    """PR-gate #708 round 2 obj 4: b"aaa" then b"a" is 2 matches, as b"aaaa".count(b"aa")."""
+    st = hm._StreamCount(b"aa")
+    st.feed(b"aaa")
+    st.feed(b"a")
+    assert st.count == b"aaaa".count(b"aa") == 2
+
+
+@pytest.mark.parametrize("needle", [b"aa", b"aba", b"abab", b"x"])
+def test_every_two_chunk_partition_matches_bytes_count(needle: bytes) -> None:
+    data = b"abababaaabaxaaab"
+    for cut in range(len(data) + 1):
+        st = hm._StreamCount(needle)
+        st.feed(data[:cut])
+        st.feed(data[cut:])
+        assert st.count == data.count(needle), cut
+
+
 def test_clean_eof_is_captured() -> None:
     seen: dict[str, int] = {}
     with hm.fd2_text_count(NEEDLE.decode(), seen):

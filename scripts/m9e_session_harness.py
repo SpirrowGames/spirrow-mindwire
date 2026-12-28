@@ -840,6 +840,89 @@ def bg_child_step(pidfile: Path, mode: str) -> Step:
     return Step("tool", "Bash", {"command": cmd, "description": "start a background child"})
 
 
+def control_established(o: dict[str, Any]) -> bool:
+    """E4's negative control counts only when its own exit before the cancel was established on
+    a retained handle (tests/test_m9h_harness_classify.py::test_control_established)."""
+    return o.get("ready") == 1 and o.get("handle_opened") == 1 and o.get("self_exit") == 1
+
+
+def child_pass(est: bool, v: int, o: dict[str, Any]) -> bool:
+    """E4 pass: every observation established; an unavailable (-1) one never satisfies it
+    (tests/test_m9h_harness_classify.py::test_failed_liveness_wait_is_unavailable_and_never_a_pass)."""
+    return bool(
+        est
+        and v == 1
+        and o.get("ready") == 1
+        and o.get("handle_opened") == 1
+        and o.get("alive_before_cancel") == 1
+        and o.get("in_job") == 1
+        and o.get("child_ended") == 1
+        and o.get("job_active") == 0
+    )
+
+
+def session_normal_end(r: Any) -> bool:
+    """E6: exit 0, no timeout, a result and no error result
+    (tests/test_m9h_harness_classify.py::test_session_normal_end)."""
+    return bool(r.exit_code == 0 and not r.timed_out and r.results >= 1 and r.result_error == 0)
+
+
+class ChildWatch:
+    """E6 (PR-gate #708 round 2 obj 3): retain the background child's identity during the session.
+
+    A thread waits for the pid file and, while the session is still running, takes a
+    :class:`psutil.Process` for the pid and keeps it only when that process's argv names this
+    pid file. ``psutil.Process.is_running`` compares the creation time, so a reused PID is not
+    read as the child; a pid file naming another process is not validated. ``survives()`` is
+    1 / 0 for a validated child and -1 when identity was not established
+    (tests/test_m9h_harness_classify.py::test_child_watch_*).
+    """
+
+    def __init__(self, pidfile: Path, timeout_s: float = 60.0) -> None:
+        self.pidfile, self.timeout_s = pidfile, timeout_s
+        self.proc: Any = None
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> ChildWatch:
+        self._t.start()
+        return self
+
+    def _run(self) -> None:
+        end = time.monotonic() + self.timeout_s
+        while not self._stop.is_set() and time.monotonic() < end:
+            if self.pidfile.exists():
+                self.proc = self.validate(self.pidfile)
+                return
+            time.sleep(0.01)
+
+    @staticmethod
+    def validate(pidfile: Path) -> Any:
+        try:
+            proc = psutil.Process(int(pidfile.read_text().split()[0]))
+            argv = proc.cmdline()
+        except Exception:
+            return None
+        return proc if pidfile.as_posix() in argv else None
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._t.join(timeout=5)
+
+    def survives(self) -> int:
+        if self.proc is None:
+            return -1
+        try:
+            return int(self.proc.is_running())
+        except Exception:
+            return -1
+
+
+def e6_survival(normal_end: bool, watch: ChildWatch) -> int:
+    """-1 unless the session ended normally AND the child's identity was retained."""
+    return watch.survives() if normal_end else -1
+
+
 def child_before_cancel(
     pidfile: Path, killer: Any, obs: dict[str, Any], expect_exit: bool = False
 ) -> None:
@@ -1348,15 +1431,24 @@ class _StreamCount:
         self.eof = self.failed = False
 
     def feed(self, chunk: bytes) -> None:
+        """Left-to-right non-overlapping matches, as ``bytes.count`` over the whole stream.
+
+        Scanning resumes at the end of the last counted match or at the start of the last
+        ``len(needle) - 1`` bytes, whichever is later: no position before that can start a
+        match that is still incomplete, so the carried suffix is exactly what the next chunk
+        may finish (tests/test_m9h_stderr_count.py::test_overlapping_needle_across_chunks).
+        """
         self.nbytes += len(chunk)
         data = self.tail + chunk
-        self.count += data.count(self.needle)
-        keep = len(self.needle) - 1
-        last = data.rfind(self.needle)
-        cut = max(0, len(data) - keep)
-        if last >= 0:
-            cut = max(cut, last + len(self.needle))  # never re-scan bytes of a counted match
-        self.tail = data[cut:] if keep > 0 else b""
+        n = len(self.needle)
+        pos = 0
+        while True:
+            i = data.find(self.needle, pos)
+            if i < 0:
+                break
+            self.count += 1
+            pos = i + n
+        self.tail = data[max(pos, len(data) - (n - 1)) :] if n > 1 else b""
 
 
 @contextlib.contextmanager
@@ -1484,18 +1576,6 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
     emit("m9h_e3_p5_pass_runs", sum(1 for _e, v in rows if v == 1))
     emit("m9h_e3_eval", evaluate(rows, runs))
 
-    def child_pass(est: bool, v: int, o: dict[str, Any]) -> bool:
-        return bool(
-            est
-            and v == 1
-            and o.get("ready") == 1
-            and o.get("handle_opened") == 1
-            and o.get("alive_before_cancel") == 1
-            and o.get("in_job") == 1
-            and o.get("child_ended") == 1
-            and o.get("job_active") == 0
-        )
-
     emit("m9h_e4_runs", child_runs)
     passes = 0
     for i in range(1, child_runs + 1):
@@ -1511,7 +1591,7 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
     emit("m9h_e4_control_alive_before_cancel", int(o.get("alive_before_cancel", 0)))
     # The negative control is valid only when its self-exit before the cancel was established
     # on a retained handle; otherwise it is unestablished (-1), never a successful control.
-    ctl_ok = o.get("ready") == 1 and o.get("handle_opened") == 1 and o.get("self_exit") == 1
+    ctl_ok = control_established(o)
     emit("m9h_e4_control_self_exit", int(o.get("self_exit", -1)))
     emit("m9h_e4_control_established", ctl_ok)
     emit("m9h_e4_control_counted_as_pass", child_pass(est, v, o) if ctl_ok else -1)
@@ -1522,28 +1602,30 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
         with contextlib.suppress(FileNotFoundError):
             pidfile.unlink()
         seen: dict[str, int] = {}
-        with fd2_text_count(BG_STOPPED_TEXT, seen):
-            r = run_case(
-                worktree,
-                marker,
-                [bg_child_step(pidfile, "sleep"), end],
-                lambda lg: hooks_with(lg, marker),
-            )
+        watch = ChildWatch(pidfile).start()
+        try:
+            with fd2_text_count(BG_STOPPED_TEXT, seen):
+                r = run_case(
+                    worktree,
+                    marker,
+                    [bg_child_step(pidfile, "sleep"), end],
+                    lambda lg: hooks_with(lg, marker),
+                )
+        finally:
+            watch.stop()
         # E6 runs with the SDK stderr callback, so the CLI's text arrives there, not on fd 2
         seen["count"] = seen.get("count", 0) + r.stderr_bg_stopped
         emit_bg(f"m9h_e6_r{i}", seen)
         emit(f"m9h_e6_r{i}_session_timed_out", r.timed_out)
         emit(f"m9h_e6_r{i}_child_ready", pidfile.exists())
-        # Survival is a normal-end observation only when the session completed normally
-        # (exit 0, no timeout, a result and no error result); otherwise it is unobserved (-1).
-        normal_end = r.exit_code == 0 and not r.timed_out and r.results >= 1 and r.result_error == 0
+        # Survival is a normal-end observation only when the session completed normally and the
+        # child's identity was retained during the session (ChildWatch); otherwise -1.
+        normal_end = session_normal_end(r)
         emit(f"m9h_e6_r{i}_session_normal_end", normal_end)
-        if pidfile.exists() and normal_end:
-            pid = int(pidfile.read_text().split()[0])
+        emit(f"m9h_e6_r{i}_child_identity", int(watch.proc is not None))
+        if normal_end and watch.proc is not None:
             time.sleep(3)
-            emit(f"m9h_e6_r{i}_child_survives_normal_end", psutil.pid_exists(pid))
-        else:
-            emit(f"m9h_e6_r{i}_child_survives_normal_end", -1)
+        emit(f"m9h_e6_r{i}_child_survives_normal_end", e6_survival(normal_end, watch))
         # No cleanup by PID: a reused PID or a substituted pid file would point the kill at an
         # unrelated process. The sleeper is bounded (bg_child_step "sleep" = 120 s) and expires.
     emit("status_ok", 1)

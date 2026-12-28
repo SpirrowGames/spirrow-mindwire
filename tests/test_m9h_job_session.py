@@ -287,6 +287,31 @@ def test_terminate_failure_of_a_live_launcher_is_recorded(tmp_path: Path) -> Non
     assert k.abort == "terminate_failed"
 
 
+def test_capture_codes_are_distinct() -> None:
+    """PR-gate #708 round 2 obj 2: every refusal reason has its own number (none falls to 99)."""
+    assert len(set(js.CAPTURE.values())) == len(js.CAPTURE)
+    assert 99 not in js.CAPTURE.values()
+
+
+def test_failed_launcher_wait_is_recorded_and_capture_still_refuses(tmp_path: Path) -> None:
+    """PR-gate #708 round 2 obj 1: terminate succeeds, the final wait fails -> wait_failed,
+    the original refusal reason is kept and capture returns False (no exception)."""
+    ops = FakeOps()
+    ops.cli_pid = CLI_PID + 5
+    k = _killer(tmp_path, ops)
+    _record(k)
+
+    def failed(h: int, timeout_s: float) -> bool:
+        ops.log.append(("wait", h))
+        raise OSError("WaitForSingleObject")
+
+    ops.wait = failed  # type: ignore[method-assign]
+    assert k.capture_from_launcher() is False
+    assert k.capture_fail == "cli_identity"
+    assert k.abort == "wait_failed"
+    assert ("terminate_process", LAUNCHER) in ops.log
+
+
 def test_not_windows_does_not_capture(tmp_path: Path) -> None:
     k = js.JobKiller(js.LauncherTrial(tmp_path), platform="linux")
     assert not k.capture(object())
@@ -578,6 +603,7 @@ def test_malformed_record_aborts_in_order_before_any_duplicate(tmp_path: Path, o
     _accepted(k)
     assert not k.capture_from_launcher()
     assert k.capture_fail == "record_malformed"
+    assert js.CAPTURE["record_malformed"] == 17
     assert not any(op.startswith("dup_") for op, _ in ops.log)
     _aborted_in_order(ops, k)
 
@@ -590,6 +616,7 @@ def test_ack_publication_failure_aborts_in_order(tmp_path: Path) -> None:
     _accepted(k)
     assert not k.capture_from_launcher()
     assert k.capture_fail == "ack_failed" and not k.acked
+    assert js.CAPTURE["ack_failed"] == 18
     assert [op for op, _ in ops.log if op.startswith("dup_")] == ["dup_job", "dup_cli"]
     _aborted_in_order(ops, k)
 

@@ -76,6 +76,8 @@ CAPTURE = {
     "cli_identity": 14,
     "cli_not_in_job": 15,
     "no_accepted": 16,
+    "record_malformed": 17,
+    "ack_failed": 18,
 }
 
 
@@ -152,16 +154,12 @@ class WinJobOps:
         return int(self._k.GetProcessId(h))
 
     def signaled(self, h: int) -> bool:
-        """WAIT_OBJECT_0 -> True, WAIT_TIMEOUT -> False; any other answer (WAIT_FAILED) raises,
-        so a failed wait is never read as a live process."""
-        rc = int(self._k.WaitForSingleObject(h, 0)) & 0xFFFFFFFF
-        if rc == WAIT_OBJECT_0:
-            return True
-        if rc == WAIT_TIMEOUT:
-            return False
-        raise self._err("WaitForSingleObject")
+        """A zero-timeout :meth:`wait`; the three-result decoding lives only in :meth:`wait`."""
+        return self.wait(h, 0.0)
 
     def wait(self, h: int, timeout_s: float) -> bool:
+        """WAIT_OBJECT_0 -> True, WAIT_TIMEOUT -> False; any other answer (WAIT_FAILED) raises,
+        so a failed wait is never read as a live process."""
         rc = int(self._k.WaitForSingleObject(h, int(timeout_s * 1000))) & 0xFFFFFFFF
         if rc == WAIT_OBJECT_0:
             return True
@@ -265,7 +263,8 @@ class JobKiller:
     cli_parent_is_launcher: bool = False
     acked: bool = False
     accepted: bool = False
-    #: abort (failure before the take-over): not_run / ok / terminate_failed / wait_timeout
+    #: abort (failure before the take-over): not_run / ok / terminate_failed / wait_timeout /
+    #: wait_failed
     abort: str = "not_run"
     request: str = "not_run"
     request_ns: int = 0
@@ -303,7 +302,12 @@ class JobKiller:
             if not gone:
                 self.abort = "terminate_failed"
                 return
-        self.abort = "ok" if self.ops.wait(self.launcher, LAUNCHER_WAIT_S) else "wait_timeout"
+        try:
+            done = self.ops.wait(self.launcher, LAUNCHER_WAIT_S)
+        except Exception:
+            self.abort = "wait_failed"
+            return
+        self.abort = "ok" if done else "wait_timeout"
 
     def _poll(self, fn: Any, timeout_s: float) -> Any:
         end = self.now() + int(timeout_s * 1e9)
