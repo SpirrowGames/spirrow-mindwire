@@ -250,4 +250,4 @@ def test_bg_child_step_runs_exactly_the_validated_argv(tmp_path: Path) -> None:
     pidfile = tmp_path / "c.pid"
     py, flag, sp, pf, md = hm.bg_child_argv(pidfile, "sleep")
     cmd = hm.bg_child_step(pidfile, "sleep").input["command"]
-    assert cmd.startswith(f'"{py}" {flag} "{sp}" "{pf}" {md} ')
+    assert cmd == f'"{py}" {flag} "{sp}" "{pf}" {md} </dev/null >/dev/null 2>&1 &'
