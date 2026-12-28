@@ -1412,7 +1412,7 @@ def test_held_claim_records_board_refused_when_the_board_refuses(tmp_path: Any) 
     )
     outcome = asyncio.run(conductor.run())
     assert outcome.stop_reason is StopReason.CLAIM_REFUSED
-    assert mk.calls  # the identity claim was taken first
+    assert mk.calls  # Magickit was called (the identity claim was requested)
     assert disp.spawns == []
     held = list(conductor._held_claims.values())
     assert [h.not_started for h in held] == [NotStartedProof.BOARD_REFUSED]
