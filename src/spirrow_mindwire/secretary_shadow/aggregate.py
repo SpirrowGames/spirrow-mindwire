@@ -11,8 +11,13 @@ Design: Bohr msg-14665 §1-4 as revised by msg-14667 (Einstein round 38 go), wit
   ``source_unknown``, and a ledger that could not be read is ``source_ledger_unreadable`` — also
   when the other ledger matched, since a double match cannot then be ruled out
   (``tests/test_secretary_shadow_aggregate.py::test_unreadable_ledger_is_kept_apart_from_no_match``).
-  The R-turn ledger carries no body hash, so the D-1 hash condition of msg-12851 §4 is not read
-  here; the link is the ``msg_id`` the conductor itself recorded after posting.
+  A ledger with a malformed line, or with a source row whose identifiers have the wrong type,
+  is unreadable too (``::test_malformed_source_ledger_line_is_unreadable``,
+  ``::test_wrong_typed_source_identifiers_are_unreadable``). A stop whose project, thread or
+  origin is missing or empty is ``source_identity_incomplete`` and matches nothing
+  (``::test_incomplete_stop_identity_matches_nothing``). The R-turn ledger carries no body hash,
+  so the D-1 hash condition of msg-12851 §4 is not read here; the link is the ``msg_id`` the
+  conductor itself recorded after posting.
 * **Stop reasons (msg-14665 §3).** Only :data:`EVAL_STOP_REASONS` are evaluated; a row with any
   other ``stop_reason`` is kept and counted as ``stop_reason_out_of_scope``
   (``::test_out_of_scope_stop_reason_is_counted_not_evaluated``).
@@ -73,54 +78,113 @@ class LedgerInput:
     rows: list[dict[str, Any]] | None
 
 
-def _same(row: dict[str, Any], project: Any, thread: Any) -> bool:
-    return bool(row.get("project") == project and row.get("thread") == thread)
+class _MalformedEvidenceError(Exception):
+    """A source-ledger row of this thread carries an identifier of the wrong type."""
 
 
-def _d1_match(stop: dict[str, Any], turn_rows: list[dict[str, Any]]) -> bool:
-    project, thread, origin = stop.get("project"), stop.get("thread"), stop.get("origin_msg_id")
-    naysayer_turns = {
-        r.get("turn_id")
-        for r in turn_rows
-        if r.get("kind") == RowKind.LAUNCH_ATTEMPT
-        and _same(r, project, thread)
-        and r.get("role") == NAYSAYER_ROLE
-    }
-    begins = {
-        (r.get("epoch"), r.get("seq")): r.get("turn_id")
-        for r in turn_rows
-        if r.get("kind") == RowKind.POST_BEGIN and _same(r, project, thread)
-    }
+def _ident(v: Any) -> bool:
+    """A usable identifier: a nonempty string (PR #778 gate round 1, finding 2)."""
+    return isinstance(v, str) and v != ""
+
+
+def _scalar(v: Any) -> bool:
+    """A hashable ledger key component: a string or an int that is not a bool."""
+    return isinstance(v, str) or (isinstance(v, int) and not isinstance(v, bool))
+
+
+def _wrong_type(v: Any) -> bool:
+    """Present but not usable as a key: a hash of it could raise, or match by accident."""
+    return v is not None and not _scalar(v)
+
+
+@dataclass(frozen=True)
+class _SourceIndex:
+    """D-1 / D-2 lookup sets built once per run (gate round 1, finding 5)."""
+
+    d1_origins: frozenset[tuple[str, str, str]] | None
+    d2_origins: frozenset[tuple[str, str, str]] | None
+
+
+def _d1_origins(turn_rows: list[dict[str, Any]]) -> frozenset[tuple[str, str, str]]:
+    """``(project, thread, msg_id)`` of every ``post_done`` posted by a naysayer-launched turn.
+
+    Raises :class:`_MalformedEvidenceError` when a key the lookup hashes has the wrong type.
+    """
+    naysayer_turns: set[tuple[Any, Any, Any]] = set()
+    begins: dict[tuple[Any, Any, Any, Any], Any] = {}
     for r in turn_rows:
-        if r.get("kind") != RowKind.POST_DONE or not _same(r, project, thread):
+        kind = r.get("kind")
+        if kind == RowKind.LAUNCH_ATTEMPT and r.get("role") == NAYSAYER_ROLE:
+            lkey = (r.get("project"), r.get("thread"), r.get("turn_id"))
+            if any(_wrong_type(k) for k in lkey):
+                raise _MalformedEvidenceError("launch_attempt")
+            if all(_ident(k) for k in lkey):
+                naysayer_turns.add(lkey)
+        elif kind == RowKind.POST_BEGIN:
+            key = (r.get("project"), r.get("thread"), r.get("epoch"), r.get("seq"))
+            tid = r.get("turn_id")
+            if any(_wrong_type(k) for k in (*key, tid)):
+                raise _MalformedEvidenceError("post_begin")
+            if all(k is not None for k in key):
+                begins[key] = tid
+    out: set[tuple[str, str, str]] = set()
+    for r in turn_rows:
+        if r.get("kind") != RowKind.POST_DONE:
             continue
-        if r.get("msg_id") != origin:
-            continue
+        project, thread, msg_id = r.get("project"), r.get("thread"), r.get("msg_id")
         attempt = r.get("post_attempt_id")
+        if any(_wrong_type(k) for k in (project, thread, msg_id)):
+            raise _MalformedEvidenceError("post_done")
+        if not (_ident(project) and _ident(thread) and _ident(msg_id)):
+            continue
         if not isinstance(attempt, list) or len(attempt) != 2:
             continue
-        turn_id = begins.get((attempt[0], attempt[1]))
-        if turn_id is not None and turn_id in naysayer_turns:
-            return True
-    return False
+        if not (_scalar(attempt[0]) and _scalar(attempt[1])):
+            raise _MalformedEvidenceError("post_attempt_id")
+        tid = begins.get((project, thread, attempt[0], attempt[1]))
+        if tid is not None and (project, thread, tid) in naysayer_turns:
+            out.add((str(project), str(thread), str(msg_id)))
+    return frozenset(out)
 
 
-def _d2_match(stop: dict[str, Any], cont_rows: list[dict[str, Any]]) -> bool:
-    return any(
-        r.get("kind") == "continue_admitted"
-        and _same(r, stop.get("project"), stop.get("thread"))
-        and r.get("relay_msg_id") == stop.get("origin_msg_id")
-        for r in cont_rows
-    )
+def _d2_origins(cont_rows: list[dict[str, Any]]) -> frozenset[tuple[str, str, str]]:
+    out: set[tuple[str, str, str]] = set()
+    for r in cont_rows:
+        if r.get("kind") != "continue_admitted":
+            continue
+        project, thread, relay = r.get("project"), r.get("thread"), r.get("relay_msg_id")
+        if _ident(project) and _ident(thread) and _ident(relay):
+            out.add((str(project), str(thread), str(relay)))
+    return frozenset(out)
+
+
+def _index(turn: LedgerInput, cont: LedgerInput) -> _SourceIndex:
+    """Malformed source evidence makes that ledger unreadable (gate round 1, finding 3)."""
+    d1: frozenset[tuple[str, str, str]] | None = None
+    if turn.rows is not None:
+        try:
+            d1 = _d1_origins(turn.rows)
+        except _MalformedEvidenceError:
+            d1 = None
+    d2 = _d2_origins(cont.rows) if cont.rows is not None else None
+    return _SourceIndex(d1, d2)
 
 
 def classify_source(
     stop: dict[str, Any], turn: LedgerInput, cont: LedgerInput
 ) -> tuple[PostSource | None, str]:
     """``(source, reason)``; ``source`` is ``None`` when the type cannot be assigned."""
-    if turn.rows is None or cont.rows is None:
+    return _classify(stop, _index(turn, cont))
+
+
+def _classify(stop: dict[str, Any], idx: _SourceIndex) -> tuple[PostSource | None, str]:
+    key = (stop.get("project"), stop.get("thread"), stop.get("origin_msg_id"))
+    if not all(_ident(k) for k in key):
+        # Gate round 1, finding 2: a missing or null identifier must not match a missing one.
+        return None, "source_identity_incomplete"
+    if idx.d1_origins is None or idx.d2_origins is None:
         return None, "source_ledger_unreadable"
-    d1, d2 = _d1_match(stop, turn.rows), _d2_match(stop, cont.rows)
+    d1, d2 = key in idx.d1_origins, key in idx.d2_origins
     if d1 and d2:
         return None, "source_ambiguous"
     if d1:
@@ -149,6 +213,7 @@ def evaluate_rows(
 ) -> list[dict[str, Any]]:
     """One ``eval`` row per R-stop row, in input order."""
     out: list[dict[str, Any]] = []
+    idx = _index(turn, cont)
     for stop in stops:
         row: dict[str, Any] = {"kind": "eval", "run_id": run_id, "stop": _stop_key(stop)}
         reason = stop.get("stop_reason")
@@ -161,7 +226,7 @@ def evaluate_rows(
             )
             out.append(row)
             continue
-        source, source_reason = classify_source(stop, turn, cont)
+        source, source_reason = _classify(stop, idx)
         if source is None:
             row.update(
                 type=None,
@@ -262,10 +327,11 @@ def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
 
 def _read_ledger(path: Path) -> LedgerInput:
     try:
-        rows, _bad = _read_jsonl(path)
+        rows, bad = _read_jsonl(path)
     except OSError:
         return LedgerInput(None)
-    return LedgerInput(rows)
+    # Gate round 1, finding 1: a malformed line may hide the evidence that rules a match out.
+    return LedgerInput(None if bad else rows)
 
 
 def run_eval(state_dir: Path, *, run_id: str | None = None) -> dict[str, Any]:
