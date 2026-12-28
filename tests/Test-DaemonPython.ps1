@@ -513,8 +513,9 @@ try {
     # The captured helper itself: a deadline already passed starts nothing.
     $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', "open(r'$spawnMark', 'w').write('x')") -TimeoutMs 5000 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(-1))
     Check "captured: deadline passed before the spawn -> not ok, timed out, nothing started" 'False|True|False' "$($r.Ok)|$($r.TimedOut)|$(Test-Path -LiteralPath $spawnMark)"
-    # The wait gets the remainder after setup, not the whole bound: a 1500ms bound on a 30s sleep
-    # returns well before twice the bound.
+    # Timeout smoke test: a 1500ms bound on a 30s sleep times out and returns. Ordinary setup is far
+    # shorter than the slack, so this does not by itself detect a wait that ignores setup time; the
+    # remainder arithmetic is pinned by the "captured remaining" checks below (gate PR-b r4 #3).
     $swW = [System.Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', 'import time; time.sleep(30)') -TimeoutMs 1500 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(1500))
     $swW.Stop()
@@ -529,6 +530,28 @@ try {
     if (Test-Path -LiteralPath $gpidFile3) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile3 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
     Check "captured: root exits 0, inherited pipe -> not ok, stream timeout, not a root timeout" 'False|True|False|0' "$($r.Ok)|$($r.StreamTimedOut)|$($r.TimedOut)|$($r.Code)"
     CheckTrue "captured: ...completed stdout is kept" ("$($r.Stdout)" -like '*ORIGIN=ok*') $r.Stdout
+    # Gate PR-b r4 #2: a faulted reader is a reader failure, not a stream timeout, and the good
+    # peer stream is kept.
+    $okTask = [System.Threading.Tasks.Task]::FromResult([string]'ORIGIN=ok')
+    $badTask = [System.Threading.Tasks.Task]::FromException[string]([System.IO.IOException]::new('pipe broke'))
+    $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $badTask -WaitMs 1000
+    Check "captured streams: faulted stderr reader -> fault reported, stdout kept" 'True|pipe broke|ORIGIN=ok|' "$($g.Done)|$($g.Fault)|$($g.Stdout)|$($g.Stderr)"
+    $tcs = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $tcs.Task -WaitMs 200
+    Check "captured streams: an open stream -> not done, no fault, stdout kept" 'False||ORIGIN=ok' "$($g.Done)|$($g.Fault)|$($g.Stdout)"
+    # Gate PR-b r4 #3: the remainder both waits take, deterministically.
+    Check "captured remaining: 1500 bound, 400 used -> 1100" 1100 (Get-DaemonCapturedRemainingMs -BoundMs 1500 -ElapsedMs 400)
+    Check "captured remaining: 1500 bound, 1600 used -> 0 (never negative)" 0 (Get-DaemonCapturedRemainingMs -BoundMs 1500 -ElapsedMs 1600)
+    # Gate PR-b r4 #1: DeadlineUtc alone (TimeoutMs left at 0) also caps stream collection. The
+    # root exits at once, a descendant keeps stderr for 30s; the capture fails as a stream timeout
+    # well inside the 5s default it used to get.
+    $gpidFile4 = Join-Path $root 'grandchild4.pid'
+    $swS = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', $gcode3, $gpidFile4) -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(2000))
+    $swS.Stop()
+    if (Test-Path -LiteralPath $gpidFile4) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile4 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    Check "captured: deadline only, inherited pipe -> stream timeout within the deadline" 'False|True' "$($r.Ok)|$($r.StreamTimedOut)"
+    CheckTrue "captured: deadline only, inherited pipe -> returns before the 5s default (< 4s)" ($swS.Elapsed.TotalSeconds -lt 4) "$($swS.Elapsed.TotalSeconds)s"
     # Release the abandoned mutex for the tests below.
     $ab = $false
     $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)

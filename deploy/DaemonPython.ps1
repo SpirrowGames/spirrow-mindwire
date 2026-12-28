@@ -309,6 +309,28 @@ function Test-DaemonImportReady {
     return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds -TimeoutMs $OriginTimeoutMs -DeadlineUtc $DeadlineUtc
 }
 
+# Collects a captured call's two reader tasks within WaitMs (gate PR-b r4 #2). Done is false only
+# when WaitAll returned false (a stream still open: a timeout). A reader that faulted or was
+# cancelled is reported in Fault, never as a timeout, and only successfully completed reads are
+# taken, so a good peer stream is kept (pinned by tests/Test-DaemonPython.ps1 "captured streams: ...").
+function Get-DaemonCapturedStreams {
+    param([Parameter(Mandatory)]$StdoutTask, [Parameter(Mandatory)]$StderrTask, [int]$WaitMs = 5000)
+    $out = [pscustomobject]@{ Done = $true; Fault = $null; Stdout = ''; Stderr = '' }
+    try { $out.Done = [bool][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $WaitMs) }
+    catch { $out.Fault = $_.Exception.GetBaseException().Message }
+    try { if ($StdoutTask.IsCompletedSuccessfully) { $out.Stdout = $StdoutTask.Result } } catch { }
+    try { if ($StderrTask.IsCompletedSuccessfully) { $out.Stderr = $StderrTask.Result } } catch { }
+    return $out
+}
+
+# What is left of a captured call's bound after ElapsedMs of it was used (never negative). Both the
+# root wait and stream collection take their allowance from here (gate PR-b r3 #1 / r4 #3; pinned
+# by tests/Test-DaemonPython.ps1 "captured remaining: ...").
+function Get-DaemonCapturedRemainingMs {
+    param([Parameter(Mandatory)][double]$BoundMs, [Parameter(Mandatory)][double]$ElapsedMs)
+    return [int][Math]::Max(0, $BoundMs - $ElapsedMs)
+}
+
 # Runs one short process to completion with both streams read asynchronously from the start and a
 # hard bound. Used for the origin stage (already under the lock).
 function Invoke-DaemonProcessCaptured {
@@ -359,19 +381,27 @@ function Invoke-DaemonProcessCaptured {
         $o = $p.StandardOutput.ReadToEndAsync()
         $e = $p.StandardError.ReadToEndAsync()
         # Gate PR-b r3 #1: the wait gets what is left of the bound after setup and start, not all of it.
-        $waitMs = [int][Math]::Max(0, $boundMs - $swCap.ElapsedMilliseconds)
+        $waitMs = Get-DaemonCapturedRemainingMs -BoundMs $boundMs -ElapsedMs $swCap.ElapsedMilliseconds
         if (-not $p.WaitForExit($waitMs)) {
             try { $p.Kill($true) } catch { }
             $res.TimedOut = $true
             $res.Error = "timed out after ${boundMs}ms"
             return $res
         }
-        $streamMs = if ($TimeoutMs -gt 0) { [int][Math]::Max(0, [Math]::Min(5000, $boundMs - $swCap.ElapsedMilliseconds)) } else { 5000 }
-        try { $streamsDone = [bool][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $streamMs) }
-        catch { $streamsDone = $false }
+        # Gate PR-b r4 #1: stream collection is capped by the remaining bound whenever a bound was
+        # asked for, by TimeoutMs or by DeadlineUtc alone (pinned by tests/Test-DaemonPython.ps1
+        # "captured: deadline only, inherited pipe -> stream timeout within the deadline").
+        $streamMs = if ($TimeoutMs -gt 0 -or $null -ne $DeadlineUtc) {
+            [int][Math]::Min(5000, (Get-DaemonCapturedRemainingMs -BoundMs $boundMs -ElapsedMs $swCap.ElapsedMilliseconds))
+        } else { 5000 }
+        $got = Get-DaemonCapturedStreams -StdoutTask $o -StderrTask $e -WaitMs $streamMs
         $res.Code = $p.ExitCode
-        if ($o.IsCompleted) { $res.Stdout = $o.Result }
-        if ($e.IsCompleted) { $res.Stderr = $e.Result }
+        $res.Stdout = $got.Stdout; $res.Stderr = $got.Stderr
+        $streamsDone = $got.Done
+        if ($null -ne $got.Fault) {
+            $res.Error = "the root exited $($res.Code) but reading its output failed: $($got.Fault)"
+            return $res
+        }
         # Gate PR-b r3 #2: an output stream still open after the root exited (a descendant holds the
         # pipe) is a failed capture, even when the completed stream looks right (pinned by
         # tests/Test-DaemonPython.ps1 "captured: root exits 0, inherited pipe -> not ok, stream timeout").
