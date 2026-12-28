@@ -20,10 +20,11 @@ For a file the previous PR diff touched, the previous PR's version is carried on
 A file only one of the two PR diffs touched contributes its own side; a file neither touched is
 not read.
 
-File contents carry no mode and no file type. :func:`special_changes_differ` compares the two PR
+File contents carry no mode and no file type. :func:`special_changes` compares the two PR
 diffs' per-file metadata (mode lines, the mode on ``index`` lines, binary markers); when a file
-that is not a plain ``100644`` text file reads differently in the two, the interdiff could not
-show that change, and the caller reviews the whole PR (PR #651 gate round 1, Obj 4).
+that is not a plain ``100644`` text file reads differently in the two, or is binary in either,
+the interdiff could not show that change, and the caller reviews the whole PR (PR #651 gate
+round 1, Obj 4; T-pr-gate-cap-final-closure-check v13 §2(a)).
 
 Anything that cannot be built returns ``None`` with a reason, and the caller reviews the whole PR
 instead (never a narrower scope on a guess).
@@ -84,7 +85,7 @@ def unified_file_diff(path: str, before: str | None, after: str | None) -> str:
             n=3,
         )
     )
-    # No mode lines: the contents read here carry no mode, and :func:`special_changes_differ`
+    # No mode lines: the contents read here carry no mode, and :func:`special_changes`
     # sends any mode change to a whole review instead.
     return f"diff --git a/{path} b/{path}\n" + body
 
@@ -122,16 +123,26 @@ def _is_special(facts: tuple[str, ...]) -> bool:
     )
 
 
-def special_changes_differ(prev_pr_diff: str, now_pr_diff: str) -> tuple[str, ...]:
-    """Paths whose mode / type / binary facts differ between the two PR diffs and are not all
-    plain ``100644`` text. Empty means the interdiff of contents can stand for the change."""
+def special_changes(prev_pr_diff: str, now_pr_diff: str) -> tuple[str, ...]:
+    """Paths the interdiff of contents cannot stand for. Empty means it can.
+
+    Two kinds: (1) a path whose mode / type / binary facts differ between the two PR diffs and
+    are not all plain ``100644`` text (PR #651 gate round 1, Obj 4); (2) a path that is binary in
+    EITHER PR diff, even with identical facts on both sides (T-pr-gate-cap-final-closure-check
+    v13 §2(a), Latchkey#19: binary bytes read as text reached the prompt). Kind (2) is wider than
+    "binary changed in L→H": a binary the PR added in round 1 and never touched again still sends
+    every later delta to a whole review / a human, because nothing here proves the two blobs
+    equal. Pinned by
+    tests/test_pr_scope_interdiff.py::test_special_changes_flags_binary_on_both_sides.
+    """
     then, now = _metadata(prev_pr_diff), _metadata(now_pr_diff)
-    differing = []
+    flagged = []
     for path in sorted(set(then) | set(now)):
         a, b = then.get(path, ()), now.get(path, ())
-        if a != b and (_is_special(a) or _is_special(b)):
-            differing.append(path)
-    return tuple(differing)
+        binary = "binary" in a or "binary" in b
+        if binary or (a != b and (_is_special(a) or _is_special(b))):
+            flagged.append(path)
+    return tuple(flagged)
 
 
 def _merge3_sync(base: str, ours: str, theirs: str) -> str | None:
@@ -213,6 +224,6 @@ __all__ = [
     "Interdiff",
     "build_interdiff",
     "merge3",
-    "special_changes_differ",
+    "special_changes",
     "unified_file_diff",
 ]

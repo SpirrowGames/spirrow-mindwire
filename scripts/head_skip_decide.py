@@ -74,6 +74,10 @@ Input to ``commit-terminal`` (``--payload <json>``):
 
     {"thread_id": "T-a", "reason": "no_progress_to_human", "head_msg_id": "msg-244"}
 
+A ``claim_refused`` run also passes ``"claim_verdict"`` and, on a duplicate, ``"claim_holders"``
+(the stop line's ``<uuid>:<class>,...``); they are kept as the record's
+``terminal_claim_refusal`` (see :func:`_claim_refusal_from_payload`).
+
 **Phase 2b (``revert-launch`` mode):** undo ONE commit-launch whose session never started. The
 sweep calls it when ``mindwire-loop`` exited with the dirty-clone code (8): the pre-dispatch clone
 guard refused the clone, so no role ran and the launch must count neither in the backoff nor in
@@ -174,6 +178,7 @@ from spirrow_mindwire.conductor.head_skip import (
     sanitize_release_reason,
     verdict_to_json,
 )
+from spirrow_mindwire.conductor.session_board import ClaimVerdict, normalize_holder
 from spirrow_mindwire.conductor.turn_class import classify_turn, head_is_merge_self
 from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
 
@@ -577,6 +582,36 @@ def _apply_revert_launch(*, state_path: Path, payload: dict[str, Any]) -> Record
     return prior
 
 
+#: The refusal verdicts of ``conductor.session_board.ClaimVerdict`` (every member but ``clear``).
+_REFUSAL_VERDICTS = frozenset(v.value for v in ClaimVerdict if v is not ClaimVerdict.CLEAR)
+
+
+def _claim_refusal_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The refusal a ``claim_refused`` run named: ``claim_verdict`` and ``claim_holders``.
+
+    T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3). ``claim_holders`` is the stop
+    line's ``<uuid>:<class>,...`` token as the wrapper read it. A verdict outside the refusal
+    members of ``ClaimVerdict`` makes the whole refusal ``None`` (pinned by
+    tests/test_claim_refusal_reason.py::test_commit_terminal_payload_keeps_only_closed_vocabulary).
+    No holder is ever dropped, so uncertainty is never lost: a holder whose uuid is not a
+    uuid-like token is kept as ``?`` with its class, and a class outside the three holder classes
+    reads ``unknown`` (pinned by
+    tests/test_claim_refusal_reason.py::test_malformed_holder_keeps_its_class_in_the_diagnosis).
+    """
+    verdict = str(payload.get("claim_verdict") or "")
+    if verdict not in _REFUSAL_VERDICTS:
+        return None
+    holders: list[dict[str, str]] = []
+    for part in str(payload.get("claim_holders") or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        uuid, _, klass = part.partition(":")
+        safe_uuid, safe_class = normalize_holder(uuid, klass)
+        holders.append({"uuid": safe_uuid, "class": safe_class})
+    return {"verdict": verdict, "holders": holders}
+
+
 def _apply_commit_terminal(*, state_path: Path, payload: dict[str, Any]) -> Record:
     """Apply a commit-terminal payload to the state file for one thread.
 
@@ -593,6 +628,7 @@ def _apply_commit_terminal(*, state_path: Path, payload: dict[str, Any]) -> Reco
         reason=str(payload.get("reason") or ""),
         head_msg_id=str(payload.get("head_msg_id") or ""),
         record=state.get(thread_id),
+        claim_refusal=_claim_refusal_from_payload(payload),
     )
     state[thread_id] = new_record
     _save_state(state_path, state)

@@ -42,7 +42,7 @@ from spirrow_mindwire.github.client import (
 )
 from spirrow_mindwire.naysayer.interdiff import (
     build_interdiff,
-    special_changes_differ,
+    special_changes,
     unified_file_diff,
 )
 from spirrow_mindwire.naysayer.pr_review import (
@@ -573,17 +573,17 @@ def test_a_mode_change_since_the_previous_review_reviews_the_whole_pr(
     assert PR_FILES[1] in context.fallback_reason
 
 
-def test_special_changes_differ_ignores_plain_files_and_identical_metadata() -> None:
+def test_special_changes_ignores_plain_files_and_identical_metadata() -> None:
     plain = "diff --git a/a.py b/a.py\nindex 1..2 100644\n"
     added = "diff --git a/n.py b/n.py\nnew file mode 100644\nindex 0..1\n"
     script = "diff --git a/s.sh b/s.sh\nindex 1..2 100755\n"
-    assert special_changes_differ(plain, plain + added) == ()
-    assert special_changes_differ(script, script) == ()
-    assert special_changes_differ(script, "") == ("s.sh",)
+    assert special_changes(plain, plain + added) == ()
+    assert special_changes(script, script) == ()
+    assert special_changes(script, "") == ("s.sh",)
     binary = (
         "diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n"
     )
-    assert special_changes_differ("", binary) == ("i.png",)
+    assert special_changes("", binary) == ("i.png",)
 
 
 def test_issue_listing_reads_every_page_and_refuses_a_partial_list() -> None:
@@ -663,3 +663,31 @@ def test_the_prompt_names_both_conditions() -> None:
 
     assert '"pre_existing": true' in _PR_REVIEW_SYSTEM_PROMPT
     assert "AND its `where` names only" in _PR_REVIEW_SYSTEM_PROMPT
+
+
+def test_special_changes_flags_binary_on_both_sides() -> None:
+    """v13 §2(a), Latchkey#19: identical binary facts on both sides are still flagged."""
+    binary = (
+        "diff --git a/m.uasset b/m.uasset\nindex 1..2 100644\n"
+        "Binary files a/m.uasset and b/m.uasset differ\n"
+    )
+    plain = "diff --git a/a.py b/a.py\nindex 1..2 100644\n"
+    assert special_changes(plain + binary, plain + binary) == ("m.uasset",)
+    assert special_changes(binary, "") == ("m.uasset",)
+    assert special_changes(plain, plain) == ()
+
+
+def test_a_binary_on_both_sides_reviews_the_whole_pr(pr131: dict[str, Any]) -> None:
+    """v13 §2(a), Latchkey#19's shape: the PR added a binary before the previous review and the
+    round only edits a text file. The binary is the same on both sides, yet the round still
+    reviews the whole PR, because the interdiff of contents cannot stand for a binary."""
+    repo: Path = pr131["repo"]
+    (repo / "m.uasset").write_bytes(b"\x00\x01binary\x00")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add a binary")
+    prev = _git(repo, "rev-parse", "HEAD")
+    head = _commit(repo, {PR_FILES[0]: "edited\n"}, "edit a text file")
+    context = _round3_context(repo, prev, head)
+    assert context.scope == "full-fallback"
+    assert context.fallback_reason.startswith("file mode, type or binary change")
+    assert "m.uasset" in context.fallback_reason

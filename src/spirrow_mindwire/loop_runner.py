@@ -91,6 +91,7 @@ from .claude_code.tools.deploy_facts_server import (
     daemon_checkout_dir,
 )
 from .claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
+from .claude_code.tools.relay_server import RELAY_ALLOWED_TOOLS
 from .clone_guard import (
     DIRTY_CLONE_EXIT_CODE,
     CloneGuard,
@@ -133,6 +134,7 @@ from .config import (
     MindwireSettings,
     NaysayerGatingConfig,
     Stage3LoopConfig,
+    TurnRelayConfig,
     load_settings,
     resolve_clone_retreat_log_path,
     resolve_continuation_ledger_path,
@@ -178,6 +180,7 @@ from .github.client import (
     ReviewInfo,
     naysayer_github_token,
 )
+from .identity.claim_gate import IdentityClaimGate
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -193,6 +196,7 @@ from .naysayer.pr_review import NaysayerPrReviewDriver
 from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
+from .ownership_push import routing_pusher_from_env
 from .ports import RoleAdapter
 from .precedents import (
     MagickitPrecedentSource,
@@ -460,6 +464,7 @@ def build_proposer(
     deploy_facts: DeployFactsSources | None = None,
     obligations: ObligationsManifest | None = None,
     etiquette: QuestionEtiquette | None = None,
+    relay: TurnRelayConfig | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -500,6 +505,11 @@ def build_proposer(
         mcp_tools |= frozenset(READONLY_ALLOWED_TOOLS)
     if deploy_facts is not None:
         mcp_tools |= frozenset(DEPLOY_FACTS_ALLOWED_TOOLS)
+    # Design W (msg-13726 Obj-1): the relay tool name is admitted only when the flag is on and the
+    # Magickit connection is given; the adapter still attaches it per persona at spawn.
+    relay_on = relay is not None and relay.enabled and readonly_mcp is not None
+    if relay_on:
+        mcp_tools |= frozenset(RELAY_ALLOWED_TOOLS)
     return Stage3ProposerAdapter(
         cwd=repo_dir,
         builtin_tools=_BOHR_BUILTIN_TOOLS,
@@ -515,6 +525,8 @@ def build_proposer(
         deploy_facts=deploy_facts,
         obligations=obligations,
         etiquette=etiquette,
+        relay=relay if relay_on else None,
+        relay_mcp=readonly_mcp if relay_on else None,
     )
 
 
@@ -902,6 +914,7 @@ def _build_dispatcher(
                 ),
                 obligations=obligations,
                 etiquette=etiquette,
+                relay=settings.turn.relay,
             )
         if implementer is None:
             implementer = build_implementer(
@@ -1544,6 +1557,9 @@ def build_conductor(
             # conditional exit only while this project's setting is ``issuing``; every other state
             # (absent, ``verify_only``, unknown) offers nothing (msg-7960 Obj-5-1).
             conditional_proceed_notice=_conditional_proceed_notice(settings, loop_cfg.project),
+            # T-conductor-pushes-ownership-evidence B5: one pusher per conductor run, so its
+            # stop-after-first-failure state never outlives the run; None when not configured.
+            ownership_pusher=routing_pusher_from_env(settings.paths.config_dir / "sweep.json"),
             thread_ref=thread_ref,
             roster=dict(cond_cfg.roster),
             naysayer_identity=cond_cfg.naysayer_identity,
@@ -1639,10 +1655,32 @@ def build_conductor(
             session_board=build_session_board(
                 settings, mcp, project=thread_ref.project_id, isolation_checked=isolation_checked
             ),
+            # T48 identity exclusive claim (design v6, msg-13874): built only when
+            # ``[conductor] identity_claim_enabled`` is set; ``None`` keeps the pre-T48 spawn.
+            identity_claim_gate=build_identity_claim_gate(settings, mcp),
         )
     except ValueError as exc:
         raise SystemExit(f"conductor misconfigured ([conductor] in mindwire.toml): {exc}") from exc
     return Stage3Conductor(mcp=mcp, registry=registry, dispatcher=dispatcher, conductor=conductor)
+
+
+def build_identity_claim_gate(
+    settings: MindwireSettings, mcp: McpToolCaller
+) -> IdentityClaimGate | None:
+    """The T48 identity claim gate. Always ``None`` for now (design v6, msg-13874).
+
+    Gate #759 objections 1-3 and 5 (fix_cut): lost-answer recovery, heartbeat tracking, the
+    held-claim notices and per-dispatch executor attribution are not wired into the conductor
+    yet, so the switch cannot enable the gate in production: with it on, a warning is logged and
+    no claim tool is ever called. Pinned by
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``.
+    """
+    if settings.conductor.identity_claim_enabled:
+        logger.warning(
+            "identity_claim_enabled is set, but the conductor wiring is incomplete; "
+            "identity claims stay off"
+        )
+    return None
 
 
 #: The stdout prefix of one duplicate holder a person should look at (D-4). The sweep turns each

@@ -211,6 +211,12 @@ Check "claim_verdict parsed" 'duplicate' $v.claim_verdict
 Check "claim_holder parsed" '22222222-2222-4222-8222-222222222222' $v.claim_holder
 Check "claim detail names verdict and holder" 'verdict: duplicate, holder: 22222222-2222-4222-8222-222222222222' (Get-StopPhraseDetail -Verdict $v)
 Check "claim signature keys on the verdict" 'claim_refused:duplicate:msg-7' (Get-StopNotificationSignature -Verdict $v)
+# T-stall-ledger-shows-symptoms-not-roots: `claim_holders=` is read as its own field and does not
+# leak into `claim_holder=` (pinned on the Python side by tests/test_conductor_session_board_wiring.py).
+$vh = Get-ConductorVerdict -Output @("$claimLine claim_holders=22222222-2222-4222-8222-222222222222:local_dead,33333333-3333-4333-8333-333333333333:unknown")
+Check "claim_holders parsed" '22222222-2222-4222-8222-222222222222:local_dead,33333333-3333-4333-8333-333333333333:unknown' $vh.claim_holders
+Check "claim_holder unchanged by claim_holders" '22222222-2222-4222-8222-222222222222' $vh.claim_holder
+Check "no claim_holders on a line without it" $null $v.claim_holders
 $v2 = Get-ConductorVerdict -Output @('conductor stopped: reason=claim_refused rounds=0 forced_naysayer=0 forced_naysayer_saveable=0 last_msg=msg-7 claim_verdict=unreadable')
 Check "fault: detail has no holder" 'verdict: unreadable' (Get-StopPhraseDetail -Verdict $v2)
 Check "same head, other verdict: signature differs" $true ((Get-StopNotificationSignature -Verdict $v2) -ne (Get-StopNotificationSignature -Verdict $v))

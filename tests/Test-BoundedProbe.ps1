@@ -338,6 +338,13 @@ exit 3
     $back = [System.Text.Encoding]::UTF8.GetString($script:probeCalls[0].Bytes) | ConvertFrom-Json
     Check 'round-trip: thread_id with quotes' 'T-"q"' $back.thread_id
     Check 'round-trip: reason with newline' "human`nx" $back.reason
+    Check 'no claim fields when none passed' $false ($back.PSObject.Properties.Name -contains 'claim_verdict')
+    $script:probeCalls.Clear()
+    $res = Invoke-HeadSkipCommitTerminal -ThreadId 'T-a' -StopReason 'claim_refused' -HeadMsgId 'msg-9' -StateFilePath $stateFile `
+        -ClaimVerdict 'duplicate' -ClaimHolders 'aaaa-1:local_dead'
+    $back = [System.Text.Encoding]::UTF8.GetString($script:probeCalls[0].Bytes) | ConvertFrom-Json
+    Check 'claim_verdict passed to commit-terminal' 'duplicate' $back.claim_verdict
+    Check 'claim_holders passed to commit-terminal' 'aaaa-1:local_dead' $back.claim_holders
     Check 'temp file removed (normal)' 0 (Get-ProbeInputLeftovers).Count
     $script:probeMode = 'timeout'
     $res = Invoke-HeadSkipCommitTerminal -ThreadId 'T-a' -StopReason 'human' -HeadMsgId 'msg-9' -StateFilePath $stateFile
@@ -459,7 +466,13 @@ exit 3
     # +1 for Get-OperatorWorkMaterial (same thread, PR-3): -m spirrow_mindwire.decision_request.
     # operator_material for the operator-work material PUT, only while
     # MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on; no -UvOptions, like Get-JevMaterial.
-    Check 'thirty-eight helper call sites in the sweep script' 38 $helperCalls.Count
+    # +1 for ownership-push (T-conductor-pushes-ownership-evidence B4): the -Invoke scriptblock handed
+    # to Invoke-OwnershipPushTick, at most once per 15 min after the candidate loop;
+    # -m spirrow_mindwire.cli ownership-push; no -UvOptions.
+    # +1 for Invoke-ReferBackTickCli (T-decision-composer-prompt-v4-question-etiquette, PR #770 gate
+    # round 1 objection 3): -m spirrow_mindwire.decision_request.refer_back_tick once per sweep after
+    # the saves; its Launcher carries `uv run --no-sync python`; no -UvOptions.
+    Check 'forty helper call sites in the sweep script' 40 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count
