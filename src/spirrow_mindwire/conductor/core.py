@@ -5921,8 +5921,9 @@ class Conductor:
         )
         # A2b-1a: once the ledger admitted the turn, its reply is looked for after this head, from
         # this identity, at the next thread read (PR #780 gate round 1, Obj-1 / Obj-3).
+        # The identity is set only together with a head (PR #780 gate round 2 advisory).
         self._role_dispatch_head = _msg_id(msg) or None
-        self._role_dispatch_identity = identity
+        self._role_dispatch_identity = identity if self._role_dispatch_head else None
         notice = retry_notice_for(self._retry_of, role.value, rounds=rounds)
         retreat = self._pending_clone_retreat(role)
         if role is Role.IMPLEMENTER:
