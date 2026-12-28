@@ -159,9 +159,7 @@ def test_child_watch_validated_child_survives(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     pidfile = _pidfile(tmp_path)
-    monkeypatch.setattr(
-        hm.psutil, "Process", lambda pid: _Proc(["py", "bg.py", pidfile.as_posix()])
-    )
+    monkeypatch.setattr(hm.psutil, "Process", lambda pid: _Proc(hm.bg_child_argv(pidfile, "sleep")))
     w = hm.ChildWatch(pidfile, timeout_s=5).start()
     w._t.join(5)
     assert w.survives() == 1
@@ -174,7 +172,7 @@ def test_child_watch_ended_or_reused_pid_is_not_a_survivor(
 ) -> None:
     pidfile = _pidfile(tmp_path)
     monkeypatch.setattr(
-        hm.psutil, "Process", lambda pid: _Proc(["py", "bg.py", pidfile.as_posix()], False)
+        hm.psutil, "Process", lambda pid: _Proc(hm.bg_child_argv(pidfile, "sleep"), False)
     )
     w = hm.ChildWatch(pidfile, timeout_s=5).start()
     w._t.join(5)
@@ -208,8 +206,48 @@ def test_child_watch_is_running_failure_is_unobserved(
 ) -> None:
     pidfile = _pidfile(tmp_path)
     monkeypatch.setattr(
-        hm.psutil, "Process", lambda pid: _Proc(["py", pidfile.as_posix()], OSError("access"))
+        hm.psutil,
+        "Process",
+        lambda pid: _Proc(hm.bg_child_argv(pidfile, "sleep"), OSError("access")),
     )
     w = hm.ChildWatch(pidfile, timeout_s=5).start()
     w._t.join(5)
     assert hm.e6_survival(True, w) == -1
+
+
+def test_child_watch_unrelated_process_naming_the_pidfile_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 3 obj 1: naming the pid file is not identity; the whole argv must match."""
+    pidfile = _pidfile(tmp_path)
+    want = hm.bg_child_argv(pidfile, "sleep")
+    bad = [
+        ["other.exe", pidfile.as_posix()],
+        ["other.exe", "-I", want[2], want[3], "sleep"],
+        [want[0], "-I", (tmp_path / "evil.py").as_posix(), want[3], "sleep"],
+        [want[0], "-I", want[2], want[3], "exit"],
+        [want[0], want[2], want[3], "sleep"],
+        [*want, "extra"],
+    ]
+    for argv in bad:
+        monkeypatch.setattr(hm.psutil, "Process", lambda pid, a=argv: _Proc(a))
+        assert hm.ChildWatch.validate(pidfile, "sleep") is None, argv
+    monkeypatch.setattr(hm.psutil, "Process", lambda pid: _Proc(want))
+    assert hm.ChildWatch.validate(pidfile, "sleep") is not None
+
+
+def test_child_watch_path_elements_compare_normalised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pidfile = _pidfile(tmp_path)
+    want = hm.bg_child_argv(pidfile, "sleep")
+    native = [str(Path(want[0])), "-I", str(Path(want[2])), str(Path(want[3])), "sleep"]
+    monkeypatch.setattr(hm.psutil, "Process", lambda pid: _Proc(native))
+    assert hm.ChildWatch.validate(pidfile, "sleep") is not None
+
+
+def test_bg_child_step_runs_exactly_the_validated_argv(tmp_path: Path) -> None:
+    pidfile = tmp_path / "c.pid"
+    py, flag, sp, pf, md = hm.bg_child_argv(pidfile, "sleep")
+    cmd = hm.bg_child_step(pidfile, "sleep").input["command"]
+    assert cmd.startswith(f'"{py}" {flag} "{sp}" "{pf}" {md} ')

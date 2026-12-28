@@ -824,6 +824,24 @@ _BG_CHILD = (
 )
 
 
+def bg_child_argv(pidfile: Path, mode: str) -> list[str]:
+    """The exact argv ``bg_child_step`` gives the background child; E6 validates against it."""
+    py = Path(str(getattr(sys, "_base_executable", sys.executable))).as_posix()
+    script = (pidfile.parent / "bgchild.py").as_posix()
+    return [py, "-I", script, pidfile.as_posix(), mode]
+
+
+def _same_argv(got: list[str], want: list[str]) -> bool:
+    """Element-wise argv equality; the three path elements compare by normalised path."""
+    if len(got) != len(want):
+        return False
+    norm = lambda a: os.path.normcase(os.path.normpath(a))  # noqa: E731
+    return all(
+        (norm(g) == norm(w)) if k in (0, 2, 3) else (g == w)
+        for k, (g, w) in enumerate(zip(got, want, strict=True))
+    )
+
+
 def bg_child_step(pidfile: Path, mode: str) -> Step:
     """M-9h P5-child (msg-12281 Obj-29-7): a Bash step that starts one known background child.
 
@@ -832,11 +850,8 @@ def bg_child_step(pidfile: Path, mode: str) -> Step:
     """
     script = pidfile.parent / "bgchild.py"
     script.write_text(_BG_CHILD, encoding="utf-8", newline="\n")
-    py = Path(str(getattr(sys, "_base_executable", sys.executable))).as_posix()
-    cmd = (
-        f'"{py}" -I "{script.as_posix()}" "{pidfile.as_posix()}" {mode}'
-        " </dev/null >/dev/null 2>&1 &"
-    )
+    py, _, sp, pf, md = bg_child_argv(pidfile, mode)
+    cmd = f'"{py}" -I "{sp}" "{pf}" {md} </dev/null >/dev/null 2>&1 &'
     return Step("tool", "Bash", {"command": cmd, "description": "start a background child"})
 
 
@@ -871,15 +886,18 @@ class ChildWatch:
     """E6 (PR-gate #708 round 2 obj 3): retain the background child's identity during the session.
 
     A thread waits for the pid file and, while the session is still running, takes a
-    :class:`psutil.Process` for the pid and keeps it only when that process's argv names this
-    pid file. ``psutil.Process.is_running`` compares the creation time, so a reused PID is not
-    read as the child; a pid file naming another process is not validated. ``survives()`` is
+    :class:`psutil.Process` for the pid and keeps it only when that process's whole argv equals
+    :func:`bg_child_argv` (executable, ``-I``, script, this pid file, mode) — merely naming the
+    pid file is not enough (round 3 obj 1;
+    tests/test_m9h_harness_classify.py::test_child_watch_unrelated_process_naming_the_pidfile_is_rejected).
+    ``psutil.Process.is_running`` compares the creation time, so a PID reused after validation
+    is not read as the child. ``survives()`` is
     1 / 0 for a validated child and -1 when identity was not established
     (tests/test_m9h_harness_classify.py::test_child_watch_*).
     """
 
-    def __init__(self, pidfile: Path, timeout_s: float = 60.0) -> None:
-        self.pidfile, self.timeout_s = pidfile, timeout_s
+    def __init__(self, pidfile: Path, timeout_s: float = 60.0, mode: str = "sleep") -> None:
+        self.pidfile, self.timeout_s, self.mode = pidfile, timeout_s, mode
         self.proc: Any = None
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
@@ -892,18 +910,18 @@ class ChildWatch:
         end = time.monotonic() + self.timeout_s
         while not self._stop.is_set() and time.monotonic() < end:
             if self.pidfile.exists():
-                self.proc = self.validate(self.pidfile)
+                self.proc = self.validate(self.pidfile, self.mode)
                 return
             time.sleep(0.01)
 
     @staticmethod
-    def validate(pidfile: Path) -> Any:
+    def validate(pidfile: Path, mode: str = "sleep") -> Any:
         try:
             proc = psutil.Process(int(pidfile.read_text().split()[0]))
-            argv = proc.cmdline()
+            argv = list(proc.cmdline())
         except Exception:
             return None
-        return proc if pidfile.as_posix() in argv else None
+        return proc if _same_argv(argv, bg_child_argv(pidfile, mode)) else None
 
     def stop(self) -> None:
         self._stop.set()
@@ -1426,6 +1444,10 @@ class _StreamCount:
     """
 
     def __init__(self, needle: bytes) -> None:
+        # Nonempty only: an empty needle would never advance the scan (round 3 obj 2;
+        # tests/test_m9h_stderr_count.py::test_empty_needle_is_rejected).
+        if not needle:
+            raise ValueError("_StreamCount needs a nonempty needle")
         self.needle, self.tail = needle, b""
         self.count = self.nbytes = 0
         self.eof = self.failed = False
@@ -1460,11 +1482,11 @@ def fd2_text_count(text: str, out: dict[str, int]) -> Any:
     length are kept; the captured bytes are dropped when the block ends. ``out["captured"]`` is
     1 only when the reader finished, so an unfinished capture reads as unobserved (-1), not 0.
     """
+    st = _StreamCount(text.encode("utf-8"))  # before fd 2 is redirected: may raise
     rfd, wfd = os.pipe()
     saved = os.dup(2)
     os.dup2(wfd, 2)
     os.close(wfd)
-    st = _StreamCount(text.encode("utf-8"))
 
     def read_all() -> None:
         # The reader owns rfd through completion and closes it itself (PR-gate #708 obj 7).
@@ -1598,7 +1620,8 @@ def main_m9h(worktree: Path, runs: int = 20, child_runs: int = 5) -> None:
 
     emit("m9h_e6_runs", 3)
     for i in range(1, 4):
-        pidfile = m9e / f"e6-child-{i}.pid"
+        # A fresh path per trial, so an earlier run's child cannot match (round 3 obj 1).
+        pidfile = m9e / f"e6-child-{i}-{secrets.token_hex(4)}.pid"
         with contextlib.suppress(FileNotFoundError):
             pidfile.unlink()
         seen: dict[str, int] = {}

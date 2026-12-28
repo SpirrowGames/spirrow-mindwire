@@ -82,3 +82,16 @@ def test_reader_failure_is_not_an_observed_absence(monkeypatch: pytest.MonkeyPat
     with hm.fd2_text_count(NEEDLE.decode(), seen):
         pass
     assert seen["captured"] == 0
+
+
+def test_empty_needle_is_rejected() -> None:
+    """Round 3 obj 2: an empty needle would never advance the scan, so it is refused."""
+    with pytest.raises(ValueError):
+        hm._StreamCount(b"")
+
+
+def test_empty_text_is_rejected_before_fd2_is_redirected() -> None:
+    before = os.fstat(2)
+    with pytest.raises(ValueError), hm.fd2_text_count("", {}):
+        pass
+    assert os.path.samestat(before, os.fstat(2))
