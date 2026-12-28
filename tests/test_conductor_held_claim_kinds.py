@@ -5,15 +5,19 @@ the board end's ``exit_confirmed`` is recorded per identity, joined to each held
 the identity it was taken for, and classified once per claim by ``held_notice_kind``. The cleanup
 state ``_end_board_session`` returns is unchanged. Nothing reads the kinds yet (A2b-2).
 
-Each test holds three claims: one whose exit is confirmed (A), one whose exit is not (C), and
-one with no session at all (B). The board ends them in the order C, A while the held claims are
-listed A, B, C, so a join by position instead of by request id would misclassify them.
+The tests built on ``_setup`` hold four claims: one whose exit is confirmed (A), one whose exit
+is not (C), one with no session but a not-started proof (B), and one with no session and no proof
+(D). The board ends them in the order C, A while the held claims are listed A, B, C, D, so a join
+by position instead of by request id would misclassify them. The real-gate test builds its own
+conductor and checks only the request-id-to-identity map.
 
 | test | how the run ends |
 |---|---|
 | test_kinds_by_request_id_after_normal_end | normal end (board end of a returned run) |
 | test_kinds_by_request_id_after_raised_end | raised run (end attempt on a snapshot) |
+| test_kinds_by_request_id_after_raised_run | raised ``run()`` (classification after cleanup) |
 | test_kind_failure_keeps_original_exception | raised run whose classification also raises |
+| test_late_cleanup_writes_only_its_own_run_exits | raised run; cleanup outlives it |
 | test_run_maps_each_held_claim_to_its_identity | normal end (real run with the identity gate) |
 """
 
@@ -40,26 +44,34 @@ from test_conductor_session_board_wiring import (
 
 from spirrow_mindwire.conductor import core as core_mod
 from spirrow_mindwire.conductor.core import Conductor, _CleanupClaimState
-from spirrow_mindwire.identity.claim_gate import ClaimDecision, HeldClaim, NoticeKind
+from spirrow_mindwire.identity.claim_gate import (
+    ClaimDecision,
+    HeldClaim,
+    NoticeKind,
+    NotStartedProof,
+)
 from spirrow_mindwire.value_objects import HealthStatus, Role, SessionHandle, SessionState
 
 _EXPECTED = {
     "rid-A": NoticeKind.EXIT_CONFIRMED,
-    "rid-B": NoticeKind.EXIT_UNCONFIRMED,
+    "rid-B": NoticeKind.NOT_STARTED,
     "rid-C": NoticeKind.EXIT_UNCONFIRMED,
+    "rid-D": NoticeKind.EXIT_UNCONFIRMED,
 }
 
 
-def _held() -> HeldClaim:
+def _held(not_started: NotStartedProof | None = None) -> HeldClaim:
     # ``held_notice_kind`` reads only ``not_started``; the decision is not consulted.
-    return HeldClaim(decision=cast(ClaimDecision, None))
+    return HeldClaim(decision=cast(ClaimDecision, None), not_started=not_started)
 
 
-def _setup() -> tuple[Conductor, dict[str, SessionHandle]]:
+def _setup(gate: asyncio.Event | None = None) -> tuple[Conductor, dict[str, SessionHandle]]:
     chat = _human_to_implementer()
     disp = _Dispatcher(chat, _REPLIES)
 
     async def _health(handle: SessionHandle) -> HealthStatus:
+        if gate is not None:
+            await gate.wait()
         return HealthStatus(
             state=SessionState.HALTED,
             last_active_at=_TS,
@@ -70,10 +82,16 @@ def _setup() -> tuple[Conductor, dict[str, SessionHandle]]:
 
     disp.health = _health  # type: ignore[method-assign]
     conductor = _conductor(chat, disp, _BoardMcp(), [])
-    # Board order C, A; held order A, B, C (B was never given a board row or a session).
+    # Board order C, A; held order A, B, C, D (B and D were never given a board row or a session;
+    # only B carries a proof that nothing started).
     conductor._board_claims = {"C": _claim("C", _UUID_C), "A": _claim("A", _UUID_A)}
-    conductor._held_claims = {"rid-A": _held(), "rid-B": _held(), "rid-C": _held()}
-    conductor._held_identities = {"rid-A": "A", "rid-B": "B", "rid-C": "C"}
+    conductor._held_claims = {
+        "rid-A": _held(),
+        "rid-B": _held(NotStartedProof.BOARD_REFUSED),
+        "rid-C": _held(),
+        "rid-D": _held(),
+    }
+    conductor._held_identities = {"rid-A": "A", "rid-B": "B", "rid-C": "C", "rid-D": "D"}
     sessions = {"C": _handle("C", Role.PROPOSER), "A": _handle("A", Role.IMPLEMENTER)}
     return conductor, sessions
 
@@ -112,20 +130,62 @@ class _RoundsError(RuntimeError):
     pass
 
 
-def test_kind_failure_keeps_original_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    conductor, _ = _setup()
+def test_kinds_by_request_id_after_raised_run() -> None:
+    # Through ``run()`` itself: the raised path must classify after its cleanup.
+    conductor, handles = _setup()
 
-    async def _rounds(sessions: Any) -> Any:
+    async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
+        sessions.update(handles)
         raise _RoundsError("A")
 
-    def _kind_boom(**_: Any) -> NoticeKind:
+    conductor._run_rounds = _rounds  # type: ignore[method-assign]
+    with pytest.raises(_RoundsError, match="A"):
+        asyncio.run(conductor.run())
+    assert conductor._run_exits == {"C": False, "A": True}
+    assert conductor._held_claim_kinds == _EXPECTED
+
+
+def test_kind_failure_keeps_original_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    conductor, handles = _setup()
+    calls: list[Any] = []
+
+    async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
+        sessions.update(handles)
+        raise _RoundsError("A")
+
+    def _kind_boom(**kw: Any) -> NoticeKind:
+        calls.append(kw)
         raise ValueError("B")
 
     conductor._run_rounds = _rounds  # type: ignore[method-assign]
     monkeypatch.setattr(core_mod, "held_notice_kind", _kind_boom)
-    with pytest.raises(_RoundsError):
+    with pytest.raises(_RoundsError, match="A"):
         asyncio.run(conductor.run())
+    # The classifier did run (and raise B); the caller still got A.
+    assert calls
     assert conductor._held_claim_kinds == {}
+
+
+def test_late_cleanup_writes_only_its_own_run_exits() -> None:
+    gate = asyncio.Event()
+    conductor, sessions = _setup(gate)
+
+    async def _scenario() -> tuple[dict[str, bool | None], dict[str, bool | None]]:
+        task, _claims, _states = conductor._start_abort_cleanup(sessions)
+        assert task is not None
+        # The task is created but has not run yet, so it has not selected an exit dict: a later
+        # run begins now, and the attempt is then held in its health read until released.
+        first_run = conductor._run_exits
+        conductor._run_exits = {}
+        later_run = conductor._run_exits
+        await asyncio.sleep(0)
+        gate.set()
+        await task
+        return first_run, later_run
+
+    first_run, later_run = asyncio.run(_scenario())
+    assert first_run == {"C": False, "A": True}
+    assert later_run == {}
 
 
 def test_run_maps_each_held_claim_to_its_identity(tmp_path: Any) -> None:
