@@ -128,13 +128,16 @@ def plan_held_claims_notice(
     the newest message, read just before this call; ``None`` means it could not be read.
 
     - ``kinds`` whose keys are not exactly ``held`` (a classification that failed or stopped
-      part-way) gives LOG with an ID-free line, never a post (msg-14957 advisory 2).
+      part-way: a missing, extra or substituted key) gives LOG with an ID-free line, never a
+      post (msg-14957 advisory 2). A ``held`` that repeats a request id is treated the same
+      way, so one classification is never counted twice; the conductor passes its
+      ``_held_claims`` keys, which are unique.
     - Otherwise ``role_post_is_latest`` is true only when both ids are known and equal; the
       route itself is :func:`run_end_route`'s.
 
     Pinned by ``tests/test_held_claim_notice_plan.py``.
     """
-    if set(kinds) != set(held):
+    if len(set(held)) != len(held) or set(kinds) != set(held):
         return NoticePlan(
             NoticeRoute.LOG,
             f"identity_claim.held_at_run_end kinds_incomplete held={len(held)} kinds={len(kinds)}",

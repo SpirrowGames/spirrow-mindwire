@@ -25,16 +25,32 @@ _KINDS = {"rid-A": NoticeKind.EXIT_CONFIRMED, "rid-B": NoticeKind.EXIT_UNCONFIRM
 _ORDERED = [NoticeKind.EXIT_CONFIRMED, NoticeKind.EXIT_UNCONFIRMED]
 
 
-def test_incomplete_kinds_logs_and_never_posts() -> None:
+@pytest.mark.parametrize(
+    ("held", "kinds", "counts"),
+    [
+        (_HELD, {"rid-A": NoticeKind.EXIT_CONFIRMED}, "held=2 kinds=1"),
+        (_HELD, {**_KINDS, "rid-C": NoticeKind.EXIT_CONFIRMED}, "held=2 kinds=3"),
+        (
+            _HELD,
+            {"rid-A": NoticeKind.EXIT_CONFIRMED, "rid-C": NoticeKind.EXIT_UNCONFIRMED},
+            "held=2 kinds=2",
+        ),
+        (["rid-A", "rid-A"], {"rid-A": NoticeKind.EXIT_CONFIRMED}, "held=2 kinds=1"),
+    ],
+    ids=["missing-key", "extra-key", "substituted-key", "duplicate-held"],
+)
+def test_incomplete_kinds_logs_and_never_posts(
+    held: list[str], kinds: dict[str, NoticeKind], counts: str
+) -> None:
     plan = plan_held_claims_notice(
-        held=_HELD,
-        kinds={"rid-A": NoticeKind.EXIT_CONFIRMED},
+        held=held,
+        kinds=kinds,
         last_role_post_id="m-1",
         last_role_post=_HANDOFF,
         latest_msg_id="m-1",
     )
     assert plan.route is NoticeRoute.LOG
-    assert plan.text == "identity_claim.held_at_run_end kinds_incomplete held=2 kinds=1"
+    assert plan.text == f"identity_claim.held_at_run_end kinds_incomplete {counts}"
     assert "rid-" not in plan.text
 
 
