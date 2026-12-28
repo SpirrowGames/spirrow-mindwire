@@ -1143,6 +1143,12 @@ class Conductor:
         # T48 increment A1: every identity claim taken in this run, by request id, with the
         # proof (if any) that nothing started under it. Read at run end (increment A2).
         self._held_claims: dict[str, HeldClaim] = {}
+        # T48 increment A2b-1a: the msg id of the last role post this run itself caused, and the
+        # head a role was last dispatched on (``None`` once that dispatch's reply was looked for).
+        # Run-scoped, not round-scoped: :meth:`_begin_round` leaves them alone. Read at run end
+        # (increment A2b-2). See :meth:`_note_role_post`.
+        self._last_role_post_id: str | None = None
+        self._role_dispatch_head: str | None = None
         # Identities whose spawn was refused before start on its first attempt: no process was
         # ever started under that claim, so its row can be ended without exit evidence.
         self._board_refused: set[str] = set()
@@ -1244,6 +1250,8 @@ class Conductor:
         the claimed sessions are ended as for any other stop.
         """
         sessions: dict[str, SessionHandle] = {}
+        self._last_role_post_id = None
+        self._role_dispatch_head = None
         try:
             try:
                 outcome = await self._run_rounds(sessions)
@@ -1478,6 +1486,7 @@ class Conductor:
                 )
             latest = messages[-1]
             latest_msg_id = _msg_id(latest)
+            self._note_role_post(messages)
             if self._stop_ledger is not None:
                 self._stop_origin = (latest_msg_id, _content(latest))
             # No-progress guard: the role dispatched last round posted nothing new (empty reply /
@@ -5901,6 +5910,8 @@ class Conductor:
         # Budget first, then the ledger (Einstein msg-13436 Obj-18-1): a budget stop writes no
         # ``launch_attempt``. Pinned by
         # tests/test_conductor_ledger_yield.py::test_budget_yield_writes_no_launch_attempt.
+        # A2b-1a: the reply to this turn is looked for after this head at the next thread read.
+        self._role_dispatch_head = _msg_id(msg) or None
         ledger_turn_id = self._check_ledger(
             role.value,
             rounds=rounds,
@@ -6479,6 +6490,30 @@ class Conductor:
         self._g3_prefetched_this_round = False
         self._round_posts = set()
         self._stop_origin = None
+
+    def _note_role_post(self, messages: list[dict[str, Any]]) -> None:
+        """Record the last role post this run caused (T48 A2b-1a; msg-14694 rule 5).
+
+        Only a read that follows a role dispatch of this run looks: among the messages after the
+        head that dispatch was sent on, the last one whose author is a roster participant becomes
+        :attr:`_last_role_post_id`. A read with no such message leaves the earlier id as it is, so
+        a round without a role reply keeps the previous round's id; a run that never dispatched
+        a role keeps ``None`` and never takes a post of an earlier run. A dispatch head no longer
+        in ``messages`` records nothing. Pinned by
+        tests/test_conductor_last_role_post.py::test_last_role_post_survives_a_round_without_reply,
+        ::test_run_without_role_reply_keeps_none and ::test_next_run_starts_empty.
+        """
+        head = self._role_dispatch_head
+        if head is None:
+            return
+        self._role_dispatch_head = None
+        ids = [_msg_id(m) for m in messages]
+        if head not in ids:
+            return
+        for m in reversed(messages[ids.index(head) + 1 :]):
+            if _author(m) in self._roster and _msg_id(m):
+                self._last_role_post_id = _msg_id(m)
+                return
 
     def _note_round_post(self, msg_id: str | None) -> None:
         """Remember that the conductor posted ``msg_id`` in this round (msg-13621 §1 (c))."""
