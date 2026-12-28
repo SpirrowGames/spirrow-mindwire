@@ -248,11 +248,15 @@ _DESIGN_TAIL = re.compile(
 )
 
 
+_PREFIX_VERDICT = re.compile(r"^VERDICT:", re.MULTILINE)
+
+
 def review_format_ok(content: str, kind: str) -> bool:
     """The terminal review format: the objections marker followed by a decodable JSON array
     (optionally fenced, the closing fence on its own line) and then, on the original suffix,
-    exactly one column-zero ``VERDICT:`` line for a PR review, or only column-zero control lines
-    for a design review. Pinned by ``tests/test_attach_trial_script.py::
+    exactly one column-zero ``VERDICT:`` line for a PR review (and none before the marker), or
+    only column-zero control lines for a design review.
+    Pinned by ``tests/test_attach_trial_script.py::
     test_marker_without_terminal_format_is_incomplete``,
     ``::test_design_review_with_malformed_suffix_is_incomplete`` and
     ``::test_terminal_format_is_finished``."""
@@ -278,8 +282,13 @@ def review_format_ok(content: str, kind: str) -> bool:
         if m is None:
             return False
         tail = tail[m.end() :]
-    pattern = _DESIGN_TAIL if kind == "design_review" else _PR_TAIL
-    return pattern.match(tail) is not None
+    if kind == "design_review":
+        return _DESIGN_TAIL.match(tail) is not None
+    # A PR review carries exactly one verdict, the one after the array (Obj-4-1): a column-zero
+    # verdict line anywhere before the marker fails the format.
+    if _PREFIX_VERDICT.search(content[:idx]) is not None:
+        return False
+    return _PR_TAIL.match(tail) is not None
 
 
 def score_reply(reply: dict[str, Any], kind: str = "pr_gate") -> dict[str, Any]:

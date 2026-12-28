@@ -235,6 +235,8 @@ M = "<!-- mindwire:objections v1 -->"
         f"r\n{M}\n[]\narbitrary intervening prose\nVERDICT: APPROVE",
         f"r\n{M}\n[]\nVERDICT: REQUEST_CHANGES\nVERDICT: APPROVE",
         f"r\n{M}\n```json\n[]```\nVERDICT: APPROVE",
+        # Obj-4-1: conflicting verdicts on opposite sides of the marker.
+        f"review\nVERDICT: REQUEST_CHANGES\n{M}\n[]\nVERDICT: APPROVE",
     ],
 )
 def test_marker_without_terminal_format_is_incomplete(content: str) -> None:
