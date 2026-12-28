@@ -539,6 +539,16 @@ try {
     $tcs = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
     $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $tcs.Task -WaitMs 200
     Check "captured streams: an open stream -> not done, no fault, stdout kept" 'False||ORIGIN=ok' "$($g.Done)|$($g.Fault)|$($g.Stdout)"
+    # Gate PR-b r5 #1: a reader that already faulted while its peer is still open. WaitAll returns
+    # false without throwing; the fault must still be reported, not hidden behind a timeout.
+    $tcs2 = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    $g = Get-DaemonCapturedStreams -StdoutTask $badTask -StderrTask $tcs2.Task -WaitMs 200
+    CheckTrue "captured streams: faulted + pending -> not done, fault kept" ((-not $g.Done) -and ("$($g.Fault)" -like '*stdout reader faulted: pipe broke*')) "$($g.Done)|$($g.Fault)"
+    $ctsC = [System.Threading.CancellationTokenSource]::new(); $ctsC.Cancel()
+    $cancelTask = [System.Threading.Tasks.Task]::FromCanceled[string]($ctsC.Token)
+    $tcs3 = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    $g = Get-DaemonCapturedStreams -StdoutTask $tcs3.Task -StderrTask $cancelTask -WaitMs 200
+    CheckTrue "captured streams: cancelled + pending -> not done, cancellation kept" ((-not $g.Done) -and ("$($g.Fault)" -like '*stderr reader was cancelled*')) "$($g.Done)|$($g.Fault)"
     # Gate PR-b r4 #3: the remainder both waits take, deterministically.
     Check "captured remaining: 1500 bound, 400 used -> 1100" 1100 (Get-DaemonCapturedRemainingMs -BoundMs 1500 -ElapsedMs 400)
     Check "captured remaining: 1500 bound, 1600 used -> 0 (never negative)" 0 (Get-DaemonCapturedRemainingMs -BoundMs 1500 -ElapsedMs 1600)
