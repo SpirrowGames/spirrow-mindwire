@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 
 from ..identity.claim_gate import NoticeKind
@@ -96,3 +97,56 @@ def held_claims_log_line(kinds: Sequence[NoticeKind]) -> str:
     counts = Counter(kinds)
     parts = " ".join(f"{k.value}={counts.get(k, 0)}" for k in NoticeKind)
     return f"identity_claim.held_at_run_end {parts}"
+
+
+@dataclass(frozen=True)
+class NoticePlan:
+    """What the run end does with its held claims: ``route`` and the text for that route
+    (the post body on POST, the log line on LOG)."""
+
+    route: NoticeRoute
+    text: str
+
+
+def plan_held_claims_notice(
+    *,
+    held: Collection[str],
+    kinds: Mapping[str, NoticeKind],
+    last_role_post_id: str | None,
+    last_role_post: str | None,
+    latest_msg_id: str | None,
+) -> NoticePlan:
+    """The run-end plan for a run that holds at least one claim (T48 A2b-2a, msg-14964).
+
+    Call it only when ``held`` is non-empty: a run with no held claim returns before this and
+    reads nothing (that early return is the caller's, A2b-2b).
+
+    ``last_role_post_id`` / ``last_role_post`` are the last post by the dispatched identity that
+    this run observed after dispatch (A2b-1a). That is a post under the dispatched identity's
+    ``author``, not a proof of who sent it: the identity claim gates spawning only, and
+    ``author`` is written by the caller (msg-14958, msg-14959). ``latest_msg_id`` is the id of
+    the newest message, read just before this call; ``None`` means it could not be read.
+
+    - ``kinds`` whose keys are not exactly ``held`` (a classification that failed or stopped
+      part-way: a missing, extra or substituted key) gives LOG with an ID-free line, never a
+      post (msg-14957 advisory 2). A ``held`` that repeats a request id is treated the same
+      way, so one classification is never counted twice; the conductor passes its
+      ``_held_claims`` keys, which are unique.
+    - Otherwise ``role_post_is_latest`` is true only when both ids are known and equal; the
+      route itself is :func:`run_end_route`'s.
+
+    Pinned by ``tests/test_held_claim_notice_plan.py``.
+    """
+    if len(set(held)) != len(held) or set(kinds) != set(held):
+        return NoticePlan(
+            NoticeRoute.LOG,
+            f"identity_claim.held_at_run_end kinds_incomplete held={len(held)} kinds={len(kinds)}",
+        )
+    ordered = [kinds[request_id] for request_id in held]
+    is_latest = last_role_post_id is not None and latest_msg_id == last_role_post_id
+    route = run_end_route(last_role_post=last_role_post, role_post_is_latest=is_latest)
+    if route is NoticeRoute.POST and last_role_post is not None:
+        return NoticePlan(
+            NoticeRoute.POST, render_held_claims_notice(ordered, last_role_post=last_role_post)
+        )
+    return NoticePlan(NoticeRoute.LOG, held_claims_log_line(ordered))
