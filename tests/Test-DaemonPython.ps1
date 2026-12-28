@@ -490,6 +490,45 @@ try {
     finally { Set-Item function:Test-DaemonImportReady -Value $realReady }
     Check "deadline: expiry during readiness -> deadline-expired (not not-ready), nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
     CheckTrue "deadline: expiry during readiness -> origin offered at most the remainder (<= 400ms, not 1s)" ($null -ne $script:seenOriginMs -and $script:seenOriginMs -le 400) "$($script:seenOriginMs)"
+    # Gate PR-b r3 #1: the REAL readiness orchestration, with successful static and checkout checks
+    # that are slow enough to use up the deadline. The origin probe recomputes its allowance at its
+    # own spawn, so it refuses to start Python at all.
+    $fakeSha = 'a' * 40
+    $spawnMark = Join-Path $root 'origin-spawned.txt'
+    $realStatic = (Get-Item function:Test-DaemonStaticPth).ScriptBlock
+    $realClean = (Get-Item function:Test-DaemonCheckoutClean).ScriptBlock
+    $realOrigin = (Get-Item function:Test-DaemonOrigin).ScriptBlock
+    function Test-DaemonStaticPth { param($Layout) Start-Sleep -Milliseconds 500; return New-DaemonCheck $true 'static' }
+    function Test-DaemonCheckoutClean { param($Layout, $ExpectedSha) return New-DaemonCheck $true 'checkout' }
+    try {
+        $rc = Test-DaemonImportReady -Layout $layout -ExpectedSha $fakeSha -OriginTimeoutSeconds 120 -OriginTimeoutMs 300 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(300))
+    }
+    finally {
+        Set-Item function:Test-DaemonStaticPth -Value $realStatic
+        Set-Item function:Test-DaemonCheckoutClean -Value $realClean
+        Set-Item function:Test-DaemonOrigin -Value $realOrigin
+    }
+    Check "readiness: deadline used up by slow pre-origin checks -> origin check fails" 'False|origin' "$($rc.Ok)|$($rc.Stage)"
+    CheckTrue "readiness: ...the origin probe was not started" ("$($rc.Reason)" -like '*nothing was started*') $rc.Reason
+    # The captured helper itself: a deadline already passed starts nothing.
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', "open(r'$spawnMark', 'w').write('x')") -TimeoutMs 5000 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(-1))
+    Check "captured: deadline passed before the spawn -> not ok, timed out, nothing started" 'False|True|False' "$($r.Ok)|$($r.TimedOut)|$(Test-Path -LiteralPath $spawnMark)"
+    # The wait gets the remainder after setup, not the whole bound: a 1500ms bound on a 30s sleep
+    # returns well before twice the bound.
+    $swW = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', 'import time; time.sleep(30)') -TimeoutMs 1500 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(1500))
+    $swW.Stop()
+    Check "captured: deadline during the wait -> timed out" $true $r.TimedOut
+    CheckTrue "captured: ...returns within the deadline plus slack (< 3s)" ($swW.Elapsed.TotalSeconds -lt 3) "$($swW.Elapsed.TotalSeconds)s"
+    # Gate PR-b r3 #2: the root prints a valid line and exits 0, but an orphaned descendant keeps
+    # stderr open. The capture is a failure with an explicit stream timeout, and the completed
+    # stdout is still kept.
+    $gpidFile3 = Join-Path $root 'grandchild3.pid'
+    $gcode3 = 'import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=subprocess.DEVNULL, stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid)); print("ORIGIN=ok", flush=True); sys.stdout.close()'
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', $gcode3, $gpidFile3) -TimeoutMs 4000
+    if (Test-Path -LiteralPath $gpidFile3) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile3 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    Check "captured: root exits 0, inherited pipe -> not ok, stream timeout, not a root timeout" 'False|True|False|0' "$($r.Ok)|$($r.StreamTimedOut)|$($r.TimedOut)|$($r.Code)"
+    CheckTrue "captured: ...completed stdout is kept" ("$($r.Stdout)" -like '*ORIGIN=ok*') $r.Stdout
     # Release the abandoned mutex for the tests below.
     $ab = $false
     $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)

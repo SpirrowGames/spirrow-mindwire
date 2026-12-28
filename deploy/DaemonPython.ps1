@@ -276,12 +276,13 @@ function Test-DaemonOrigin {
         [Parameter(Mandatory)]$Layout,
         [Parameter(Mandatory)][string]$Sha,
         [int]$TimeoutSeconds = 120,
-        [int]$TimeoutMs = 0
+        [int]$TimeoutMs = 0,
+        [Nullable[datetime]]$DeadlineUtc = $null
     )
     $expected = Join-Path (Join-Path $Layout.Src $DaemonPackageName) '__init__.py'
     $code = "import importlib.util as u; s = u.find_spec('$DaemonPackageName'); print('ORIGIN=' + str(s.origin if s else ''))"
     $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $Sha) + @('-c', $code)
-    $r = Invoke-DaemonProcessCaptured -FilePath $Layout.Python -Arguments $argv -WorkingDirectory $Layout.Checkout -TimeoutSeconds $TimeoutSeconds -TimeoutMs $TimeoutMs
+    $r = Invoke-DaemonProcessCaptured -FilePath $Layout.Python -Arguments $argv -WorkingDirectory $Layout.Checkout -TimeoutSeconds $TimeoutSeconds -TimeoutMs $TimeoutMs -DeadlineUtc $DeadlineUtc
     if (-not $r.Ok) { return New-DaemonCheck $false 'origin' "origin probe failed: $($r.Error)" }
     $line = @($r.Stdout -split "`r?`n" | Where-Object { $_.StartsWith('ORIGIN=') } | Select-Object -Last 1)
     $origin = if ($line.Count) { $line[0].Substring(7) } else { '' }
@@ -296,13 +297,16 @@ function Test-DaemonImportReady {
         [Parameter(Mandatory)]$Layout,
         [AllowNull()][string]$ExpectedSha,
         [int]$OriginTimeoutSeconds = 120,
-        [int]$OriginTimeoutMs = 0
+        [int]$OriginTimeoutMs = 0,
+        # Gate PR-b r3 #1: the absolute deadline is carried down to the origin probe, which
+        # recomputes its allowance at its own spawn (after the static and checkout checks spent time).
+        [Nullable[datetime]]$DeadlineUtc = $null
     )
     $static = Test-DaemonStaticPth -Layout $Layout
     if (-not $static.Ok) { return $static }
     $commit = Test-DaemonCheckoutClean -Layout $Layout -ExpectedSha $ExpectedSha
     if (-not $commit.Ok) { return $commit }
-    return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds -TimeoutMs $OriginTimeoutMs
+    return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds -TimeoutMs $OriginTimeoutMs -DeadlineUtc $DeadlineUtc
 }
 
 # Runs one short process to completion with both streams read asynchronously from the start and a
@@ -315,11 +319,24 @@ function Invoke-DaemonProcessCaptured {
         [int]$TimeoutSeconds = 120,
         # Gate PR-b r2 #2: when > 0, the whole call (process and stream collection) is bounded by
         # this many milliseconds instead of TimeoutSeconds, so a caller can pass its exact remainder.
-        [int]$TimeoutMs = 0
+        [int]$TimeoutMs = 0,
+        # Gate PR-b r3 #1: when set, the bound is also capped by what is left of this deadline,
+        # measured here (not when the caller sampled it), and nothing is started once it has passed
+        # (pinned by tests/Test-DaemonPython.ps1 "captured: deadline passed before the spawn").
+        [Nullable[datetime]]$DeadlineUtc = $null
     )
-    $res = [pscustomobject]@{ Ok = $false; Code = $null; Stdout = ''; Stderr = ''; Error = $null; TimedOut = $false }
+    $res = [pscustomobject]@{ Ok = $false; Code = $null; Stdout = ''; Stderr = ''; Error = $null; TimedOut = $false; StreamTimedOut = $false }
     $boundMs = if ($TimeoutMs -gt 0) { $TimeoutMs } else { $TimeoutSeconds * 1000 }
     $swCap = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($null -ne $DeadlineUtc) {
+        $leftMs = [Math]::Floor(($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds)
+        if ($leftMs -le 0) {
+            $res.TimedOut = $true
+            $res.Error = 'the deadline passed before the process start; nothing was started'
+            return $res
+        }
+        $boundMs = [int][Math]::Min([double]$boundMs, $leftMs)
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
@@ -330,23 +347,39 @@ function Invoke-DaemonProcessCaptured {
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    if ($null -ne $DeadlineUtc -and $swCap.ElapsedMilliseconds -ge $boundMs) {
+        $res.TimedOut = $true
+        $res.Error = 'the deadline passed before the process start; nothing was started'
+        return $res
+    }
     try { $p = [System.Diagnostics.Process]::Start($psi) }
     catch { $res.Error = "cannot start ${FilePath}: $($_.Exception.Message)"; return $res }
     try {
         try { $p.StandardInput.Close() } catch { }
         $o = $p.StandardOutput.ReadToEndAsync()
         $e = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($boundMs)) {
+        # Gate PR-b r3 #1: the wait gets what is left of the bound after setup and start, not all of it.
+        $waitMs = [int][Math]::Max(0, $boundMs - $swCap.ElapsedMilliseconds)
+        if (-not $p.WaitForExit($waitMs)) {
             try { $p.Kill($true) } catch { }
             $res.TimedOut = $true
             $res.Error = "timed out after ${boundMs}ms"
             return $res
         }
         $streamMs = if ($TimeoutMs -gt 0) { [int][Math]::Max(0, [Math]::Min(5000, $boundMs - $swCap.ElapsedMilliseconds)) } else { 5000 }
-        $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $streamMs)
+        try { $streamsDone = [bool][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $streamMs) }
+        catch { $streamsDone = $false }
         $res.Code = $p.ExitCode
         if ($o.IsCompleted) { $res.Stdout = $o.Result }
         if ($e.IsCompleted) { $res.Stderr = $e.Result }
+        # Gate PR-b r3 #2: an output stream still open after the root exited (a descendant holds the
+        # pipe) is a failed capture, even when the completed stream looks right (pinned by
+        # tests/Test-DaemonPython.ps1 "captured: root exits 0, inherited pipe -> not ok, stream timeout").
+        if (-not $streamsDone) {
+            $res.StreamTimedOut = $true
+            $res.Error = "the root exited $($res.Code) but its output streams did not close within ${streamMs}ms (a descendant may hold a pipe)"
+            return $res
+        }
         if ($res.Code -ne 0) {
             $res.Error = "exit $($res.Code): $(($res.Stderr -replace '\s+', ' ').Trim())"
             return $res
@@ -415,7 +448,8 @@ function Write-DaemonJsonAtomic {
     [System.IO.File]::WriteAllText($tmp, ($Object | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
     # File.Move, not Move-Item: Move-Item onto an existing directory moves the file INTO it and
     # reports success, so a record written to a path that is a directory would be lost silently
-    # (pinned by tests/Test-SyncRepo.ps1 "record fails -> failed, not updated").
+    # (the integration fixture that pins this, tests/Test-SyncRepo.ps1 "record fails -> failed, not
+    # updated", moves to PR-b2 with sync-repo's record writer).
     [System.IO.File]::Move($tmp, $Path, $true)
 }
 
@@ -611,7 +645,7 @@ function Start-DaemonPython {
         # that failed because the bound ran out reports deadline-expired, not not-ready (pinned by
         # tests/Test-DaemonPython.ps1 "deadline: expiry during readiness").
         $originMs = [int][Math]::Max(1, [Math]::Min([double]$OriginTimeoutSeconds * 1000, (& $remainingMs)))
-        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds -OriginTimeoutMs $originMs
+        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds -OriginTimeoutMs $originMs -DeadlineUtc $DeadlineUtc
         $out.Check = $check
         if ((& $remainingMs) -le 0) { & $expired 'during the readiness check'; return $out }
         if (-not $check.Ok) { $out.Status = 'not-ready'; return $out }
