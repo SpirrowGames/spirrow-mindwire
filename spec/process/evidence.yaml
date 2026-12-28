@@ -356,6 +356,34 @@ s0_checks:
     source_kind: free_text_history  # an agent's report body. Used only as a historical
       # source for classifying a past case in the replay; it is not a transition input, so
       # D-3 (structured inputs only) does not apply to it (msg-13774).
+  - id: SC-5
+    question: >-
+      Is there a structured input that counts a re-judge repeated inside a pass (auto-gate pass,
+      request pass) across ticks, so that a repeated skip stops instead of re-running silently?
+      (msg-14646 DECIDED, msg-14649 DECIDED)
+    status: open  # added in turn C33; not investigated yet
+    members:
+      # the retired children whose verified: false rests on this check (transitions.yaml)
+      - OLD-AUTO-GATE-1C.6-READ
+      - OLD-AUTO-GATE-1C.8-READ
+      - OLD-REVIEW-REQUEST-1D.TL-READ
+      - OLD-REVIEW-REQUEST-1D.THREAD-READ
+    basis_so_far: >-
+      Turn C31 finding (msg-14645): the request pass and the auto-gate pass keep no per-PR count
+      of these skips (they go to the tick JSON `failures` only and nothing reads them back,
+      grep), and the stall watchdog counts conductor launches on a thread head
+      (launches_same_head), not these passes. So today they do not reach T-RESOURCE-STALL.
+    close_conditions:
+      # all four must be answered before SC-5 leaves `open` (Einstein advisory 1 on msg-14646)
+      - what identifies a repetition of the same failure, and when the count goes back to 0
+      - the basis on which the count is readable across ticks
+      - the stop path when the bound is reached, and the path that tells a person
+      - the record the D-6 replay can use to check the stop condition
+    not_decided_here: >-
+      The bound (threshold) and how the count is stored are not decided by this entry. First
+      check whether an existing structured input already suffices, before assuming new
+      durable state (msg-14649).
+    request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-14646, note: 'tracked in this thread (msg-14646, msg-14649)'}
 
 # D-6 replay: every difference is classified one by one as new_table_gap or past_malfunction
 # (msg-12037 D-6). No other class value exists. Notes below are per-difference context only.
