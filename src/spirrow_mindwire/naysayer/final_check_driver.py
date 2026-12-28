@@ -132,6 +132,17 @@ class FinalCheckResult:
 ALLOWED_BACKEND = CODEX_BACKEND  # msg-12781: the naysayer tier is codex only
 
 
+def _card_lines(card: dict[str, Any]) -> list[str]:
+    """The card's facts, one ``- key: value`` line each in key order; ` and ~ as character
+    references (same display, no fence run)."""
+    lines = []
+    for key in sorted(card):
+        value = " ".join(str(card[key]).split()).replace("&", "&amp;")
+        value = value.replace("`", "&#96;").replace("~", "&#126;")
+        lines.append(f"- {key}: {value}")
+    return lines
+
+
 def human_body(
     *, pr_slug: str, claim_id: str, reasons: Sequence[str], card: dict[str, Any], head_sha: str
 ) -> str:
@@ -146,11 +157,7 @@ def human_body(
         "",
         f"Reasons: {', '.join(reasons) if reasons else '-'}",
     ]
-    for key in sorted(card):
-        # one line; ` and ~ as character references (same display, no fence run)
-        value = " ".join(str(card[key]).split()).replace("&", "&amp;")
-        value = value.replace("`", "&#96;").replace("~", "&#126;")
-        lines.append(f"- {key}: {value}")
+    lines += _card_lines(card)
     lines += [
         "",
         "The blocking objections and the author's fixes did not settle within the round cap, "
@@ -166,14 +173,23 @@ def human_body(
 
 
 def approve_body(
-    *, pr_slug: str, claim_id: str, head_sha: str, objection_ids: Sequence[str]
+    *,
+    pr_slug: str,
+    claim_id: str,
+    head_sha: str,
+    objection_ids: Sequence[str],
+    card: dict[str, Any] | None = None,
 ) -> str:
+    """The final APPROVE. ``card`` (the material's facts: merge-base move, prompt bytes) is
+    listed under the checked ids, as on the human card (pinned by
+    tests/test_final_check_gate.py::test_advanced_base_without_conflict_reaches_the_model)."""
     lines = [
         f"Naysayer final check for {pr_slug} (after the review-round cap): every open blocking "
         "objection is fixed as its fix_min or fix_cut proposed, the delta adds no other "
         "behaviour, and CI is green.",
         "",
         f"Checked: {', '.join(objection_ids) if objection_ids else '-'}",
+        *_card_lines(card or {}),
         "",
         "VERDICT: APPROVE",
         "",
@@ -302,6 +318,7 @@ async def run_final_check(
                 claim_id=claim_id,
                 head_sha=head_sha,
                 objection_ids=[o.obj_id for o in material.objections],
+                card=material.facts,
             ),
         )
         _log(pr, "ran", claim_id, ())
