@@ -1316,10 +1316,13 @@ class Conductor:
     def _record_held_claim_kinds(self) -> None:
         """Classify every held claim of this run once, from the board end's ``exit_confirmed``.
 
-        A claim with no identity record, no board session or no exit read gets
-        ``exit_confirmed=None`` and so ``EXIT_UNCONFIRMED`` (:func:`held_notice_kind`). Anything
-        this raises is logged and swallowed, so on a raised run the run's own exception is the
-        one re-raised (pinned by
+        A claim with no identity record, no board session or no exit read is passed
+        ``exit_confirmed=None`` to :func:`held_notice_kind`. In the absence of a not-started proof
+        that gives ``EXIT_UNCONFIRMED``; a claim carrying a not-started proof gets ``NOT_STARTED``
+        (claims B and D of
+        tests/test_conductor_held_claim_kinds.py::test_kinds_by_request_id_after_normal_end).
+        Anything this raises is logged and swallowed, so on a raised run the run's own exception
+        is the one re-raised (pinned by
         tests/test_conductor_held_claim_kinds.py::test_kind_failure_keeps_original_exception).
         """
         try:

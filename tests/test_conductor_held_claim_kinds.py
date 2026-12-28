@@ -9,7 +9,8 @@ The tests built on ``_setup`` hold four claims: one whose exit is confirmed (A),
 is not (C), one with no session but a not-started proof (B), and one with no session and no proof
 (D). The board ends them in the order C, A while the held claims are listed A, B, C, D, so a join
 by position instead of by request id would misclassify them. The real-gate test builds its own
-conductor and checks only the request-id-to-identity map.
+conductor and checks the request-id-to-identity map, that no identity holds two claims, and that
+every held claim got a kind.
 
 | test | how the run ends |
 |---|---|
