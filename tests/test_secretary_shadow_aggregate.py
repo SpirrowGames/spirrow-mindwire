@@ -266,6 +266,23 @@ def test_wrong_typed_source_identifiers_are_unreadable() -> None:
         assert [o["source_reason"] for o in out] == ["source_ledger_unreadable"] * 2
 
 
+def test_wrong_typed_relay_msg_id_makes_d2_unreadable() -> None:
+    """Gate round 2, finding 1: a valid D-1 match plus a list-valued ``relay_msg_id``
+    cannot rule out a double match, so it is unreadable, never a definitive ``d1``."""
+    r, stop = _d1()
+    for bad in (
+        {**ADMITTED, "relay_msg_id": [ORIGIN]},
+        {**ADMITTED, "thread": [T]},
+        {**ADMITTED, "project": {"p": P}},
+    ):
+        assert classify_source(stop, LedgerInput(r.rows), LedgerInput([bad])) == (
+            None,
+            "source_ledger_unreadable",
+        )
+        out = evaluate_rows([stop, stop], LedgerInput(r.rows), LedgerInput([bad]), run_id="R")
+        assert [o["source_reason"] for o in out] == ["source_ledger_unreadable"] * 2
+
+
 def test_d2_runs_end_to_end_through_run_eval(tmp_path: Path) -> None:
     """Finding 4: a D-2 stop reaches ``evaluate_stop`` as RELAY (reference_only), body null."""
     from spirrow_mindwire.config import CONTINUATION_LEDGER_FILENAME

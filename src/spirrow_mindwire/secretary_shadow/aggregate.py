@@ -79,7 +79,14 @@ class LedgerInput:
 
 
 class _MalformedEvidenceError(Exception):
-    """A source-ledger row of this thread carries an identifier of the wrong type."""
+    """A source-ledger row carries an identifier of the wrong type.
+
+    The index is built once per run over every project and thread, so raising this
+    makes the whole ledger unreadable for every stop of the run, not only stops in
+    the malformed row's thread (PR #778 gate round 2, advisory 2). Pinned by
+    ``tests/test_secretary_shadow_aggregate.py::test_wrong_typed_source_identifiers_are_unreadable``
+    and ``::test_wrong_typed_relay_msg_id_makes_d2_unreadable``.
+    """
 
 
 def _ident(v: Any) -> bool:
@@ -148,11 +155,19 @@ def _d1_origins(turn_rows: list[dict[str, Any]]) -> frozenset[tuple[str, str, st
 
 
 def _d2_origins(cont_rows: list[dict[str, Any]]) -> frozenset[tuple[str, str, str]]:
+    """``(project, thread, relay_msg_id)`` of every ``continue_admitted`` row.
+
+    Raises :class:`_MalformedEvidenceError` when an identity component has the wrong
+    type, symmetric with :func:`_d1_origins` (PR #778 gate round 2, finding 1). A null
+    or missing component stays absent evidence and is skipped.
+    """
     out: set[tuple[str, str, str]] = set()
     for r in cont_rows:
         if r.get("kind") != "continue_admitted":
             continue
         project, thread, relay = r.get("project"), r.get("thread"), r.get("relay_msg_id")
+        if any(_wrong_type(k) for k in (project, thread, relay)):
+            raise _MalformedEvidenceError("continue_admitted")
         if _ident(project) and _ident(thread) and _ident(relay):
             out.add((str(project), str(thread), str(relay)))
     return frozenset(out)
@@ -166,7 +181,12 @@ def _index(turn: LedgerInput, cont: LedgerInput) -> _SourceIndex:
             d1 = _d1_origins(turn.rows)
         except _MalformedEvidenceError:
             d1 = None
-    d2 = _d2_origins(cont.rows) if cont.rows is not None else None
+    d2: frozenset[tuple[str, str, str]] | None = None
+    if cont.rows is not None:
+        try:
+            d2 = _d2_origins(cont.rows)
+        except _MalformedEvidenceError:
+            d2 = None
     return _SourceIndex(d1, d2)
 
 
