@@ -46,7 +46,10 @@ def case(tmp_path: Path) -> Path:
         "kind": "pr_gate",
         "git_dir": str(r / ".git"),
         "sha": _git(r, "rev-parse", "HEAD"),
-        "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "diff"}],
+        "messages": [
+            {"role": "system", "content": f"{trial.build_preamble()}\n\ntask"},
+            {"role": "user", "content": "diff"},
+        ],
         "spans": [{"path": "a.py", "start": 1, "end": 2, "priority": "CHANGED_UNIT"}],
         "symbols": ["f()"],
         "expected": {"defect": "d", "path": "a.py", "line": 2},
@@ -308,3 +311,31 @@ def test_send_refuses_a_not_comparable_mode(
 def test_unsafe_case_ids_are_refused(tmp_path: Path, bad: str) -> None:
     with pytest.raises(SystemExit):
         trial.case_dir(tmp_path, bad)
+
+
+def test_rules_need_the_plain_preamble(case: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        trial.with_repo_read_rules([trial.ChatMessage("system", "s")])
+    data = json.loads(case.read_text(encoding="utf-8"))
+    data["messages"][0]["content"] = "s"
+    case.write_text(json.dumps(data), encoding="utf-8")
+    assert trial.main(["--results", str(tmp_path / "out"), "build", str(case)]) == 2
+
+
+def test_attached_carries_the_rules_and_today_does_not(case: Path, tmp_path: Path) -> None:
+    res = tmp_path / "out"
+    assert trial.main(["--results", str(res), "build", str(case)]) == 0
+    rules, _version = trial.load_repo_read_rules()
+    today = json.loads((res / "c1" / "today.prompt.json").read_text(encoding="utf-8"))
+    attached = json.loads((res / "c1" / "attached.prompt.json").read_text(encoding="utf-8"))
+    assert rules in attached[0]["content"] and rules not in today[0]["content"]
+    assert attached[0]["content"].index(trial.build_preamble()) < attached[0]["content"].index(
+        rules
+    )
+    measure = json.loads((res / "c1" / "measure.json").read_text(encoding="utf-8"))
+    assert measure["rules"]["in_attached"] is True and measure["rules"]["in_today"] is False
+    assert measure["callers"]["symbols"] == ["f()"]
+    assert measure["callers"]["spans_selected"] >= 1
+    assert measure["callers"]["spans_surviving"] == measure["callers"]["spans_selected"]
+    base = [[m["role"], m["content"]] for m in json.loads(case.read_text("utf-8"))["messages"]]
+    assert measure["baseline"]["today_prompt_sha256"] == trial._sha256(json.dumps(base))
