@@ -85,7 +85,9 @@ class _MalformedEvidenceError(Exception):
     makes the whole ledger unreadable for every stop of the run, not only stops in
     the malformed row's thread (PR #778 gate round 2, advisory 2). Pinned by
     ``tests/test_secretary_shadow_aggregate.py::test_wrong_typed_source_identifiers_are_unreadable``
-    and ``::test_wrong_typed_relay_msg_id_makes_d2_unreadable``.
+    and ``::test_wrong_typed_relay_msg_id_makes_d2_unreadable``, each of which runs a
+    second stop of another thread that is ``source_unknown`` on clean ledgers and
+    ``source_ledger_unreadable`` once the malformed row is present (gate round 3).
     """
 
 

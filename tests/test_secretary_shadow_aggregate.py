@@ -257,12 +257,18 @@ def test_wrong_typed_source_identifiers_are_unreadable() -> None:
     bad_attempt = [*r.rows, {**done, "post_attempt_id": [[], 1]}]
     launch = next(x for x in r.rows if x.get("kind") == "launch_attempt")
     bad_launch = [*r.rows, {**launch, "turn_id": ["x"]}]
+    # A stop of another thread (gate round 3 advisory): the malformed row is in thread T,
+    # yet it makes the ledger unreadable for this stop too; with clean ledgers it is
+    # ``source_unknown``.
+    other = {**stop, "thread": "T-other"}
+    clean = evaluate_rows([other], LedgerInput(r.rows), LedgerInput([]), run_id="R")
+    assert [o["source_reason"] for o in clean] == ["source_unknown"]
     for rows in (bad_attempt, bad_launch):
         assert classify_source(stop, LedgerInput(rows), LedgerInput([])) == (
             None,
             "source_ledger_unreadable",
         )
-        out = evaluate_rows([stop, stop], LedgerInput(rows), LedgerInput([]), run_id="R")
+        out = evaluate_rows([stop, other], LedgerInput(rows), LedgerInput([]), run_id="R")
         assert [o["source_reason"] for o in out] == ["source_ledger_unreadable"] * 2
 
 
@@ -270,6 +276,9 @@ def test_wrong_typed_relay_msg_id_makes_d2_unreadable() -> None:
     """Gate round 2, finding 1: a valid D-1 match plus a list-valued ``relay_msg_id``
     cannot rule out a double match, so it is unreadable, never a definitive ``d1``."""
     r, stop = _d1()
+    other = {**stop, "thread": "T-other"}  # cross-thread scope (gate round 3 advisory)
+    clean = evaluate_rows([other], LedgerInput(r.rows), LedgerInput([ADMITTED]), run_id="R")
+    assert [o["source_reason"] for o in clean] == ["source_unknown"]
     for bad in (
         {**ADMITTED, "relay_msg_id": [ORIGIN]},
         {**ADMITTED, "thread": [T]},
@@ -279,7 +288,7 @@ def test_wrong_typed_relay_msg_id_makes_d2_unreadable() -> None:
             None,
             "source_ledger_unreadable",
         )
-        out = evaluate_rows([stop, stop], LedgerInput(r.rows), LedgerInput([bad]), run_id="R")
+        out = evaluate_rows([stop, other], LedgerInput(r.rows), LedgerInput([bad]), run_id="R")
         assert [o["source_reason"] for o in out] == ["source_ledger_unreadable"] * 2
 
 
