@@ -27,7 +27,8 @@ M1  requester is a bot, or the review login       notice ``requester-bot``
 M2  ``Gate: hold`` line                           notice ``hold``
 M3  draft / base outside ``gate_bases`` /         not read: a person asked
     bot author
-M4  receiving thread read; a marker for this      noop ``request-already-fired``
+M4  receiving thread unreadable                   notice ``receiving-thread-unreadable``
+    receiving thread read; a marker for this      noop ``request-already-fired``
     ``(repo, pr, event)``
     the thread is resolved                        notice ``receiving-thread-closed``
 M6  no slot left today / this tick                notice ``cap``
@@ -76,6 +77,13 @@ class RequestNotice(StrEnum):
     #: M7 with the receiving thread's tail handed to ``human`` (a conductor notice parked it):
     #: no AI acts there, so the wait is told once (T-gate-request-receiving-thread-leftovers §1).
     RECEIVING_THREAD_STOPPED = "receiving-thread-stopped"
+    #: The receiving thread could not be read (T-conductor-owns-thread-state-machine msg-14768,
+    #: SC-5). A fixed code: the read error goes to the tick JSON ``detail`` only, never the PR.
+    RECEIVING_THREAD_UNREADABLE = "receiving-thread-unreadable"
+    #: 1c (auto-gate pass), not a review request: the PR's design thread could not be read (6-READ)
+    #: or its reviews could not be read (8-READ). Event-less (msg-14773, SC-5); error in ``detail``.
+    CHATROOM_THREAD_UNREADABLE = "chatroom-thread-unreadable"
+    REVIEWS_UNREADABLE = "reviews-unreadable"
 
 
 #: Noop: this request has fired already (M4). Nothing is written.
@@ -98,6 +106,16 @@ _NOTICE_TEXT: Mapping[str, str] = {
         "この PR の gate 受け皿スレッドが運用側の確認待ちで止まっているため、"
         "gate はまだ起動していません。"
         "確認が終わった時点でレビュー依頼が残っていれば、自動で拾われます。"
+    ),
+    RequestNotice.RECEIVING_THREAD_UNREADABLE: (
+        "受け取りスレッドを読めなかったため、gate はまだ起動していません。自動で再試行します。"
+    ),
+    RequestNotice.CHATROOM_THREAD_UNREADABLE: (
+        "この PR の chatroom スレッドを読めなかったため、gate はまだ起動していません。"
+        "自動で再試行します。"
+    ),
+    RequestNotice.REVIEWS_UNREADABLE: (
+        "この PR のレビューを読めなかったため、gate はまだ起動していません。自動で再試行します。"
     ),
     RequestNotice.OPEN_FAILED: (
         "受け皿スレッドを作れなかったため gate を起動できていません。運用側で確認します。"

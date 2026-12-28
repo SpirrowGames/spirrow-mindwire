@@ -357,11 +357,13 @@ s0_checks:
       # source for classifying a past case in the replay; it is not a transition input, so
       # D-3 (structured inputs only) does not apply to it (msg-13774).
   - id: SC-5
+    name: a path by which a person notices a re-judge repeated inside a pass  # renamed msg-14706, kept msg-14713
     question: >-
-      Is there a structured input that counts a re-judge repeated inside a pass (auto-gate pass,
-      request pass) across ticks, so that a repeated skip stops instead of re-running silently?
-      (msg-14646 DECIDED, msg-14649 DECIDED)
-    status: open  # added in turn C33; not investigated yet
+      Is there a path by which a person notices a re-judge repeated inside a pass (auto-gate pass,
+      request pass) across ticks? The retries go on; a person is told under the conditions below.
+      Nothing here stops a pass (same as the four members' `No stop mechanism today`, C33).
+      No counter is added: the existing stall ledger PR unit is used (msg-14706, msg-14708, msg-14713 DECIDED).
+    status: open  # C33 added; C35/C36 investigated (msg-14705, msg-14710); C37 recorded the conditions below
     members:
       # the retired children whose verified: false rests on this check (transitions.yaml)
       - OLD-AUTO-GATE-1C.6-READ
@@ -373,16 +375,126 @@ s0_checks:
       of these skips (they go to the tick JSON `failures` only and nothing reads them back,
       grep), and the stall watchdog counts conductor launches on a thread head
       (launches_same_head), not these passes. So today they do not reach T-RESOURCE-STALL.
+    routes:
+      # Each "closed" below names the route it rests on; the premise is per route, not common
+      # (Einstein msg-14766 adv.4 / msg-14768 DECIDED). Host values are open (see 5-notify-mode).
+      stalled: >-
+        the ledger reads the PR (not an unread unit, stall_ledger/adapters.py L388-398),
+        needs_actor_pr holds, and the last motion is more than 12h old (strict `>`).
+      blind: >-
+        the ledger itself cannot read a source (PR rows unreadable count as `partial`) for at
+        least 1h (`>=`, stall_ledger/notify.py L49 / L293); names repo and count, not the PR.
+      pr_comment: >-
+        auto_gate.mode is `on` (live; dry-run writes nothing, request_runner.py `_notice`), the
+        reason is one the request pass notices, and the comment is written. Duplicate guard is
+        per (event, reason) inside the window since the gate login's last review; reviews unread
+        -> window = whole PR; comments unread -> no post, recorded undeliverable.
+      digest: >-
+        the line (PR not confirmed notified: comment not written, or skipped with the window
+        unknown) is built in the tick that sends the daily digest (built per tick, not stored:
+        auto_gate/__main__.py L147-149, ps1 L8435-8438; sent on the digest tick only, ps1
+        L10300 / L10392), the auto-gate probe completed and the counter was readable, and
+        MINDWIRE_NOTIFY_DISCORD_WEBHOOK is set (ps1 L3509-3519).
     close_conditions:
-      # all four must be answered before SC-5 leaves `open` (Einstein advisory 1 on msg-14646)
-      - what identifies a repetition of the same failure, and when the count goes back to 0
-      - the basis on which the count is readable across ticks
-      - the stop path when the bound is reached, and the path that tells a person
-      - the record the D-6 replay can use to check the stop condition
+      # the six conditions of msg-14708 as graded by msg-14713 and msg-14768; SC-5 leaves `open`
+      # only when all are closed.
+      - id: 1-clock-reset
+        state: closed
+        closed: >-
+          Investigated: the clock goes back on a head push or on ANY submitted review
+          (stall_ledger/adapters.py L459-470); neither means the failure cleared (msg-14710 3-1).
+          Past 12h with no motion: stalled route. While motion goes on: PR activity is not evidence
+          a person noticed (msg-14712 Obj-1), so each in-pass read skip has its own pr_comment
+          notice: 6-READ `chatroom-thread-unreadable` and 8-READ `reviews-unreadable` from the
+          auto-gate pass (runner.py `_Judged.notice`, request_runner.py `notice_auto_gate_skip`;
+          tests/test_auto_gate.py::test_auto_gate_read_skip_is_noticed_once_per_window, a push
+          mid-way included), TL-READ / THREAD-READ from the request pass (see 4). The retries go
+          on; nothing stops a pass.
+        basis: [msg-14710, msg-14713, msg-14773, C40 tests]
+      - id: 2-cross-tick-record
+        state: closed
+        closed: stall ledger store and notify state carry the unit across ticks.
+        basis: [msg-14705, msg-14711]
+      - id: 3-path-to-a-person
+        state: closed
+        closed: >-
+          Stalled route: 6-READ, 8-READ when the ledger reads the PR, and TL-READ / THREAD-READ when
+          not after an APPROVE on the current head. 8-READ with ledger reads alternating: an
+          unread tick carries the unit and resets nothing, the first readable tick past N opens
+          the record (tests/test_stall_ledger_sc5_notice_path.py::test_alternating_review_reads_carry_the_clock_and_stall_on_the_first_read_past_n).
+          Blind route end to end: the tick's own heartbeat -> `partial` failing source ->
+          failing_since kept across ticks -> first blind notice at 1h
+          (tests/test_stall_ledger_sc5_notice_path.py::test_unread_pr_reaches_the_first_blind_notice_through_the_tick_output);
+          bound `>=` (tests/test_unified_stop_watchdog.py::test_a_failing_source_is_not_blind_just_before_the_hour,
+          ::test_a_source_the_watchdog_cannot_read_is_noticed_after_an_hour). pr_comment route also
+          covers 6-READ / 8-READ outside the stalled route. Drafts: the auto-gate pass stops on
+          draft before any read (auto_gate/decide.py L183), so 6-READ / 8-READ never arise there;
+          the request pass reads drafts and the ledger skips them (stall_ledger/predicates.py L75),
+          so TL-READ / THREAD-READ on a draft rest on the pr_comment route (TL-READ: `_notice` runs
+          before the prefilter in request_runner.py `_handle`, read from source, no draft test;
+          THREAD-READ: tests/test_auto_gate.py::test_unreadable_receiving_thread_is_noticed_once_then_fires[draft]).
+          Target sets: what is known is that 1c and the request pass start from the same
+          list_open_gate_prs listing and 1c leaves out the PRs the request pass handled (and those
+          stopped by its prefilter); not that 1c's targets are a subset of the PRs the request pass
+          comments on (msg-14778). Both write with the same client, same calls
+          (runner.py GatePrSource extends RequestSource), no new permission or read target. Per
+          failing tick the notice adds one review-list read and one comment-list read, and at most
+          one comment per window. Dry-run adds no notice read or write
+          (tests/test_auto_gate.py::test_dry_run_read_skip_adds_no_notice_reads_or_writes).
+          Listing overlap: both take repos from sweep.json `clones` (stall_ledger/scope.py
+          L103-121; auto-gate only over HOLD-passed projects) and the ledger lists every open PR.
+        basis: [msg-14710, msg-14713, msg-14767, msg-14773, C40 tests]
+      - id: 4-rereview-after-approve
+        state: closed
+        closed: >-
+          TL-READ, comment written: pr_comment route (request.py `_NOTICE_TEXT` TIMELINE_TRANSIENT).
+          Not written (any of the four codes): no marker is left, the PR stays a target, the next
+          tick tries again, and the PR lands in the one `undeliverable` list both passes share,
+          which is the digest's notice line
+          (tests/test_auto_gate.py::test_unreadable_receiving_thread_notice_is_retried_after_a_failed_post,
+          ::test_auto_gate_read_skip_notice_is_retried_and_digested,
+          ::test_both_passes_undeliverable_in_one_tick_share_the_digest_line). THREAD-READ: fixed
+          code `receiving-thread-unreadable`, read error in `detail` only; one comment and fire on
+          recovery checked on ready and draft PRs
+          (::test_unreadable_receiving_thread_is_noticed_once_then_fires[ready|draft]); the retry
+          after a failed post is a separate test, not run on a draft.
+          The duplicate guard is one comment per (event, reason) per window; it does not give
+          one notice per request across reasons, nor say which request an event-null comment is for;
+          another event's marker does not match
+          (::test_request_notice_for_a_new_event_is_not_held_by_an_old_events_marker). With the review
+          list unread the window is unknown, so a matching comment cannot stand for the current
+          incident (msg-14777 Obj-1): no second comment, the PR goes to `undeliverable` as
+          `notice-window-unknown` and the digest line each tick (request_runner.py `_notice`;
+          ::test_old_marker_with_reviews_unread_goes_to_the_digest_each_tick). A review list that
+          reads (with or without a gate review) keeps the old suppression and adds no digest line
+          (::test_old_marker_inside_a_read_window_stays_suppressed,
+          ::test_old_marker_with_no_gate_review_yet_stays_suppressed). A failure cleared before the digest tick needs no
+          notice only when the unprocessed state itself cleared (the gate fired, or the request
+          was withdrawn); if the PR stays unprocessed for another reason, that reason's own route
+          above applies.
+        basis: [msg-14764, msg-14767, msg-14768, msg-14773, msg-14778, C39 tests, C40 tests, C41 tests]
+      - id: 5-notify-mode
+        state: partly-closed
+        closed: implemented; default `shadow` = log only (stall_ledger/notify.py L67-72), overridden by --notify or MINDWIRE_STALL_NOTIFY.
+        open: >-
+          Host values, asked of a person once (msg-14711, msg-14765, msg-14768, msg-14771):
+          MINDWIRE_STALL_NOTIFY (host user env, docs/deploy.md L1156) for the stalled and blind
+          routes; whether MINDWIRE_NOTIFY_DISCORD_WEBHOOK is set (set or not only, never its value)
+          for the digest route; sweep.json auto_gate.mode (`on` = live) for the pr_comment and
+          digest routes.
+        basis: [msg-14710, msg-14711, msg-14765, msg-14768, msg-14771]
+      - id: 6-d6-replay
+        state: closed
+        closed: >-
+          The skips themselves never reach the replay input (Conclair chatroom events), so the
+          notice condition is checked by source and tests instead; the replay scope is not widened
+          and the two D-6 classes are unchanged. Stalled route: tests/test_stall_ledger_sc5_notice_path.py;
+          blind route and the pr_comment notices: the tests named in 3 and 4.
+        basis: [msg-14708, msg-14713, msg-14773]
     not_decided_here: >-
-      The bound (threshold) and how the count is stored are not decided by this entry. First
-      check whether an existing structured input already suffices, before assuming new
-      durable state (msg-14649).
+      Whether to set the host values to send (`on` / live / a webhook) if the person's answer is
+      shadow, unset or dry-run, including whether that is Tier-C, is decided after that answer
+      (msg-14771). No counter is added (msg-14706).
     request_thread: {thread: T-conductor-owns-thread-state-machine, request_msg: msg-14646, note: 'tracked in this thread (msg-14646, msg-14649)'}
 
 # D-6 replay: every difference is classified one by one as new_table_gap or past_malfunction
