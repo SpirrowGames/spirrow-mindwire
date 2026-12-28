@@ -369,9 +369,17 @@ def test_harness_commit_is_the_scripts_checkout(
     expected = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True, check=True
     ).stdout.strip()
+    other_head = _git(other, "rev-parse", "HEAD")
     monkeypatch.chdir(other)
     got = trial._harness_commit()
-    assert got == expected and got != _git(other, "rev-parse", "HEAD")
+    assert got == expected and got != other_head
+    # PR #779 gate round 2 objection 1: an inherited GIT_DIR (and work tree) naming the other
+    # checkout is not honoured either.
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(other / ".git"))
+    got = trial._harness_commit()
+    assert got == expected and got != other_head
 
 
 def _caller_case(case: Path) -> Path:
@@ -408,12 +416,26 @@ def test_caller_counts_after_fitting_drops_callers(
     monkeypatch.setattr(
         trial.at, "fit_prompt", lambda r, g, **kw: real(r, g, **{**kw, "limit": limit})
     )
-    # A capped search that still returns its spans records the note (cap below the 4 hits).
-    monkeypatch.setattr(trial.at, "GREP_MAX_HITS", 2)
     short = tmp_path / "short"
     assert trial.main(["--results", str(short), "build", str(case)]) == 0
     m = json.loads((short / "c1" / "measure.json").read_text(encoding="utf-8"))
     assert m["callers"]["spans_selected"] == 4
     assert m["callers"]["spans_surviving"] == 3
-    assert m["callers"]["grep_capped"] == ["grep 'f()': 4 hits, only the first 2 were considered"]
+    assert m["callers"]["grep_capped"] == []
     assert m["attached"]["not_attached"] == {"over_limit": 1}
+
+
+def test_capped_caller_search_records_its_note(
+    case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR #779 gate objection 3, separated from the fitting test (round 2 advisory): a capped
+    # search that still returns spans records the cap note; no fitting limit is changed.
+    _caller_case(case)
+    monkeypatch.setattr(trial.at, "GREP_MAX_HITS", 2)
+    out = tmp_path / "capped"
+    assert trial.main(["--results", str(out), "build", str(case)]) == 0
+    m = json.loads((out / "c1" / "measure.json").read_text(encoding="utf-8"))
+    assert m["callers"]["grep_capped"] == ["grep 'f()': 4 hits, only the first 2 were considered"]
+    assert m["callers"]["spans_selected"] >= 1
+    assert m["callers"]["spans_surviving"] == m["callers"]["spans_selected"]
+    assert m["attached"]["not_attached"] == {}

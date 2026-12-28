@@ -50,6 +50,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -132,16 +133,44 @@ def with_repo_read_rules(base: Sequence[ChatMessage]) -> list[ChatMessage]:
     return msgs
 
 
+# Variables that make git pick a repository other than the one found from the working
+# directory (the set ``git rev-parse --local-env-vars`` lists, plus discovery controls).
+_GIT_REPO_ENV = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
+
+
 def _harness_commit() -> str:
     """HEAD of the checkout this script lives in, not of the caller's working directory.
 
+    Inherited repository-selection variables (``GIT_DIR``, ``GIT_WORK_TREE``,
+    ``GIT_COMMON_DIR`` and the rest of ``_GIT_REPO_ENV``) are dropped for the subprocess, so an
+    override pointing at another checkout cannot be recorded as the harness commit.
     Pinned by ``tests/test_attach_trial_script.py::test_harness_commit_is_the_scripts_checkout``.
     """
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV}
     res = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
         cwd=Path(__file__).resolve().parent,
+        env=env,
     )
     return res.stdout.strip() if res.returncode == 0 else "unknown"
 
