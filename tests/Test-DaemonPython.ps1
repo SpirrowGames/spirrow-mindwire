@@ -239,9 +239,14 @@ try {
     CheckTrue "lock: acquired" ($null -ne $m1)
     Exit-DaemonCheckoutLock $m1
     # Another process holds it and dies without releasing: we get it, flagged abandoned.
+    # Gate PR-b r2 #6: the holder signals once it owns the mutex; the test waits for that signal
+    # (bounded) instead of assuming a fixed startup delay.
+    $readyFile = Join-Path $root ('mutex-holder-' + [guid]::NewGuid().ToString('N') + '.ready')
     $holder = Start-Process pwsh -PassThru -ArgumentList @('-NoProfile', '-Command',
-        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Start-Sleep -Seconds 60")
-    Start-Sleep -Seconds 3
+        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Set-Content -LiteralPath '$readyFile' -Value ok; Start-Sleep -Seconds 60")
+    $swReady = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $readyFile) -and $swReady.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+    CheckTrue "lock fixture: the mutex holder signalled it owns the lock (within 60s)" (Test-Path -LiteralPath $readyFile)
     $busy = Enter-DaemonCheckoutLock -TimeoutMs 200 -Name $mutexName
     Check "lock: held elsewhere -> not acquired" $true ($null -eq $busy)
     $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'print(1)') -LockTimeoutMs 200 -MutexName $mutexName -Lister { @() }
@@ -388,10 +393,247 @@ try {
     $sw.Stop()
     CheckTrue "start: a visible process releases the lock without waiting for its exit" ($sw.Elapsed.TotalSeconds -lt 15 -and -not $sp.KillAttempted) "$($sw.Elapsed.TotalSeconds)s"
     try { $sp.Process.Kill($true) } catch { }
+
+    Write-Host "Invoke-DaemonPythonBounded"
+    $noList = { @() }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(b"<" + d + b">"); sys.stderr.write("e")') `
+        -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList -StdinBytes $utf8.GetBytes('abc日本')
+    Check "bounded: ran to completion" $true $r.ok
+    Check "bounded: stdin delivered whole, as UTF-8, after the readers started" '<abc日本>' $r.stdout
+    Check "bounded: stderr collected" 'e' $r.stderr
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys; sys.exit(4)') -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList
+    Check "bounded: exit code passes through" 4 $r.code
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
+    Check "bounded: a hung process times out" $true $r.timedOut
+    Check "bounded: the kill is confirmed" $true $r.killConfirmed
+    Check "bounded: a clean timeout kill -> cleanup confirmed (gate PR-b r2 #3)" $true $r.cleanupConfirmed
+    # Gate PR-b r2 #3 / Einstein msg-14657 advisory 2: the decision itself, all four rows.
+    Check "cleanup decision: root exit confirmed, streams closed -> confirmed" $true (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $true -StreamsClosed $true)
+    Check "cleanup decision: root exit confirmed, a stream open -> unconfirmed" $false (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $true -StreamsClosed $false)
+    Check "cleanup decision: root exit NOT confirmed, streams closed -> unconfirmed" $false (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $false -StreamsClosed $true)
+    Check "cleanup decision: neither -> unconfirmed" $false (Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $false -StreamsClosed $false)
+    CheckTrue "bounded: timeout text claims root exit only, not a tree kill (gate PR-b r1 #5)" (("$($r.error)" -like '*root process exit confirmed*') -and ("$($r.error)" -notlike '*tree killed*')) $r.error
+    # Gate PR-b r1 #8: output flushed before the hang is kept after the timeout kill.
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import sys, time; sys.stdout.write("before-hang"); sys.stdout.flush(); sys.stderr.write("diag"); sys.stderr.flush(); time.sleep(60)') `
+        -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList
+    Check "bounded: timed-out run keeps flushed stdout" 'True|before-hang' "$($r.timedOut)|$($r.stdout)"
+    Check "bounded: timed-out run keeps flushed stderr" 'diag' $r.stderr
+    # Gate PR-b r1 #1: a child that never reads stdin, given far more than a pipe holds, is bounded
+    # by the timeout; the write does not block the call.
+    $swIn = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import time; time.sleep(60)') `
+        -TimeoutSeconds 3 -MutexName $mutexName -Lister $noList -StdinBytes (New-Object byte[] (4MB))
+    $swIn.Stop()
+    Check "bounded: unread stdin -> timed out" $true $r.timedOut
+    CheckTrue "bounded: unread stdin -> returns within the bound plus grace (< 20s)" ($swIn.Elapsed.TotalSeconds -lt 20) "$($swIn.Elapsed.TotalSeconds)s"
+    # Gate PR-b r1 #4: a grandchild inheriting stdout outlives the root. The helper supervises the
+    # root only, so the result must say cleanup is unconfirmed and not be ok.
+    $gpidFile = Join-Path $root 'grandchild.pid'
+    $gcode = 'import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid))'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', $gcode, $gpidFile) -TimeoutSeconds 20 -KillGraceMs 1000 -MutexName $mutexName -Lister $noList
+    Check "bounded: inherited pipe -> not ok, cleanup unconfirmed" 'False|False' "$($r.ok)|$($r.cleanupConfirmed)"
+    CheckTrue "bounded: inherited pipe -> error does not claim a kill" (("$($r.error)" -like '*NOT killed*')) $r.error
+    if (Test-Path -LiteralPath $gpidFile) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    # Gate PR-b r2 #3: the same inherited pipe on the TIMEOUT path. The root hangs and is killed
+    # (root exit confirmed), but an ORPHANED descendant keeps the pipe, so cleanup is not confirmed.
+    # The descendant's own parent exits at once, so it is outside the root's process tree and the
+    # tree kill (`Kill($true)`, which on Linux follows parent links) does not reach it.
+    $gpidFile2 = Join-Path $root 'grandchild2.pid'
+    $gcode2 = 'import subprocess, sys, time; mid = "import subprocess, sys; p = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(30)\"], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); open(sys.argv[1], \"w\").write(str(p.pid))"; subprocess.run([sys.executable, "-c", mid, sys.argv[1]], stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno()); time.sleep(60)'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', $gcode2, $gpidFile2) -TimeoutSeconds 5 -KillGraceMs 1000 -MutexName $mutexName -Lister $noList
+    Check "bounded: timeout with an inherited pipe -> cleanup unconfirmed" 'True|True|False' "$($r.timedOut)|$($r.killConfirmed)|$($r.cleanupConfirmed)"
+    CheckTrue "bounded: timeout with an inherited pipe -> error says NOT killed" (("$($r.error)" -like '*NOT killed*')) $r.error
+    if (Test-Path -LiteralPath $gpidFile2) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile2 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    # Gate PR-b r1 #3: a child that closes stdin before reading its input and exits 0 with output
+    # did not get its input, so the run is not ok. 4 MiB is far above any pipe buffer, so the write
+    # is still in progress when the child closes its end.
+    $big = New-Object byte[] (4MB)
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'import os, sys, time; os.close(0); time.sleep(1); sys.stdout.write("{}")') `
+        -TimeoutSeconds 60 -MutexName $mutexName -Lister $noList -StdinBytes $big
+    Check "bounded: stdin delivery failed -> not ok, though exit 0" 'False|0' "$($r.ok)|$($r.code)"
+    CheckTrue "bounded: stdin delivery failed -> error says so" ("$($r.error)" -like 'stdin write failed*') $r.error
+    Set-DaemonUpdateMarker -Layout $layout -Target $sha -Phase 'deps'
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 30 -MutexName $mutexName -Lister $noList
+    Check "bounded: the update marker refuses (nothing started)" 'update-marker-present|False|' "$($r.status)|$($r.ok)|$($r.pid)"
+    CheckTrue "bounded: the refusal says why" ($r.error -like '*Update marker recovery*') $r.error
+    Clear-DaemonUpdateMarker -Layout $layout
+
+    Write-Host "deadline: one bound through startup (gate PR-b r1 #2)"
+    $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'pass') -MutexName $mutexName -Lister $noList -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(-1))
+    Check "deadline: already passed -> deadline-expired, nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
+    # Gate PR-b r2 #6: the holder signals once it owns the mutex; the test waits for that signal
+    # (bounded) instead of assuming a fixed startup delay.
+    $readyFile = Join-Path $root ('mutex-holder-' + [guid]::NewGuid().ToString('N') + '.ready')
+    $holder = Start-Process pwsh -PassThru -ArgumentList @('-NoProfile', '-Command',
+        "`$m = New-Object System.Threading.Mutex(`$false, '$mutexName'); `$null = `$m.WaitOne(); Set-Content -LiteralPath '$readyFile' -Value ok; Start-Sleep -Seconds 60")
+    $swReady = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $readyFile) -and $swReady.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+    CheckTrue "lock fixture: the mutex holder signalled it owns the lock (within 60s)" (Test-Path -LiteralPath $readyFile)
+    $swD = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonPythonBounded -Layout $layout -Arguments @('-c', 'pass') -TimeoutSeconds 2 -LockTimeoutMs 30000 -MutexName $mutexName -Lister $noList
+    $swD.Stop()
+    Stop-Process -Id $holder.Id -Force
+    $null = $holder.WaitForExit(10000)
+    Check "deadline: a 2s bound with the lock held elsewhere -> deadline-expired, timed out, not ok" 'deadline-expired|True|False' "$($r.status)|$($r.timedOut)|$($r.ok)"
+    CheckTrue "deadline: ...returns within the bound, not the 30s lock timeout (< 10s)" ($swD.Elapsed.TotalSeconds -lt 10) "$($swD.Elapsed.TotalSeconds)s"
+    # Gate PR-b r2 #2: the deadline runs out DURING readiness and the check then fails. The result is
+    # deadline-expired, not not-ready, and the origin stage was offered no more than the remainder.
+    $realReady = (Get-Item function:Test-DaemonImportReady).ScriptBlock
+    $script:seenOriginMs = $null
+    function Test-DaemonImportReady { param($Layout, $ExpectedSha, $OriginTimeoutSeconds, $OriginTimeoutMs)
+        $script:seenOriginMs = $OriginTimeoutMs; Start-Sleep -Milliseconds 800
+        return New-DaemonCheck $false 'origin' 'origin probe failed: timed out' }
+    try {
+        $sp = Start-DaemonPython -Layout $layout -Arguments @('-c', 'pass') -MutexName $mutexName -Lister $noList -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(400))
+    }
+    finally { Set-Item function:Test-DaemonImportReady -Value $realReady }
+    Check "deadline: expiry during readiness -> deadline-expired (not not-ready), nothing started" 'deadline-expired|True' "$($sp.Status)|$($null -eq $sp.Process)"
+    CheckTrue "deadline: expiry during readiness -> origin offered at most the remainder (<= 400ms, not 1s)" ($null -ne $script:seenOriginMs -and $script:seenOriginMs -le 400) "$($script:seenOriginMs)"
+    # Gate PR-b r3 #1: the REAL readiness orchestration, with successful static and checkout checks
+    # that are slow enough to use up the deadline. The origin probe recomputes its allowance at its
+    # own spawn, so it refuses to start Python at all.
+    $fakeSha = 'a' * 40
+    $spawnMark = Join-Path $root 'origin-spawned.txt'
+    $realStatic = (Get-Item function:Test-DaemonStaticPth).ScriptBlock
+    $realClean = (Get-Item function:Test-DaemonCheckoutClean).ScriptBlock
+    $realOrigin = (Get-Item function:Test-DaemonOrigin).ScriptBlock
+    function Test-DaemonStaticPth { param($Layout) Start-Sleep -Milliseconds 500; return New-DaemonCheck $true 'static' }
+    function Test-DaemonCheckoutClean { param($Layout, $ExpectedSha) return New-DaemonCheck $true 'checkout' }
+    try {
+        $rc = Test-DaemonImportReady -Layout $layout -ExpectedSha $fakeSha -OriginTimeoutSeconds 120 -OriginTimeoutMs 300 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(300))
+    }
+    finally {
+        Set-Item function:Test-DaemonStaticPth -Value $realStatic
+        Set-Item function:Test-DaemonCheckoutClean -Value $realClean
+        Set-Item function:Test-DaemonOrigin -Value $realOrigin
+    }
+    Check "readiness: deadline used up by slow pre-origin checks -> origin check fails" 'False|origin' "$($rc.Ok)|$($rc.Stage)"
+    CheckTrue "readiness: ...the origin probe was not started" ("$($rc.Reason)" -like '*nothing was started*') $rc.Reason
+    # The captured helper itself: a deadline already passed starts nothing.
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', "open(r'$spawnMark', 'w').write('x')") -TimeoutMs 5000 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(-1))
+    Check "captured: deadline passed before the spawn -> not ok, timed out, nothing started" 'False|True|False' "$($r.Ok)|$($r.TimedOut)|$(Test-Path -LiteralPath $spawnMark)"
+    # Timeout smoke test: a 1500ms bound on a 30s sleep times out and returns. Ordinary setup is far
+    # shorter than the slack, so this does not by itself detect a wait that ignores setup time; the
+    # remainder arithmetic is pinned by the "captured remaining" checks below (gate PR-b r4 #3).
+    $swW = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', 'import time; time.sleep(30)') -TimeoutMs 1500 -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(1500))
+    $swW.Stop()
+    Check "captured: deadline during the wait -> timed out" $true $r.TimedOut
+    CheckTrue "captured: ...returns within the deadline plus slack (< 3s)" ($swW.Elapsed.TotalSeconds -lt 3) "$($swW.Elapsed.TotalSeconds)s"
+    # Gate PR-b r3 #2: the root prints a valid line and exits 0, but an orphaned descendant keeps
+    # stderr open. The capture is a failure with an explicit stream timeout, and the completed
+    # stdout is still kept.
+    $gpidFile3 = Join-Path $root 'grandchild3.pid'
+    $gcode3 = 'import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=subprocess.DEVNULL, stderr=sys.stderr.fileno()); open(sys.argv[1], "w").write(str(p.pid)); print("ORIGIN=ok", flush=True); sys.stdout.close()'
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', $gcode3, $gpidFile3) -TimeoutMs 4000
+    if (Test-Path -LiteralPath $gpidFile3) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile3 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    Check "captured: root exits 0, inherited pipe -> not ok, stream timeout, not a root timeout" 'False|True|False|0' "$($r.Ok)|$($r.StreamTimedOut)|$($r.TimedOut)|$($r.Code)"
+    CheckTrue "captured: ...completed stdout is kept" ("$($r.Stdout)" -like '*ORIGIN=ok*') $r.Stdout
+    # Gate PR-b r4 #2: a faulted reader is a reader failure, not a stream timeout, and the good
+    # peer stream is kept.
+    $okTask = [System.Threading.Tasks.Task]::FromResult([string]'ORIGIN=ok')
+    $badTask = [System.Threading.Tasks.Task]::FromException[string]([System.IO.IOException]::new('pipe broke'))
+    $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $badTask -WaitMs 1000
+    # r6 advisory: the same per-reader text as the faulted + pending case below.
+    Check "captured streams: faulted stderr reader -> fault reported, stdout kept" 'True|stderr reader faulted: pipe broke|ORIGIN=ok|' "$($g.Done)|$($g.Fault)|$($g.Stdout)|$($g.Stderr)"
+    $tcs = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    $g = Get-DaemonCapturedStreams -StdoutTask $okTask -StderrTask $tcs.Task -WaitMs 200
+    Check "captured streams: an open stream -> not done, no fault, stdout kept" 'False||ORIGIN=ok' "$($g.Done)|$($g.Fault)|$($g.Stdout)"
+    # Gate PR-b r5 #1: a reader that already faulted while its peer is still open. WaitAll returns
+    # false without throwing; the fault must still be reported, not hidden behind a timeout.
+    $tcs2 = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    $g = Get-DaemonCapturedStreams -StdoutTask $badTask -StderrTask $tcs2.Task -WaitMs 200
+    CheckTrue "captured streams: faulted + pending -> not done, fault kept" ((-not $g.Done) -and ("$($g.Fault)" -like '*stdout reader faulted: pipe broke*')) "$($g.Done)|$($g.Fault)"
+    $ctsC = [System.Threading.CancellationTokenSource]::new(); $ctsC.Cancel()
+    $cancelTask = [System.Threading.Tasks.Task]::FromCanceled[string]($ctsC.Token)
+    $tcs3 = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    $g = Get-DaemonCapturedStreams -StdoutTask $tcs3.Task -StderrTask $cancelTask -WaitMs 200
+    CheckTrue "captured streams: cancelled + pending -> not done, cancellation kept" ((-not $g.Done) -and ("$($g.Fault)" -like '*stderr reader was cancelled*')) "$($g.Done)|$($g.Fault)"
+    # Gate PR-b r4 #3: the remainder both waits take, deterministically.
+    Check "captured remaining: 1500 bound, 400 used -> 1100" 1100 (Get-DaemonCapturedRemainingMs -BoundMs 1500 -ElapsedMs 400)
+    Check "captured remaining: 1500 bound, 1600 used -> 0 (never negative)" 0 (Get-DaemonCapturedRemainingMs -BoundMs 1500 -ElapsedMs 1600)
+    # Gate PR-b r4 #1: DeadlineUtc alone (TimeoutMs left at 0) also caps stream collection. The
+    # root exits at once, a descendant keeps stderr for 30s; the capture fails as a stream timeout
+    # well inside the 5s default it used to get.
+    $gpidFile4 = Join-Path $root 'grandchild4.pid'
+    $swS = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DaemonProcessCaptured -FilePath $layout.Python -Arguments @('-c', $gcode3, $gpidFile4) -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(2000))
+    $swS.Stop()
+    if (Test-Path -LiteralPath $gpidFile4) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $gpidFile4 -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    Check "captured: deadline only, inherited pipe -> stream timeout within the deadline" 'False|True' "$($r.Ok)|$($r.StreamTimedOut)"
+    CheckTrue "captured: deadline only, inherited pipe -> returns before the 5s default (< 4s)" ($swS.Elapsed.TotalSeconds -lt 4) "$($swS.Elapsed.TotalSeconds)s"
+    # Release the abandoned mutex for the tests below.
+    $ab = $false
+    $m3 = Enter-DaemonCheckoutLock -TimeoutMs 5000 -Name $mutexName -Abandoned ([ref]$ab)
+    if ($m3) { Exit-DaemonCheckoutLock $m3 }
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# --- grep test: nothing under deploy/ runs `uv run`, `uv sync` or `uv pip` (r14) --------------------
+# The daemon venv is synced in one place, sync-repo's `uv sync --locked`, and every daemon Python is
+# started by Start-DaemonPython. Token-based, so comments and log strings that mention uv do not
+# count: a violation is a `uv` (or `...uv.exe`) token directly followed by run / sync / pip, or a
+# process whose FileName / -FilePath is uv.
+Write-Host "grep: no uv run / sync / pip under deploy/"
+function Get-UvViolations {
+    param([string]$Path)
+    $tokens = $null; $errs = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
+    $code = @($tokens | Where-Object { $_.Kind -ne 'Comment' -and $_.Kind -ne 'NewLine' -and $_.Kind -ne 'LineContinuation' })
+    $isUv = { param($t) $v = if ($t.PSObject.Properties.Name -contains 'Value') { "$($t.Value)" } else { $t.Text }; ($v -split '[\\/]')[-1] -imatch '^uv(\.exe)?$' }
+    $hits = @()
+    for ($i = 0; $i -lt $code.Count; $i++) {
+        if (-not (& $isUv $code[$i])) { continue }
+        $j = $i + 1
+        while ($j -lt $code.Count -and $code[$j].Kind -in @('Comma', 'LParen', 'AtParen')) { $j++ }
+        $next = if ($j -lt $code.Count) { if ($code[$j].PSObject.Properties.Name -contains 'Value') { "$($code[$j].Value)" } else { $code[$j].Text } } else { '' }
+        $prev = @($code[[Math]::Max(0, $i - 3)..[Math]::Max(0, $i - 1)] | ForEach-Object { $_.Text }) -join ' '
+        if ($next -imatch '^(run|sync|pip)$' -or $prev -imatch '(FileName\s*=|-FilePath)\s*$') {
+            $hits += "$([System.IO.Path]::GetFileName($Path)):$($code[$i].Extent.StartLineNumber)"
+        }
+    }
+    return , $hits
+}
+$planted = Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-uvgrep-" + [guid]::NewGuid().ToString('N') + '.ps1')
+try {
+    [System.IO.File]::WriteAllText($planted, "# uv run in a comment is fine`n`$x = 'uv sync is fine in a sentence'`n& uv run python -c 1`n`$a = @('uv', 'pip', 'list')`n`$psi.FileName = 'uv'`n")
+    Check "grep: the self-test finds exactly the three planted launches" 3 (Get-UvViolations $planted).Count
+}
+finally { Remove-Item -LiteralPath $planted -Force -ErrorAction SilentlyContinue }
+$deployDir = Join-Path $repoRoot 'deploy'
+$all = @(Get-ChildItem -LiteralPath $deployDir -Recurse -Filter '*.ps1' | ForEach-Object { Get-UvViolations $_.FullName } | ForEach-Object { $_ })
+# PR-b/PR-c split (Bohr msg-14186): the probes' default launcher moves to Start-DaemonPython in PR-c.
+# Until then exactly that one line is allowed; PR-c deletes this exception.
+$probeLine = @(Select-String -LiteralPath (Join-Path $deployDir 'run-conductor-scheduled.ps1') -SimpleMatch "[string[]]`$Launcher = @('uv', 'run', 'python')")
+Check "grep: exactly one probe default launcher left for PR-c" 1 $probeLine.Count
+$all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-scheduled.ps1:$($probeLine[0].LineNumber)" })
+# PR-b1/PR-b2 split (Bohr msg-14423): the callers (run-conductor.ps1's tick, run-stall-ledger-tick.ps1,
+# the scheduled runner's composer) still launch through uv until PR-b2 moves them to
+# Start-DaemonPython. Exactly those launches are allowed here, pinned by count so no new one slips in;
+# PR-b2 deletes this exception.
+# (run-stall-ledger-tick.ps1's `& uv @tickArgs` is a splat, which this token check does not see, so
+# it has no entry; PR-b2 removes that line.)
+# Gate PR-b r2 #5: each allowed launch is pinned to its own source line (exactly one match in its
+# file), and only that line is exempt, so a new uv launch elsewhere in the same file still fails.
+# run-conductor-scheduled.ps1 has 2: the composer launch (`$psi.FileName = 'uv'`), and the refer-back
+# tick's default launcher that came in from develop (bbf60cd6). PR-b2 moves all three.
+$b2Pending = @(
+    @{ File = 'run-conductor.ps1'; Line = "`$run = Invoke-ConductorBounded -FilePath 'uv' ``" }
+    @{ File = 'run-conductor-scheduled.ps1'; Line = "[string[]]`$Launcher = @('uv', 'run', '--no-sync', 'python')" }
+    @{ File = 'run-conductor-scheduled.ps1'; Line = "`$psi.FileName = 'uv'" }
+)
+foreach ($p in $b2Pending) {
+    $hit = @(Select-String -LiteralPath (Join-Path $deployDir $p.File) -SimpleMatch $p.Line)
+    Check "grep: $($p.File) has exactly one PR-b2 caller launch line '$($p.Line)'" 1 $hit.Count
+    if ($hit.Count -eq 1) { $all = @($all | Where-Object { $_ -ne "$($p.File):$($hit[0].LineNumber)" }) }
+}
+Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
+# The sync-repo checks (it reaches uv only through Invoke-Uv, only as `sync --locked`) move to PR-b2
+# with sync-repo's change (Bohr r8): in PR-b1 sync-repo.ps1 is develop's, which still runs its
+# import check through `Invoke-Uv @('run', ...)`.
 
 if ($script:failures -gt 0) { Write-Host "$script:failures check(s) FAILED"; exit 1 }
 Write-Host "all checks passed"

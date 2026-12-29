@@ -275,12 +275,14 @@ function Test-DaemonOrigin {
     param(
         [Parameter(Mandatory)]$Layout,
         [Parameter(Mandatory)][string]$Sha,
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        [int]$TimeoutMs = 0,
+        [Nullable[datetime]]$DeadlineUtc = $null
     )
     $expected = Join-Path (Join-Path $Layout.Src $DaemonPackageName) '__init__.py'
     $code = "import importlib.util as u; s = u.find_spec('$DaemonPackageName'); print('ORIGIN=' + str(s.origin if s else ''))"
     $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $Sha) + @('-c', $code)
-    $r = Invoke-DaemonProcessCaptured -FilePath $Layout.Python -Arguments $argv -WorkingDirectory $Layout.Checkout -TimeoutSeconds $TimeoutSeconds
+    $r = Invoke-DaemonProcessCaptured -FilePath $Layout.Python -Arguments $argv -WorkingDirectory $Layout.Checkout -TimeoutSeconds $TimeoutSeconds -TimeoutMs $TimeoutMs -DeadlineUtc $DeadlineUtc
     if (-not $r.Ok) { return New-DaemonCheck $false 'origin' "origin probe failed: $($r.Error)" }
     $line = @($r.Stdout -split "`r?`n" | Where-Object { $_.StartsWith('ORIGIN=') } | Select-Object -Last 1)
     $origin = if ($line.Count) { $line[0].Substring(7) } else { '' }
@@ -294,13 +296,54 @@ function Test-DaemonImportReady {
     param(
         [Parameter(Mandatory)]$Layout,
         [AllowNull()][string]$ExpectedSha,
-        [int]$OriginTimeoutSeconds = 120
+        [int]$OriginTimeoutSeconds = 120,
+        [int]$OriginTimeoutMs = 0,
+        # Gate PR-b r3 #1: the absolute deadline is carried down to the origin probe, which
+        # recomputes its allowance at its own spawn (after the static and checkout checks spent time).
+        [Nullable[datetime]]$DeadlineUtc = $null
     )
     $static = Test-DaemonStaticPth -Layout $Layout
     if (-not $static.Ok) { return $static }
     $commit = Test-DaemonCheckoutClean -Layout $Layout -ExpectedSha $ExpectedSha
     if (-not $commit.Ok) { return $commit }
-    return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds
+    return Test-DaemonOrigin -Layout $Layout -Sha $ExpectedSha -TimeoutSeconds $OriginTimeoutSeconds -TimeoutMs $OriginTimeoutMs -DeadlineUtc $DeadlineUtc
+}
+
+# Collects a captured call's two reader tasks within WaitMs (gate PR-b r4 #2). Done is false only
+# when WaitAll returned false (a stream still open: a timeout). A reader that faulted or was
+# cancelled is reported in Fault, whether or not its peer has finished (r5 #1), never as a
+# timeout, and only successfully completed reads are taken, so a good peer stream is kept (pinned by tests/Test-DaemonPython.ps1 "captured streams: ...").
+function Get-DaemonCapturedStreams {
+    param([Parameter(Mandatory)]$StdoutTask, [Parameter(Mandatory)]$StderrTask, [int]$WaitMs = 5000)
+    $out = [pscustomobject]@{ Done = $true; Fault = $null; Stdout = ''; Stderr = '' }
+    try { $out.Done = [bool][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $WaitMs) }
+    catch { $out.Fault = $_.Exception.GetBaseException().Message }
+    # Gate PR-b r5 #1: WaitAll returns false without throwing when one reader has already faulted
+    # and its peer is still open, so each task is inspected on its own as well. A known reader
+    # failure is kept even while the peer is pending (Done stays false; the caller reports Fault
+    # first). Pinned by tests/Test-DaemonPython.ps1 "captured streams: faulted + pending ...".
+    # r6 advisory: the per-reader text (stream name + reason) is used whether or not WaitAll threw,
+    # so the same failure reads the same; the bare WaitAll message stays only as a fallback.
+    $faults = @()
+    foreach ($pair in @(@('stdout', $StdoutTask), @('stderr', $StderrTask))) {
+        $t = $pair[1]
+        if ($t.IsFaulted) {
+            $msg = if ($null -ne $t.Exception) { $t.Exception.GetBaseException().Message } else { 'faulted' }
+            $faults += "$($pair[0]) reader faulted: $msg"
+        } elseif ($t.IsCanceled) { $faults += "$($pair[0]) reader was cancelled" }
+    }
+    if ($faults.Count -gt 0) { $out.Fault = $faults -join '; ' }
+    try { if ($StdoutTask.IsCompletedSuccessfully) { $out.Stdout = $StdoutTask.Result } } catch { }
+    try { if ($StderrTask.IsCompletedSuccessfully) { $out.Stderr = $StderrTask.Result } } catch { }
+    return $out
+}
+
+# What is left of a captured call's bound after ElapsedMs of it was used (never negative). Both the
+# root wait and stream collection take their allowance from here (gate PR-b r3 #1 / r4 #3; pinned
+# by tests/Test-DaemonPython.ps1 "captured remaining: ...").
+function Get-DaemonCapturedRemainingMs {
+    param([Parameter(Mandatory)][double]$BoundMs, [Parameter(Mandatory)][double]$ElapsedMs)
+    return [int][Math]::Max(0, $BoundMs - $ElapsedMs)
 }
 
 # Runs one short process to completion with both streams read asynchronously from the start and a
@@ -310,9 +353,27 @@ function Invoke-DaemonProcessCaptured {
         [Parameter(Mandatory)][string]$FilePath,
         [string[]]$Arguments = @(),
         [string]$WorkingDirectory = '',
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        # Gate PR-b r2 #2: when > 0, the whole call (process and stream collection) is bounded by
+        # this many milliseconds instead of TimeoutSeconds, so a caller can pass its exact remainder.
+        [int]$TimeoutMs = 0,
+        # Gate PR-b r3 #1: when set, the bound is also capped by what is left of this deadline,
+        # measured here (not when the caller sampled it), and nothing is started once it has passed
+        # (pinned by tests/Test-DaemonPython.ps1 "captured: deadline passed before the spawn").
+        [Nullable[datetime]]$DeadlineUtc = $null
     )
-    $res = [pscustomobject]@{ Ok = $false; Code = $null; Stdout = ''; Stderr = ''; Error = $null }
+    $res = [pscustomobject]@{ Ok = $false; Code = $null; Stdout = ''; Stderr = ''; Error = $null; TimedOut = $false; StreamTimedOut = $false }
+    $boundMs = if ($TimeoutMs -gt 0) { $TimeoutMs } else { $TimeoutSeconds * 1000 }
+    $swCap = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($null -ne $DeadlineUtc) {
+        $leftMs = [Math]::Floor(($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds)
+        if ($leftMs -le 0) {
+            $res.TimedOut = $true
+            $res.Error = 'the deadline passed before the process start; nothing was started'
+            return $res
+        }
+        $boundMs = [int][Math]::Min([double]$boundMs, $leftMs)
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
@@ -323,21 +384,47 @@ function Invoke-DaemonProcessCaptured {
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    if ($null -ne $DeadlineUtc -and $swCap.ElapsedMilliseconds -ge $boundMs) {
+        $res.TimedOut = $true
+        $res.Error = 'the deadline passed before the process start; nothing was started'
+        return $res
+    }
     try { $p = [System.Diagnostics.Process]::Start($psi) }
     catch { $res.Error = "cannot start ${FilePath}: $($_.Exception.Message)"; return $res }
     try {
         try { $p.StandardInput.Close() } catch { }
         $o = $p.StandardOutput.ReadToEndAsync()
         $e = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+        # Gate PR-b r3 #1: the wait gets what is left of the bound after setup and start, not all of it.
+        $waitMs = Get-DaemonCapturedRemainingMs -BoundMs $boundMs -ElapsedMs $swCap.ElapsedMilliseconds
+        if (-not $p.WaitForExit($waitMs)) {
             try { $p.Kill($true) } catch { }
-            $res.Error = "timed out after ${TimeoutSeconds}s"
+            $res.TimedOut = $true
+            $res.Error = "timed out after ${boundMs}ms"
             return $res
         }
-        $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), 5000)
+        # Gate PR-b r4 #1: stream collection is capped by the remaining bound whenever a bound was
+        # asked for, by TimeoutMs or by DeadlineUtc alone (pinned by tests/Test-DaemonPython.ps1
+        # "captured: deadline only, inherited pipe -> stream timeout within the deadline").
+        $streamMs = if ($TimeoutMs -gt 0 -or $null -ne $DeadlineUtc) {
+            [int][Math]::Min(5000, (Get-DaemonCapturedRemainingMs -BoundMs $boundMs -ElapsedMs $swCap.ElapsedMilliseconds))
+        } else { 5000 }
+        $got = Get-DaemonCapturedStreams -StdoutTask $o -StderrTask $e -WaitMs $streamMs
         $res.Code = $p.ExitCode
-        if ($o.IsCompleted) { $res.Stdout = $o.Result }
-        if ($e.IsCompleted) { $res.Stderr = $e.Result }
+        $res.Stdout = $got.Stdout; $res.Stderr = $got.Stderr
+        $streamsDone = $got.Done
+        if ($null -ne $got.Fault) {
+            $res.Error = "the root exited $($res.Code) but reading its output failed: $($got.Fault)"
+            return $res
+        }
+        # Gate PR-b r3 #2: an output stream still open after the root exited (a descendant holds the
+        # pipe) is a failed capture, even when the completed stream looks right (pinned by
+        # tests/Test-DaemonPython.ps1 "captured: root exits 0, inherited pipe -> not ok, stream timeout").
+        if (-not $streamsDone) {
+            $res.StreamTimedOut = $true
+            $res.Error = "the root exited $($res.Code) but its output streams did not close within ${streamMs}ms (a descendant may hold a pipe)"
+            return $res
+        }
         if ($res.Code -ne 0) {
             $res.Error = "exit $($res.Code): $(($res.Stderr -replace '\s+', ' ').Trim())"
             return $res
@@ -404,7 +491,11 @@ function Write-DaemonJsonAtomic {
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $tmp = "$Path.tmp"
     [System.IO.File]::WriteAllText($tmp, ($Object | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    # File.Move, not Move-Item: Move-Item onto an existing directory moves the file INTO it and
+    # reports success, so a record written to a path that is a directory would be lost silently
+    # (the integration fixture that pins this, tests/Test-SyncRepo.ps1 "record fails -> failed, not
+    # updated", moves to PR-b2 with sync-repo's record writer).
+    [System.IO.File]::Move($tmp, $Path, $true)
 }
 
 function Set-DaemonUpdateMarker {
@@ -539,9 +630,19 @@ function Start-DaemonPython {
         [Parameter(Mandatory)][string[]]$Arguments,
         [string]$WorkingDirectory = '',
         [hashtable]$Environment = @{},
+        # Written to the child's stdin AFTER both output readers have started, asynchronously (gate
+        # PR-b r1 #1): the write is started and its task returned as StdinTask, so a child that never
+        # reads cannot block this function while it holds the lock. The CALLER then owns StdinTask
+        # and closing stdin (Invoke-DaemonPythonBounded does both under its deadline).
+        # $null: stdin is closed at once (nothing in the tree can block reading it).
+        [AllowNull()][byte[]]$StdinBytes = $null,
         [int]$LockTimeoutMs = 30000,
         [int]$VisibleTimeoutSeconds = 120,
         [int]$OriginTimeoutSeconds = 120,
+        # Gate PR-b r1 #2: one call-wide deadline (UTC). When set, the lock wait, the origin check
+        # and the visibility wait each get at most the time left, and nothing is started once it has
+        # passed (Status 'deadline-expired'; pinned by tests/Test-DaemonPython.ps1 "deadline:").
+        [AllowNull()][Nullable[datetime]]$DeadlineUtc = $null,
         [string]$MutexName = $DaemonCheckoutMutexName,
         [scriptblock]$Lister = { Get-DaemonProcessRows },
         # Test seams for the timeout path. Terminator kills the tree and returns $true only when the
@@ -560,11 +661,21 @@ function Start-DaemonPython {
         Status = 'lock-busy'; Sha = $null; Check = $null; Marker = $null; Process = $null
         StdoutTask = $null; StderrTask = $null; Argv = $null; LockHeldWaiting = $false
         KillAttempted = $false; KillConfirmed = $false; MarkerWritten = $false; MarkerError = $null
-        Error = $null
+        Error = $null; StdinError = $null; StdinTask = $null
     }
+    $remainingMs = {
+        if ($null -eq $DeadlineUtc) { return [double][int]::MaxValue }
+        return [Math]::Max(0.0, ($DeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds)
+    }
+    $expired = { param($stage) $out.Status = 'deadline-expired'; $out.Error = "the call's deadline passed $stage; nothing was started" }
+    if ((& $remainingMs) -le 0) { & $expired 'before the checkout lock'; return $out }
     $abandoned = $false
-    $lock = Enter-DaemonCheckoutLock -TimeoutMs $LockTimeoutMs -Name $MutexName -Abandoned ([ref]$abandoned)
-    if ($null -eq $lock) { return $out }
+    $lockMs = [int][Math]::Min([double]$LockTimeoutMs, (& $remainingMs))
+    $lock = Enter-DaemonCheckoutLock -TimeoutMs $lockMs -Name $MutexName -Abandoned ([ref]$abandoned)
+    if ($null -eq $lock) {
+        if ($lockMs -lt $LockTimeoutMs -and (& $remainingMs) -le 0) { & $expired 'while waiting for the checkout lock' }
+        return $out
+    }
     try {
         $marker = Get-DaemonUpdateMarker -Layout $Layout
         if ($marker.Present) {
@@ -573,8 +684,15 @@ function Start-DaemonPython {
         }
         $sha = Get-DeployedSha -Layout $Layout
         $out.Sha = $sha
-        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds
+        if ((& $remainingMs) -le 0) { & $expired 'before the readiness check'; return $out }
+        # Gate PR-b r2 #2: the origin stage gets the exact millisecond remainder (never rounded up to
+        # a second), and running out of time is classified before a readiness failure, so a check
+        # that failed because the bound ran out reports deadline-expired, not not-ready (pinned by
+        # tests/Test-DaemonPython.ps1 "deadline: expiry during readiness").
+        $originMs = [int][Math]::Max(1, [Math]::Min([double]$OriginTimeoutSeconds * 1000, (& $remainingMs)))
+        $check = Test-DaemonImportReady -Layout $Layout -ExpectedSha $sha -OriginTimeoutSeconds $OriginTimeoutSeconds -OriginTimeoutMs $originMs -DeadlineUtc $DeadlineUtc
         $out.Check = $check
+        if ((& $remainingMs) -le 0) { & $expired 'during the readiness check'; return $out }
         if (-not $check.Ok) { $out.Status = 'not-ready'; return $out }
 
         $argv = @(Get-DaemonPythonArgs -Layout $Layout -Sha $sha) + @($Arguments)
@@ -590,21 +708,42 @@ function Start-DaemonPython {
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         foreach ($k in $Environment.Keys) { $psi.Environment[[string]$k] = [string]$Environment[$k] }
+        # Gate PR-b r2 #2: the last deadline check sits directly before the spawn.
+        if ((& $remainingMs) -le 0) { & $expired 'before the process start'; return $out }
         try { $proc = [System.Diagnostics.Process]::Start($psi) }
         catch {
             $out.Status = 'start-failed'; $out.Error = $_.Exception.Message
             return $out
         }
-        # Reading starts before anything waits (B38).
-        try { $proc.StandardInput.Close() } catch { }
+        # Reading starts before anything waits or writes (B38).
         $out.StdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $out.StderrTask = $proc.StandardError.ReadToEndAsync()
+        if ($null -ne $StdinBytes -and $StdinBytes.Length -gt 0) {
+            try { $out.StdinTask = $proc.StandardInput.BaseStream.WriteAsync($StdinBytes, 0, $StdinBytes.Length) }
+            catch {
+                $out.StdinError = "stdin write failed: $($_.Exception.Message)"; $out.Error = $out.StdinError
+                try { $proc.StandardInput.Close() } catch { }
+            }
+        }
+        else { try { $proc.StandardInput.Close() } catch { } }
         $out.Process = $proc
         $out.Status = 'started'
 
         $deadline = [DateTime]::UtcNow.AddSeconds($VisibleTimeoutSeconds)
+        if ($null -ne $DeadlineUtc -and $DeadlineUtc -lt $deadline) { $deadline = $DeadlineUtc }
         $first = $true
+        $stdinClosed = ($null -eq $out.StdinTask)
         while ($true) {
+            # A finished stdin write is closed here, so a child that reads to EOF before it becomes
+            # visible is not held open by this wait (never blocks: IsCompleted is only polled).
+            if (-not $stdinClosed -and $out.StdinTask.IsCompleted) {
+                if ($out.StdinTask.IsFaulted -or $out.StdinTask.IsCanceled) {
+                    $why = if ($out.StdinTask.Exception) { $out.StdinTask.Exception.GetBaseException().Message } else { 'cancelled' }
+                    $out.StdinError = "stdin write failed: $why"
+                }
+                try { $proc.StandardInput.Close() } catch { if (-not $out.StdinError) { $out.StdinError = "stdin write failed: closing stdin: $($_.Exception.Message)" } }
+                $stdinClosed = $true
+            }
             if ($proc.HasExited) { if ($out.KillAttempted) { $out.KillConfirmed = $true }; break }
             $live = Get-DaemonPythonLiveness -Layout $Layout -Lister $Lister
             if ($live.Ok -and (@($live.Daemon) -contains $proc.Id)) { break }
@@ -640,4 +779,175 @@ function Start-DaemonPython {
         return $out
     }
     finally { Exit-DaemonCheckoutLock $lock }
+}
+
+# ------------------------------------------------------------------------------------------------
+# 3. Invoke-DaemonPythonBounded — one bounded run of a daemon Python to completion
+# ------------------------------------------------------------------------------------------------
+
+# Start-DaemonPython, then wait for the process within ONE bound counted from the call (the
+# visibility wait inside Start-DaemonPython included), kill the whole tree on expiry, and collect
+# both streams (already being read since the start). After the root exits the stream tasks get at
+# most KillGraceMs. Supervision covers the ROOT process only (gate PR-b r1 #4): a descendant still
+# holding the pipe after the root exited is not killed by this helper; it is reported as
+# cleanupConfirmed = $false with ok = $false (pinned by tests/Test-DaemonPython.ps1 "bounded:
+# inherited pipe").
+#
+# Start-DaemonPython's two process-starting statuses are both handled here (PR-b, Einstein note 3):
+#   started          — waited on within the remaining bound; a visibility-timeout kill that was
+#                      confirmed (KillAttempted and KillConfirmed) is reported as a timeout.
+#   kill-unconfirmed — the child may still be alive and the fail-closed marker is on disk: reported
+#                      as a timeout with killConfirmed from one more bounded wait, and the streams
+#                      and process are still disposed in `finally`, never left undrained.
+# Every other status started nothing and is returned as a refusal (ok = $false, error says why).
+#
+# Returns the bounded-probe shape the sweep's callers already key on:
+#   @{ ok; timedOut; killConfirmed; code; stdout; stderr; elapsedSec; pid; error; status }
+#   ok     $true when the process ran to completion within the bound (any exit code)
+#   status Start-DaemonPython's Status
+# Gate PR-b r1 #8: after a timeout or an unclosed stream, whatever output the readers already have is
+# kept. Each task gets at most $GraceMs in total; an unfinished one contributes nothing.
+function Get-DaemonPythonFinishedStreams {
+    param($StdoutTask, $StderrTask, [int]$GraceMs)
+    $allDone = $false
+    try { $allDone = [bool][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($StdoutTask, $StderrTask), $GraceMs) } catch { $allDone = $false }
+    $o = ''; $e = ''
+    try { if ($StdoutTask.IsCompletedSuccessfully) { $o = $StdoutTask.Result } } catch { }
+    try { if ($StderrTask.IsCompletedSuccessfully) { $e = $StderrTask.Result } } catch { }
+    # Gate PR-b r2 #3: AllDone says whether both streams closed within the grace, so a caller can
+    # report an inherited pipe on every return path.
+    return [pscustomobject]@{ Stdout = $o; Stderr = $e; AllDone = $allDone }
+}
+
+# Gate PR-b r2 #3: a timeout's cleanup is confirmed only when the root exit is confirmed AND both
+# output streams closed (truth table pinned by tests/Test-DaemonPython.ps1 "cleanup decision").
+function Get-DaemonTimeoutCleanupConfirmed {
+    param([bool]$KillConfirmed, [bool]$StreamsClosed)
+    return [bool]($KillConfirmed -and $StreamsClosed)
+}
+
+function Invoke-DaemonPythonBounded {
+    param(
+        [Parameter(Mandatory)]$Layout,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][int]$TimeoutSeconds,
+        [string]$Label = 'daemon-python',
+        [int]$KillGraceMs = 5000,
+        [string]$WorkingDirectory = '',
+        [hashtable]$Environment = @{},
+        [AllowNull()][byte[]]$StdinBytes = $null,
+        [int]$LockTimeoutMs = 30000,
+        [string]$MutexName = $DaemonCheckoutMutexName,
+        [scriptblock]$Lister = { Get-DaemonProcessRows },
+        [scriptblock]$Log = { param($m) }
+    )
+    $result = @{
+        ok = $false; timedOut = $false; killConfirmed = $false; code = $null
+        stdout = ''; stderr = ''; elapsedSec = 0.0; pid = $null; error = $null; status = $null
+        cleanupConfirmed = $true
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $callDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $s = Start-DaemonPython -Layout $Layout -Arguments $Arguments -WorkingDirectory $WorkingDirectory `
+        -Environment $Environment -StdinBytes $StdinBytes -LockTimeoutMs $LockTimeoutMs `
+        -VisibleTimeoutSeconds $TimeoutSeconds -DeadlineUtc $callDeadline -MutexName $MutexName -Lister $Lister
+    $result.status = $s.Status
+    if ($s.Status -ne 'started' -and $s.Status -ne 'kill-unconfirmed') {
+        $why = switch ($s.Status) {
+            'not-ready' { "the daemon checkout failed its readiness check ($($s.Check.Stage): $($s.Check.Reason))" }
+            'update-marker-present' { 'an earlier update did not finish (state/daemon-update.json); see "Update marker recovery" in deploy/DaemonPython.ps1' }
+            'lock-busy' { 'the checkout lock is busy (sync in progress)' }
+            'deadline-expired' { "the ${TimeoutSeconds}s bound ran out before the start ($($s.Error))" }
+            default { "could not start: $($s.Error)" }
+        }
+        $result.error = "daemon python not started [$($s.Status)]: $why"
+        if ($s.Status -eq 'deadline-expired') { $result.timedOut = $true }
+        & $Log "DAEMON-PYTHON-REFUSED label=$Label status=$($s.Status)"
+        return $result
+    }
+    $proc = $s.Process
+    try {
+        $result.pid = $proc.Id
+        if ($s.LockHeldWaiting) { & $Log "DAEMON-PYTHON-LOCK-HELD label=$Label pid=$($proc.Id) (alive but not yet visible to the process scan; lock kept until visible or exited)" }
+        # Gate PR-b r1 #1: stdin delivery runs under the same bound as the process. An undelivered
+        # input at the deadline is a timeout; a faulted write is a delivery failure (r1 #3).
+        $stdinTimedOut = $false
+        if ($null -ne $s.StdinTask -and -not $s.KillAttempted) {
+            $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
+            $done = $false
+            try { $done = [bool]$s.StdinTask.Wait($leftMs) } catch { $done = $true }
+            if (-not $done) { $stdinTimedOut = $true }
+            else {
+                if (-not $s.StdinError -and ($s.StdinTask.IsFaulted -or $s.StdinTask.IsCanceled)) {
+                    $why = if ($s.StdinTask.Exception) { $s.StdinTask.Exception.GetBaseException().Message } else { 'cancelled' }
+                    $s.StdinError = "stdin write failed: $why"
+                }
+                try { $proc.StandardInput.Close() }
+                catch { if (-not $s.StdinError) { $s.StdinError = "stdin write failed: closing stdin: $($_.Exception.Message)" } }
+            }
+        }
+        $leftMs = [Math]::Max(0, [int]($TimeoutSeconds * 1000 - $sw.ElapsedMilliseconds))
+        # Gate PR-b r1 #2: a process whose exit is only observed after the bound is not a success.
+        $exitedInTime = (-not $s.KillAttempted) -and (-not $stdinTimedOut) -and $proc.WaitForExit($leftMs)
+        if ($exitedInTime) { try { if ($proc.ExitTime.ToUniversalTime() -gt $callDeadline) { $exitedInTime = $false } } catch { } }
+        if (-not $exitedInTime) {
+            $result.timedOut = $true
+            if ($s.KillAttempted -and $s.KillConfirmed) { $result.killConfirmed = $true }
+            else {
+                try { $proc.Kill($true) } catch { }
+                $result.killConfirmed = [bool]$proc.WaitForExit($KillGraceMs)
+            }
+            $sw.Stop()
+            $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+            if (-not $result.killConfirmed) { & $Log "KILL-UNCONFIRMED pid=$($result.pid) label=$Label status=$($s.Status) marker_written=$($s.MarkerWritten)" }
+            # Gate PR-b r1 #5: the wording is built from the final results. killConfirmed means the
+            # ROOT process exited; descendant cleanup is not verified and is not claimed.
+            $rootWord = if ($result.killConfirmed) { 'kill requested, root process exit confirmed' } else { 'kill requested, root process exit NOT confirmed' }
+            & $Log "TIMEOUT label=$Label elapsed=$($result.elapsedSec)s pid=$($result.pid) (bound ${TimeoutSeconds}s, $rootWord)"
+            $markerWord = if ($s.MarkerWritten) { 'the update marker was written and verified' } else { "the update marker was NOT written ($($s.MarkerError))" }
+            $result.error = if ($s.Status -eq 'kill-unconfirmed') { "timed out before the process became visible; $rootWord after one more ${KillGraceMs}ms wait; $markerWord" } else { "timed out after ${TimeoutSeconds}s ($rootWord)" }
+            if ($s.StdinError) { $result.error = "$($result.error); $($s.StdinError)" }
+            $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs $KillGraceMs
+            $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
+            # Gate PR-b r2 #3: on a timeout, cleanup is confirmed only when the root exit is confirmed
+            # AND both output streams closed (pinned by tests/Test-DaemonPython.ps1 "bounded: timeout
+            # with an inherited pipe -> cleanup unconfirmed").
+            $result.cleanupConfirmed = Get-DaemonTimeoutCleanupConfirmed -KillConfirmed $result.killConfirmed -StreamsClosed $got.AllDone
+            if (-not $got.AllDone) {
+                & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) after timeout cleanup=unconfirmed"
+                $result.error = "$($result.error); output streams did not close within ${KillGraceMs}ms, a descendant may still hold them and was NOT killed (cleanup unconfirmed)"
+            }
+            return $result
+        }
+        $result.code = $proc.ExitCode
+        $streamsDone = $false
+        try { $streamsDone = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($s.StdoutTask, $s.StderrTask), $KillGraceMs) }
+        catch { $streamsDone = $false }
+        $sw.Stop()
+        $result.elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        if (-not $streamsDone) {
+            $result.cleanupConfirmed = $false
+            & $Log "STREAMS-UNCLOSED label=$Label pid=$($result.pid) exit=$($result.code) cleanup=unconfirmed"
+            $result.error = "process exited $($result.code) but its output streams did not close within ${KillGraceMs}ms; a descendant may still hold them and was NOT killed (cleanup unconfirmed)"
+            $got = Get-DaemonPythonFinishedStreams -StdoutTask $s.StdoutTask -StderrTask $s.StderrTask -GraceMs 0
+            $result.stdout = $got.Stdout; $result.stderr = $got.Stderr
+            return $result
+        }
+        $result.stdout = $s.StdoutTask.Result
+        $result.stderr = $s.StderrTask.Result
+        # Gate PR-b r1 #3: a child that did not receive its whole input is not a success, whatever
+        # its exit code and output.
+        if ($s.StdinError) {
+            & $Log "STDIN-FAILED label=$Label pid=$($result.pid) exit=$($result.code)"
+            $result.error = $s.StdinError
+            return $result
+        }
+        $result.ok = $true
+        return $result
+    }
+    finally {
+        try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch { }
+        try { $proc.StandardInput.Close() } catch { }
+        $proc.Dispose()
+    }
 }
