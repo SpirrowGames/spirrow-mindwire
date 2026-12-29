@@ -57,6 +57,7 @@ from spirrow_mindwire.pr_event_advance.auto_gate.decide import has_gate_hold
 from spirrow_mindwire.stall_ledger.classifier import ClassifierInput
 from spirrow_mindwire.stall_ledger.heartbeat import FetchOutcome, SourceReport
 from spirrow_mindwire.stall_ledger.model import Unit, UnitKind
+from spirrow_mindwire.stall_ledger.playbook import PR_HELD
 from spirrow_mindwire.stall_ledger.predicates import (
     N_THRESHOLDS,
     PrState,
@@ -419,8 +420,10 @@ def pr_note(state: PrState, mergeable_state: str | None) -> str:
     if not state.has_verdict:
         # An intended hold is not "waiting for a re-fire" (item 2, msg-14051). The thread's
         # status is deliberately not read. Pinned by
-        # tests/test_stall_ledger_pr_held.py::test_hold_without_verdict_is_pr_held.
-        return "pr_held" if state.has_gate_hold else "pr_no_verdict"
+        # tests/test_stall_ledger_pr_held.py::test_hold_without_verdict_is_pr_held. Draft and any
+        # verdict take precedence over a hold: pinned by
+        # tests/test_stall_ledger_pr_held.py::test_hold_does_not_override_draft_or_verdict.
+        return PR_HELD if state.has_gate_hold else "pr_no_verdict"
     if state.verdict_is_request_changes:
         return "pr_request_changes"
     if state.verdict_recorded_as_indefinite_input:

@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import quote
 
 from spirrow_mindwire.stall_ledger.notify import OpenStop
-from spirrow_mindwire.stall_ledger.playbook import blind_step
+from spirrow_mindwire.stall_ledger.playbook import PR_HELD, blind_step
 
 ENV_BASE_URL = "MINDWIRE_DECISION_DASHBOARD_URL"
 SCHEMA = 1
@@ -40,8 +40,6 @@ def _z(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-#: The playbook code of an intended hold (``adapters.pr_note``); such stops are bundled per repo.
-PR_HELD = "pr_held"
 #: The fixed words of a bundled hold row; only the PR numbers and the days vary (msg-14051).
 HELD_REASON = "設計で決めた hold (`Gate: hold`) により gate を撃たずに止めている PR"
 
@@ -112,6 +110,8 @@ def board_rows(stops: Sequence[OpenStop], *, now: datetime) -> list[dict[str, An
             "since": _z(stop.since),
             "next": None,
             "reason": f"{HELD_REASON}: {listed}",
+            # Assumes the ``pr_held`` play step is fixed text, not per PR, so one member's action
+            # stands for the repo; a PR-specific step there would need agreement handling here.
             "next_action": members[0].next_action,
         }
         # As ``_stop_row``: carried only when every member names the same mover; unknown or

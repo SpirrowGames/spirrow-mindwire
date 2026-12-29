@@ -53,6 +53,10 @@ _LOG = "logs/conductor-<日付>.log"
 _RELAUNCH = "直してから NEXT の role を起こす"
 
 #: code -> the cause in words and the step that clears it. Grouped by the unit it applies to.
+#: The code of an intended ``Gate: hold`` (item 2, msg-14051): written by ``adapters.pr_note``,
+#: bundled per repo by ``board.board_rows``; one spelling so producer and aggregator cannot drift.
+PR_HELD = "pr_held"
+
 PLAYBOOK: dict[str, Play] = {
     # ── thread: the head's control lines ──────────────────────────────────────────────
     "blocked_on_expired": Play(
@@ -277,7 +281,7 @@ PLAYBOOK: dict[str, Play] = {
         Who.DIRECT,
         "gate を撃つ: `/naysayer-review {ref} <設計スレッド>`",
     ),
-    "pr_held": Play(
+    PR_HELD: Play(
         "設計で決めた hold (`Gate: hold`) により gate を撃たずに止めている",
         Who.DIRECT,
         "hold を決めた設計スレッドで解除を決め、本文の `Gate: hold` 行を消す。"
@@ -574,6 +578,7 @@ def markdown_table() -> str:
 __all__ = [
     "DETAIL_WORDS",
     "PLAYBOOK",
+    "PR_HELD",
     "UNKNOWN_REASON",
     "UNKNOWN_STEP",
     "Diagnosis",

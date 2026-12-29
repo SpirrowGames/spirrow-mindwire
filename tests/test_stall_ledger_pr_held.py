@@ -280,3 +280,27 @@ def test_plain_row_keeps_next_who_beside_a_bundle() -> None:
     rows = board_rows([plain, replace(_held_stop(688, T0), next_who=None)], now=NOW)
     assert rows[0]["next_who"] == "direct_session"
     assert "next_who" not in rows[1]
+
+
+@pytest.mark.parametrize(
+    ("draft", "verdict", "rc", "indefinite", "executable", "expected"),
+    [
+        (True, False, False, False, True, "pr_draft"),
+        (True, True, False, False, True, "pr_draft"),
+        (False, True, True, False, True, "pr_request_changes"),
+        (False, True, False, True, True, "pr_comment_verdict"),
+        (False, True, False, False, False, "pr_unmergeable:dirty"),
+        (False, True, False, False, True, ""),
+    ],
+)
+def test_hold_does_not_override_draft_or_verdict(
+    draft: bool, verdict: bool, rc: bool, indefinite: bool, executable: bool, expected: str
+) -> None:
+    """A hold line changes only the no-verdict case: draft and every verdict keep their code."""
+    from spirrow_mindwire.stall_ledger.adapters import pr_note
+    from spirrow_mindwire.stall_ledger.predicates import PrState as LedgerPrState
+
+    state = LedgerPrState(
+        True, draft, verdict, rc, indefinite, executable, not rc and executable, has_gate_hold=True
+    )
+    assert pr_note(state, "dirty") == expected
