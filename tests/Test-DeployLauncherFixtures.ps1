@@ -1,13 +1,9 @@
-# NOT RUN IN PR-b1 (#767): these fixtures need sync-repo.ps1's update marker and new verdicts, which
-# move to PR-b2 (Bohr r8). .mindwire-gate does not call this file in PR-b1; PR-b2 adds it back.
-#
 # Launcher-level fixtures for the daemon deploy path (T-daemon-venv-editable-install-points-at-slot,
 # r7 table msg-12538 / Einstein A11 msg-12539, PR-b scope 5 / Obj-1-5).
 #
 # Each fixture runs the real deploy/sync-repo.ps1 against a scratch origin + checkout + venv, and then
-# asks the real Start-DaemonPython (the launcher the post-sync wrapper paths are to go through in
-# PR-b2; in PR-b1 the production wrappers still launch with uv directly, so these fixtures exercise
-# the intended integration path, not today's production wiring) to start the tick module. Daemon Python launches are counted by a sentinel: the fixture
+# asks the real Start-DaemonPython (the launcher the post-sync wrapper paths go through since
+# PR-b2) to start the tick module. Daemon Python launches are counted by a sentinel: the fixture
 # package's __init__.py appends one line to $env:MW_TEST_LAUNCH_LOG whenever it is really imported
 # (the origin check uses find_spec and does not execute it). Launches are counted separately
 # "during the sync" (sync-repo's own import check) and "after the sync" (Start-DaemonPython), and
@@ -110,7 +106,7 @@ function Invoke-Sync {
     return ($json | ConvertFrom-Json)
 }
 
-# The post-sync launch as PR-b2 wires it (not yet what production wrappers do in PR-b1).
+# The post-sync launch as PR-b2 wires it.
 function Invoke-PostSyncLaunch {
     param($Fx)
     $r = Start-DaemonPython -Layout $Fx.Layout -Arguments @('-m', 'spirrow_mindwire.loop_runner') `

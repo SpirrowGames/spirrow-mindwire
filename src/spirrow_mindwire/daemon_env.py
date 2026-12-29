@@ -3,10 +3,9 @@
 T-daemon-venv-editable-install-points-at-slot (design r14, Bohr msg-12553; go Einstein msg-12554).
 On 2026-12-14 an implementer turn ran ``uv run --active`` in its clone slot with the daemon venv's
 ``VIRTUAL_ENV`` inherited from the conductor, and uv re-installed the slot's project into the daemon
-venv. This module is the detector only. In PR-b1 (#767) NOTHING calls it: no conductor refuses a
-venv-selecting environment yet, and the production launch paths do not clear these variables. PR-b2
-wires the wrapper-side clear (``deploy/DaemonPython.ps1`` ``Remove-DaemonVenvEnv``) and the
-``loop_runner`` refusal that uses this detector; until then the 2026-12-14 failure can recur.
+venv. This module is the detector; ``loop_runner`` uses it to refuse a venv-selecting environment
+at start (PR-b2), and the deploy wrappers clear these variables at entry
+(``deploy/DaemonPython.ps1`` ``Remove-DaemonVenvEnv``).
 """
 
 from __future__ import annotations
