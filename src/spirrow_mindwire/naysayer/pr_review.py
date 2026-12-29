@@ -754,6 +754,18 @@ class PrReviewOutcome:
     # Obj-1); a ``None`` routes an APPROVE to the merge wait. The relay reads the CURRENT base
     # only as a check on the MERGE route, where a mismatch narrows it to the merge wait.
     base_ref: str | None = None
+    # T-advisory-triage-text-at-review-cap v0.2 (Bohr msg-15082, Einstein go): True only when
+    # THIS outcome is a verdict newly judged on the round at the review cap, so the relay can
+    # tell the implementer not to push (a push after a cap-round APPROVE becomes the final
+    # check and goes to the human as ``changed_after_approve``). Set on exactly two paths:
+    # (i) the content review, when the cap is enabled, the gate is not in shadow mode, the
+    # review list read back at least one prior verdict (``fetch_pr_reviews`` returns ``[]`` on
+    # any read failure, so zero prior verdicts cannot be told apart from a failed read) and
+    # ``verdict_rounds + 1 >= max_review_rounds``; (ii) a final-check APPROVE judged in this
+    # run. Every re-emitting path (replay, head-unchanged skip, final-check restore) and every
+    # other path leaves it ``False``, and ``False`` keeps the pre-cap relay text
+    # (tests/test_advisory_triage_at_review_cap.py).
+    at_review_cap: bool = False
 
 
 # ─── T-gate-silently-suppresses-approve-on-truncated-diff ────────────────────────────
@@ -3047,6 +3059,7 @@ class NaysayerPrReviewDriver:
         # measured.
         would_skip_head_unchanged = False
         would_cap = False
+        verdict_rounds = 0
         if self._skip_if_head_unchanged or self._max_review_rounds > 0:
             prior = [
                 r for r in await self._github.fetch_pr_reviews(pr) if r.login == self._review_login
@@ -3368,6 +3381,14 @@ class NaysayerPrReviewDriver:
             would_cap=would_cap,
             adr_pointer_selection=pass2_selection,
             base_ref=base_ref,
+            # ``verdict_rounds >= 1``: an unreadable review list reads as empty, so only a list
+            # that carried a prior verdict proves the count (Einstein msg-15081 Obj-1-1).
+            at_review_cap=(
+                self._max_review_rounds > 0
+                and not self._shadow
+                and verdict_rounds >= 1
+                and verdict_rounds + 1 >= self._max_review_rounds
+            ),
         )
 
     async def _file_out_of_scope_issues(
@@ -4197,6 +4218,8 @@ class NaysayerPrReviewDriver:
             principles_version=principles_version() if fresh else None,
             rounds_capped=True,
             adr_pointer_selection=_not_attempted_selection(),
+            # A final-check APPROVE judged in this run is at the cap; a restored one is a re-emit.
+            at_review_cap=fresh and verdict is ReviewEvent.APPROVE,
         )
 
     async def _final_check_material(
