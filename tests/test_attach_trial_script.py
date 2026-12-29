@@ -280,6 +280,48 @@ def test_terminal_format_is_finished(content: str, kind: str) -> None:
     assert trial.score_reply(reply, kind)["status"] == "finished"
 
 
+D = "<details><summary>objections</summary>"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # The form msg-11030 was posted in: fenced array inside a details block.
+        f"r\n{D}\n\n{M}\n```json\n[]\n```\n\n</details>\n\nNEXT: Bohr",
+        f"r\n{D}\n{M}\n```json\n[]\n```\n</details>\nTIER-C-CHECK: none\nNEXT: Bohr\n",
+        f"r\n{D}\n{M}\n```\n[]\n```\n</details>",
+    ],
+)
+def test_design_review_in_details_block_is_finished(content: str) -> None:
+    reply = {"content": content, "finish_reason": "stop"}
+    assert trial.score_reply(reply, "design_review")["status"] == "finished"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # No <details> opened before the marker: a stray closing tag is still a suffix.
+        f"r\n{M}\n```json\n[]\n```\n</details>\nNEXT: Bohr",
+        # Unfenced array: the closing tag is not accepted.
+        f"r\n{D}\n{M}\n[]\n</details>\nNEXT: Bohr",
+        # Two closing tags, prose after the tag, an indented or same-line tag.
+        f"r\n{D}\n{M}\n```json\n[]\n```\n</details>\n</details>\nNEXT: Bohr",
+        f"r\n{D}\n{M}\n```json\n[]\n```\n</details>\nmore prose\nNEXT: Bohr",
+        f"r\n{D}\n{M}\n```json\n[]\n```\n  </details>\nNEXT: Bohr",
+        f"r\n{D}\n{M}\n```json\n[]\n```\n</details>NEXT: Bohr",
+    ],
+)
+def test_design_review_details_close_is_strict(content: str) -> None:
+    reply = {"content": content, "finish_reason": "stop"}
+    assert trial.score_reply(reply, "design_review")["status"] == "incomplete"
+
+
+def test_pr_review_does_not_accept_details_close() -> None:
+    content = f"r\n{D}\n{M}\n```json\n[]\n```\n</details>\nVERDICT: APPROVE"
+    reply = {"content": content, "finish_reason": "stop"}
+    assert trial.score_reply(reply, "pr_gate")["status"] == "incomplete"
+
+
 def test_build_reserves_case_dir_atomically(
     case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
