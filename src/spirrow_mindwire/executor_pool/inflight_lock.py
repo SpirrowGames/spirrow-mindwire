@@ -22,10 +22,9 @@ Pinned by (all in ``tests/test_executor_inflight_lock_core.py``):
 ``test_lock_got_by_a_retry_after_the_deadline_is_given_back``,
 ``test_concurrent_ledger_mutations_lose_nothing``,
 ``test_python_holder_blocks_a_fileshare_none_open``,
-``test_fileshare_none_holder_blocks_python`` and
-``test_non_contention_lock_error_is_raised``. The sweep's own PowerShell writer
-(``Update-InflightLedger``) is not on develop yet; it arrives with PR #761 together with its test
-``tests/test_executor_inflight_lock.py::test_python_holder_blocks_the_sweep_writer``.
+``test_fileshare_none_holder_blocks_python``,
+``test_python_holder_blocks_the_sweep_writer`` (the sweep's ``Update-InflightLedger``) and
+``test_non_contention_lock_error_is_raised``.
 """
 
 from __future__ import annotations

@@ -1,12 +1,14 @@
 """PR #776 gate round 1: the writer lock on its own (timeout, contention, PowerShell exclusion).
 
-The tests that need the dispatch / recovery / sweep writers live in
-``tests/test_executor_inflight_lock.py``, which arrives with PR #761.
+The sweep's own PowerShell writer is pinned here too
+(``test_python_holder_blocks_the_sweep_writer``, moved in from PR #761). The tests that need the
+Python dispatch / recovery writers live in ``tests/test_executor_inflight_lock.py``.
 """
 
 from __future__ import annotations
 
 import errno
+import json
 import os
 import shutil
 import subprocess
@@ -24,6 +26,7 @@ from spirrow_mindwire.executor_pool.inflight_lock import (
     inflight_lock,
 )
 from spirrow_mindwire.executor_pool.inflight_lock import _try_lock as il_try_lock
+from spirrow_mindwire.executor_pool.recover_verdict import CONDUCTOR_INFLIGHT_FILENAME
 from spirrow_mindwire.executor_pool.remote_dispatch_ledger import (
     RemoteDispatch,
     RemoteDispatchLedger,
@@ -192,6 +195,32 @@ def test_fileshare_none_holder_blocks_python(tmp_path: Path) -> None:
         assert proc.wait(30) == 0
     with inflight_lock(tmp_path, timeout_s=1):
         pass
+
+
+def _ps_sweep_write() -> str:
+    # Lib and ledger paths go in through the environment, not the script text (round 2, obj 3).
+    return (
+        ". $env:MW_INFLIGHT_LIB; $r = Update-InflightLedger -Path $env:MW_LOCK_PATH -NowIso "
+        "'2026-12-26T00:00:00Z' -LockTimeoutMs 300 -Mutate { param($rows) "
+        "$rows['x'] = [ordered]@{ project = 'p' } }; if ($r.ok) { exit 0 } else { exit 9 }"
+    )
+
+
+@pytest.mark.skipif(not _HAS_PWSH, reason="pwsh not installed")
+def test_python_holder_blocks_the_sweep_writer(tmp_path: Path) -> None:
+    """PR #761: the sweep's ``Update-InflightLedger`` waits for the Python writer lock."""
+    path = tmp_path / CONDUCTOR_INFLIGHT_FILENAME
+    path.write_text("{}", encoding="utf-8")
+    lib = Path(__file__).resolve().parent.parent / "deploy" / "lib" / "InflightLedger.ps1"
+    env = {**_ps_env(path), "MW_INFLIGHT_LIB": str(lib)}
+    cmd = [_PWSH, "-NoProfile", "-Command", _ps_sweep_write()]
+    with inflight_lock(tmp_path):
+        held = subprocess.run(cmd, check=False, env=env)
+    assert held.returncode == 9
+    assert path.read_text(encoding="utf-8") == "{}"
+    free = subprocess.run(cmd, check=False, env=env)
+    assert free.returncode == 0
+    assert "x" in json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_non_contention_lock_error_is_raised(

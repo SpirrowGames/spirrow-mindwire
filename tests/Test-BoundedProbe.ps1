@@ -472,7 +472,10 @@ exit 3
     # +1 for Invoke-ReferBackTickCli (T-decision-composer-prompt-v4-question-etiquette, PR #770 gate
     # round 1 objection 3): -m spirrow_mindwire.decision_request.refer_back_tick once per sweep after
     # the saves; its Launcher carries `uv run --no-sync python`; no -UvOptions.
-    Check 'forty helper call sites in the sweep script' 40 $helperCalls.Count
+    # +1 for the executor-recover gate (ADR-2026-10-09-23 4c-3b): the -Invoke scriptblock handed to
+    # Invoke-ExecutorRecoverGate once per tick before the candidate loop, run only when
+    # [executor_pool].executor_recover is on; -m spirrow_mindwire.cli executor-recover; no -UvOptions.
+    Check 'forty-one helper call sites in the sweep script' 41 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count
