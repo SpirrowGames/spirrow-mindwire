@@ -96,7 +96,7 @@ from ..decider.hook import (
     ThreadMessage,
     is_tierc_entry,
     never_retry,
-    run_proceed_veto,
+    run_proceed_veto_detail,
     run_tierc_hook,
 )
 from ..decider.questions import UNHELD_YES, HoldRef
@@ -115,7 +115,14 @@ from ..gate_admission import (
 from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
-from ..identity.claim_gate import ClaimDecision, IdentityClaimGate
+from ..identity.claim_gate import (
+    ClaimDecision,
+    HeldClaim,
+    IdentityClaimGate,
+    NoticeKind,
+    NotStartedProof,
+    held_notice_kind,
+)
 from ..identity.embodiment import blocked_embodiment, normalize_embodiment_table
 from ..identity.normalize import normalize_identity_key
 from ..lexora.hold import NaysayerBackendHeld
@@ -434,6 +441,8 @@ def _operator_fault_notice(fault: OperatorFault) -> str:
 #: abandoned, the claims still ``pending`` are reported as left open and the attempt is asked to
 #: cancel. It bounds the wait only, not the attempt's lifetime nor the process exit.
 BOARD_CLEANUP_TIMEOUT_S = 30.0
+#: Upper bound of the one R-stop re-read after a stop (msg-13890 §1).
+STOP_REREAD_TIMEOUT_S = 10.0
 
 #: Why a ``pending`` claim was reported ``cleanup_incomplete`` (msg-13038 §1): how the end
 #: attempt task ended as seen by the waiter. Written to the ``session_board.row_left_open`` log
@@ -470,6 +479,9 @@ class _CleanupSnapshot:
     claims: dict[str, SessionClaim]
     refused: frozenset[str]
     states: dict[str, _CleanupClaimState]
+    # T48 increment A2b-1b: the ``exit_confirmed`` each claim's end read, by identity. The run's
+    # own dict object, so an attempt that ends after its run never writes a later run's record.
+    exits: dict[str, bool | None]
 
 
 class ConductorDispatcher(Protocol):
@@ -1138,6 +1150,25 @@ class Conductor:
         self._identity_claim_gate = identity_claim_gate
         self._identity_claim_executor = identity_claim_executor
         self._board_claims: dict[str, SessionClaim] = {}
+        # T48 increment A1: every identity claim taken in this run, by request id, with the
+        # proof (if any) that nothing started under it. Read at run end (increment A2).
+        self._held_claims: dict[str, HeldClaim] = {}
+        # T48 increment A2b-1b: the identity each held claim was taken for (by request id), the
+        # ``exit_confirmed`` the board end read for each identity, and the notice kind of each
+        # held claim computed at run end. Read at run end (increment A2b-2). Read at e8696925 on
+        # 2026-12-28 (msg-14759 advisory 1): an identity was spawned only while it had no session,
+        # no code removed a session mid-run, and a spawn that returned no handle ended the run,
+        # so one identity took at most one claim per run and a plain dict was enough.
+        self._held_identities: dict[str, str] = {}
+        self._run_exits: dict[str, bool | None] = {}
+        self._held_claim_kinds: dict[str, NoticeKind] = {}
+        # T48 increment A2b-1a: the msg id of the last role post this run itself caused, and the
+        # head a role was last dispatched on with the identity it was dispatched to (``None`` once
+        # that dispatch's reply was looked for). Run-scoped, not round-scoped: :meth:`_begin_round`
+        # leaves them alone. Read at run end (increment A2b-2). See :meth:`_note_role_post`.
+        self._last_role_post_id: str | None = None
+        self._role_dispatch_head: str | None = None
+        self._role_dispatch_identity: str | None = None
         # Identities whose spawn was refused before start on its first attempt: no process was
         # ever started under that claim, so its row can be ended without exit evidence.
         self._board_refused: set[str] = set()
@@ -1161,6 +1192,14 @@ class Conductor:
         # a missing or stale entry means it was NOT consulted for this head — an internal fault —
         # and reads as a veto (fail-closed, Einstein msg-5228 / msg-5230).
         self._proceed_veto: tuple[str, bool, float | None] | None = None
+        # ``(head_id, matched_rule)`` of the same consult, for the R-stop row only (msg-13890 §2).
+        self._g3_matched_rule: tuple[str, str | None] | None = None
+        # The R-stop row built by ``_stop`` and written once by ``_finalize_stop_row`` after one
+        # re-read (msg-13890 §1); ``None`` when there is no row waiting.
+        self._pending_stop_row: dict[str, Any] | None = None
+        #: Re-read tasks still running after a bounded wait gave up on them; held so they are
+        #: not collected mid-flight, dropped by :meth:`_collect_stop_reread` when they end.
+        self._stop_reread_tasks: set[asyncio.Future[Any]] = set()
         # Why G3 closed carve-out ③ on the last ``_route`` (``None`` = G3 did not close it); read
         # by the guard-(i) redirect notice so the human can tell a Jev veto from an internal fault.
         self._g3_close_reason: str | None = None
@@ -1231,6 +1270,11 @@ class Conductor:
         the claimed sessions are ended as for any other stop.
         """
         sessions: dict[str, SessionHandle] = {}
+        self._last_role_post_id = None
+        self._role_dispatch_head = None
+        self._role_dispatch_identity = None
+        self._run_exits = {}
+        self._held_claim_kinds = {}
         try:
             try:
                 outcome = await self._run_rounds(sessions)
@@ -1243,6 +1287,7 @@ class Conductor:
                     y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
+            self._flush_stop_row_unread()
             try:
                 await self._end_board_sessions_after_raise(sessions)
             except BaseException as cleanup_exc:
@@ -1253,12 +1298,48 @@ class Conductor:
                     self._thread_ref.thread_id,
                     type(cleanup_exc).__name__,
                 )
+            self._record_held_claim_kinds()
             raise orig
         try:
             await self._end_board_sessions(sessions)
+            self._record_held_claim_kinds()
+            # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
+            await self._finalize_stop_row()
         finally:
+            # A board end that raises skips the re-read; the waiting row is still written, as
+            # ``stop_read_failed`` (PR #758 gate round 1 Obj 1). A no-op once finalized. Pinned by
+            # tests/test_conductor_stop_row.py::test_board_end_failure_still_writes_the_stop_row.
+            self._flush_stop_row_unread()
             self._report_unresolved_claims()
         return outcome
+
+    def _record_held_claim_kinds(self) -> None:
+        """Classify every held claim of this run once, from the board end's ``exit_confirmed``.
+
+        A claim with no identity record, no board session or no exit read is passed
+        ``exit_confirmed=None`` to :func:`held_notice_kind`. In the absence of a not-started proof
+        that gives ``EXIT_UNCONFIRMED``; a claim carrying a not-started proof gets ``NOT_STARTED``
+        (claims B and D of
+        tests/test_conductor_held_claim_kinds.py::test_kinds_by_request_id_after_normal_end).
+        Anything this raises is logged and swallowed, so on a raised run the run's own exception
+        is the one re-raised (pinned by
+        tests/test_conductor_held_claim_kinds.py::test_kind_failure_keeps_original_exception).
+        """
+        try:
+            kinds: dict[str, NoticeKind] = {}
+            for request_id, held in self._held_claims.items():
+                identity = self._held_identities.get(request_id)
+                confirmed = self._run_exits.get(identity) if identity is not None else None
+                kinds[request_id] = held_notice_kind(
+                    not_started=held.not_started, exit_confirmed=confirmed
+                )
+            self._held_claim_kinds = kinds
+        except Exception as exc:
+            logger.error(
+                "identity_claim.kinds_failed thread=%s (%s)",
+                self._thread_ref.thread_id,
+                type(exc).__name__,
+            )
 
     async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
         """The end attempt of a run whose rounds raised (D-1).
@@ -1300,7 +1381,9 @@ class Conductor:
         claims = dict(self._board_claims)
         refused = frozenset(self._board_refused)
         states = dict.fromkeys(claims, _CleanupClaimState.PENDING)
-        snapshot = _CleanupSnapshot(claims=claims, refused=refused, states=states)
+        snapshot = _CleanupSnapshot(
+            claims=claims, refused=refused, states=states, exits=self._run_exits
+        )
         coro = self._end_board_sessions(sessions, snapshot=snapshot)
         try:
             task = asyncio.create_task(coro)
@@ -1458,6 +1541,7 @@ class Conductor:
                 )
             latest = messages[-1]
             latest_msg_id = _msg_id(latest)
+            self._note_role_post(messages)
             if self._stop_ledger is not None:
                 self._stop_origin = (latest_msg_id, _content(latest))
             # No-progress guard: the role dispatched last round posted nothing new (empty reply /
@@ -3940,9 +4024,9 @@ class Conductor:
         head (Obj-20-2), not from a second copy of it. ``result`` is ``_proceed_veto`` and
         ``_g3_close_reason`` taken together (Obj-20-1); the close reason is copied only when
         :meth:`_proceed_vetoed_for` set it for that same head since the last prefetch, and is
-        ``None`` otherwise (e.g. a stop between prefetch and ``_route``). ``matched_rule`` and
-        ``should_ask_human`` stay ``None``: :func:`run_proceed_veto` returns only
-        ``(vetoed, ask_score)`` (msg-13474 §3).
+        ``None`` otherwise (e.g. a stop between prefetch and ``_route``). ``matched_rule`` is the
+        Decider result's field from :func:`run_proceed_veto_detail` for that same head
+        (msg-13890 §2).
         (``tests/test_conductor_core.py::test_g3_stop_inputs_after_prefetch`` /
         ``::test_g3_stop_inputs_without_prefetch_is_off_path`` /
         ``::test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head``.)
@@ -3961,6 +4045,11 @@ class Conductor:
             vetoed=vetoed,
             ask_score=ask_score,
             close_reason=self._g3_close_reason if self._g3_close_head == head_id else None,
+            matched_rule=(
+                self._g3_matched_rule[1]
+                if self._g3_matched_rule is not None and self._g3_matched_rule[0] == head_id
+                else None
+            ),
         )
 
     def _g3_vetoed_by_decider(self, head_msg_id: str) -> bool:
@@ -4016,6 +4105,7 @@ class Conductor:
         back via :meth:`_proceed_vetoed_for`, where a missing entry closes the door (R3').
         """
         self._proceed_veto = None
+        self._g3_matched_rule = None
         self._g3_on_path_head = None
         self._g3_close_head = None
         self._g3_prefetched_this_round = True
@@ -4036,7 +4126,7 @@ class Conductor:
         ):
             return
         self._g3_on_path_head = _msg_id(head) or None
-        vetoed, ask_score = await run_proceed_veto(
+        vetoed, ask_score, matched_rule = await run_proceed_veto_detail(
             self._decider,
             thread_id=self._thread_ref.thread_id,
             round_index=round_index,
@@ -4063,6 +4153,7 @@ class Conductor:
             logger.warning("G3 prefetch has no head msg id; carve-out ③ will close")
             return
         self._proceed_veto = (head_id, vetoed, ask_score)
+        self._g3_matched_rule = (head_id, matched_rule)
 
     def _hold_recheck(
         self,
@@ -5629,6 +5720,13 @@ class Conductor:
             )
             if not decision.may_spawn:
                 return SpawnClaimRefused(claim=None, identity_decision=decision)
+            held_claim: HeldClaim | None = None
+            if decision.request is not None:
+                held_claim = HeldClaim(decision=decision)
+                self._held_claims[decision.request.request_id] = held_claim
+                self._held_identities[decision.request.request_id] = identity
+        else:
+            held_claim = None
         board_dispatcher = self._board_dispatcher
         if (
             self._session_board is not None
@@ -5637,6 +5735,8 @@ class Conductor:
         ):
             claim = await self._session_board.claim(self._thread_ref.thread_id, identity)
             if not claim.may_spawn:
+                if held_claim is not None:
+                    held_claim.not_started = NotStartedProof.BOARD_REFUSED
                 return SpawnClaimRefused(claim=claim)
             self._board_claims[identity] = claim
             self._board_refused.discard(identity)
@@ -5657,6 +5757,9 @@ class Conductor:
                     self._stop_slot.naysayer_held = held
                 raise
             except SpawnRefusedBeforeStart as refused:
+                if attempt == 1 and held_claim is not None:
+                    # First attempt: no earlier timeout, so no process exists under this claim.
+                    held_claim.not_started = NotStartedProof.REFUSED_BEFORE_START
                 if attempt == 1 and identity in self._board_claims:
                     # No earlier attempt of this claim timed out, so no process exists under it.
                     self._board_refused.add(identity)
@@ -5746,14 +5849,21 @@ class Conductor:
             refused_set = snapshot.refused
             todo = snapshot.claims
             states: dict[str, _CleanupClaimState] | None = snapshot.states
+            exits = snapshot.exits
         else:
             refused_set = frozenset(self._board_refused)
             todo = self._board_claims
             states = None
+            exits = self._run_exits
         for identity, claim in list(todo.items()):
             try:
                 state = await self._end_board_session(
-                    board, dispatcher, sessions.get(identity), identity in refused_set, claim
+                    board,
+                    dispatcher,
+                    sessions.get(identity),
+                    identity in refused_set,
+                    claim,
+                    exits=exits,
                 )
             except Exception as exc:
                 if states is None:
@@ -5777,8 +5887,15 @@ class Conductor:
         handle: SessionHandle | None,
         refused: bool,
         claim: SessionClaim,
+        *,
+        exits: dict[str, bool | None] | None = None,
     ) -> _CleanupClaimState:
-        """One claim of :meth:`_end_board_sessions`: end its row, or report it left open."""
+        """One claim of :meth:`_end_board_sessions`: end its row, or report it left open.
+
+        The returned cleanup state is unchanged by T48 A2b-1b. Separately, the ``exit_confirmed``
+        read from the session's health (``None`` when the read raised) is written into ``exits``
+        under the claim's identity; a claim with no session writes nothing.
+        """
         identity = claim.identity
         confirmed: bool | None = None
         if handle is None:
@@ -5808,6 +5925,8 @@ class Conductor:
                     type(exc).__name__,
                     exc,
                 )
+            if exits is not None:
+                exits[identity] = confirmed
         if confirmed is not True:
             board.report_row_open(claim, ROW_OPEN_EXIT_UNCONFIRMED, confirmed)
             return _CleanupClaimState.LEFT_OPEN_UNCONFIRMED
@@ -5870,6 +5989,11 @@ class Conductor:
             forced=forced,
             forced_saveable=forced_saveable,
         )
+        # A2b-1a: once the ledger admitted the turn, its reply is looked for after this head, from
+        # this identity, at the next thread read (PR #780 gate round 1, Obj-1 / Obj-3).
+        # The identity is set only together with a head (PR #780 gate round 2 advisory).
+        self._role_dispatch_head = _msg_id(msg) or None
+        self._role_dispatch_identity = identity if self._role_dispatch_head else None
         notice = retry_notice_for(self._retry_of, role.value, rounds=rounds)
         retreat = self._pending_clone_retreat(role)
         if role is Role.IMPLEMENTER:
@@ -6442,6 +6566,34 @@ class Conductor:
         self._round_posts = set()
         self._stop_origin = None
 
+    def _note_role_post(self, messages: list[dict[str, Any]]) -> None:
+        """Record the last role post this run caused (T48 A2b-1a; msg-14694 rule 5).
+
+        Only a read that follows a role dispatch of this run looks: among the messages after the
+        head that dispatch was sent on, the last one written by the identity it was dispatched to
+        becomes :attr:`_last_role_post_id`; a post by any other participant is not this run's. A
+        read with no such message leaves the earlier id as it is, so a round without a role reply
+        keeps the previous round's id; a run that never dispatched a role keeps ``None`` and never
+        takes a post of an earlier run. A dispatch head no longer in ``messages`` records nothing.
+        Pinned by
+        tests/test_conductor_last_role_post.py::test_last_role_post_survives_a_round_without_reply,
+        ::test_run_without_role_reply_keeps_none, ::test_next_run_starts_empty,
+        ::test_last_of_several_replies_wins and ::test_post_by_another_participant_is_not_taken.
+        """
+        head = self._role_dispatch_head
+        identity = self._role_dispatch_identity
+        if head is None:
+            return
+        self._role_dispatch_head = None
+        self._role_dispatch_identity = None
+        ids = [_msg_id(m) for m in messages]
+        if head not in ids:
+            return
+        for m in reversed(messages[ids.index(head) + 1 :]):
+            if _author(m) == identity and _msg_id(m):
+                self._last_role_post_id = _msg_id(m)
+                return
+
     def _note_round_post(self, msg_id: str | None) -> None:
         """Remember that the conductor posted ``msg_id`` in this round (msg-13621 §1 (c))."""
         if msg_id:
@@ -6507,14 +6659,174 @@ class Conductor:
                 stop_reason=reason.value,
                 boundary=ledger.boundary(),
                 control=self._control_state.value,
-                s2_applied=None,
+                s2_applied=False,
                 common_exclusion_hit=None,
                 inspected=None,
                 g3=g3_reference(g3_on_path=on_path, origin_msg_id=origin_id or "", result=result),
             )
-            ledger.append(row)
+            self._pending_stop_row = row
         except Exception as exc:  # observation never gates (msg-13471 §2.3)
             logger.warning("stop ledger: row not built: %s", exc)
+
+    async def _read_thread_for_stop(
+        self,
+    ) -> tuple[list[dict[str, Any]], int | None, str | None]:
+        """One ``chatroom_get_thread`` read for the R-stop observation (msg-13890 §1).
+
+        Unlike :meth:`_fetch_messages` it leaves the thread tags and owner alone, so the re-read
+        changes no conductor state. A response whose shape cannot be established raises
+        :class:`ValueError`, so the caller records ``stop_read_failed`` rather than an inspection:
+        a non-dict envelope, ``messages`` missing or not a list, or any entry that is not a dict
+        with a string ``msg_id`` and a string ``content`` (PR #758 gate round 1 Obj 2, Einstein
+        Obj-29-2). A genuine empty list is a good read. Pinned by
+        tests/test_conductor_stop_row.py::test_malformed_reread_response_is_stop_read_failed /
+        ::test_empty_reread_list_is_a_good_read.
+        """
+        result = await self._mcp.call_tool(
+            "chatroom_get_thread",
+            {
+                "project": self._thread_ref.project_id,
+                "thread_id": self._thread_ref.thread_id,
+                "mode": "full",
+            },
+        )
+        if not isinstance(result, dict):
+            raise ValueError("re-read response is not an object")
+        raw = result.get("messages")
+        if not isinstance(raw, list):
+            raise ValueError("re-read response has no message list")
+        messages: list[dict[str, Any]] = []
+        for entry in raw:
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("msg_id"), str)
+                and isinstance(entry.get("content"), str)
+            ):
+                raise ValueError("re-read response has a malformed message entry")
+            messages.append(entry)
+        thread = result.get("thread")
+        meta = thread if isinstance(thread, dict) else {}
+        count = meta.get("msg_count")
+        last = meta.get("last_msg_id")
+        return (
+            messages,
+            count if isinstance(count, int) and not isinstance(count, bool) else None,
+            str(last) if last else None,
+        )
+
+    async def _finalize_stop_row(self) -> None:
+        """Write the R-stop row ``_stop`` left in ``_pending_stop_row``, once, after one re-read.
+
+        Observation only (Obj-28-4): the draft is taken before anything else, so it is never
+        written twice or carried into a later stop; no draft or no stop ledger → nothing is read.
+        A re-read that fails or exceeds :data:`STOP_REREAD_TIMEOUT_S` gives ``stop_read_failed``;
+        a cancel of the run writes the row the same way and is re-raised. Pinned by
+        tests/test_conductor_stop_row.py::test_stop_row_written_once_after_reread /
+        ::test_no_ledger_means_no_reread / ::test_reread_failure_writes_stop_read_failed /
+        ::test_observation_exception_is_contained /
+        ::test_cancel_during_reread_writes_row_and_reraises.
+        """
+        row, self._pending_stop_row = self._pending_stop_row, None
+        ledger = self._stop_ledger
+        if row is None or ledger is None:
+            return
+        from ..secretary_shadow.stop_ledger import (
+            OBSERVATION_FAILED,
+            STOP_READ_FAILED,
+            stop_observation,
+        )
+
+        read: tuple[list[dict[str, Any]], int | None, str | None] | None = None
+        try:
+            try:
+                read = await self._bounded_stop_reread()
+            except Exception as exc:  # includes the re-read timeout
+                logger.warning("stop ledger: re-read failed: %s", type(exc).__name__)
+                read = None
+        except asyncio.CancelledError:
+            row["observation_missing_reason"] = STOP_READ_FAILED
+            self._append_stop_row(row)
+            raise
+        try:
+            if read is None:
+                row["observation_missing_reason"] = STOP_READ_FAILED
+            else:
+                messages, count, last = read
+                row.update(
+                    stop_observation(
+                        messages,
+                        msg_count=count,
+                        last_msg_id=last,
+                        origin_msg_id=row.get("origin_msg_id"),
+                        origin_sha256=row.get("origin_sha256"),
+                        stop_msg_id=row.get("stop_msg_id"),
+                        read_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        roster=self._roster,
+                    )
+                )
+        except Exception as exc:  # observation never gates (msg-13471 §2.3)
+            logger.warning("stop ledger: observation failed: %s", exc)
+            row["observation_missing_reason"] = OBSERVATION_FAILED
+        self._append_stop_row(row)
+
+    async def _bounded_stop_reread(
+        self,
+    ) -> tuple[list[dict[str, Any]], int | None, str | None]:
+        """Run :meth:`_read_thread_for_stop` as its own task, waited on for at most
+        :data:`STOP_REREAD_TIMEOUT_S` (PR #758 gate round 1 Obj 3, Einstein Obj-29-1).
+
+        The wait does not depend on the read honouring cancellation: on timeout the task is asked
+        to cancel and :class:`TimeoutError` is raised at once, and a result the task produces
+        afterwards is never used. A cancel of the caller also asks the task to cancel and is
+        re-raised. Either way the task stays referenced in ``_stop_reread_tasks`` until it ends,
+        and its outcome is collected there. A read task that ends cancelled by itself is a failed
+        read (:class:`RuntimeError`), not a cancel of the caller. Pinned by
+        tests/test_conductor_stop_row.py::test_reread_timeout_bounds_a_slow_to_cancel_reader /
+        ::test_reread_result_after_deadline_is_not_used /
+        ::test_cancel_during_reread_writes_row_and_reraises /
+        ::test_reader_cancelling_itself_is_a_failed_read_not_a_cancel_of_run.
+        """
+        task: asyncio.Future[tuple[list[dict[str, Any]], int | None, str | None]] = (
+            asyncio.ensure_future(self._read_thread_for_stop())
+        )
+        self._stop_reread_tasks.add(task)
+        task.add_done_callback(self._collect_stop_reread)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=STOP_REREAD_TIMEOUT_S)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task not in done:
+            task.cancel()
+            raise TimeoutError(f"stop re-read exceeded {STOP_REREAD_TIMEOUT_S}s")
+        if task.cancelled():
+            raise RuntimeError("stop re-read was cancelled")
+        return task.result()
+
+    def _collect_stop_reread(self, task: asyncio.Future[Any]) -> None:
+        """Drop a finished re-read task and consume its outcome, so nothing is left unretrieved."""
+        self._stop_reread_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    def _flush_stop_row_unread(self) -> None:
+        """Write a waiting R-stop row without a re-read (the run raised): ``stop_read_failed``."""
+        row, self._pending_stop_row = self._pending_stop_row, None
+        if row is None or self._stop_ledger is None:
+            return
+        from ..secretary_shadow.stop_ledger import STOP_READ_FAILED
+
+        row["observation_missing_reason"] = STOP_READ_FAILED
+        self._append_stop_row(row)
+
+    def _append_stop_row(self, row: dict[str, Any]) -> None:
+        ledger = self._stop_ledger
+        if ledger is None:
+            return
+        try:
+            ledger.append(row)
+        except Exception as exc:  # observation never gates (msg-13471 §2.3)
+            logger.warning("stop ledger: row not written: %s", exc)
 
 
 class RelayPostFailedError(SystemExit):

@@ -55,14 +55,19 @@ def _held_repo(stop: OpenStop) -> str | None:
     return repo if sep and repo and number.isdigit() else None
 
 
-def _row(stop: OpenStop) -> dict[str, Any]:
-    return {
-        "unit": stop.unit,
-        "since": _z(stop.since),
-        "next": stop.next_token,
-        "reason": stop.reason,
-        "next_action": stop.next_action,
+def _stop_row(s: OpenStop) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "unit": s.unit,
+        "since": _z(s.since),
+        "next": s.next_token,
+        "reason": s.reason,
+        "next_action": s.next_action,
     }
+    # Optional key (msg-3854): left out when unknown or mixed, so the receiver counts it as
+    # undecidable rather than reading a guess.
+    if s.next_who is not None:
+        row["next_who"] = s.next_who.wire
+    return row
 
 
 def board_rows(stops: Sequence[OpenStop], *, now: datetime) -> list[dict[str, Any]]:
@@ -92,7 +97,7 @@ def board_rows(stops: Sequence[OpenStop], *, now: datetime) -> list[dict[str, An
     for index, stop in enumerate(stops):
         repo = _held_repo(stop)
         if repo is None:
-            rows.append(_row(stop))
+            rows.append(_stop_row(stop))
             continue
         if anchor[repo] != index:
             continue
@@ -101,15 +106,21 @@ def board_rows(stops: Sequence[OpenStop], *, now: datetime) -> list[dict[str, An
             f"#{m.unit.rpartition('#')[2]} (停止から {max((now - m.since).days, 0)} 日)"
             for m in members
         )
-        rows.append(
-            {
-                "unit": f"pr-held:{repo}",
-                "since": _z(min(m.since for m in members)),
-                "next": None,
-                "reason": f"{HELD_REASON}: {listed}",
-                "next_action": members[0].next_action,
-            }
-        )
+        row: dict[str, Any] = {
+            "unit": f"pr-held:{repo}",
+            # The anchor is the earliest member, so placement and timestamp share one choice.
+            "since": _z(stop.since),
+            "next": None,
+            "reason": f"{HELD_REASON}: {listed}",
+            "next_action": members[0].next_action,
+        }
+        # As ``_stop_row``: carried only when every member names the same mover; unknown or
+        # mixed leaves the key out. Pinned by
+        # tests/test_stall_ledger_pr_held.py::test_bundle_next_who_only_when_members_agree.
+        whos = {m.next_who for m in members}
+        if len(whos) == 1 and (who := next(iter(whos))) is not None:
+            row["next_who"] = who.wire
+        rows.append(row)
     return rows
 
 

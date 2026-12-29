@@ -239,3 +239,44 @@ def test_a_stop_with_another_cause_is_not_bundled() -> None:
         causes=("pr_no_verdict",),
     )
     assert [r["unit"] for r in board_rows([mixed], now=NOW)] == [stop.unit]
+
+
+def test_bundle_next_who_only_when_members_agree() -> None:
+    """The bundled row carries ``next_who`` only if every member names the same mover (msg-3854)."""
+    from dataclasses import replace
+
+    from spirrow_mindwire.stall_ledger.playbook import Who
+
+    a = replace(_held_stop(688, T0), next_who=Who.TAKAHITO)
+    b = replace(_held_stop(697, T0 + timedelta(days=1)), next_who=Who.TAKAHITO)
+    same = board_rows([a, b], now=NOW)
+    assert [r["unit"] for r in same] == ["pr-held:SpirrowGames/spirrow-mindwire"]
+    assert same[0]["next_who"] == "takahito"
+    assert same[0]["since"] == "2026-12-01T00:00:00Z"
+
+    mixed = board_rows([a, replace(b, next_who=Who.LOOP)], now=NOW)
+    assert "next_who" not in mixed[0]
+
+    unknown = board_rows([a, replace(b, next_who=None)], now=NOW)
+    assert "next_who" not in unknown[0]
+
+
+def test_plain_row_keeps_next_who_beside_a_bundle() -> None:
+    """Merging develop's ``_stop_row`` keeps ``next_who`` on ordinary rows next to a bundle."""
+    from dataclasses import replace
+
+    from spirrow_mindwire.stall_ledger.playbook import Who
+
+    plain = OpenStop(
+        notice_id="thread:p/T-a@x",
+        unit="thread:p/T-a",
+        since=T0,
+        next_token=None,
+        reason="r",
+        next_action="a",
+        causes=("x",),
+        next_who=Who.DIRECT,
+    )
+    rows = board_rows([plain, replace(_held_stop(688, T0), next_who=None)], now=NOW)
+    assert rows[0]["next_who"] == "direct_session"
+    assert "next_who" not in rows[1]

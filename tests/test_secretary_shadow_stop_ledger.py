@@ -37,18 +37,19 @@ def test_g3_reference_states() -> None:
     ok = g3_reference(
         g3_on_path=True,
         origin_msg_id="msg-1",
-        result=_res(close_reason="veto:0.90", matched_rule="rule_3", should_ask_human=True),
+        result=_res(close_reason="veto:0.90", matched_rule="rule_3"),
     )
     assert ok["state"] == "evaluated"
     assert ok["vetoed"] is False and ok["ask_score"] == 0.1
     assert ok["close_reason"] == "veto:0.90"
-    assert ok["matched_rule"] == "rule_3" and ok["should_ask_human"] is True
+    assert ok["matched_rule"] == "rule_3"
+    assert "should_ask_human" not in ok  # v2: ask_score is the one source (msg-13890 §2)
 
 
 def test_g3_reference_keeps_absent_decider_fields_null() -> None:
     ok = g3_reference(g3_on_path=True, origin_msg_id="msg-1", result=_res())
     assert ok["state"] == "evaluated"
-    assert ok["matched_rule"] is None and ok["should_ask_human"] is None
+    assert ok["matched_rule"] is None
 
 
 def test_g3_reference_has_same_keys_in_every_state() -> None:

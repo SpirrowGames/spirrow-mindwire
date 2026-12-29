@@ -662,33 +662,55 @@ class DeltaFacts:
     prev_is_ancestor: bool | None  # L is an ancestor of H
     lists_complete: bool  # both PR file lists and the L...H list were read whole
     range_files: frozenset[str]  # files changed in L...H
-    special_changes: tuple[str, ...]  # :func:`.interdiff.special_changes_differ`
+    special_changes: tuple[str, ...]  # :func:`.interdiff.special_changes`
+    #: compare(prev_merge_base, now_merge_base) said ``ahead``: the old merge-base is an ancestor
+    #: of the new one. ``None`` = not read (same merge-base, or the read was skipped).
+    base_advanced: bool | None = None
 
 
 def check_delta(
-    facts: DeltaFacts, *, interdiff_text: str | None, examined: frozenset[str]
+    facts: DeltaFacts,
+    *,
+    interdiff_text: str | None,
+    examined: frozenset[str],
+    interdiff_reason: str = "",
 ) -> tuple[str, str] | None:
     """``None`` when the interdiff may be judged automatically, else ``(reason, detail)``.
 
-    Same merge-base first (v6 §5): with one base M, the L-side and H-side PR diffs are M→L and
-    M→H, so the interdiff compares each touched file's L and H versions directly and nothing is
-    merged away; a file neither touched is M on both sides. A different or unread merge-base is
-    ``base_moved``. Ancestry, complete lists and ``L...H ⊆ examined`` stay as belt-and-braces
-    (v5 §5). Pinned by tests/test_final_check.py::test_delta_*.
+    Same merge-base (v6 §5): the L-side and H-side PR diffs are M→L and M→H, so the interdiff
+    compares each touched file's L and H versions directly. A moved merge-base (v13 §1) is judged
+    only when the old merge-base is an ancestor of the new one AND the interdiff was built, i.e.
+    :func:`.interdiff.build_interdiff` carried L's change onto the new base with no conflict; an
+    unread merge-base, or one that did not advance, is ``base_moved``, and a conflict is
+    ``delta_unreadable`` with the builder's detail. What makes the moved case safe is not a file
+    set check: it is that both PR file lists are complete (``lists_complete``), that the builder
+    visits every path of both lists (``examined`` is their union; a path in neither is its
+    merge-base's content in L and in H, so it carries no PR change on either side), and
+    :func:`.interdiff.special_changes`. The
+    ``L...H ⊆ examined`` check is kept for the same merge-base only, where it is belt-and-braces
+    (v5 §5); with a moved base L...H also holds the base's own changes. Pinned by
+    tests/test_final_check.py::test_delta_* .
     """
     if facts.prev_merge_base is None or facts.now_merge_base is None:
         return (R_BASE_MOVED, "merge-base unread")
-    if facts.prev_merge_base != facts.now_merge_base:
-        return (R_BASE_MOVED, f"{facts.prev_merge_base[:12]} != {facts.now_merge_base[:12]}")
+    moved = facts.prev_merge_base != facts.now_merge_base
+    if moved and facts.base_advanced is not True:
+        return (
+            R_BASE_MOVED,
+            f"{facts.prev_merge_base[:12]} != {facts.now_merge_base[:12]}"
+            " (old merge-base not shown to be an ancestor of the new one)",
+        )
     if facts.prev_is_ancestor is not True:
         return (R_DELTA_UNREADABLE, "L is not an ancestor of H")
     if not facts.lists_complete:
         return (R_DELTA_UNREADABLE, "file list incomplete")
     if interdiff_text is None:
-        return (R_DELTA_UNREADABLE, "interdiff not built")
-    missing = sorted(facts.range_files - examined)
-    if missing:
-        return (R_DELTA_UNREADABLE, f"not examined: {', '.join(missing[:5])}")
+        detail = f"interdiff not built: {interdiff_reason}" if interdiff_reason else ""
+        return (R_DELTA_UNREADABLE, detail or "interdiff not built")
+    if not moved:
+        missing = sorted(facts.range_files - examined)
+        if missing:
+            return (R_DELTA_UNREADABLE, f"not examined: {', '.join(missing[:5])}")
     if facts.special_changes:
         return (
             R_DELTA_UNREADABLE,

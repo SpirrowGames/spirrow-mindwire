@@ -144,6 +144,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="report a run of precedent snapshot failures as an operator notice",
     )
     ph.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
+    # T-secretary-guard-carveout PR-5b 2b (Bohr msg-14665 / msg-14667, Einstein round 38).
+    shadow = sub.add_parser(
+        "secretary-shadow", help="stage-S secretary shadow: offline evaluation of R-stop rows"
+    )
+    shadow_sub = shadow.add_subparsers(dest="shadow_command", required=True)
+    shadow_eval = shadow_sub.add_parser(
+        "eval", help="evaluate R-stop rows and append the results to secretary_shadow.jsonl"
+    )
+    shadow_eval.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -328,6 +337,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .hooks.install import run as run_hooks
 
         raise SystemExit(run_hooks(args))
+    if args.command == "secretary-shadow":
+        import json as _json
+
+        from .secretary_shadow.aggregate import run_eval
+
+        print(_json.dumps(run_eval(args.state_dir), ensure_ascii=False, sort_keys=True))
+        raise SystemExit(0)
     if args.command == "continue-report":
         from .conductor.continuation_ledger import report_text
         from .config import resolve_continuation_ledger_path
