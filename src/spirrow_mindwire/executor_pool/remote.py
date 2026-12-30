@@ -71,6 +71,8 @@ TERMINAL_STATES: tuple[RemoteState, ...] = ("posted", "parked")
 
 INFLIGHT_FILENAME = "executor-pool-inflight.json"
 INFLIGHT_VERSION = 1
+#: The multi-record form (design v5 §5, T-adr23-unit5-parallel-dispatch-configurable-n).
+INFLIGHT_VERSION_MULTI = 2
 
 #: The prefix of the post's idempotency key (v6 §1).
 IDEMPOTENCY_PREFIX = "remote:"
@@ -188,6 +190,37 @@ def record_problem(rec: InflightRemote) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class InflightEntry:
+    """One record of the v2 store with its slot number ``instance_id`` (``{role}-{k}``, k ≥ 1).
+
+    ``instance_id`` is kept beside :class:`InflightRemote`, not in it, so the v1 file the
+    single-record path writes stays byte-for-byte what it was (INV-0).
+    """
+
+    instance_id: str
+    record: InflightRemote
+
+
+def instance_id_problem(entry: InflightEntry) -> str | None:
+    """Why an entry's ``instance_id`` is not ``{role}-{k}`` with an integer k ≥ 1, or ``None``.
+
+    The number is not compared with the current N: a record numbered before N was lowered is
+    still a valid one (Obj-2-2). Pinned by
+    ``tests/test_executor_inflight_v2.py::test_v2_duplicates_and_bad_records_raise``.
+    """
+    iid = entry.instance_id
+    if not isinstance(iid, str):
+        return "instance_id is missing or not a string"
+    prefix = entry.record.role + "-"
+    if not iid.startswith(prefix):
+        return f"instance_id {iid!r} does not belong to role {entry.record.role!r}"
+    number = iid[len(prefix) :]
+    if not (number.isascii() and number.isdigit()) or number.startswith("0"):
+        return f"instance_id {iid!r} does not end in an integer of 1 or more"
+    return None
+
+
 class InflightStore:
     """``<state_dir>/executor-pool-inflight.json`` — written atomically before each step.
 
@@ -225,6 +258,91 @@ class InflightStore:
         if problem is not None:
             raise ValueError(f"{self.path}: malformed inflight record: {problem}")
         return loaded
+
+    # --- v2: several records, each with its ``instance_id`` (design v5 §5) -------------------
+
+    def load_all(self) -> list[InflightEntry]:
+        """Every record in flight, as entries; v1 and v2 files are both read.
+
+        The input form is checked per version first: v1 goes through :meth:`load` unchanged
+        (``null`` or one record, its own :func:`record_problem` check), and its one record is
+        read as ``instance_id = {role}-1``; v2 must carry a list. Only after both are brought to
+        the list form do the shared checks run — :func:`instance_id_problem` on every entry and
+        no duplicate ``request_id`` / ``instance_id`` / ``project`` — and any failure raises for
+        the whole file. Pinned by
+        ``tests/test_executor_inflight_v2.py::test_v1_single_record_reads_as_role_1`` and
+        ``tests/test_executor_inflight_v2.py::test_v2_duplicates_and_bad_records_raise``.
+        """
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        data = json.loads(raw)
+        version = data.get("version") if isinstance(data, dict) else None
+        if version == INFLIGHT_VERSION:
+            one = self.load()
+            entries = [] if one is None else [InflightEntry(f"{one.role}-1", one)]
+        elif version == INFLIGHT_VERSION_MULTI:
+            if "inflight" not in data or not isinstance(data["inflight"], list):
+                raise ValueError(f"{self.path}: v2 inflight record is not a list")
+            entries = [self._entry(item) for item in data["inflight"]]
+        else:
+            raise ValueError(f"{self.path}: unsupported inflight record (version not 1 or 2)")
+        for entry in entries:
+            problem = instance_id_problem(entry)
+            if problem is not None:
+                raise ValueError(f"{self.path}: malformed inflight record: {problem}")
+        columns = {
+            "request_id": [e.record.request_id for e in entries],
+            "instance_id": [e.instance_id for e in entries],
+            "project": [e.record.project for e in entries],
+        }
+        for name, values in columns.items():
+            if len(values) != len(set(values)):
+                raise ValueError(f"{self.path}: duplicate {name} in inflight records")
+        return entries
+
+    def _entry(self, item: Any) -> InflightEntry:
+        if not isinstance(item, dict) or item.get("state") not in REMOTE_STATES:
+            raise ValueError(f"{self.path}: malformed inflight record")
+        fields = dict(item)
+        instance_id = fields.pop("instance_id", None)
+        try:
+            rec = InflightRemote(**fields)
+        except TypeError as exc:
+            raise ValueError(f"{self.path}: malformed inflight record: {exc}") from exc
+        problem = record_problem(rec)
+        if problem is not None:
+            raise ValueError(f"{self.path}: malformed inflight record: {problem}")
+        return InflightEntry(instance_id, rec)
+
+    def save_all(self, entries: list[InflightEntry], max_inflight_turns: int) -> None:
+        """Write every entry, atomically, in the v1 form where it loses nothing (INV-0).
+
+        v1 is written only when ``max_inflight_turns`` is 1 and the entries are empty or one
+        entry whose ``instance_id`` is exactly ``{role}-1``: v1 has no ``instance_id`` and
+        reads back as ``{role}-1``, so anything else (``implementer-2`` left after N went from 2
+        to 1, say) stays v2 and keeps its number (Obj-2-2 / Obj-3-2). Pinned by
+        ``tests/test_executor_inflight_v2.py::test_n1_v1_form_is_byte_identical`` and
+        ``tests/test_executor_inflight_v2.py::test_shrink_keeps_instance_id_across_reload``.
+        """
+        if max_inflight_turns == 1 and (
+            not entries
+            or (len(entries) == 1 and entries[0].instance_id == f"{entries[0].record.role}-1")
+        ):
+            self.save(entries[0].record if entries else None)
+            return
+        body = {
+            "version": INFLIGHT_VERSION_MULTI,
+            "inflight": [{**asdict(e.record), "instance_id": e.instance_id} for e in entries],
+        }
+        self._write(body)
+
+    def _write(self, body: Mapping[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(body, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
 
     def save(self, rec: InflightRemote | None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -920,10 +1038,12 @@ class RemoteTurnDriver:
 __all__ = [
     "IDEMPOTENCY_PREFIX",
     "INFLIGHT_FILENAME",
+    "INFLIGHT_VERSION_MULTI",
     "REMOTE_STATES",
     "REQUEST_ID_CONFLICT",
     "TERMINAL_STATES",
     "Idle",
+    "InflightEntry",
     "InflightRemote",
     "InflightStore",
     "Pending",
@@ -941,6 +1061,7 @@ __all__ = [
     "WithdrawOutcome",
     "compose_remote_post",
     "idempotency_key",
+    "instance_id_problem",
     "new_request_id",
     "record_problem",
     "result_problem",
