@@ -18,6 +18,7 @@ from pathlib import Path
 from spirrow_mindwire.conductor.core import StopReason
 from spirrow_mindwire.conductor.head_skip import (
     CLAIM_REFUSED_STOP_REASON,
+    PERSON_TERMINAL_STOP_REASONS,
     TERMINAL_STOP_REASONS,
     Decision,
     Record,
@@ -51,7 +52,7 @@ def test_the_sweep_machine_park_list_leaves_claim_refused_out() -> None:
     body = text[text.index("function Test-MachineParkReason") :]
     body = body[: body.index("\n}") + 2]
     listed = set(re.findall(r"'([a-z_]+)'", body))
-    assert listed == set(TERMINAL_STOP_REASONS)
+    assert listed == set(TERMINAL_STOP_REASONS - PERSON_TERMINAL_STOP_REASONS)
     assert "claim_refused" not in listed
 
 

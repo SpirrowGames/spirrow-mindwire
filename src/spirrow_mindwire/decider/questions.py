@@ -131,7 +131,7 @@ TIERC_QUESTIONS_V1: tuple[TierCQuestion, ...] = (
 #   2026-09-30 以降の v2 / v3 の decide は全件 NullProvider (``NO_VERDICT_NULL``) に落ちていた。
 #
 # **何がどこにあるか (T-tierc-rules-source-in-spirrow-docs).** ルールの文言の正本は spirrow-docs
-# の ``main`` (``spirrow-mindwire/spec/tierc_rules.toml``、変更は PR と Takahito の merge) にあり、
+# の ``main`` (``docs/platform/tierc_rules.toml``、変更は PR と Takahito の merge) にあり、
 # その blob の sha256 が ``rules_sha256``、コミットが ``rules_commit`` として記録される。
 # 問いの枠の文はここ (コード) にあり、
 # ``TIERC_ESCALATION_QUESTIONS_VERSION`` に含まれる。枠の文を変えたら version を上げる。

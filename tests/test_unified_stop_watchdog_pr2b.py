@@ -18,7 +18,10 @@ from pathlib import Path
 import pytest
 from test_unified_stop_watchdog_pr2 import SWEEP, _run
 
-from spirrow_mindwire.conductor.head_skip import TERMINAL_STOP_REASONS
+from spirrow_mindwire.conductor.head_skip import (
+    PERSON_TERMINAL_STOP_REASONS,
+    TERMINAL_STOP_REASONS,
+)
 from spirrow_mindwire.stall_ledger import standing
 from spirrow_mindwire.stall_ledger.notify import NoticeState, OpenStop, plan
 from spirrow_mindwire.stall_ledger.playbook import PLAYBOOK
@@ -264,7 +267,8 @@ def test_the_ledgers_own_stop_of_that_thread_gives_way(tmp_path: Path) -> None:
 
 
 def test_the_machine_parks_are_head_skips_terminal_reasons_and_the_wrappers() -> None:
-    assert frozenset(TERMINAL_STOP_REASONS) == standing.MACHINE_PARKS
+    assert frozenset(TERMINAL_STOP_REASONS) - PERSON_TERMINAL_STOP_REASONS == standing.MACHINE_PARKS
+    assert PERSON_TERMINAL_STOP_REASONS <= TERMINAL_STOP_REASONS
     text = SWEEP.read_text(encoding="utf-8")
     body = text[text.index("function Test-MachineParkReason") :]
     body = body[: body.index("\n}\n")]

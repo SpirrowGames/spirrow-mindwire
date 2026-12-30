@@ -376,6 +376,22 @@ class ReviewOutbox:
         finally:
             lock.release({"released_at": _now()})
 
+    @asynccontextmanager
+    async def locked(self) -> AsyncIterator[None]:
+        """Hold only the outbox lock — no read, no validation of the outbox file.
+
+        For the final check's sidecar (T-pr-gate-cap-final-closure-check v5 §1, v6 §3): its
+        reads and appends happen under this same lock, briefly, so a PR's final check never
+        holds it across the model call. Raises :class:`ReviewOutboxLockedError` when the
+        bound passes, before yielding.
+        """
+        self._require_root()
+        lock = await self._acquire()
+        try:
+            yield
+        finally:
+            lock.release({"released_at": _now()})
+
     def _require_root(self) -> None:
         if not self.durable_root.is_dir():
             raise ReviewOutboxError(

@@ -14,6 +14,11 @@ or ``decision=split`` (exit 3); see :mod:`spirrow_mindwire.naysayer.pr_diff_size
 settled-disposition carve-out would close; ``--tick`` is the sweep's call and does nothing unless
 ``sweep.json``'s ``settled_close.enabled`` is true. See :mod:`spirrow_mindwire.settled_close`.
 
+``mindwire pr-ownership --pr o/r#N [--pr ...] --projects a,b`` (T-out-of-loop-develop-prs-have-no-
+merger) prints, read-only, the evidence rows of every unresolved loop thread whose latest message
+carries the PR (``confirmed`` / ``reviewing`` / ``handed_to_human`` with the relay's head) and an
+``unread`` flag; see :mod:`spirrow_mindwire.pr_ownership`.
+
 ``mindwire clone-check --repo-dir <dir>`` (T-clone-guard-pin-ignored-only-in-mindwire, design
 v2.1 D-3c, Bohr msg-6162 / msg-6164) re-judges a shared clone the sweep wrapper has parked after a
 dirty-clone exit 8. It runs exactly what the dispatcher runs before a dispatch —
@@ -49,6 +54,11 @@ by the sweep only when ``[loop].slots_root`` is set.
 D-3) prints the weekly view of implementer self-continuations, read from the continuation ledger
 (``<data_dir>/state/continuation_ledger.jsonl``) and nothing else: per thread, the admitted
 continuations, the highest ``n``, the cap hits and the clone refusals. Exit 0.
+
+``mindwire turn-eligible --project P --thread T --persona X`` (T-conductor-passes-thread-to-
+session-tools) prints whether it is ``X``'s turn on ``T``, judged by the conductor's own head
+resolution and roster; see :mod:`spirrow_mindwire.turn_eligible`. Exit 0 with the verdict JSON
+(read ``eligible``, not the exit code), exit 1 when the thread could not be read.
 """
 
 from __future__ import annotations
@@ -134,6 +144,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="report a run of precedent snapshot failures as an operator notice",
     )
     ph.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
+    # T-secretary-guard-carveout PR-5b 2b (Bohr msg-14665 / msg-14667, Einstein round 38).
+    shadow = sub.add_parser(
+        "secretary-shadow", help="stage-S secretary shadow: offline evaluation of R-stop rows"
+    )
+    shadow_sub = shadow.add_subparsers(dest="shadow_command", required=True)
+    shadow_eval = shadow_sub.add_parser(
+        "eval", help="evaluate R-stop rows and append the results to secretary_shadow.jsonl"
+    )
+    shadow_eval.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -152,6 +171,20 @@ def _build_parser() -> argparse.ArgumentParser:
     from .settled_close.__main__ import add_arguments as add_settled_close_arguments
 
     add_settled_close_arguments(settled)
+    own = sub.add_parser(
+        "pr-ownership",
+        help="which unresolved loop threads carry a PR on their latest message (read only, JSON)",
+    )
+    from .pr_ownership import add_arguments as add_pr_ownership_arguments
+
+    add_pr_ownership_arguments(own)
+    push = sub.add_parser(
+        "ownership-push",
+        help="push PR-ownership records to magickit (snapshot or single PUTs; --dry-run measures)",
+    )
+    from .ownership_push import add_arguments as add_ownership_push_arguments
+
+    add_ownership_push_arguments(push)
     drift = sub.add_parser(
         "ledger-drift",
         help="ledger_drift: where the task ledger lags merged PRs / open threads (read only)",
@@ -172,6 +205,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="mindwire.toml to read [turn.isolation] from (default: the standard location)",
     )
+    te = sub.add_parser(
+        "turn-eligible",
+        help="is it <persona>'s turn on a thread, as the conductor judges? JSON; exit 1 = no read",
+    )
+    from .turn_eligible import add_arguments as add_turn_eligible_arguments
+
+    add_turn_eligible_arguments(te)
     xt = sub.add_parser(
         "executor-tick",
         help="ADR-23 unit 4b: one executor tick (report-only in this build); no-op if unconfigured",
@@ -179,6 +219,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .executor_pool.executor_tick_cli import add_arguments as add_executor_tick_arguments
 
     add_executor_tick_arguments(xt)
+    xr = sub.add_parser(
+        "executor-recover",
+        help="ADR-23 4c-3b: exit 10 + stop-reason= line if a run may be in flight; no-op if off",
+    )
+    from .executor_pool.executor_recover_cli import add_arguments as add_executor_recover_arguments
+
+    add_executor_recover_arguments(xr)
     return parser
 
 
@@ -223,6 +270,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .settled_close.__main__ import run as run_settled_close
 
         raise SystemExit(run_settled_close(args))
+    if args.command == "pr-ownership":
+        from .pr_ownership import run as run_pr_ownership
+
+        raise SystemExit(run_pr_ownership(args))
+    if args.command == "ownership-push":
+        from .ownership_push import run as run_ownership_push
+
+        raise SystemExit(run_ownership_push(args))
     if args.command == "ledger-drift":
         from .ledger_drift.__main__ import run as run_ledger_drift
 
@@ -289,6 +344,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .hooks.install import run as run_hooks
 
         raise SystemExit(run_hooks(args))
+    if args.command == "secretary-shadow":
+        import json as _json
+
+        from .secretary_shadow.aggregate import run_eval
+
+        print(_json.dumps(run_eval(args.state_dir), ensure_ascii=False, sort_keys=True))
+        raise SystemExit(0)
     if args.command == "continue-report":
         from .conductor.continuation_ledger import report_text
         from .config import resolve_continuation_ledger_path
@@ -304,10 +366,18 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         user = load_settings(args.config).turn.isolation.user
         raise SystemExit(run_isolation_check(user, args.clone))
+    if args.command == "turn-eligible":
+        from .turn_eligible import run as run_turn_eligible
+
+        raise SystemExit(run_turn_eligible(args))
     if args.command == "executor-tick":
         from .executor_pool.executor_tick_cli import run as run_executor_tick
 
         raise SystemExit(run_executor_tick(args))
+    if args.command == "executor-recover":
+        from .executor_pool.executor_recover_cli import run as run_executor_recover
+
+        raise SystemExit(run_executor_recover(args))
     raise SystemExit(2)  # unreachable: argparse rejects anything else
 
 

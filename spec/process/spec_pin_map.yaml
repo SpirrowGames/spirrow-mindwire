@@ -22,4 +22,13 @@
 # on a clone of `repo`, and add the entry only if it passes:
 #   python -m spirrow_mindwire.spec_pin check --clone <dir> --project <p> \
 #     --thread <t> --spec-id <id> --repo <repo> --path <path>
-entries: []
+entries:
+  # spirrow-lexora/T-syntax-units-api: checked with the dry-run above on a
+  # fresh clone (origin/main 487be069968aa2a6f94e15e7f754b1bdf539203a,
+  # blob 1f0c108f132b44d86aa513686dcd65fa3bcc0206) on 2026-12-15;
+  # record and agreement: spirrow-lexora msg-1471.
+  - project: spirrow-lexora
+    thread: T-syntax-units-api
+    spec_id: SPEC-2026-12-07-syntax-units-api
+    repo: spirrow-lexora
+    path: docs/design/syntax-units-spec.md

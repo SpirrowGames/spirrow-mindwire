@@ -16,7 +16,9 @@ from dataclasses import dataclass
 
 from .review_rounds import count_round, facts_from_element, read_objection_block
 
-_OBJ_LINE_RE = re.compile(r"^\s*Obj-(\d+)-(\d+):\s*採用=(min|cut|own|as-proposed)\b", re.MULTILINE)
+_OBJ_LINE_RE = re.compile(
+    r"^\s*Obj-(\d+)-(\d+):\s*採用=(min|cut|own|as-proposed|none)\b", re.MULTILINE
+)
 _BACKEND_RE = re.compile(r"<!-- attest:.*?\bbackend=([\w.-]+)")
 _LOG_FIELD_RE = re.compile(r"\b([a-z_]+)=(\S+)")
 _LOG_COUNT_FIELDS = ("late", "late_advisory", "fix_missing", "objections_unparsed")

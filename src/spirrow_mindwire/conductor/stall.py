@@ -16,9 +16,7 @@ What is observed: **the same thread head launched :data:`STALL_THRESHOLD` times 
   A ``claim_refused`` outcome takes back its own launch's step. Only an operator's release
   request, applied by the sweep's own ``decide`` (``head_skip.operator_release``), resets it to 0
   whatever its value
-  (T-terminal-stop-clear-keeps-same-head-launch-count). Operator release is not available in
-  this release (``RELEASES_SHIPPED`` in ``scripts/head_skip_decide.py``), so for now nothing
-  resets it.
+  (T-terminal-stop-clear-keeps-same-head-launch-count).
 - The sweep passes the count and the head it launched on to the conductor
   (``--launches-same-head K --launch-head-msg-id M``). The sweep does not import the conductor and
   gets no chatroom write path. It counts, and the conductor acts.

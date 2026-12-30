@@ -16,10 +16,20 @@ error.
 from __future__ import annotations
 
 import os
+import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -482,13 +492,14 @@ class ConductorConfig(_StrictModel):
     """Identities the conductor must NOT spawn, by稼働形態 (ADR-2026-09-14-21 D-2 / D-3).
 
     ``{"Fermi": "web_ai_chat"}`` shape; the values are Prismind's ``embodiment`` enum
-    (``web_ai_chat`` / ``terminal_coding_agent`` / ``unknown``). Anything other than
+    (``web_ai_chat`` / ``terminal_coding_agent`` / ``duet_app`` / ``unknown``). Anything other than
     ``terminal_coding_agent`` means "no adapter here can start this" and a ``NEXT:`` naming it
     stops at the human instead of spawning.
 
-    The ADR's own entry (Fermi) ships as a default in
-    :data:`~spirrow_mindwire.identity.embodiment.DEFAULT_IDENTITY_EMBODIMENT` and does NOT need
-    to be repeated here — a loop host that never wrote this block still refuses to spawn Fermi.
+    The ADR's own entries (Fermi, and Noether = ``duet_app`` from
+    T-noether-duet-background-identity) ship as defaults in
+    :data:`~spirrow_mindwire.identity.embodiment.DEFAULT_IDENTITY_EMBODIMENT` and do NOT need
+    to be repeated here — a loop host that never wrote this block still refuses to spawn them.
     Entries here are merged OVER the defaults on the normalised key, so this is also how a
     shipped default would be corrected without a release — but never to
     ``terminal_coding_agent``: a shipped default mapped to the spawnable value is refused at
@@ -497,6 +508,16 @@ class ConductorConfig(_StrictModel):
     An identity named in neither is
     spawnable: the roster is already the operator's statement that a persona is driven from
     here."""
+
+    identity_claim_enabled: bool = False
+    """T48 identity exclusive claim (design v6, thread T48-identity-exclusive-claim msg-13874):
+    **reserved and ineffective in both states** (gate #759 round 2 obj 1). The production
+    builder ``loop_runner.build_identity_claim_gate`` builds no gate whatever this says, so no
+    claim tool is called and spawning is not protected by an identity claim; when True it only
+    logs a warning that identity claims stay off. It takes effect once the claim lifecycle
+    (recovery, heartbeat, notices, executor attribution) is wired. Pinned by
+    ``tests/test_identity_claim_gate.py::test_config_switch_defaults_off`` and
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``."""
 
     force_naysayer_only_on_explicit_human: bool = False
     """Cost lever: when True, the conductor forces an Obj2 naysayer consult ONLY on an explicit
@@ -600,7 +621,7 @@ class DeciderTierCSourceConfig(_StrictModel):
     """
 
     docs_clone: Path | None = None
-    docs_path: str = "spirrow-mindwire/spec/tierc_rules.toml"
+    docs_path: str = "docs/platform/tierc_rules.toml"
     fetch_min_interval_s: float = Field(default=300.0, ge=0.0)
 
 
@@ -657,6 +678,16 @@ class DeciderTierCConfig(_StrictModel):
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
     source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
+    etiquette_tier: Literal["", "light", "heavy"] = ""
+    """The Lexora tier the question-etiquette second stage runs on (T-question-etiquette-
+    obligations-and-jev, Bohr msg-12903 D-3a', msg-12907 D-3a''). Empty (the default) means the
+    second stage neither calibrates nor runs. Calibration and production read this one key; two
+    processes can still load different snapshots of it, and what keeps a calibration on one tier
+    from enabling production on another is the pass-record equality check in
+    :func:`spirrow_mindwire.decider.etiquette_guard.check_before_send` (pinned by
+    ``tests/test_etiquette_guard.py::test_each_condition_refuses``). The backend name is not
+    configurable: it is looked up in
+    :data:`spirrow_mindwire.decider.etiquette_backend.TIER_BACKENDS`."""
 
     @field_validator("rules_path")
     @classmethod
@@ -715,6 +746,13 @@ class TierCGateConfig(_StrictModel):
 
     mode: Literal["off", "enforce"] = "off"
 
+    send_tier_c: bool = False
+    """Send the structured ``tier_c`` field built from the body's control block with every post
+    (T-tierc-declaration-structured-field PR-A, Bohr msg-12094 §C). Default off: switch it on only
+    after Magickit's deploy is confirmed to accept the field and to identify the conductor's route
+    (msg-12096 Obj-2-1 (b)). Routing does not read the field in PR-A; the body stays authoritative.
+    Send records go to :func:`resolve_tier_c_send_log_path`."""
+
 
 class NaysayerGatingConfig(_StrictModel):
     """PR-review debounce knobs (cost lever) for the Tier B naysayer gate.
@@ -739,6 +777,15 @@ class NaysayerGatingConfig(_StrictModel):
     COMMENT — which routes the conductor to the human Tier-C (not back into the implementer fix
     loop) — instead of spending another Gemini review. Bounds the long re-review tail. Env:
     ``MINDWIRE_NAYSAYER_GATING__MAX_REVIEW_ROUNDS=4``."""
+
+    final_check: bool = True
+    """The post-cap final check (T-pr-gate-cap-final-closure-check, Takahito msg-12644 D-1..D-4).
+    When the cap is reached and the author pushed a new head, the naysayer judges once whether
+    the open blocking objections are fixed as their fix_min / fix_cut proposed: APPROVE, or a
+    COMMENT that hands the PR to the human (Tier-C dispute). Acts only when
+    ``max_review_rounds > 0``, ``shadow`` is false and the review outbox is wired; otherwise, and
+    when false, the cap escalation is exactly as before. Env:
+    ``MINDWIRE_NAYSAYER_GATING__FINAL_CHECK=false``."""
 
     review_max_tokens: int | None = Field(default=None, ge=1)
     """Output-token budget for the pass-1 review call (critique + VERDICT). ``None`` (the default)
@@ -810,15 +857,98 @@ class TurnIsolationConfig(_StrictModel):
     user: str | None = Field(default=None, min_length=1)
 
 
+class TurnRelayConfig(_StrictModel):
+    """``[turn.relay]`` — design W's relay report tool (T-role-sessions-relay-w).
+
+    ``enabled = false`` (the default) means the tool is not attached to any session
+    (``tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona``).
+    There is no relay credential: the tool posts over the daemon's existing Magickit connection
+    (design v0.12, msg-13933). Turning it on is the enablement HUMAN-TASK of design v0.12 (X's
+    deploy, C5, ``relay_reference_authorizers``, the two remaining checks). ``personas`` is the
+    closed set of personas the tool is offered to; widening it is a human decision (msg-13559
+    DECIDED).
+    """
+
+    enabled: bool = False
+    personas: tuple[str, ...] = ("Bohr",)
+
+
 class TurnConfig(_StrictModel):
-    """``[turn]`` — per-turn hooks: ``[turn.git]`` and ``[turn.isolation]``."""
+    """``[turn]`` — per-turn hooks: ``[turn.git]``, ``[turn.isolation]`` and ``[turn.relay]``."""
 
     git: TurnGitConfig = Field(default_factory=TurnGitConfig)
     isolation: TurnIsolationConfig = Field(default_factory=TurnIsolationConfig)
+    relay: TurnRelayConfig = Field(default_factory=TurnRelayConfig)
 
 
 EXECUTOR_CAPABILITY_WILDCARD = "*"
 """The capability only the implicit ledger may carry (ADR-2026-10-09-23 §7 (d))."""
+
+
+EXECUTOR_HTTP_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
+"""The executor names that may appear as a path segment of Magickit's report URL.
+
+A conservative hostname-style subset: it starts with a letter or digit (so ``.`` and ``..`` —
+dot segments an HTTP client would normalise away — can never match) and holds no ``/``, ``?``,
+``#``, ``%`` or space, so the name cannot change the request target. Pinned by
+``tests/test_executor_report_http.py::test_http_port_refuses_a_name_that_changes_the_url`` and
+``tests/test_executor_pool_config.py::test_executor_local_name_must_fit_the_url_with_a_magickit_url``.
+"""
+_EXECUTOR_HTTP_NAME_RE = re.compile(EXECUTOR_HTTP_NAME_PATTERN)
+
+
+def executor_name_fits_url(name: str) -> bool:
+    """True when ``name`` matches :data:`EXECUTOR_HTTP_NAME_PATTERN` in full."""
+    return _EXECUTOR_HTTP_NAME_RE.fullmatch(name) is not None
+
+
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s]*@")
+
+
+def redact_url_userinfo(text: str) -> str:
+    """``text`` with the userinfo of every ``scheme://user:pass@`` replaced by ``***``.
+
+    For diagnostics only (exception text, log lines): a password in a URL never reaches an alert.
+    Pinned by
+    ``tests/test_executor_report_http.py::test_http_port_failure_text_carries_no_url_credentials``.
+    """
+    return _URL_USERINFO_RE.sub(r"\1***@", text)
+
+
+def validate_http_root(value: str | None, *, key: str) -> str | None:
+    """``value`` when it is an absolute ``http(s)`` root an HTTP client can reach, else raise.
+
+    Parsed with :class:`httpx.URL`, the parser the HTTP adapters use, so a value it would refuse
+    at request time (e.g. a non-numeric port) is refused at load instead. On top of that parser
+    it refuses an explicit port outside ``1..65535`` (``httpx`` parses any digits), a query or a
+    fragment, and userinfo (``user:pass@``): credentials do not belong in this root, and a
+    refusal never echoes a value that contains ``@``. Pinned by
+    ``tests/test_executor_pool_config.py::test_magickit_url_must_be_a_plain_http_root``.
+    """
+    if value is None:
+        return None
+    import httpx  # local import: config stays importable without touching the HTTP stack
+
+    # A value with ``@`` may carry a password the redaction pattern does not recognise (one
+    # holding ``/``, say), so it is never echoed, nor is the parser's text about it.
+    carries_at = "@" in value
+    shown = "(value not shown: it contains '@')" if carries_at else repr(value)
+    try:
+        url = httpx.URL(value)
+        port = url.port  # a malformed port raises here or in the constructor
+    except (httpx.InvalidURL, ValueError, TypeError) as exc:
+        detail = "" if carries_at else f": {redact_url_userinfo(str(exc))}"
+        raise ValueError(f"{key} = {shown} is not a valid URL{detail}") from None
+    if url.scheme not in {"http", "https"} or not url.host:
+        raise ValueError(f"{key} = {shown} must be an absolute http(s) URL")
+    authority = value.split("://", 1)[1].split("/", 1)[0]
+    if url.userinfo or "@" in authority:
+        raise ValueError(f"{key} = {shown} must not carry userinfo (user:password@)")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{key} = {shown} has port {port}, outside 1..65535")
+    if url.query or url.fragment or "?" in value or "#" in value:
+        raise ValueError(f"{key} = {shown} must not carry a query or a fragment")
+    return value
 
 
 class ExecutorConfig(_StrictModel):
@@ -828,11 +958,17 @@ class ExecutorConfig(_StrictModel):
     the executor serves, and ``wol``. Clone paths are not here — they live in the executor's own
     local config (§2.2: "台帳は project 名しか知らない").
 
-    Unit 4a accepts ``transport = "local"`` only. A ``"remote"`` row is refused at load time
-    because 4a has no remote transport: accepting the row would leave a path on which a turn
-    selected for a remote executor flows to local instead (thread T-adr23-unit4-...,
-    Obj-1-6). Unit 4c lifts the refusal. Pinned by
-    ``tests/test_executor_pool_config.py::test_remote_row_is_refused_in_unit_4a``.
+    ``transport = "remote"`` is read since unit 4c-2. A remote row needs
+    ``[executor_pool].magickit_url`` (the executor's dynamic report is read from there), and its
+    ``projects`` must hold exactly one project — Magickit's report carries one ``free_slots`` per
+    executor, so it can only describe one project's free capacity (thread T-adr23-unit4-...,
+    msg-12450 §2 / msg-12452 §2). A remote row is dropped from
+    the ledger with a warning when it names several distinct projects
+    (:func:`spirrow_mindwire.executor_pool.ledger.build_ledger`); a row with no project at all is
+    refused at load (``projects`` has ``min_length=1``).
+    Selecting a remote executor creates no request in 4c-2: the local gate refuses that turn
+    (:mod:`spirrow_mindwire.executor_pool.local_gate`). Pinned by
+    ``tests/test_executor_pool_config.py::test_remote_row_is_read_with_a_magickit_url``.
     """
 
     transport: Literal["local", "remote"] = "local"
@@ -853,16 +989,6 @@ class ExecutorConfig(_StrictModel):
             raise ValueError("capabilities must not contain an empty string")
         return v
 
-    @field_validator("transport")
-    @classmethod
-    def _remote_not_yet(cls, v: str) -> str:
-        if v == "remote":
-            raise ValueError(
-                "transport = 'remote' is not supported yet: this build has no remote transport "
-                "(ADR-2026-10-09-23 unit 4a); a remote row would route its turns nowhere safe"
-            )
-        return v
-
 
 class ExecutorPoolConfig(_StrictModel):
     """``[executor_pool]`` — the timing knobs the executor ledger needs.
@@ -873,9 +999,32 @@ class ExecutorPoolConfig(_StrictModel):
     in code. Without ``[executors]`` they are unused (INV-0).
     """
 
-    liveness_ttl_s: float | None = Field(default=None, gt=0)
-    offline_park_after_s: float | None = Field(default=None, gt=0)
-    version_match_park_after_s: float | None = Field(default=None, gt=0)
+    # A refused ``magickit_url`` is not echoed back by pydantic (it could carry ``user:pass@``).
+    # Pinned by tests/test_executor_pool_config.py::
+    #   test_magickit_url_refusal_does_not_echo_credentials
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    liveness_ttl_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    offline_park_after_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    version_match_park_after_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    magickit_url: str | None = Field(default=None, min_length=1)
+    """Magickit's HTTP root (the part before ``/v1``), where the Conductor reads the remote
+    executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
+    unused otherwise (INV-0)."""
+    executor_recover: StrictBool = False
+    """Whether the sweep runs ``mindwire executor-recover`` before any launch (4c-3b; msg-12681
+    §3a, msg-12683 Obj-24-1). A ledger with a ``transport = "remote"`` row is refused at load
+    unless this is ``true``, so a run whose exit was never confirmed cannot be followed by a
+    launch on another machine. Pinned by tests/test_executor_pool_config.py::
+    test_remote_row_without_executor_recover_is_refused. Default off (INV-0). Strict: only the TOML
+    literals true/false, the same reading as deploy/lib/ExecutorRecoverGate.ps1 (thread msg-13988
+    advisory 1); pinned by tests/test_executor_pool_config.py::
+    test_executor_recover_reads_like_the_sweep."""
+
+    @field_validator("magickit_url")
+    @classmethod
+    def _magickit_url_is_http_root(cls, v: str | None) -> str | None:
+        return validate_http_root(v, key="[executor_pool].magickit_url")
 
 
 class ExecutorLocalConfig(_StrictModel):
@@ -897,8 +1046,32 @@ class ExecutorLocalConfig(_StrictModel):
     nothing (INV-0).
     """
 
+    # Same as ExecutorPoolConfig: a refused ``magickit_url`` is not echoed back. Pinned by
+    # tests/test_executor_pool_config.py::test_magickit_url_refusal_does_not_echo_credentials
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
     name: str = Field(min_length=1)
     projects: dict[str, str] = Field(min_length=1)
+    magickit_url: str | None = Field(default=None, min_length=1)
+    """Magickit's HTTP root (the part before ``/v1``) the dynamic report is sent to. Absent (the
+    default) keeps the report on stdout exactly as in unit 4b (INV-0); set, the report goes to
+    ``PUT /v1/executor-pool/executors/<name>/report`` and ``projects`` must then hold exactly one
+    project (:class:`spirrow_mindwire.executor_pool.report_http.HttpReportPort`)."""
+
+    @field_validator("magickit_url")
+    @classmethod
+    def _magickit_url_is_http_root(cls, v: str | None) -> str | None:
+        return validate_http_root(v, key="[executor_local].magickit_url")
+
+    @model_validator(mode="after")
+    def _name_fits_the_report_url(self) -> Self:
+        if self.magickit_url is not None and not executor_name_fits_url(self.name):
+            raise ValueError(
+                f"[executor_local].name = {self.name!r} cannot be sent to Magickit: with "
+                f"magickit_url set the name must match {EXECUTOR_HTTP_NAME_PATTERN} (it is a "
+                "path segment of the report URL)"
+            )
+        return self
 
     @field_validator("projects")
     @classmethod
@@ -1043,6 +1216,18 @@ class MindwireSettings(BaseSettings):
                 f"[executors] is set, so [executor_pool] must set {missing}: these are open "
                 "numbers of ADR-2026-10-09-23 §5 and have no built-in default"
             )
+        remotes = [n for n, e in self.executors.items() if e.transport == "remote"]
+        if remotes and pool.magickit_url is None:
+            raise ValueError(
+                f"[executors] has transport='remote' rows {remotes}, so "
+                "[executor_pool].magickit_url must be set: their reports are read from Magickit"
+            )
+        if remotes and not pool.executor_recover:
+            # No setting value is echoed (msg-12683 Obj-24-1): only the rule and the key.
+            raise ValueError(
+                "[executors] has a transport='remote' row, so [executor_pool].executor_recover "
+                "must be true: a remote run whose exit was not confirmed must hold every launch"
+            )
         return self
 
     @field_validator("schema_version")
@@ -1065,6 +1250,16 @@ def resolve_tier_c_decisions_log_path(settings: MindwireSettings) -> Path:
     """``<data_dir>/state/tier_c_decisions_log.jsonl`` — the enforced gate's log and RETRY store,
     and the §2.6 decision log the conductor writes ``DECIDED:`` / ``DEFERRED:`` lines to (U4a)."""
     return settings.paths.data_dir / "state" / TIER_C_DECISIONS_LOG_FILENAME
+
+
+TIER_C_SEND_LOG_FILENAME = "tier_c_send_log.jsonl"
+"""The gateway's msg_id-keyed ``tier_c`` send records (T-tierc-declaration-structured-field)."""
+
+
+def resolve_tier_c_send_log_path(settings: MindwireSettings) -> Path:
+    """``<data_dir>/state/tier_c_send_log.jsonl`` — one row per successful post whose control
+    block said something about Tier-C: ``sent`` / ``flag_off`` / ``field_skipped:<reason>``."""
+    return settings.paths.data_dir / "state" / TIER_C_SEND_LOG_FILENAME
 
 
 CONTINUATION_LEDGER_FILENAME = "continuation_ledger.jsonl"
@@ -1170,7 +1365,7 @@ def load_settings(config_path: Path | None = None) -> MindwireSettings:
     resolved_path = config_path if config_path is not None else _default_config_path()
 
     if not resolved_path.is_file():
-        return MindwireSettings()
+        return _settings_without_url_credentials(MindwireSettings)
 
     toml_path = resolved_path
 
@@ -1195,7 +1390,34 @@ def load_settings(config_path: Path | None = None) -> MindwireSettings:
                 file_secret_settings,
             )
 
-    return _ScopedSettings()
+    return _settings_without_url_credentials(_ScopedSettings)
+
+
+def _settings_without_url_credentials(factory: Callable[[], MindwireSettings]) -> MindwireSettings:
+    """``factory()``, but a refusal whose input may hold a URL credential echoes no input.
+
+    pydantic echoes a refused field's input in the error text, abbreviated when it is long, and
+    the sub-models' own ``hide_input_in_errors`` does not reach a load through
+    :class:`MindwireSettings`. Redacting that text is not enough: the abbreviation can drop the
+    ``@`` that ends ``scheme://user:pass@`` and leave the password where no pattern recognises it.
+    So the decision is made on the *full* inputs (``exc.errors()`` does not abbreviate): when any
+    of them contains ``@``, the error is re-raised as a plain :class:`ValueError` listing only each
+    error's location and (redacted) message, with no input at all. Every other error is raised
+    unchanged. Pinned by ``tests/test_executor_pool_config.py::`` tests
+    ``test_magickit_url_refusal_through_load_does_not_echo_credentials`` and
+    ``test_long_credential_url_refusal_through_load_echoes_no_password``.
+    """
+    try:
+        return factory()
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False)
+        if not any("@" in repr(err.get("input")) for err in errors):
+            raise
+        lines = [f"{len(errors)} validation error(s) for {exc.title} (input not shown)"]
+        for err in errors:
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            lines.append(f"{loc}\n  {redact_url_userinfo(str(err.get('msg', '')))}")
+        raise ValueError("\n".join(lines)) from None
 
 
 __all__ = [

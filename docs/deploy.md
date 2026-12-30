@@ -114,6 +114,9 @@ Set by `deploy/run-conductor.ps1`; secrets must be supplied externally.
 | `MINDWIRE_NOTIFY_DISCORD_WEBHOOK` | **YES** | Discord webhook the sweep posts human-handoff alerts to (see *Human-handoff notifications*). Read from the **User** env scope by the wrapper, so set it with `[Environment]::SetEnvironmentVariable(...,'User')`, not a session variable. Unset = notifications silently skipped |
 | `MINDWIRE_NOTIFY_PROXY` | no | proxy used for the webhook POST (default `http://127.0.0.1:3128`) |
 | `MINDWIRE_WIP_GC` | no | WIP leftover cleanup mode: `off` / `shadow` / `on`. Unset or any other value is `shadow`. Read by `scripts/wip_gc.py` from the sweep's environment: set it with `[Environment]::SetEnvironmentVariable('MINDWIRE_WIP_GC','on','User')`; each scheduled tick is a new process and picks it up. See *WIP leftover cleanup (wip_gc)* |
+| `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK` | no | `on` makes the sweep send the decision-material PUT on an `operator_work_to_human` stop (`head_msg_id`, `parked_lane=operator_work`, the `HUMAN-TASK:` text as `operator_task`), and send `precedents_hash` on every material PUT when the head's marker carries one in magickit's `pv1:` form. Unset or any other value is off, and off sends exactly what was sent before (T-discretion-precedents-inject-into-role-turns PR-3). Turn it on only after magickit's A-6 / B-6 receiving side is deployed; check `deploy_history` first. The marker carries a `pv1:` set hash only on turns whose precedents were read from magickit (`MINDWIRE_PRECEDENTS_FETCH=on`, PR-4); those are sent (`precedents_hash=sent`). An older marker with mindwire's bare 64-hex hash is still read but logs `precedents_hash=withheld (local: ...)` and stays off the PUT (pinned by `tests/test_operator_material.py::test_real_pv1_marker_end_to_end_both_paths_sent` and `::test_old_bare_marker_end_to_end_both_paths_withheld_locally`). Set it in the User scope like `MINDWIRE_WIP_GC` |
+| `MINDWIRE_PRECEDENTS_FETCH` | no | `on` makes the conductor read the project's active precedents from magickit's `precedents_active` (over the daemon's own magickit MCP client, never a role's) at the start of every dispatched turn and inject them (T-discretion-precedents-inject-into-role-turns PR-4). Unset or any other value is off: every turn logs `state=no_source` and the prompt carries no precedents block, exactly as before. A read that fails, times out (15 s), fails the check, or whose `pv1:` hash differs from the one mindwire recomputes with magickit's B-5 formula drops the whole set for that turn (`unavailable` / `invalid` / `hash_mismatch` in `precedents_fetch_log.jsonl`); the previous turn's set is never reused. Turn it on only after checking in `deploy_history` that magickit production contains B1 (#172) and B2 (#176). It does not by itself send `precedents_hash` on the decision-material PUT (requirement 8): that also needs `MINDWIRE_MATERIAL_PUT_OPERATOR_WORK=on` above. |
+| `MINDWIRE_PRECEDENT_USAGES_SEND` | no | `on` makes every conductor run, after the run and inside its budget, send the `PRECEDENT: <id>@v<n>` citations of proposer and implementer decision lines from `tier_c_decisions_log.jsonl` to magickit's `POST /v1/precedents/usages` (B-7) at `MINDWIRE_DECISION_DASHBOARD_URL` (T-discretion-precedents-inject-into-role-turns PR-4, requirement 5). Unset or any other value is off and nothing is read or sent. How far the log has been sent is kept in `precedent_usages_cursor.json` next to the log; a 2xx (`replayed` included) moves past a record, a 400 / 409 skips only that record, and 401 / 403 / 429 / 5xx or a transport error leaves it to be sent next run. Rows written before PR-4 carry no `project` and are never sent. Turn it on only after checking in `deploy_history` that magickit production contains B2 (#176). |
 
 ## Config
 
@@ -220,6 +223,8 @@ unset preserves the prior behavior. See `deploy/mindwire.toml.example` for the i
   `skip_if_head_unchanged` reuses the prior verdict when the head SHA has not moved since the
   naysayer's last review; `max_review_rounds` (0 = off) caps re-reviews per PR and escalates to the
   human (a `COMMENT`) instead of re-billing a full Gemini review.
+  `final_check` (default `true`) runs the post-cap final check before that escalation — see
+  [PR gate final check](pr-gate-final-check.md).
 
 Enable in a dev run first and compare `forced_naysayer_turns` (logged at conductor finish) and the
 per-PR naysayer review counts against the baseline before flipping them on for the standing daemon.
@@ -441,7 +446,7 @@ Three rules are load-bearing:
 ### Tier-C rules (six articles) — read from spirrow-docs
 
 T-tierc-rules-source-in-spirrow-docs (Fermi msg-11806 D-1…D-6, Bohr msg-11809 rev.2, Einstein
-msg-11810). The canonical text of the six articles is `spirrow-mindwire/spec/tierc_rules.toml` on
+msg-11810). The canonical text of the six articles is `docs/platform/tierc_rules.toml` on
 spirrow-docs `main`. It changes only through a spirrow-docs PR that Takahito merges. The conductor
 no longer has a local rules file: `<data_dir>/config/tierc_rules.toml`, `[decider.tierc].rules_path`,
 the packaged template and `mindwire init-config tierc-rules` are gone.
@@ -460,7 +465,18 @@ How the conductor reads it, for **every** Jev judgement (no restart needed after
    log has `ERROR tierc rules unavailable: …`. There is no fallback to an earlier version.
 
 At startup the clone must exist and resolve `origin/main` **even when Magickit answers**, and one
-valid version must load; otherwise the conductor refuses to start. A `rules_path` left in
+valid version must load; otherwise the conductor refuses to start. A failed fetch does not by itself
+stop it: when the clone's last fetched `origin/main` still holds a valid rules file, the conductor
+runs on that cached version and every judgement says `fetch 失敗、コミット <sha> で判定`
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_fetch_failure_reads_stale_with_note`).
+If that line shows up, check the executor's SSH setup (the `Host` entry, the key, the proxy) as the
+user the conductor runs as. Startup is refused, among other cases, when the clone is missing
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_missing_clone_refuses_even_when_magickit_answers`)
+or its `origin/main` holds an unparsable rules file
+(`tests/test_tierc_rules_wiring.py::TestBuildDecider::test_broken_main_at_start_refuses`). An
+`origin/main` with no rules file at all is a read error of the clone
+(`tests/test_tierc_rules_source.py::TestCloneFallback::test_missing_file_on_main_raises`), so an
+existing clone is not on its own a usable cached version. A `rules_path` left in
 `mindwire.toml` also refuses startup (the settings do not load). A leftover
 `<data_dir>/config/tierc_rules.toml` is not read; the conductor says so once at startup.
 
@@ -474,10 +490,48 @@ its rules tokens with `rules_commit=<sha> rules_origin=judged|fetched`.
 **Setup on each executor** (once; D-5):
 
 1. Register a **read-only** deploy key for spirrow-docs and place its private key on the executor
-   (no write access). Point the clone's SSH at it.
+   (no write access). Point the clone's SSH at it with a `Host` entry in the executor user's
+   `~/.ssh/config`.
+   - **Egress through the proxy.** Where the executor reaches the internet only through Squid,
+     `github.com:22` is refused (firewall and Squid alike; observed on {{HOST_LOOP}}, msg-12485 §3; see [[platform:infra-registry]]).
+     Use GitHub's SSH-over-HTTPS-port route through Squid instead, which Squid already allows
+     (`CONNECT ssh.github.com:443`); nothing is added to the allow-list and Squid is not bypassed:
+
+     ```
+     Host github-spirrow-docs-ro
+       HostName ssh.github.com
+       Port 443
+       HostKeyAlias github.com
+       User git
+       IdentityFile ~/.ssh/<read-only key>
+       IdentitiesOnly yes
+       ProxyCommand "C:/Program Files/Git/mingw64/bin/connect.exe" -H <squid host:port> %h %p
+     ```
+
+     `HostKeyAlias github.com` makes `known_hosts` record the key under `github.com`. The clone URL
+     is then `git@github-spirrow-docs-ro:SpirrowGames/spirrow-docs.git`.
+   - **Check the host key before trusting it**, and collect it without authenticating
+     (`ssh-keyscan` cannot use the proxy):
+     1. `ssh -o BatchMode=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o UserKnownHostsFile=<tmp> -o StrictHostKeyChecking=accept-new -T github-spirrow-docs-ro`
+        — the authentication failure here is expected; only the host key is wanted. Every
+        authentication method is off and `BatchMode=yes` forbids any prompt, so nothing (no key
+        signature, no password, no keyboard-interactive answer) is offered to a host whose key has
+        not been checked yet.
+     2. `ssh-keygen -lf <tmp>` and compare the ED25519 fingerprint with GitHub's published one
+        (docs.github.com "GitHub's SSH key fingerprints" and `ssh_key_fingerprints.SHA256_ED25519`
+        in `https://api.github.com/meta`). If they differ, stop and report.
+     3. Only when they match, append the line to `~/.ssh/known_hosts`, delete `<tmp>`, then
+        authenticate normally: `ssh -o BatchMode=yes -T github-spirrow-docs-ro` answers
+        `Hi SpirrowGames/spirrow-docs! You've successfully authenticated, …`. That command exits
+        with status 1 even on success, because GitHub offers no shell; the greeting, not the exit
+        status, is the success signal.
 2. `git clone --no-checkout <spirrow-docs SSH URL> <data_dir>/spirrow-docs-ro`
-3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present.
-4. Order: the spirrow-docs PR that adds `spirrow-mindwire/spec/tierc_rules.toml` must be merged
+3. Remove `rules_path` from `[decider.tierc]` in `mindwire.toml`, if present. Also check
+   `[decider.tierc.source].docs_path`: if it is set to the earlier default
+   `spirrow-mindwire/spec/tierc_rules.toml`, remove it (or set it to
+   `docs/platform/tierc_rules.toml`). An override is kept across the upgrade, and the old path
+   is not where the file lives on spirrow-docs: the same outcome as step 4.
+4. Order: the spirrow-docs PR that adds `docs/platform/tierc_rules.toml` must be merged
    **before** this code is deployed. If it is not, the clone has no file and the conductor refuses
    to start. That is safe, but it does not run.
 5. Restart the conductor and check its startup log for
@@ -766,6 +820,29 @@ launched for 2.5h without any alert. Two things were added (`deploy/lib/PreLoopB
   the thread from the heads, so it is treated as unknown and launched. If a step returns nothing
   usable (timeout, crash), it may have posted somewhere, so the heads are read once more.
 
+#### Role-lane alternation (T-role-lane-starves-under-one-launch-per-tick)
+
+decide puts `turn_class` on every verdict: `short` only for a LAUNCH whose head is a MERGE-SELF
+relay (the column-zero `MERGE-SELF:` line) naming a persona, `normal` for everything else
+(`src/spirrow_mindwire/conductor/turn_class.py`). On a head-cache hit the class comes from the
+head_skip record's `last_observed_merge_self` for that same head. Inside the role lane only, the
+order alternates on one saved value, `last_served_role_class` in `state\role-class.json`:
+`short` → normal first, `normal` → short first, missing or unreadable → the order as before. A
+role-lane run that did work (`rounds > 0`) rewrites it to its class. A zero-round role-lane run of
+the class that went first this tick also rewrites it to its class, so that class yields first place
+on the next tick (otherwise a preferred candidate that spends the budget for zero rounds every tick
+would keep first place forever). Nothing else rewrites it. Admission, the gate-before-role rule, the
+post-run break and the one worked role turn per tick are unchanged. There is no unconditional
+alternation: the same class may go first on two ticks in a row (for example when the first-going
+class yields and a run of the other class then works in the same tick, `tests/Test-SweepFairness.ps1`
+"(iii'')"). Worked ticks alternate only while saves succeed and are read back, both classes keep a
+workable candidate and no first-going run ends with zero rounds; a zero-round yield of one class may
+sit between two worked ticks of the other, and the yield is what keeps a budget-spending zero-round
+candidate from holding first place forever (`tests/Test-SweepFairness.ps1` "starvation"). A failed save is logged as
+`sweep.role_class_state.write_failed` and the tick goes on; until the next save succeeds the
+alternation is not guaranteed. Every tick logs one line:
+`role-class: state=… worked=… short_launched=… short_duration_gt_600s=… oldest_wait short=… normal=…`.
+
 ### Why the sweep is cheap enough to run on a short interval
 
 Launching the conductor is not uniformly cheap:
@@ -866,7 +943,7 @@ tick launches it. The same edit rule applies to every terminal stop reason.
 | `<data_dir>/logs/conductor-YYYY-MM-DD.log` | sweep log. Detail is buffered and only committed when a tick actually does something — an idle tick collapses to one line, which is what keeps a minute-scale cadence readable |
 | `<data_dir>/logs/clock-YYYY-MM-DD.log` | clock-sync log |
 | `<data_dir>/state/head_skip.json` | per-thread head-skip predicate record (nomination-target, launch attempts, cached observation) — the skip decision above. Single writer: `scripts/head_skip_decide.py`; atomic replace |
-| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). Nothing is written there in this release: `request-release` refuses and `decide` applies none. `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`) or `rejected/` (with `rejection_reason`, and `raw` when the file was not a JSON object). Never delete `applied/` |
+| `<data_dir>/state/head_skip-release-requests/{pending,applied,rejected}/<request_id>.json` | operator release requests for a terminal park (T-terminal-stop-clear-keeps-same-head-launch-count; see *Releasing a park by hand* below). `pending/` is written only by `head_skip_decide.py --mode request-release` (one file per request, never `head_skip.json`); the sweep's `decide` moves each to `applied/` (the audit record: actor, reason, `requested_at`, `applied_at`, `prior_record`, `prior_release_request_id`, `request_sha256`) or `rejected/` (with `rejection_reason`, `request_sha256`, and `raw` when the file was not a JSON object). One outcome per id, never written over. Never delete `applied/` |
 | `<data_dir>/state/notified.json` | last alert fired per thread, for de-duplication |
 | `<data_dir>/state/quarantine.json` | quarantined threads — one entry per `project/thread_id`; see *Quarantine and daily digest* |
 | `<data_dir>/state/quarantine-history.json` | append-only clear log; every `Clear-Quarantine` writes its `-Reason` here |
@@ -1004,8 +1081,17 @@ wrong acknowledgement. Clear rows only inside this stop → check → edit → r
    ```
 4. **Resume.** Re-enable the task: `$t | Enable-ScheduledTask | Out-Null`.
 
-Do not delete the file while a project might have an orphaned conductor: a missing file is
-re-created with the `*` sentinel, so deleting it clears nothing and only discards the rows.
+With `[executor_pool].executor_recover = true` (ADR-2026-10-09-23 4c-3b), every launch — local or remote, every project — stops until the row or `*` marker is removed (log line `executor-recover-stop reason=...`).
+A remote run also has an entry in `state/remote-dispatch-ledger.json`, and that entry alone keeps
+launches stopped (`reason=inflight-row`) even when `conductor-inflight.json` is already `{}` — a
+dispatch interrupted after its ledger write. Recovery clears both once Magickit reports the request
+done with the claim token; to clear it by hand, remove that run's entry from `dispatches`. A ledger
+that cannot be read or has the wrong shape is `reason=remote-ledger-unreadable`: fix the file by
+hand, never delete it while a remote run may be outstanding.
+
+Do not delete `state/conductor-inflight.json` while a project might have an orphaned conductor: a
+missing `conductor-inflight.json` is re-created with the `*` sentinel, so deleting it clears
+nothing and only discards the rows.
 
 **One-time step after deploying this change.** Every tick starts by creating a missing file with the
 `*` (`absent`) sentinel, before it looks at any candidate — so the first tick after the deploy
@@ -1501,11 +1587,6 @@ on a duplicate, `claim_holder=<uuid of the other row>`.
 
 ### Releasing a park by hand (T-terminal-stop-clear-keeps-same-head-launch-count)
 
-**Not available in this release.** `--mode request-release` refuses every request (exit 2, nothing
-written) and the sweep's `decide` applies none, until the follow-up PR to
-SpirrowGames/spirrow-mindwire#701 lands. Until then a terminal park cannot be released this way;
-the rest of this section describes the mechanism that PR turns on.
-
 When the cause of a park has been removed outside the thread (2026-12-09: a duplicate session
 board row), do **not** run `--mode commit-terminal` by hand and do not edit `head_skip.json`: it
 has one writer, the sweep, and a hand-run commit-terminal also kept `launches_same_head`, so the
@@ -1536,19 +1617,73 @@ uv run python scripts/head_skip_decide.py --state-file <data_dir>/state/head_ski
   decoder's limits: very deep nesting, an integer with thousands of digits), goes to `rejected/`.
   One that cannot be opened or read (a lock, a permission error) stays in `pending/` and is read
   again on the next tick.
+- **While any pending file cannot be identified, no release is applied to any thread.** A file
+  that cannot be read, or whose reading or judging raised before its `thread_id` was known, could
+  be an earlier request for any thread, and applying a later one would let it jump the queue. So
+  for that tick the sweep applies no new release at all; it still completes audits from journals,
+  writes rejections and removes settled files, and prints one stderr line naming the files. The
+  cost: a file that stays unreadable blocks every release until you fix or move it. It shows in
+  `--mode list-releases` (as `unreadable`) and on stderr.
 - A bad file never stops the sweep. If reading or judging one request file raises anything else,
-  that file stays in `pending/`, one stderr line names it and the exception type, its thread is
-  not released this tick, and every other file and thread is handled as usual.
+  that file stays in `pending/` and one stderr line names it and the exception type. If its
+  `thread_id` is known, only that thread is not released this tick; if not, the rule above
+  applies. Every other file and thread is handled as usual.
 - A release counts as audited only when `applied/<request_id>.json` is a JSON object matching
   the record's journal. An empty, broken or foreign file there does not count: `decide` rewrites
   it from the journal (exit 1 if it cannot), and `commit-launch` keeps refusing until it does.
-- A pending file whose id already has an outcome file is removed only when that file is a
-  complete disposition of the same request: it repeats `request_id`, `thread_id`, `project`,
-  `actor`, `reason`, `requested_at` and `expect_head_msg_id` exactly, and, under `applied/`, has
-  ISO `applied_at` / `audit_written_at` and an object `prior_record`; under `rejected/`, ISO
-  `rejected_at` and a non-blank `rejection_reason`. Anything less (a matching id alone, a
-  `raw`-only rejection, a conflicting `actor`) leaves the pending file and the thread alone, with
-  a stderr line; resolve it by hand.
+  That rewrite is the only time an outcome file is written over.
+- Each id gets one outcome, never written over. A pending file whose id already has a file in
+  `applied/` or `rejected/` is never judged again (not rejected, not applied); the sweep only
+  tries to remove it, as below.
+- Every outcome records `request_sha256`, the hash of the pending file's bytes it was decided on.
+  A pending file is removed only when its current bytes have that hash and its one outcome is
+  complete for them. For a valid request that means the outcome repeats `request_id`,
+  `thread_id`, `project`, `actor`, `reason`, `requested_at` and `expect_head_msg_id` exactly, and,
+  under `applied/`, has ISO `applied_at` / `audit_written_at` and an object `prior_record`; under
+  `rejected/`, ISO `rejected_at` and a non-blank `rejection_reason`. For an invalid request it is a
+  rejection repeating the request's fields; for a malformed file, a rejection holding `raw`.
+  Anything less (a matching id alone, an outcome in both directories, a pending file edited after
+  its outcome was written, even by one added field) leaves the pending file where it is, with a
+  stderr line, and that thread is not released while it stays; resolve it by hand.
+- **A journal next to a rejection is not reconciled.** If a thread's `release_journal` names a
+  request id that also has a file in `rejected/` (only possible by hand: a file created or
+  restored there), the sweep writes no `applied/` file for it, keeps the journal, leaves every
+  file for that id as it is (the pending file too), applies no new release to that thread, and
+  prints `release <id>: journal and rejection both present; not reconciled` on every tick. While
+  `applied/<id>.json` is missing or incomplete `commit-launch` keeps refusing the thread; if it is
+  complete, the release was applied and audited and the thread may launch. Recover by hand:
+  remove the stray `rejected/<id>.json` (the sweep then completes the audit from the journal).
+  The sweep does not write such a rejection itself: a pending file whose id a saved journal names
+  is never judged or rejected, whatever its bytes. It is settled only once the journal's own audit
+  is complete, and only if its bytes are the ones that audit records; otherwise it stays, with a
+  stderr line. A rejection put there by hand is noticed at two points only: when decide starts
+  (step 1 writes no audit, decide exits 0, and `commit-launch` refuses while the audit is missing),
+  and when decide starts writing the audits of releases it has just applied (no audit for that
+  id, decide exits 1). A rejection created between one of those points and an audit write is not
+  noticed. **So create, copy or restore files in `applied/` or `rejected/` only while the sweep is
+  stopped.** An unreadable pending file still holds every new release (INV-R3), even when its id
+  is in such a conflict.
+- **How requests are written (INV-W).** Supported: submit with `--mode request-release`; withdraw
+  a request by deleting its `pending/<id>.json`; resubmit with `--mode request-release`, which
+  always gets a new id. `request-release` makes the id itself (`secrets.token_hex(16)`, 128 bits
+  from the OS random source) and refuses (exit 2, nothing written) a payload that carries a
+  `request_id`, or an id already present in `pending/`, `applied/` or `rejected/`. It writes the
+  whole request to `pending/.<id>.tmp`, closes it, and publishes it with `os.link` to
+  `pending/<id>.json`, which never replaces an existing file; the sweep never reads the `.tmp`
+  name. A successful link is the commit point: before it, any failure exits 2 with "request not
+  published" and nothing is queued (retrying is safe); after it, the command prints the request
+  and exits 0 even if removing the `.tmp` file then fails (one stderr warning). **Unsupported:**
+  creating, copying, restoring or editing a file in `pending/` by hand, and deleting
+  `pending/.*.tmp` files while the sweep or any `request-release` is running.
+- **Leftover `pending/.*.tmp` files** (a crash, or a failed post-link cleanup) are harmless and
+  ignored. Delete them only as offline maintenance, with the sweep and every `request-release`
+  stopped.
+- **The id is assumed never to repeat.** The existence check catches a new id equal to a name
+  still in `pending/`, `applied/` or `rejected/`; a collision with a withdrawn id is not detected.
+  At 128 random bits that risk is negligible and accepted; no record of withdrawn ids is kept.
+  Under that assumption, and with `.tmp` files cleaned only offline, no supported operation
+  republishes a settled or withdrawn name, so the bytes the sweep checked before removing a pending
+  file are the bytes it removes.
 - `--mode list-releases` prints pending / applied / rejected, read-only; an unreadable or
   malformed file is listed as such instead of failing the command, and it always exits 0.
 

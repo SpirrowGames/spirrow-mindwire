@@ -1,0 +1,323 @@
+{
+ "_about": "Shared tier_c schema cases (T-tierc-declaration-structured-field, msg-12098 §E-14a). mindwire's validate_tier_c_field and Magickit's chatroom_post_message validation must return the same verdict for every case. FIELD_TEXT_MAX_CHARS = 65536. A value {\"$fill\": {\"prefix\": P, \"char\": C, \"length_delta\": D}} stands for the string P + C repeated so that its total length is max_chars + D.",
+ "max_chars": 65536,
+ "cases": [
+  {
+   "name": "declared_security_with_basis",
+   "value": {
+    "v": 1,
+    "labels": [
+     "security"
+    ],
+    "ask": "may I widen X?",
+    "security_basis": {
+     "mode": "widen",
+     "text": "egress to api.x all hosts"
+    }
+   },
+   "valid": true
+  },
+  {
+   "name": "checked_none",
+   "value": {
+    "v": 1,
+    "labels": [],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": true
+  },
+  {
+   "name": "other_reason",
+   "value": {
+    "v": 1,
+    "labels": [
+     "other:Novel Thing"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": true
+  },
+  {
+   "name": "unsure_keeps_question_mark",
+   "value": {
+    "v": 1,
+    "labels": [
+     "unsure:goal?"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": true
+  },
+  {
+   "name": "label_at_limit",
+   "value": {
+    "v": 1,
+    "labels": [
+     {
+      "$fill": {
+       "prefix": "other:",
+       "char": "a",
+       "length_delta": 0
+      }
+     }
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": true
+  },
+  {
+   "name": "label_over_limit",
+   "value": {
+    "v": 1,
+    "labels": [
+     {
+      "$fill": {
+       "prefix": "other:",
+       "char": "a",
+       "length_delta": 1
+      }
+     }
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "ask_at_limit",
+   "value": {
+    "v": 1,
+    "labels": [
+     "cost"
+    ],
+    "ask": {
+     "$fill": {
+      "prefix": "",
+      "char": "a",
+      "length_delta": 0
+     }
+    },
+    "security_basis": null
+   },
+   "valid": true
+  },
+  {
+   "name": "ask_over_limit",
+   "value": {
+    "v": 1,
+    "labels": [
+     "cost"
+    ],
+    "ask": {
+     "$fill": {
+      "prefix": "",
+      "char": "a",
+      "length_delta": 1
+     }
+    },
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "basis_text_at_limit",
+   "value": {
+    "v": 1,
+    "labels": [
+     "security"
+    ],
+    "ask": null,
+    "security_basis": {
+     "mode": "exposure",
+     "text": {
+      "$fill": {
+       "prefix": "",
+       "char": "a",
+       "length_delta": 0
+      }
+     }
+    }
+   },
+   "valid": true
+  },
+  {
+   "name": "basis_text_over_limit",
+   "value": {
+    "v": 1,
+    "labels": [
+     "security"
+    ],
+    "ask": null,
+    "security_basis": {
+     "mode": "exposure",
+     "text": {
+      "$fill": {
+       "prefix": "",
+       "char": "a",
+       "length_delta": 1
+      }
+     }
+    }
+   },
+   "valid": false
+  },
+  {
+   "name": "checked_none_with_ask",
+   "value": {
+    "v": 1,
+    "labels": [],
+    "ask": "x",
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "checked_none_with_basis",
+   "value": {
+    "v": 1,
+    "labels": [],
+    "ask": null,
+    "security_basis": {
+     "mode": "widen",
+     "text": "x y"
+    }
+   },
+   "valid": false
+  },
+  {
+   "name": "unknown_version",
+   "value": {
+    "v": 2,
+    "labels": [
+     "cost"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "float_version",
+   "value": {
+    "v": 1.0,
+    "labels": [
+     "cost"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "bool_version",
+   "value": {
+    "v": true,
+    "labels": [
+     "cost"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "kind_key_rejected",
+   "value": {
+    "v": 1,
+    "kind": "declared",
+    "labels": [
+     "cost"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "missing_key",
+   "value": {
+    "v": 1,
+    "labels": [
+     "cost"
+    ],
+    "ask": null
+   },
+   "valid": false
+  },
+  {
+   "name": "labels_not_list",
+   "value": {
+    "v": 1,
+    "labels": "cost",
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "label_not_normalised",
+   "value": {
+    "v": 1,
+    "labels": [
+     "COST"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "label_unknown",
+   "value": {
+    "v": 1,
+    "labels": [
+     "budget"
+    ],
+    "ask": null,
+    "security_basis": null
+   },
+   "valid": false
+  },
+  {
+   "name": "basis_bad_mode",
+   "value": {
+    "v": 1,
+    "labels": [
+     "security"
+    ],
+    "ask": null,
+    "security_basis": {
+     "mode": "tighten",
+     "text": "x"
+    }
+   },
+   "valid": false
+  },
+  {
+   "name": "basis_empty_text",
+   "value": {
+    "v": 1,
+    "labels": [
+     "security"
+    ],
+    "ask": null,
+    "security_basis": {
+     "mode": "widen",
+     "text": " "
+    }
+   },
+   "valid": false
+  },
+  {
+   "name": "not_object",
+   "value": [
+    "security"
+   ],
+   "valid": false
+  }
+ ]
+}

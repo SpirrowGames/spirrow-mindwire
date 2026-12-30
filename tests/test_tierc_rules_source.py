@@ -242,7 +242,7 @@ class TestMagickitValidation:
         [
             {"commit_sha": None},
             {"commit_sha": "abc1234"},
-            {"path": "spirrow-mindwire/spec/other.toml"},
+            {"path": "docs/platform/other.toml"},
             {"sha256": "0" * 64},
             {"content": "not = [valid"},
         ],

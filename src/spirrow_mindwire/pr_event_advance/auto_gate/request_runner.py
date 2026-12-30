@@ -11,7 +11,8 @@ timeline is read before the project is resolved):
    resolved -> notice ``receiving-thread-closed``;
 5. M6: the day's cap -> notice ``cap``. A tick whose slots ran out waits silently: the next tick
    (minutes later) takes it, and a "daily cap" notice would be false (D6: a wait is not noticed);
-6. M7: the thread's tail is someone else's turn -> wait;
+6. M7: the thread's tail is someone else's turn -> wait; when that turn is ``human`` (the tail's
+   last ``NEXT:`` line or its ``next_participant`` field) -> notice ``receiving-thread-stopped``;
 7. fire: open the thread with the fire post as its ``propose_content``, or post into it. An
    "already exists" on open re-reads once and goes back to 4; any other open failure is
    noticed once as ``open-failed`` and retried next tick (msg-10373 §3).
@@ -39,7 +40,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from ...chatroom.status import is_terminal_status
-from ...conductor.handoff import posted_at_of
+from ...conductor.handoff import HUMAN_TOKEN, parse_next_token, posted_at_of
 from ...gate_bootstrap import DEFAULT_SWEEPER_OWNER
 from ...github.client import (
     GatePr,
@@ -76,7 +77,11 @@ logger = logging.getLogger(__name__)
 #: The registered identity a receiving thread is opened under (msg-10373). The one the other
 #: mechanical thread openers use (``orchestrator._DEFAULT_OWNER``, ``gate_bootstrap``):
 #: ``pr-event-relay`` is a post author only, never a registered owner. The fire post's author
-#: stays ``pr-event-relay``.
+#: stays ``pr-event-relay`` in the posts that follow; the opening post (``propose_content``) was
+#: observed recorded under this owner instead (spirrow-lexora msg-1246, 2026-12-06), which is
+#: observed behaviour, not a Magickit contract. M4 does not depend on it: it reads the opening
+#: post whatever its author (``trust_opener``; tests/test_auto_gate.py::
+#: test_request_opens_the_receiving_thread_and_fires_once_per_event).
 RECEIVING_OWNER = DEFAULT_SWEEPER_OWNER
 #: The thread tags a receiving thread is opened with. None of them is a sweep-exclude tag.
 RECEIVING_TAGS: tuple[str, ...] = ("gate-request", "naysayer")
@@ -282,6 +287,13 @@ async def _judge_and_fire(
             posted_at=posted_at_of(tail),
         )
         if not isinstance(decided, Post):
+            if _waits_on_human(tail):
+                # No AI acts in a receiving thread: a tail parked on a person would hold the
+                # request silently (D6). Told once per (event, reason); not marked fired, so the
+                # tick after the tail is cleared fires it (tests/test_auto_gate.py::
+                # test_request_behind_a_human_tail_is_noticed_once_then_fires).
+                await _notice(ctx, pr, event.event_id, RequestNotice.RECEIVING_THREAD_STOPPED.value)
+                return "done"
             _wait(ctx, pr, WAIT_QUEUED_BEHIND)
             return "done"
     refs = tuple(
@@ -314,6 +326,18 @@ async def _judge_and_fire(
         }
     )
     return "done"
+
+
+def _waits_on_human(tail: Mapping[str, Any]) -> bool:
+    """The tail hands to ``human``, by its last ``NEXT:`` line or its ``next_participant`` field.
+
+    Either one suffices: when they disagree the thread leans to the side a person must look at.
+    """
+    raw_np = tail.get("next_participant")
+    if isinstance(raw_np, str) and raw_np.strip().casefold() == HUMAN_TOKEN:
+        return True
+    token = parse_next_token(str(tail.get("content", "")))
+    return token is not None and token.casefold() == HUMAN_TOKEN
 
 
 async def _open(

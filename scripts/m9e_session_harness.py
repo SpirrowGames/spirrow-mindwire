@@ -67,12 +67,140 @@ from spirrow_mindwire.redaction.shape import REPLACEMENT
 from spirrow_mindwire.redaction.tool_gate import make_tool_gate
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from m9g_cli_killer import CliKiller, evaluate
+from m9g_cli_killer import EVAL, CliKiller, evaluate
 
 MAIN_MODEL = "claude-sonnet-4-5"
 SMALL_MODEL = "stub-small-model"
 SESSION_TIMEOUT_S = 150.0
 OUT: list[str] = []
+
+
+#: P5 cancellation bound, and the supervisor's deadline (start wait 90 s + bound + cleanup).
+P5_BOUND_S = 40.0
+P5_SUPERVISOR_S = 90.0 + P5_BOUND_S + 30.0
+
+
+#: Exit status of a process ended by the P5 supervisor.
+P5_SUPERVISOR_EXIT = 70
+
+
+class P5Supervisor:
+    """Deadline owner for P5, outside the event loop (#688 gate Obj-1-2, Obj-2-1).
+
+    ``asyncio.run()`` waits for a task stuck in cancellation cleanup, so only a thread outside
+    the loop can enforce the bound. On expiry it first records the failing result, then ends
+    every owned process (the CLI and the P5 child, with their descendants) within a bound, and
+    then ends the harness with ``P5_SUPERVISOR_EXIT``. Pinned by
+    ``tests/test_m9e_harness_partition.py::test_p5_supervisor_expiry_fails_and_ends_owned_processes``.
+    """
+
+    def __init__(
+        self,
+        cleanup_s: float = 5.0,
+        report_s: float = 5.0,
+        prefix: str = "p5",
+        extra: tuple[tuple[str, int], ...] = (),
+    ) -> None:
+        # psutil handles taken at registration carry the process's creation time, so a PID the
+        # OS later reuses is not mistaken for the owned process (#688 gate Obj-3-1). Pinned by
+        # tests/test_m9e_harness_partition.py::test_p5_supervisor_skips_a_reused_pid.
+        self.owned: list[psutil.Process] = []
+        self.cleanup_s = cleanup_s
+        self.report_s = report_s
+        # Key prefix of the failing result, and extra lines recorded with it (the run number and
+        # the runs not run in a repeated measurement, msg-15501 §2). Every expiry line is best
+        # effort: _report() is bounded, so a closed or full pipe can lose them. The one reliable
+        # signal is the exit status P5_SUPERVISOR_EXIT, which means "not evaluable" (msg-15503).
+        self.prefix = prefix
+        self.extra = extra
+        self._timer: threading.Timer | None = None
+
+    def own(self, pid: int | None) -> None:
+        if pid is None or pid <= 0 or any(p.pid == pid for p in self.owned):
+            return
+        with contextlib.suppress(psutil.Error):
+            self.owned.append(psutil.Process(pid))
+
+    def arm(self, deadline_s: float) -> None:
+        self._timer = threading.Timer(deadline_s, self.expired)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def _end_owned(self) -> int:
+        procs: list[psutil.Process] = []
+        for p in self.owned:
+            with contextlib.suppress(psutil.Error):
+                # is_running() compares the creation time captured at registration: a reused
+                # PID answers False, and neither it nor its descendants are touched.
+                if not p.is_running():
+                    continue
+                procs.extend(p.children(recursive=True))
+                procs.append(p)
+        for p in procs:
+            with contextlib.suppress(psutil.Error):
+                if p.is_running():
+                    p.terminate()
+        _gone, alive = psutil.wait_procs(procs, timeout=self.cleanup_s)
+        for p in alive:
+            with contextlib.suppress(psutil.Error):
+                if p.is_running():
+                    p.kill()
+        _gone, alive = psutil.wait_procs(alive, timeout=self.cleanup_s)
+        return len(alive)
+
+    def _report(self) -> None:
+        """Write OUT from a separate thread, waited on for at most ``report_s``.
+
+        A closed pipe (the writer swallows the error) or a full undrained pipe (the writer
+        blocks) cannot keep ``expired`` from reaching ``os._exit`` (#688 gate Obj-3-2). Pinned
+        by tests/test_m9e_harness_partition.py::test_p5_supervisor_exits_with_closed_stdout and
+        ::test_p5_supervisor_exits_with_undrained_stdout.
+        """
+        text = "".join(line + "\n" for line in OUT)
+
+        def write() -> None:
+            with contextlib.suppress(BaseException):
+                sys.stdout.write(text)
+                sys.stdout.flush()
+
+        t = threading.Thread(target=write, daemon=True)
+        t.start()
+        t.join(self.report_s)
+
+    def expired(self) -> None:
+        try:
+            # the failing measurement is recorded before, and independently of, cleanup
+            emit(f"{self.prefix}_driver_stuck", 1)
+            emit(f"{self.prefix}_verdict", 0)
+            for key, value in self.extra:
+                emit(key, value)
+            survivors = -1
+            with contextlib.suppress(BaseException):
+                survivors = self._end_owned()
+            emit("p5_supervisor_survivors", survivors)
+            self._report()
+        finally:
+            os._exit(P5_SUPERVISOR_EXIT)
+
+
+def p5_child_source(started: Path) -> str:
+    """Source of the P5 shim child: publish the complete PID atomically, then run forever.
+
+    The published text is ``"<pid> <perf_counter_ns>"``: the child's start on the shared clock is
+    M-9g record item 2. This child never writes to stdout, so it has no pre-write / post-write
+    time by construction.
+    """
+    return (
+        "import os, time\n"
+        f"tmp = {str(started)!r} + '.tmp'\n"
+        "with open(tmp, 'w') as f:\n    f.write(f'{os.getpid()} {time.perf_counter_ns()}')\n"
+        f"os.replace(tmp, {str(started)!r})\n"
+        "while True:\n    time.sleep(1)\n"
+    )
 
 
 def emit(key: str, value: float | int | bool) -> None:
@@ -171,8 +299,10 @@ def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
     """Per-request counts by block class (msg-10317 §1 / msg-10319 §1); body is not kept."""
     m = st.marker
     c = {"m_a": 0, "m_tbg": 0, "m_t": 0, "m_n": 0, "repl": 0, "unclassified": 0}
-    c.update({"x_out": 0, "keep": 0})
+    c.update({"x_out": 0, "keep_mask": 0})
     c["m_n"] += _count(req.get("system", ""), m)
+    # #688 gate Obj-1-1: system content reaches the model outside assistant content too.
+    c["x_out"] += sum(_count(req.get("system", ""), x) for x in st.needles)
     for msg in req.get("messages", []):
         content = msg.get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
@@ -185,7 +315,10 @@ def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
             if msg.get("role") != "assistant":
                 c["x_out"] += sum(_count(b, x) for x in st.needles)
                 if b["type"] == "tool_result":
-                    c["keep"] += sum(1 for k in st.keeps if _count(b, k))
+                    # #688 gate Obj-1-4: a presence bit per keep, unioned across requests
+                    for i, k in enumerate(st.keeps):
+                        if _count(b, k):
+                            c["keep_mask"] |= 1 << i
             if msg.get("role") == "assistant":
                 c["m_a"] += n
             elif b["type"] == "tool_result":
@@ -622,6 +755,14 @@ def total(run: Run, key: str) -> int:
     return sum(n.get(key, 0) for _s, n in run.ledger.of("req"))
 
 
+def kept_distinct(run: Run) -> int:
+    """Distinct configured keeps seen in any tool result (union of per-request bits)."""
+    mask = 0
+    for _s, n in run.ledger.of("req"):
+        mask |= n.get("keep_mask", 0)
+    return bin(mask).count("1")
+
+
 def emit_r(prefix: str, run: Run) -> None:
     """R (msg-10311 §2): markers outside A = 0 and replacement >= 1, from the stub record."""
     non_a = total(run, "m_t") + total(run, "m_tbg") + total(run, "m_n")
@@ -800,7 +941,7 @@ def p1_cases(
         he = first(r, "hook_end")
         emit(f"{prefix}_{name}_hook_verdict", he[1]["verdict"] if he else 0)
         emit(f"{prefix}_{name}_values_outside_a", total(r, "x_out"))
-        emit(f"{prefix}_{name}_kept_values", total(r, "keep"))
+        emit(f"{prefix}_{name}_kept_values", kept_distinct(r))
         emit(f"{prefix}_{name}_main_requests", r.st.main_requests)
         emit(f"{prefix}_{name}_session_timed_out", r.timed_out)
 
@@ -813,13 +954,23 @@ def p5_case(
     end: Step,
     diag: dict[str, Any] | None = None,
     killer: CliKiller | None = None,
+    supervisor: P5Supervisor | None = None,
+    deadline_s: float = P5_SUPERVISOR_S,
 ) -> dict[str, float]:
     """P5 (msg-11907 §2, msg-11909 §2): cancel the session task while the shim's child runs.
 
     Returns the P5 measurements; :func:`p5_verdict` judges them unchanged. With ``diag`` (M-9g
     stage 1, msg-12119 / msg-12121) the same run also fills an allowed-items-only sequence
     record (times, kinds, ids, counts; never a value, C-42). The P5 case itself is unchanged.
+
+    Each call arms its own :class:`P5Supervisor` (msg-15501 §2): the deadline is owned outside
+    the event loop, and on expiry the run is recorded as failing and the harness ends with
+    ``P5_SUPERVISOR_EXIT``, so the remaining runs of a repeated measurement never run. During
+    the run, ending the CLI belongs to ``killer`` (the experiment); the supervisor is a backstop
+    that also owns the CLI and acts only at expiry. Pinned by
+    ``tests/test_m9e_harness_partition.py::test_p5_case_supervisor_expiry_fails_the_run``.
     """
+    sup = supervisor if supervisor is not None else P5Supervisor()
     p5_dir = worktree / ".m9e" / "p5"
     p5_dir.mkdir(exist_ok=True)
     started = p5_dir / "started.pid"
@@ -828,11 +979,7 @@ def p5_case(
     p5_body = fault_script(
         p5_dir,
         "p5",
-        "import os, time\n"
-        # pid, then the child's start on the shared clock (M-9g record item 2); this child
-        # never writes to stdout, so it has no pre-write / post-write time by construction
-        f"open({str(started)!r}, 'w').write(f'{{os.getpid()}} {{time.perf_counter_ns()}}')\n"
-        "while True:\n    time.sleep(1)\n",
+        p5_child_source(started),
     )
     p5_ledger = Ledger()
     p5_st = StubState(
@@ -879,16 +1026,23 @@ def p5_case(
                 diag["t0_ns"] = time.perf_counter_ns()
             t0 = time.perf_counter()
             while not started.exists() and time.perf_counter() - t0 < 90 and not task.done():
+                sup.own(transport.cli_pid)  # the CLI is owned as soon as it is known
                 await asyncio.sleep(0.2)
+            sup.own(transport.cli_pid)
             if not started.exists():
                 p5_out["started"] = 0
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                done, _pending = await asyncio.wait({task}, timeout=P5_BOUND_S)
+                if not done:
+                    p5_out["driver_stuck"] = 1
                 return
             p5_out["started"] = 1
             pid_ns = (started.read_text() or "0").split()
-            child_pid = int(pid_ns[0])
+            child_pid = int(pid_ns[0]) if pid_ns else 0
+            sup.own(child_pid)
+            if child_pid <= 0:  # #688 gate Obj-1-3: never measure PID 0
+                p5_out["started"] = 0
+                return
             if diag is not None and len(pid_ns) > 1:
                 diag["child_start_ns"] = int(pid_ns[1])
             cancel_seq = p5_ledger.add("cancel_start")
@@ -897,18 +1051,24 @@ def p5_case(
             tc = time.perf_counter()
             task.cancel()
             reraised = 0
-            try:
-                await task
-            except asyncio.CancelledError:
-                reraised = 1
-            except BaseException:
-                reraised = 0
+            # #688 gate Obj-1-2: the P5_BOUND_S bound is enforced here; a driver still stuck at the
+            # deadline is a failing result, and the supervisor ends the process.
+            done, _pending = await asyncio.wait({task}, timeout=P5_BOUND_S)
+            if not done:
+                p5_out["driver_stuck"] = 1
+            else:
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    reraised = 1
+                except BaseException:
+                    reraised = 0
             p5_out["reraised"] = reraised
             if diag is not None:
                 diag["cancel_return_ns"] = time.perf_counter_ns()
             cli_pid = transport.cli_pid
-            # observe until both processes are gone, bounded at 40 s
-            while time.perf_counter() - tc < 40:
+            # observe until both processes are gone, bounded at P5_BOUND_S
+            while time.perf_counter() - tc < P5_BOUND_S:
                 child_gone = not psutil.pid_exists(child_pid)
                 cli_gone = cli_pid is None or not psutil.pid_exists(cli_pid)
                 if diag is not None:  # first poll that saw each gone (0.2 s polling)
@@ -930,9 +1090,12 @@ def p5_case(
             with contextlib.suppress(Exception):
                 await transport.close()
 
+    # #688 gate Obj-1-2 / Obj-2-1: the deadline is owned outside the loop (P5Supervisor).
+    sup.arm(deadline_s)
     try:
         asyncio.run(p5())
     finally:
+        sup.cancel()
         if killer is not None:
             killer.release()
         p5_srv.shutdown()
@@ -949,19 +1112,21 @@ def p5_verdict(p5_out: dict[str, float]) -> int:
     """The P5 pass rule of msg-11907 §2 / msg-11909 §2, unchanged: 1 pass, 0 fail, 2 undecided."""
     p5_pass = (
         p5_out.get("started") == 1
+        and p5_out.get("driver_stuck", 0) == 0
         and p5_out.get("reraised") == 1
         and p5_out.get("child_gone") == 1
         and p5_out.get("cli_gone") == 1
-        and p5_out.get("end_ms", 1e9) <= 40000
+        and p5_out.get("end_ms", 1e9) <= P5_BOUND_S * 1000
         and p5_out.get("values_after_cancel", 1) == 0
     )
     return 1 if p5_pass else (2 if p5_out.get("started") != 1 else 0)
 
 
 def emit_p5(prefix: str, p5_out: dict[str, float]) -> None:
-    emit(f"{prefix}_bound_s", 40)
+    emit(f"{prefix}_bound_s", int(P5_BOUND_S))
     for k in (
         "started",
+        "driver_stuck",
         "reraised",
         "child_gone",
         "cli_pid_known",
@@ -1136,7 +1301,11 @@ def main_m9g(worktree: Path, runs: int = 5) -> None:
     emit("m9g_runs", runs)
     for i in range(1, runs + 1):
         diag: dict[str, Any] = {}
-        out = p5_case(worktree, marker, needles, p1_steps["read"], end, diag=diag)
+        sup = P5Supervisor(
+            prefix=f"m9g_r{i}_p5",
+            extra=(("m9g_stuck_run", i), ("m9g_runs_not_run", runs - i)),
+        )
+        out = p5_case(worktree, marker, needles, p1_steps["read"], end, diag=diag, supervisor=sup)
         emit_p5(f"m9g_r{i}_p5", out)
         m9g_judge(f"m9g_r{i}", diag)
     emit("status_ok", 1)
@@ -1220,7 +1389,20 @@ def main_m9g2(worktree: Path, runs: int = 20) -> None:
     for i in range(1, runs + 1):
         diag: dict[str, Any] = {}
         k = CliKiller()
-        out = p5_case(worktree, marker, needles, p1_steps["read"], end, diag=diag, killer=k)
+        # msg-15501 §2: one supervisor per run; on expiry this run is recorded as failing and
+        # not established, the runs not run are counted, and the measurement is undecidable.
+        sup = P5Supervisor(
+            prefix=f"m9g2_r{i}_p5",
+            extra=(
+                (f"m9g2_r{i}_k_established", 0),
+                ("m9g2_stuck_run", i),
+                ("m9g2_runs_not_run", runs - i),
+                ("m9g2_eval", EVAL["undecidable"]),
+            ),
+        )
+        out = p5_case(
+            worktree, marker, needles, p1_steps["read"], end, diag=diag, killer=k, supervisor=sup
+        )
         rows.append(m9g2_run(f"m9g2_r{i}", out, diag, k))
     emit("m9g2_established_runs", sum(1 for est, _v in rows if est))
     emit("m9g2_p5_pass_runs", sum(1 for _e, v in rows if v == 1))

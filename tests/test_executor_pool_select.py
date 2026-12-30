@@ -353,3 +353,11 @@ def test_d3_previous_executor_first_then_most_free_slots() -> None:
     assert _select(_ue(), obs).executor is PROOF2  # type: ignore[attr-defined]
     out = _select(_ue(last_executor=PROOF.name), obs)
     assert isinstance(out, Dispatch) and out.executor is PROOF
+
+
+def test_role_may_run_remote_is_implementer_only() -> None:
+    from spirrow_mindwire.executor_pool.select import role_may_run_remote
+
+    assert role_may_run_remote("implementer")
+    for role in ("proposer", "naysayer", "reviewer", "integrator", "human", ""):
+        assert not role_may_run_remote(role)

@@ -462,10 +462,14 @@ def test_naysayer_tier_c_check_conditions_are_exactly_the_substance_labels() -> 
 
 def test_naysayer_block_bounds_unsettled_objections() -> None:
     # D2'-a / D2'-c (Einstein msg-6655 correctness objection, Bohr msg-6656): a non-Tier-C
-    # objection still unsettled after two hand-backs is recorded and the design goes to the
+    # objection still unsettled after the hand-back bound is recorded and the design goes to the
     # implementer — handing back forever would act as the veto the naysayer does not have.
+    # Takahito 2026-12-22: the bound is one hand-back per go, for old and new objections together,
+    # and an advisory objection alone never hands back.
     block = build_handoff_protocol_block(Role.NAYSAYER)
-    assert "handed it back to the proposer twice" in block
+    assert "one hand-back to the proposer for all such objections together, old and new" in block
+    assert "`HAND-BACKS SINCE LAST GO`" in block
+    assert "An advisory objection alone is never a reason to hand back" in block
     assert "`Unresolved objection:`" in block
     assert "PR gate" in block
 
@@ -474,14 +478,14 @@ def test_naysayer_unresolved_objection_bound_is_non_tier_c_only() -> None:
     # D6-a / D6-b' / D6-c' (Bohr msg-6684, revised msg-6694 after PR-gate's blocking finding on
     # #469): a Tier-C objection may go back to the proposer at most once, then to the human with a
     # label (straight away when no redesign can remove it), never to the implementer; the
-    # two-hand-back `Unresolved objection:` → implementer path is for non-Tier-C objections only.
+    # one-hand-back `Unresolved objection:` → implementer path is for non-Tier-C objections only.
     block = build_handoff_protocol_block(Role.NAYSAYER)
     slash = " / ".join(sorted(SUBSTANCE_LABELS))
     assert slash == handoff_mod._TIER_C_SLASH_LIST
     assert "dispute" not in slash
-    opening = block.index("hand back to the proposer if your objections need a disposition")
+    opening = block.index("hand back to the proposer if a blocking objection needs a disposition")
     tier_c_start = block.index("That hand-back for a disposition also covers")
-    bound = block.index("handed it back to the proposer twice")
+    bound = block.index("you have one hand-back to the proposer")
     unresolved = block.index("`Unresolved objection:`")
     assert opening < tier_c_start < bound < unresolved
     tier_c_part = block[tier_c_start : block.rindex("Only when", 0, bound)]
@@ -494,8 +498,8 @@ def test_naysayer_unresolved_objection_bound_is_non_tier_c_only() -> None:
     )
     assert "hand it to the human with the label straight away" in tier_c_part
     assert "never goes to the implementer, however many times" in tier_c_part
-    assert "twice" not in tier_c_part
-    # the two-hand-back bound and its implementer route are conditioned on non-Tier-C
+    assert "HAND-BACKS SINCE LAST GO" not in tier_c_part
+    # the one-hand-back bound and its implementer route are conditioned on non-Tier-C
     bound_part = block[block.rindex("Only when", 0, bound) : unresolved + 200]
     assert f"the objection is not one of {slash}" in bound_part
     assert "then hand to the implementer" in bound_part

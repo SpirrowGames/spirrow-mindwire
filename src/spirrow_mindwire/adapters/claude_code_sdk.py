@@ -43,6 +43,7 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     PermissionResultAllow,
     PermissionResultDeny,
+    RateLimitEvent,
     ResultMessage,
     SystemMessage,
     TextBlock,
@@ -60,7 +61,16 @@ from ..claude_code.tools.readonly_server import (
     READONLY_SERVER_NAME,
     build_readonly_mcp_server,
 )
+from ..claude_code.tools.relay_server import (
+    RELAY_ALLOWED_TOOLS,
+    RELAY_SERVER_NAME,
+    RelayTool,
+    RelayTurn,
+    build_relay_binding,
+    mcp_relay_post,
+)
 from ..conductor.handoff import build_handoff_protocol_block
+from ..config import TurnRelayConfig
 from ..dispatcher.event_log import cc_session_uuid_event, spawn_ready_event
 from ..exceptions import (
     AdapterDeliveryError,
@@ -71,7 +81,9 @@ from ..exceptions import (
 )
 from ..gh_write_guard import P1_PROMPT_BLOCK
 from ..magickit.client import McpToolCaller
+from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
+from ..question_etiquette import QuestionEtiquette, join_prompt
 from ..thread_context import build_turn_prompt
 from ..ulid_util import new_ulid
 from ..value_objects import (
@@ -95,6 +107,7 @@ from ._connect_budget import (
     connect_bounded,
 )
 from ._env_scrub import scrubbed_secret_env
+from ._quota_telemetry import QuotaTelemetry, quota_telemetry_from_env
 from ._sdk_result import (
     SdkIsErrorSignal,
     capture_is_error_detail,
@@ -195,10 +208,15 @@ class _Session:
     # ``ClaudeAgentOptions``.
     options: Any = None
     error: ErrorInfo | None = None
+    # C1 (T-quota-aware-backend-swap-claude-codex W3): ``None`` when C1 is off (INV-0).
+    quota: QuotaTelemetry | None = None
     # T45 (loop side): the Claude Code session UUID from the SDK's
     # ``SystemMessage(subtype="init")``. Not ``session_id`` — that name belongs to
     # mindwire's per-spawn ULID on the handle (Bohr msg-4884 §2).
     cc_session_uuid: str | None = None
+    # T-role-sessions-cannot-post-to-related-threads W: the session's relay tool, or ``None``
+    # when relay is not attached. Lives on the session so it shares the session's lifetime.
+    relay: RelayTool | None = None
 
 
 class ClaudeCodeSdkSpawnError(AdapterSpawnError):
@@ -254,6 +272,7 @@ async def _drain_reply(
     *,
     turn_timeout_seconds: float | None = None,
     on_init: Callable[[str], None] | None = None,
+    on_rate_limit: Callable[[Any], None] | None = None,
 ) -> str:
     """Drain one SDK response, returning the concatenated assistant text.
 
@@ -280,6 +299,10 @@ async def _drain_reply(
     It is called before the turn's outcome is known, so the UUID is recorded
     even for a turn that then fails — that is the turn someone will want to find
     the transcript of.
+
+    ``on_rate_limit`` (T-quota-aware-backend-swap-claude-codex W3) is called with every
+    ``RateLimitEvent`` in the stream. ``None`` (the default, and what the adapters pass when
+    C1 is off) leaves the drain exactly as before.
     """
     if turn_timeout_seconds is not None:
         # PR-gate #299 round 2 blocker: ``asyncio.wait_for`` cannot tell OUR
@@ -298,7 +321,12 @@ async def _drain_reply(
         timeout_ctx = asyncio.timeout(turn_timeout_seconds)
         try:
             async with timeout_ctx:
-                return await _drain_reply(client, turn_timeout_seconds=None, on_init=on_init)
+                return await _drain_reply(
+                    client,
+                    turn_timeout_seconds=None,
+                    on_init=on_init,
+                    on_rate_limit=on_rate_limit,
+                )
         except TimeoutError as exc:
             if timeout_ctx.expired():
                 raise SdkTurnTimeoutError(
@@ -315,6 +343,9 @@ async def _drain_reply(
                     chunks.append(block.text)
         elif isinstance(msg, ResultMessage):
             final = msg
+        elif isinstance(msg, RateLimitEvent):
+            if on_rate_limit is not None:
+                on_rate_limit(msg)
         elif on_init is not None and (uuid := _init_session_uuid(msg)) is not None:
             on_init(uuid)
     if final is None:
@@ -500,8 +531,18 @@ class ClaudeCodeSdkAdapter:
         spawn_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         readonly_mcp: McpToolCaller | None = None,
         deploy_facts: DeployFactsSources | None = None,
+        obligations: ObligationsManifest | None = None,
+        etiquette: QuestionEtiquette | None = None,
+        relay: TurnRelayConfig | None = None,
+        relay_mcp: McpToolCaller | None = None,
     ) -> None:
         self._cwd = cwd
+        # T-role-sessions-cannot-post-to-related-threads W (msg-13726 Obj-1): the relay tool is
+        # attached only when ``relay.enabled`` and the spawned persona is in ``relay.personas``,
+        # and ``relay_mcp`` (the daemon's existing Magickit connection) is given. Default: none
+        # (tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona).
+        self._relay = relay
+        self._relay_mcp = relay_mcp
         # T-guard-i-blocks-post-merge-readonly-checks (B'-1, human-approved Tier-C security): when
         # given, each session gets the in-process ``mindwire-deploy-facts`` server (three read-only
         # tools, fixed fields only) and its tool names in ``allowed_tools``. Only
@@ -512,7 +553,20 @@ class ClaudeCodeSdkAdapter:
         # in ``allowed_tools``. ``None`` attaches nothing. The ``can_use_tool`` guard must admit
         # the same names; the composition root (``build_proposer``) wires both together.
         self._readonly_mcp = readonly_mcp
-        self._system_prompt = system_prompt
+        # T-question-etiquette-obligations-and-jev PR-1 (Bohr msg-12840 D-2): the proposer renders
+        # its loop-readable obligations, injected by the composition root (``build_proposer``) the
+        # same way as the other two roles. ``None`` (or a manifest with no proposer entry) leaves
+        # the prompt exactly as given.
+        proposer_obligations = (
+            "" if obligations is None else obligations.render_role_obligations(Role.PROPOSER)
+        )
+        self._system_prompt = (
+            f"{system_prompt}\n\n{proposer_obligations}" if proposer_obligations else system_prompt
+        )
+        # The QUESTION ETIQUETTE block, read at every spawn (= every turn) from the latest revision
+        # the docs clone has fetched, and appended to that session's prompt only. ``None``
+        # appends nothing.
+        self._etiquette = etiquette
         self._builtin_tools = list(builtin_tools)
         # The budget for ``connect()`` in ``spawn``. The implementer's number, and a constructor
         # argument only: no environment override (Bohr msg-5053 D-4).
@@ -543,6 +597,9 @@ class ClaudeCodeSdkAdapter:
         telemetry = TurnTelemetryState()
         mcp_servers = dict(self._mcp_servers)
         allowed_tools = list(self._allowed_tools)
+        etiquette_block = (
+            "" if self._etiquette is None else await asyncio.to_thread(self._etiquette.render)
+        )
         if self._readonly_mcp is not None:
             # Built per session: its read events go to this session's ``on_event_log``.
             mcp_servers[READONLY_SERVER_NAME] = build_readonly_mcp_server(
@@ -554,10 +611,23 @@ class ClaudeCodeSdkAdapter:
                 self._deploy_facts, role=role, on_event=ctx.on_event_log
             )
             allowed_tools.extend(DEPLOY_FACTS_ALLOWED_TOOLS)
+        relay_binding = None
+        if self._relay is not None and self._relay_mcp is not None:
+            relay_binding = build_relay_binding(
+                enabled=self._relay.enabled,
+                personas=self._relay.personas,
+                turn=RelayTurn(
+                    thread_ref.project_id, thread_ref.thread_id, "", ctx.own_instance_id
+                ),
+                post=mcp_relay_post(self._relay_mcp),
+            )
+        if relay_binding is not None:
+            mcp_servers[RELAY_SERVER_NAME] = relay_binding[0]
+            allowed_tools.extend(RELAY_ALLOWED_TOOLS)
         options = ClaudeAgentOptions(
             cwd=self._cwd,
             # Through a file, as the other two roles do (see ``_command_line``).
-            system_prompt=system_prompt_file(self._system_prompt),
+            system_prompt=system_prompt_file(join_prompt(self._system_prompt, etiquette_block)),
             # ``tools=[]`` DISABLES every built-in (SDK 0.1.77 -> ``--tools ""``).
             # It is not "expose only what allowed_tools names" — that reading is
             # what left the implementer with no hands until T37 #1, and it is why
@@ -630,6 +700,8 @@ class ClaudeCodeSdkAdapter:
             # reply without asking the agent to declare it (D3 / msg-805).
             options=options,
             telemetry=telemetry,
+            quota=quota_telemetry_from_env(cli_path=self._cli_path),
+            relay=None if relay_binding is None else relay_binding[1],
         )
         # T43: connect() has returned, so this handle is usable now.
         await _emit_observational(
@@ -696,6 +768,12 @@ class ClaudeCodeSdkAdapter:
             )
             return
 
+        if session.relay is not None:
+            # The delivered message is this turn's head; a new turn gets a fresh guard. The
+            # ``finally`` below ends the turn on every exit of processing, so the tool is live only
+            # while this delivery is being processed
+            # (tests/test_relay_wiring.py::test_relay_is_live_only_while_a_delivery_is_processing).
+            session.relay.begin_turn(payload.msg_id)
         session.state = SessionState.PROCESSING
         # Two separate try/excepts (T-sdk-is-error-loses-the-reason D-3(c)):
         # ``adapter.sdk_is_error`` (SDK returned an is_error ResultMessage),
@@ -712,7 +790,11 @@ class ClaudeCodeSdkAdapter:
             prompt = _build_prompt(event, session.own_role)
             log_prompt(event, prompt, session.telemetry)
             await session.client.query(prompt)
-            body = await _drain_reply(session.client, on_init=observed_uuid.append)
+            body = await _drain_reply(
+                session.client,
+                on_init=observed_uuid.append,
+                on_rate_limit=None if session.quota is None else session.quota.on_rate_limit,
+            )
             await log_context_usage(session.client, session.telemetry)
         except SdkIsErrorSignal as sig:
             session.state = SessionState.FAILED
@@ -737,7 +819,11 @@ class ClaudeCodeSdkAdapter:
         finally:
             # T45: recorded on success AND failure — a failed turn is the one whose
             # transcript someone will go looking for.
+            if session.relay is not None:
+                session.relay.end_turn()
             await _note_cc_session_uuid(session, handle, next(iter(observed_uuid), None))
+            if session.quota is not None:
+                await session.quota.flush_after_turn()
 
         # on_reply outside the SDK-drain try but still inside a try — the
         # pre-change comment ("on_reply is inside the try: a raising dispatcher

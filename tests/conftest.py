@@ -65,3 +65,15 @@ def make_guard_hooks(hooks: Path) -> Path:
 def slot_hooks(tmp_path: Path) -> Path:
     """The hooks directory a borrowed slot is armed with (``SlotPrep(hooks_path=...)``)."""
     return make_guard_hooks(tmp_path / "guard-hooks")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point ``MINDWIRE_PATHS__DATA_DIR`` at this test's ``tmp_path`` (msg-13621 §3).
+
+    Without it, a test that builds settings with the variable unset writes the turn / stop
+    ledgers into ``state/`` of the clone the suite runs in. A test that checks the unset default
+    removes the variable itself (e.g. ``tests/test_config.py``'s module fixture, which runs after
+    this one).
+    """
+    monkeypatch.setenv("MINDWIRE_PATHS__DATA_DIR", str(tmp_path / "mindwire-data"))

@@ -85,6 +85,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Final, Literal
 
+from ..gate_admission import GateAdmission
 from ..github.client import CiState, ReviewEvent
 from ..github.reviews import parse_verdict_footer
 from ..naysayer.pr_review import (
@@ -406,6 +407,42 @@ def admission_heading_pr_ref(body: str) -> str | None:
     return ref or None
 
 
+def render_admission_line(admission: GateAdmission, rule: str) -> str:
+    """The ``ADMISSION:`` line every admission post carries directly under its heading.
+
+    One writer for the string, read back by :func:`admission_line` (the decision material's
+    human-stop kind, :mod:`.human_stop`). The five admission posts in ``conductor.core`` all write
+    ``{heading}\n\n{this line}\n\n...``.
+    """
+    return f"{_ADMISSION_LINE_PREFIX}{admission.value} (rule={rule})"
+
+
+_ADMISSION_LINE_PREFIX = "ADMISSION: "
+_ADMISSION_LINE_RE = re.compile(
+    "^" + re.escape(_ADMISSION_LINE_PREFIX) + r"([a-z_]+) \(rule=([^()\s]+)\)$"
+)
+
+
+def admission_line(body: str) -> tuple[str, str] | None:
+    """``(admission, rule)`` from an admission post's ``ADMISSION:`` line, else ``None``.
+
+    Read only where :func:`render_admission_line` puts it: the body's first line must be the
+    admission heading (:func:`admission_heading_pr_ref`) and the line must be the first non-blank
+    line after it. A post quoting an ``ADMISSION:`` line further down reads as nothing, for the
+    same reason :func:`verdict_heads` reads first lines only. ``admission`` is the raw value
+    (compare it with ``GateAdmission.<X>.value``); an unknown value is returned as written.
+    """
+    if admission_heading_pr_ref(body) is None:
+        return None
+    following = [line.strip() for line in body.strip().splitlines()[1:] if line.strip()]
+    if not following:
+        return None
+    match = _ADMISSION_LINE_RE.match(following[0])
+    if match is None:
+        return None
+    return match.group(1), match.group(2)
+
+
 def relay_heading_pr_ref(body: str) -> str | None:
     """The PR ref named on a verdict relay's heading (:func:`render_relay_heading`).
 
@@ -417,6 +454,21 @@ def relay_heading_pr_ref(body: str) -> str | None:
         return None
     ref = _RELAY_HEAD_RE.sub("", line[len(_RELAY_HEADING_PREFIX) :]).strip()
     return ref or None
+
+
+def relay_heading_head(body: str) -> str | None:
+    """The normalised ``@ <sha>`` a verdict relay's heading names, or ``None``.
+
+    ``None`` both when the first line is not the relay heading and when it is one written with
+    ``head=None`` by :func:`render_relay_heading`. First line only, like
+    :func:`relay_heading_pr_ref`. The round trip is pinned by
+    ``tests/test_pr_ownership.py::test_relay_heading_head_round_trips_render_relay_heading``.
+    """
+    line = _first_line(body)
+    if not line.startswith(_RELAY_HEADING_PREFIX):
+        return None
+    found = _RELAY_HEAD_RE.search(line)
+    return normalize_sha(found.group(1)) if found is not None else None
 
 
 def render_relay_heading(pr_ref: str, head: str | None) -> str:
@@ -646,6 +698,24 @@ ADVISORY_SELF_TRIAGE_INSTRUCTION = (
     "戻す (head が同じなら前回の APPROVE が再掲され、PR の base に応じて自動 merge か merge 待ちに"
     "進む)。どちらに進むかは gate が決めるので、`TIER-C:` 行や `NEXT: human` で merge を"
     "頼まないこと。"
+)
+
+#: The cap-round variant of :data:`ADVISORY_SELF_TRIAGE_INSTRUCTION` (T-advisory-triage-text-at-
+#: review-cap v0.2, Bohr msg-15080 / msg-15082, Einstein go). The relay appends it instead of the
+#: pre-cap text only when the outcome says the APPROVE was judged on the review-cap round
+#: (``PrReviewOutcome.at_review_cap``): a push there becomes the final check and reaches the human
+#: as ``changed_after_approve``, so the advisories are recorded as deferred rather than fixed.
+#: Same constraints as the pre-cap text: one line, no column-zero objections sentinel, verdict
+#: footer, ``MERGE-WAIT:`` / ``MERGE-SELF:`` line, and ``NEXT:`` only inside backticks
+#: (tests/test_advisory_triage_at_review_cap.py::test_cap_instruction_is_inert_to_relay_readers).
+ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP = (
+    "Advisory のみの APPROVE (レビュー上限の回)。この PR にはもう push しないこと: 上限に達して"
+    "いるので、push すると再レビューではなく最終確認になり、承認後の変更として human に回る。"
+    "advisory は 1 件ずつ `DECIDED: <どれを> — <理由>` で見送りを記録する。見送るだけのものと、"
+    "後で直すと約束するものを分けて書き、約束するものには追跡先の thread ID を DECIDED に添える。"
+    "最後に `NEXT: pr-review <この PR>` を書いて gate に戻す (head が同じなので前回の APPROVE が"
+    "再掲され、PR の base に応じて自動 merge か merge 待ちに進む)。`TIER-C:` 行や `NEXT: human` "
+    "で merge を頼まないこと。"
 )
 
 
@@ -961,6 +1031,16 @@ def advisory_promoted_route(body: str, head: str) -> str | None:
     return None
 
 
+def has_advisory_promoted_marker(body: str) -> bool:
+    """Does ``body`` carry a promotion marker (:func:`render_advisory_promoted_marker`), any head?
+
+    The head-agnostic read of the same marker :func:`advisory_promoted_route` reads, for a reader
+    that has the post but not the head it was written for (the decision material's human stop,
+    :mod:`.human_stop`).
+    """
+    return _ADVISORY_PROMOTED_RE.search(body) is not None
+
+
 def awaits_advisory_triage(body: str) -> bool:
     """Is ``body`` a verdict relay that sent an advisory APPROVE to the implementer for triage?
 
@@ -1011,6 +1091,7 @@ __all__ = [
     "ADVISORY_PROMOTED_MERGE",
     "ADVISORY_PROMOTED_MERGE_WAIT",
     "ADVISORY_SELF_TRIAGE_INSTRUCTION",
+    "ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP",
     "AUTO_MERGE_BASES",
     "CI_ROUTE_CI_RED",
     "CI_ROUTE_CONFLICT",
@@ -1034,6 +1115,7 @@ __all__ = [
     "ci_wait",
     "ci_wait_head",
     "decide_relay_route",
+    "has_advisory_promoted_marker",
     "is_merge_self_relay",
     "is_merge_wait_relay",
     "is_receiving_thread",

@@ -3,9 +3,15 @@
 * No ``[executor_local]`` in the config: prints ``{"status": "not_configured"}`` and exits 0
   having run no git command and written nothing (INV-0). Pinned by
   ``tests/test_executor_tick_cli.py::test_unconfigured_host_is_a_no_op``.
-* ``--report-only``: follows the tag, inspects every slot and prints the full dynamic report as
-  one JSON line on stdout instead of sending it to Magickit; requests are never taken. This is
-  the mode the first real-machine step of design v1 §5 runs in.
+* ``--report-only``: follows the tag, inspects every slot and publishes the full dynamic report;
+  requests are never taken. This is the mode the first real-machine step of design v1 §5 runs
+  in. Where the report goes is chosen from the config before anything is checked (msg-12454):
+  without ``[executor_local].magickit_url`` it is printed as one JSON line on stdout exactly as
+  in unit 4b, whatever the number of projects (INV-0, pinned by
+  ``tests/test_executor_tick_cli.py::test_report_only_prints_two_projects_without_a_magickit_url``);
+  with it, it is sent to Magickit by :class:`~.report_http.HttpReportPort`, which refuses a
+  report of other than one project (pinned by
+  ``tests/test_executor_tick_cli.py::test_magickit_url_with_two_projects_sends_nothing``).
 * Without ``--report-only`` it refuses with exit 2: unit 4b has no adapter to Magickit's request
   API (Bohr msg-10898 §2 — the API is not confirmed against Magickit ``main``, and its
   idempotency contract is a pending dependency). Pinned by
@@ -26,10 +32,11 @@ from pathlib import Path
 from ..clone_guard import CloneGuard, DirtyCloneError
 from ..clone_slot_lease import LeaseStore
 from ..config import load_settings
-from .executor_port import TurnRequest, TurnResult
+from .executor_port import ClaimGrant, TurnRequest, TurnResult
 from .executor_report import ExecutorReport
 from .executor_tick import ExecutorTick
 from .git_version_sync import GitVersionSync
+from .report_http import HttpReportPort
 
 EXIT_REFUSED = 2
 
@@ -46,7 +53,10 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--report-only",
         action="store_true",
-        help="print the dynamic report instead of sending it; take no request",
+        help=(
+            "publish the dynamic report (to Magickit when [executor_local].magickit_url is set, "
+            "else on stdout); take no request"
+        ),
     )
 
 
@@ -64,13 +74,16 @@ class StdoutReportPort:
     def next_request(self, executor: str) -> TurnRequest | None:
         return None
 
-    def claim(self, request_id: str, executor: str) -> bool:
+    def claim(self, request_id: str, executor: str) -> ClaimGrant | None:
         raise RuntimeError("report-only port takes no request")
 
     def reject(self, request_id: str, executor: str, reason: str) -> None:
         raise RuntimeError("report-only port takes no request")
 
-    def complete(self, result: TurnResult) -> None:
+    def heartbeat(self, request_id: str, executor: str, claim_token: str) -> bool:
+        raise RuntimeError("report-only port takes no request")
+
+    def complete(self, result: TurnResult, claim_token: str, *, executor: str) -> bool:
         raise RuntimeError("report-only port takes no request")
 
 
@@ -92,6 +105,13 @@ def _default_code_dir() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _report_port(magickit_url: str | None) -> StdoutReportPort | HttpReportPort:
+    """The port is chosen from the config first; only the HTTP one checks the project count."""
+    if magickit_url is None:
+        return StdoutReportPort()
+    return HttpReportPort(magickit_url)
+
+
 def run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     cfg = settings.executor_local
@@ -110,7 +130,7 @@ def run(args: argparse.Namespace) -> int:
         config=cfg,
         slots_root=settings.loop.slots_root,
         slots_per_repo=settings.loop.resolved_slots_per_repo(),
-        port=StdoutReportPort(),
+        port=_report_port(cfg.magickit_url),
         sync=GitVersionSync(args.code_dir or _default_code_dir()),
         runner=_NoRunner(),
         check=slot_check,

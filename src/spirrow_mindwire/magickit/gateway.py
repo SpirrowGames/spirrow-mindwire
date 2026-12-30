@@ -28,15 +28,37 @@ before. A disposition magickit refuses never blocks the post: it is re-sent with
 field (see :data:`DISPOSITION_VALUE_ERRORS`). The wake is resolved on the
 conductor roster, so the gateway needs one; a gateway built without a roster
 (the watcher loop) never sends a disposition.
+
+``tier_c`` (T-tierc-declaration-structured-field PR-A, Bohr msg-12094 §C as amended through
+msg-12102): the gateway builds the structured Tier-C field from the body's control block
+(:func:`~spirrow_mindwire.conductor.control_block.parse_tier_c`) and sends it only when
+``send_tier_c`` is on (default off; turned on once Magickit accepts the field). It never re-posts
+without the field: a refusal of ``tier_c`` propagates as a post failure (msg-12094 Obj-1-6). A block
+the field cannot represent is skipped before the one and only call (msg-12096 Obj-2-3). After a
+successful response it appends one send record keyed by the returned ``msg_id`` (msg-12100) to
+``tier_c_send_log`` — the §D observation's only join key; no record is written without a
+``msg_id``. Pinned by
+``tests/test_control_block.py::test_refusal_or_unknown_result_is_one_call_no_retry`` (one call,
+no retry, no record), ``::test_unrepresentable_block_is_skipped_once`` and
+``::test_flag_off_sends_no_field_and_records_flag_off``.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+from ..conductor.control_block import (
+    VERDICT_FIELD_SKIPPED_PREFIX,
+    VERDICT_FLAG_OFF,
+    VERDICT_SENT,
+    check_inclusion,
+    parse_tier_c,
+)
 from ..conductor.disposition import body_disposition
 from ..value_objects import Role, ThreadRef
 from .client import MagickitMcpError, McpToolCaller
@@ -83,10 +105,68 @@ class MagickitChatroomGateway:
         *,
         reply_msg_type: str = "report",
         roster: Mapping[str, Role] | None = None,
+        send_tier_c: bool = False,
+        tier_c_send_log: Path | None = None,
     ) -> None:
         self._mcp = mcp
         self._reply_msg_type = reply_msg_type
         self._roster = roster
+        self._send_tier_c = send_tier_c
+        self._tier_c_send_log = tier_c_send_log
+
+    def _tier_c_plan(self, body: str) -> tuple[dict[str, Any] | None, str | None]:
+        """``(field to send, send-record verdict)``. ``(None, None)``: nothing to say or record.
+
+        The inclusion check runs whatever the flag, so a parser regression is loud before it is
+        ever switched on (msg-12098 Obj-3-5): :class:`TierCInclusionViolation` propagates and
+        nothing is posted.
+        """
+        parsed = parse_tier_c(body)
+        if parsed.field is not None:
+            check_inclusion(body, parsed.field)
+        if parsed.field is None and parsed.skip_reason is None:
+            return None, None
+        if not self._send_tier_c:
+            return None, VERDICT_FLAG_OFF
+        if parsed.skip_reason is not None:
+            return None, VERDICT_FIELD_SKIPPED_PREFIX + parsed.skip_reason
+        return parsed.field, VERDICT_SENT
+
+    def _record_tier_c_send(
+        self,
+        thread_ref: ThreadRef,
+        msg_id: str,
+        verdict: str | None,
+        tier_c: Mapping[str, Any] | None,
+    ) -> None:
+        """Append the msg_id-keyed send record (msg-12100). Labels only, never ask/basis text."""
+        if verdict is None:
+            return
+        labels = list(tier_c["labels"]) if tier_c is not None else []
+        logger.info(
+            "tier_c send: thread=%s msg_id=%s verdict=%s labels=%s",
+            thread_ref.thread_id,
+            msg_id,
+            verdict,
+            labels,
+        )
+        if self._tier_c_send_log is None:
+            return
+        row = {
+            "ts": datetime.now(UTC).isoformat(),
+            "project": thread_ref.project_id,
+            "thread_id": thread_ref.thread_id,
+            "msg_id": msg_id,
+            "verdict": verdict,
+            "labels": labels,
+        }
+        try:
+            self._tier_c_send_log.parent.mkdir(parents=True, exist_ok=True)
+            with self._tier_c_send_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            # The post already landed; a lost record only makes this msg_id ``unattributed``.
+            logger.exception("tier_c send record not written: msg_id=%s", msg_id)
 
     async def post_reply(
         self,
@@ -125,6 +205,9 @@ class MagickitChatroomGateway:
         # evidence — but a harness-only author would silently record null.
         if role is not None:
             arguments["role"] = role.value
+        tier_c, tier_c_verdict = self._tier_c_plan(body)
+        if tier_c is not None:
+            arguments["tier_c"] = tier_c
         disposition = (
             body_disposition(body, self._roster, posted_at=datetime.now(UTC))
             if self._roster is not None
@@ -132,7 +215,9 @@ class MagickitChatroomGateway:
         )
         if disposition is None:
             result = await self._mcp.call_tool("chatroom_post_message", arguments)
-            return _extract_msg_id(result)
+            msg_id = _extract_msg_id(result)
+            self._record_tier_c_send(thread_ref, msg_id, tier_c_verdict, tier_c)
+            return msg_id
         try:
             result = await self._mcp.call_tool(
                 "chatroom_post_message", {**arguments, "disposition": disposition}
@@ -164,7 +249,9 @@ class MagickitChatroomGateway:
             else:
                 raise
             result = await self._mcp.call_tool("chatroom_post_message", arguments)
-        return _extract_msg_id(result)
+        msg_id = _extract_msg_id(result)
+        self._record_tier_c_send(thread_ref, msg_id, tier_c_verdict, tier_c)
+        return msg_id
 
 
 __all__ = ["DISPOSITION_UNAVAILABLE_ERROR", "DISPOSITION_VALUE_ERRORS", "MagickitChatroomGateway"]

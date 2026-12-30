@@ -116,6 +116,12 @@ from spirrow_mindwire.magickit.client import MagickitMcpError
 
 from .phase1 import LedgerRow, Phase1Class
 
+#: The review-request receiving thread prefix (``conductor.gate_records``). Kept literal here
+#: so the sweep does not import the conductor; :mod:`.scheduled` imports this one, and it is
+#: pinned equal to the conductor's by
+#: ``tests/test_pr_review_sweep_scheduled.py::test_receiving_prefix_matches_the_conductor``.
+RECEIVING_THREAD_PREFIX = "T-gate-request-"
+
 #: The Phase 1 classes Phase 2 tries to close (msg-11486 §2 (x)): merged PRs only.
 PHASE2_CANDIDATE_CLASSES = frozenset({Phase1Class.TERMINAL_MERGED})
 
@@ -522,6 +528,12 @@ class Phase2Report:
     aborted: tuple[str, str, str] | None = None
     #: ``--only`` ticks only: every entry's pre-classification, before any close (msg-11508).
     preclassified: list[dict[str, Any]] | None = None
+    #: Receiving threads among Phase 1's close candidates: reported, never sent check (V) or a
+    #: close (T-gate-request-receiving-thread-leftovers v1.2 item 3 (a)). Their only verdict is
+    #: the relay's, which check (V) refuses, and a relay with the verdict-base marker stopped
+    #: the tick. Pinned by ``tests/test_pr_review_sweep_phase1_cli.py::
+    #: test_phase2_skips_a_receiving_thread_and_closes_the_ledger_after_it``.
+    not_a_ledger: list[LedgerRow] = field(default_factory=list)
     #: The state after the tick. Written back only when enabled.
     state: State = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -561,9 +573,16 @@ async def run_tick(
         raise ValueError("run_tick needs an aware 'now'")
     if settings.only is not None:
         raise ValueError("run_tick: an --only tick goes through allowlist.run_only_tick")
-    candidates = [r for r in rows if r.cls in PHASE2_CANDIDATE_CLASSES]
-    state = prune_state(state, candidates)
     report = Phase2Report(settings=settings, now=now, rows=list(rows))
+    candidates = []
+    for r in rows:
+        if r.cls not in PHASE2_CANDIDATE_CLASSES:
+            continue
+        if r.thread_id.startswith(RECEIVING_THREAD_PREFIX):
+            report.not_a_ledger.append(r)
+            continue
+        candidates.append(r)
+    state = prune_state(state, candidates)
 
     due: list[LedgerRow] = []
     for row in order_candidates(candidates, state):
@@ -683,6 +702,7 @@ def report_to_json(report: Phase2Report) -> dict[str, Any]:
         "deferred": [ref(r) | {"due_at": iso(when)} for r, when in report.deferred],
         "breaker_tripped": report.breaker_tripped,
         "gate_unverified": [ref(r) | {"reason": why} for r, why in report.gate_unverified],
+        "not_a_ledger": [ref(r) for r in report.not_a_ledger],
         "aborted": (
             {
                 "project": report.aborted[0],
