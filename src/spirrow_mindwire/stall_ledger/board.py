@@ -167,13 +167,16 @@ def board_rows(
             for m in members
         )
         # Every member's waiters in the board's order (msg-15061), not member-then-waiter order.
-        # No dedup here: ``fold`` attaches each unit at most once, so a waiter is under one member
-        # only. Pinned by tests/test_stall_ledger_chains.py::test_bundle_waiters_in_board_order
-        # and tests/test_stall_ledger_chains.py::test_same_waiter_counts_once_on_the_bundle.
-        waiting: list[Waiter] = sorted(
-            (w for m in members for w in folding.waiters.get(m.unit, ())),
-            key=lambda w: board_order[w.unit],
-        )
+        # ``fold`` attaches each waiter once, but two member stops may share a unit, so the
+        # waiter lists are read once per distinct member unit and each waiter unit kept once.
+        # Pinned by tests/test_stall_ledger_chains.py::test_bundle_waiters_in_board_order,
+        # tests/test_stall_ledger_chains.py::test_same_waiter_counts_once_on_the_bundle and
+        # tests/test_stall_ledger_chains.py::test_repeated_held_target_counts_its_waiter_once.
+        unique: dict[str, Waiter] = {}
+        for member_unit in dict.fromkeys(m.unit for m in members):
+            for w in folding.waiters.get(member_unit, ()):
+                unique.setdefault(w.unit, w)
+        waiting = sorted(unique.values(), key=lambda w: board_order[w.unit])
         row: dict[str, Any] = {
             "unit": f"pr-held:{repo}",
             # The anchor is the earliest member, so placement and timestamp share one choice.

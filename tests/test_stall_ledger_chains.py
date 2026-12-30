@@ -241,6 +241,17 @@ def test_same_waiter_counts_once_on_the_bundle() -> None:
     assert rows[0]["reason"].count("p/T-A") == 1
 
 
+def test_repeated_held_target_counts_its_waiter_once() -> None:
+    # PR #784 round-2 Obj-1: the held PR appears twice as a stop; its one waiter is still
+    # counted and named once on the bundle.
+    pr = held(688)
+    stops = [pr, expired("A", 1), replace(pr, notice_id="dup")]
+    rows = board_rows(stops, now=NOW, heads=waits(A="pr o/r#688"))
+    assert units(rows) == ["pr-held:o/r"]
+    assert rows[0]["reason"].endswith("／これを待っている 1 本：p/T-A")
+    assert rows[0]["reason"].count("p/T-A") == 1
+
+
 def test_bundle_waiters_in_board_order() -> None:
     # PR #784 round-1 Obj-1: A waits on #697 and B on #688; the bundle lists them in the order
     # the board met them (A, B), not member order (#688's B first).
