@@ -16,8 +16,8 @@ counting fakes, so each test sees exactly how often the conductor read, posted a
 | test_post_failure_logs_once_and_keeps_outcome | the relay post raises (#783 round 1) |
 | test_notice_failure_does_not_replace_outcome | the notice step raises |
 | test_raised_end_post_failure_keeps_original_exception | raised end: post raises B, A kept |
-| test_raised_end_notice_raising_keeps_original_exception | raised end: notice raises, A kept |
-| test_notice_called_once_per_run | one call per run; none on a cancel |
+| test_raised_end_notice_raising_keeps_original_exception | raised end: notice raises or cancels |
+| test_notice_called_once_per_run | at most one call per run; none on a cancel |
 """
 
 from __future__ import annotations
@@ -264,21 +264,30 @@ def test_raised_end_post_failure_keeps_original_exception(
         asyncio.run(conductor.run())
     assert exc_info.value is original_exc
     assert fakes.reads == 1
-    assert len(fakes.posts) <= 1
+    # The fake records the attempt before raising: exactly one post was tried, and the operator
+    # got exactly the one fallback line (PR #792 gate round 1 Obj 1).
+    assert len(fakes.posts) == 1
+    assert _notice_logs(caplog) == [
+        _COUNTS + " thread=" + conductor._thread_ref.thread_id + " post_failed=TimeoutError"
+    ]
     joined = caplog.text
     assert "rid-" not in joined
     assert "secret-detail" not in joined
 
 
+@pytest.mark.parametrize(
+    "notice_exc", [KeyError("rid-A"), asyncio.CancelledError("rid-A")], ids=["error", "cancel"]
+)
 def test_raised_end_notice_raising_keeps_original_exception(
-    caplog: pytest.LogCaptureFixture,
+    notice_exc: BaseException, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Even a notice step that raises past its own handler does not replace A.
+    # Even a notice step that raises past its own handler does not replace A, and that holds for
+    # a cancel arriving during the notice too (BaseException handler; PR #792 gate round 1 Obj 2).
     conductor, handles = _setup()
     original_exc = RuntimeError("rounds failed")
 
     async def _notice_boom() -> None:
-        raise KeyError("rid-A")
+        raise notice_exc
 
     async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
         sessions.update(handles)
@@ -289,7 +298,10 @@ def test_raised_end_notice_raising_keeps_original_exception(
     with caplog.at_level(logging.DEBUG), pytest.raises(RuntimeError) as exc_info:
         asyncio.run(conductor.run())
     assert exc_info.value is original_exc
-    assert [m for m in _notice_logs(caplog) if m.startswith("identity_claim.notice_failed")]
+    assert _notice_logs(caplog) == [
+        f"identity_claim.notice_failed thread={conductor._thread_ref.thread_id}"
+        f" ({type(notice_exc).__name__})"
+    ]
     assert "rid-A" not in caplog.text
 
 
