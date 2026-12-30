@@ -62,18 +62,23 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-import os
 import threading
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
+# The bounded-wait helpers live in filesystem.file_lock (PR-A0); the old names stay importable here.
+from ..filesystem import file_lock as _file_lock
+from ..filesystem.file_lock import FileLockTimeoutError as LedgerLockTimeoutError
+from ..filesystem.file_lock import check_lock_wait_s as _check_lock_wait_s
+from ..filesystem.file_lock import lock_path_for
 from ..stall_ledger.lock import LedgerLock
+
+_LOCK_POLL_S = _file_lock.LOCK_POLL_S
+_acquire_within = _file_lock.acquire_within
 
 __all__ = [
     "LAUNCH_GATE_V",
@@ -95,13 +100,8 @@ TURN_LEDGER_FILENAME = "turn_ledger.jsonl"
 GAP_RANGES_MAX = 32
 #: Upper bound on waiting for the cross-process append lock, in seconds.
 LOCK_WAIT_S = 2.0
-_LOCK_POLL_S = 0.01
 #: Version of the save-before-launch rule the writing process followed (msg-13432 §3).
 LAUNCH_GATE_V = 1
-
-
-class LedgerLockTimeoutError(OSError):
-    """The append lock was not taken within ``lock_wait_s``; handled as a failed write."""
 
 
 class RowKind(StrEnum):
@@ -146,56 +146,6 @@ class PostAttempt:
 
 
 Writer = Callable[[str], None]
-
-
-def lock_path_for(path: Path) -> Path:
-    """The side lock file of a ledger file: ``<name>.lock`` next to it."""
-    return path.with_name(path.name + ".lock")
-
-
-class _Lock(Protocol):
-    def acquire(self, payload: dict[str, Any]) -> bool: ...
-
-
-def _check_lock_wait_s(lock_wait_s: float) -> float:
-    """``lock_wait_s`` must be a finite number >= 0: NaN or infinity would make the wait unbounded
-    (``tests/test_secretary_shadow_turn_ledger.py::test_lock_wait_must_be_finite_and_nonnegative``).
-    """
-    if isinstance(lock_wait_s, bool) or not isinstance(lock_wait_s, int | float):
-        raise ValueError(f"lock_wait_s must be a number, not {lock_wait_s!r}")
-    if not math.isfinite(lock_wait_s) or lock_wait_s < 0:
-        raise ValueError(f"lock_wait_s must be finite and >= 0, not {lock_wait_s!r}")
-    return float(lock_wait_s)
-
-
-def _acquire_within(
-    lock: _Lock,
-    lock_wait_s: float,
-    *,
-    clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> None:
-    """Take ``lock`` or raise :class:`LedgerLockTimeoutError` once ``lock_wait_s`` has passed.
-
-    The first attempt is immediate. Each later attempt sleeps at most the budget left and is
-    made only if the clock, read after that sleep, is still before the deadline; so no attempt
-    starts at or after the deadline
-    (``tests/test_secretary_shadow_turn_ledger.py::test_no_lock_attempt_after_the_deadline``).
-    """
-    payload = {"pid": os.getpid()}
-    deadline = clock() + lock_wait_s
-    if lock.acquire(payload):
-        return
-    while True:
-        remaining = deadline - clock()
-        if remaining <= 0:
-            break
-        sleep(min(_LOCK_POLL_S, remaining))
-        if clock() >= deadline:
-            break
-        if lock.acquire(payload):
-            return
-    raise LedgerLockTimeoutError(f"append lock not taken within {lock_wait_s:g}s")
 
 
 def file_writer(path: Path, lock_wait_s: float) -> Writer:

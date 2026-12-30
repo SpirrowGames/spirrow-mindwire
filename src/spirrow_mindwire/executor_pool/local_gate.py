@@ -33,6 +33,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -192,6 +193,38 @@ class LocalExecutorGate:
         """
         override = requires_override(body)
         requires = override if override is not None else frozenset()
+        # A role that may not run remote (role_may_run_remote, the predicate select_executor's
+        # filter 2 also uses) reads no report: an unreachable Magickit cannot slow local-only
+        # work. Pinned by
+        # tests/test_executor_pool_local_gate.py::test_local_only_role_still_runs_with_remote_rows.
+        observations = self.observations(project, with_remote=role_may_run_remote(role))
+        now = self._clock()
+        # PR-A0: the lock spans the load and the save in _select_locked, so a conductor in flight
+        # for another project cannot save between them (unit 5 runs several at once). The reports
+        # above are read before it, so no network read runs while the lock is held.
+        lock: AbstractContextManager[None] = (
+            self._store.locked() if self._store is not None else nullcontext()
+        )
+        with lock:
+            return self._select_locked(
+                thread_id=thread_id,
+                project=project,
+                role=role,
+                requires=requires,
+                observations=observations,
+                now=now,
+            )
+
+    def _select_locked(
+        self,
+        *,
+        thread_id: str,
+        project: str,
+        role: str,
+        requires: frozenset[str],
+        observations: dict[str, Observation],
+        now: float,
+    ) -> GateDecision:
         threads = self._store.load() if self._store is not None else {}
         entry = threads.get(thread_id)
         candidate = Candidate(
@@ -202,12 +235,6 @@ class LocalExecutorGate:
             stranded_on=None if entry is None else entry.stranded_on,
             last_executor=None if entry is None else entry.last_executor,
         )
-        # A role that may not run remote (role_may_run_remote, the predicate select_executor's
-        # filter 2 also uses) reads no report: an unreachable Magickit cannot slow local-only
-        # work. Pinned by
-        # tests/test_executor_pool_local_gate.py::test_local_only_role_still_runs_with_remote_rows.
-        observations = self.observations(project, with_remote=role_may_run_remote(role))
-        now = self._clock()
         outcome = select_executor(
             self.ledger,
             candidate,
