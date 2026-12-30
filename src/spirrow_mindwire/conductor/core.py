@@ -259,6 +259,7 @@ from .handoff import (
     scope_fermi_handoff,
 )
 from .head_skip import stage1_skips
+from .held_claim_notice import NoticeRoute, held_claims_log_line, plan_held_claims_notice
 from .human_identity import is_human_identity
 from .retry_notice import RetryOf, retry_notice_for
 from .roster import RoleResolutionError, derive_identity_by_role
@@ -1315,6 +1316,8 @@ class Conductor:
             self._record_held_claim_kinds()
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
+            # T48 A2b-2b (normal end only): after the stop row, so its re-read is not moved.
+            await self._notify_held_claims()
         finally:
             # A board end that raises skips the re-read; the waiting row is still written, as
             # ``stop_read_failed`` (PR #758 gate round 1 Obj 1). A no-op once finalized. Pinned by
@@ -1349,6 +1352,75 @@ class Conductor:
                 "identity_claim.kinds_failed thread=%s (%s)",
                 self._thread_ref.thread_id,
                 type(exc).__name__,
+            )
+
+    async def _notify_held_claims(self) -> None:
+        """At the normal end of a run, post or log one notice for the claims it still holds.
+
+        T48 A2b-2b, normal-end half (msg-14962, msg-14964). Intended reader: the person who
+        releases the claims; the post hands the thread to ``human`` in place of the role's last
+        handoff. Fallback surface when the thread is gone or the post fails: the one ID-free
+        operator log line of :func:`held_claims_log_line` (surface 1, the tick's own log).
+
+        - No held claim: returns before anything, so nothing is read, posted or logged
+          (tests/test_conductor_held_claim_notice_wiring.py::test_no_held_claim_reads_nothing).
+        - Otherwise one ``chatroom_get_thread`` read; its newest message counts as the last post
+          by the dispatched identity that this run observed after dispatch only when its id is
+          :attr:`_last_role_post_id`. That is a post under the dispatched identity's ``author``,
+          not proof of who sent it (msg-14959). :func:`plan_held_claims_notice` decides.
+        - A read that fails gives LOG
+          (::test_read_failure_logs_and_posts_nothing); a later post by the same author under a
+          different id gives LOG (::test_later_post_same_author_logs_and_posts_nothing); a
+          resolved thread gives the log line once (::test_resolved_thread_logs_once), and so
+          does a post that raises (::test_post_failure_logs_once_and_keeps_outcome).
+        - The read and the post are two separate calls with no conditional write: a post made
+          between them is not detected, so the notice reflects the read's snapshot only.
+        - Anything else this raises is logged and swallowed
+          (::test_notice_failure_does_not_replace_outcome).
+        """
+        if not self._held_claims:
+            return
+        thread_id = self._thread_ref.thread_id
+        try:
+            latest_id: str | None = None
+            latest_body: str | None = None
+            try:
+                messages, _count, _last = await self._read_thread_for_stop()
+                if messages:
+                    latest_id = _msg_id(messages[-1]) or None
+                    latest_body = _content(messages[-1])
+            except Exception as exc:
+                logger.warning(
+                    "identity_claim.notice_read_failed thread=%s (%s)",
+                    thread_id,
+                    type(exc).__name__,
+                )
+            recorded = self._last_role_post_id
+            body = latest_body if recorded is not None and latest_id == recorded else None
+            held = list(self._held_claims)
+            plan = plan_held_claims_notice(
+                held=held,
+                kinds=self._held_claim_kinds,
+                last_role_post_id=recorded,
+                last_role_post=body,
+                latest_msg_id=latest_id,
+            )
+            if plan.route is NoticeRoute.LOG:
+                logger.warning("%s thread=%s", plan.text, thread_id)
+                return
+            log_line = held_claims_log_line([self._held_claim_kinds[r] for r in held])
+            try:
+                posted = await self._post_as_conductor_relay(plan.text)
+            except Exception as exc:
+                logger.warning(
+                    "%s thread=%s post_failed=%s", log_line, thread_id, type(exc).__name__
+                )
+                return
+            if not _msg_id(posted):
+                logger.warning("%s thread=%s post_refused", log_line, thread_id)
+        except Exception as exc:
+            logger.error(
+                "identity_claim.notice_failed thread=%s (%s)", thread_id, type(exc).__name__
             )
 
     async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
