@@ -25,6 +25,7 @@ from typing import Any
 
 from .conductor.gate_records import (
     ADVISORY_SELF_TRIAGE_INSTRUCTION,
+    ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP,
     MERGE_SELF_INSTRUCTION,
     MERGE_WAIT_LINE,
     RECEIVING_TERMINAL,
@@ -647,7 +648,14 @@ class PrReviewOrchestrator:
         if route is RelayRoute.IMPLEMENTER:
             assert implementer  # decide_relay_route never picks IMPLEMENTER without one
             if outcome.verdict is ReviewEvent.APPROVE:
-                tail.append(ADVISORY_SELF_TRIAGE_INSTRUCTION)
+                # T-advisory-triage-text-at-review-cap: on the cap round a push would go to the
+                # human, so the cap text says "defer, don't push"; every other APPROVE keeps the
+                # pre-cap text unchanged (tests/test_advisory_triage_at_review_cap.py).
+                tail.append(
+                    ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP
+                    if outcome.at_review_cap
+                    else ADVISORY_SELF_TRIAGE_INSTRUCTION
+                )
             tail.append(f"NEXT: {implementer}")
         elif route is RelayRoute.MERGE:
             # D3: the implementer merges; D5: the column-zero MERGE-SELF line tells 1b the
