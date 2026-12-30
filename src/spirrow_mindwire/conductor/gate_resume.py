@@ -109,11 +109,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..gate_admission import rollup_is_red
 from ..github.client import CiState, ReviewEvent, parse_pr_ref
 from ..github.reviews import parse_verdict_footer
+from ..identity.normalize import normalize_identity_key
 from ..naysayer.pr_review import parse_objections
 from .gate_records import (
     ADVISORY_SELF_TRIAGE_INSTRUCTION,
@@ -121,6 +122,7 @@ from .gate_records import (
     CI_ROUTE_CONFLICT,
     RELAY_AUTHOR,
     admission_heading_pr_ref,
+    advisory_promoted_route,
     awaits_advisory_triage,
     carries_advisory,
     ci_route_entries,
@@ -128,7 +130,10 @@ from .gate_records import (
     normalize_sha,
     relay_heading_pr_ref,
     render_relay_heading,
+    verdict_base,
+    verdict_heads,
 )
+from .handoff import parse_next_token, pr_review_target
 
 if TYPE_CHECKING:
     from ..github.client import CheckRollup, CiStatus, PrMergeFacts, PrRef, ReviewInfo
@@ -287,6 +292,71 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
         head, cause = next(iter(entries))
         kind = ResumeKind.CONFLICT_ROUTE if cause == CI_ROUTE_CONFLICT else ResumeKind.CI_ROUTE
         return ResumeCandidate(kind=kind, pr=pr, head_sha=head)
+    return None
+
+
+def find_triaged_relay(
+    messages: list[dict[str, Any]],
+    *,
+    pr_ref: str,
+    head: str,
+    base: str | None,
+    nomination: dict[str, Any],
+    implementer: str | None,
+) -> dict[str, Any] | None:
+    """The advisory-triage relay ``nomination`` handed back, or ``None`` (msg-15132, PR-2 item 1).
+
+    The one definition of "triaged" that the R6 promotion
+    (``Conductor._post_already_reviewed_note``) and the PROMOTED_MERGE resume share.
+    ``messages`` are oldest first; they are read newest first, and the first of these for
+    ``head`` decides:
+
+    * an advisory promotion note for ``head`` → ``None`` (a head is promoted at most once);
+    * a ``pr-gate-relay`` verdict relay on ``head`` (and on ``base`` when ``base`` is read) whose
+      relay heading names ``pr_ref`` on its full ``owner/repo#number`` → that relay, if it came
+      before ``nomination``, awaits advisory triage
+      (:func:`~.gate_records.awaits_advisory_triage`), and its ``NEXT:`` names the nomination's
+      author, who is also ``implementer`` (ADR-11 keys); else ``None``.
+
+    A relay on the same head and base for another PR is skipped, and the nomination's own
+    ``NEXT: pr-review <ref>`` must name ``pr_ref`` too, so a triage of PR A never promotes or
+    resumes PR B (tests/test_gate_resume_promoted.py::
+    test_a_triage_of_another_pr_on_the_same_head_is_not_found).
+    """
+    target = parse_pr_ref(pr_ref)
+    if target is None or not implementer:
+        return None
+    nominated = pr_review_target(str(nomination.get("content", "")))
+    if nominated is None or nominated != target.slug:
+        return None
+    author = normalize_identity_key(str(nomination.get("author", "")))
+    if not author or normalize_identity_key(implementer) != author:
+        return None
+    sha = normalize_sha(head)
+    nomination_id = str(nomination.get("msg_id", ""))
+    seen_nomination = False
+    for msg in reversed(messages):
+        if nomination_id and str(msg.get("msg_id", "")) == nomination_id:
+            seen_nomination = True
+        if str(msg.get("author", "")) != RELAY_AUTHOR:
+            continue
+        body = str(msg.get("content", ""))
+        if advisory_promoted_route(body, sha) is not None:
+            return None
+        if sha not in verdict_heads([body]):
+            continue
+        if base is not None and verdict_base(body) != base:
+            continue
+        heading = relay_heading_pr_ref(body)
+        relay_pr = parse_pr_ref(heading) if heading is not None else None
+        if relay_pr is None or relay_pr.slug != target.slug:
+            continue
+        if not seen_nomination or not awaits_advisory_triage(body):
+            return None
+        named = parse_next_token(body)
+        if named is None or normalize_identity_key(named) != author:
+            return None
+        return msg
     return None
 
 
@@ -725,6 +795,7 @@ __all__ = [
     "ResumeOutcome",
     "ReviewSource",
     "RollupSource",
+    "find_triaged_relay",
     "log_resume_check",
     "resume_candidate",
     "resume_trigger_body",
