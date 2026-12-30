@@ -758,10 +758,11 @@ class PrReviewOutcome:
     # THIS outcome is a verdict newly judged on the round at the review cap, so the relay can
     # tell the implementer not to push (a push after a cap-round APPROVE becomes the final
     # check and goes to the human as ``changed_after_approve``). Set on exactly two paths:
-    # (i) the content review, when the cap is enabled, the gate is not in shadow mode, the
-    # review list read back at least one prior verdict (``fetch_pr_reviews`` returns ``[]`` on
-    # any read failure, so zero prior verdicts cannot be told apart from a failed read) and
-    # ``verdict_rounds + 1 >= max_review_rounds``; (ii) a final-check APPROVE judged in this
+    # (i) the content review, when the cap is enabled, the gate is not in shadow mode and
+    # ``verdict_rounds + 1 >= max_review_rounds`` (an unreadable review list reads as empty and
+    # can only under-count, so with a cap above 1 it keeps the pre-cap text; with cap 1 the
+    # verdict judged now is itself the cap round — see the comment at the computation);
+    # (ii) a final-check APPROVE judged in this
     # run. Every re-emitting path (replay, head-unchanged skip, final-check restore) and every
     # other path leaves it ``False``, and ``False`` keeps the pre-cap relay text
     # (tests/test_advisory_triage_at_review_cap.py).

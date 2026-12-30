@@ -4,8 +4,10 @@ On the review-cap round an advisory-only APPROVE must not tell the implementer t
 push there becomes the final check and goes to the human as ``changed_after_approve``. The gate
 marks such an outcome ``PrReviewOutcome.at_review_cap`` and the relay appends
 :data:`ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP` instead of the pre-cap text. Whenever the cap
-round cannot be told (cap off, shadow, an empty — possibly unreadable — review list, a re-emit),
-the flag stays ``False`` and the pre-cap text is kept byte for byte.
+round is not reached or cannot be told (cap off, shadow, a re-emit, or — with a cap above 1 only —
+an empty, possibly unreadable, review list), the flag stays ``False`` and the pre-cap text is kept
+byte for byte. With cap 1 the newly judged verdict is itself the cap round, so an empty history
+still yields ``True``.
 """
 
 from __future__ import annotations
