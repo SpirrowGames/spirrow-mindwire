@@ -129,10 +129,14 @@ function Invoke-KilledMidSync {
     $argList = @('-NoProfile', '-File', (Join-Path $work 'deploy/sync-repo.ps1'), '-StatePath', $script:venvStatePath,
         '-Uv', $script:uvStub, '-DataDir', $script:dataDir, '-MutexName', $script:mutexName,
         '-ProcessListPath', $script:procList, '-LockTimeoutMs', '2000') + $Extra
-    # -WindowStyle exists only on Windows PowerShell hosts; Linux pwsh (CI) rejects the parameter.
-    $startArgs = @{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = $argList; PassThru = $true }
-    if ($IsWindows) { $startArgs['WindowStyle'] = 'Hidden' }
-    $p = Start-Process @startArgs
+    # Gate PR-b2 r1 #7: ProcessStartInfo.ArgumentList keeps each argument's boundary, so a temp root
+    # with spaces (C:\Users\Jane Doe\...) is passed intact; Start-Process -ArgumentList would join it.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Process -Id $PID).Path
+    foreach ($a in $argList) { $psi.ArgumentList.Add([string]$a) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline -and -not ((Get-UvCalls).Count -gt 0)) { Start-Sleep -Milliseconds 200 }
     $sawUv = (Get-UvCalls).Count -gt 0
@@ -223,6 +227,24 @@ exit $code
     Check "not on main -> skipped" 'skipped' $v.status
     Check "skipped names the branch" 'feature/x' $v.branch
     $null = Invoke-Fixture-Git $work @('switch', '--quiet', 'main')
+
+    # Gate PR-b2 r1 #3: the branch guard is case-sensitive; 'Main' is not main.
+    $null = Invoke-Fixture-Git $work @('branch', '-M', 'main', 'Main')
+    $v = Get-SyncVerdict $work
+    Check "branch named Main -> skipped" 'skipped' $v.status
+    Check "Main skip names the branch" 'Main' $v.branch
+    $null = Invoke-Fixture-Git $work @('branch', '-M', 'Main', 'main')
+
+    # Gate PR-b2 r1 #4: a local tag named origin/main (ambiguity warnings off) is never the target.
+    $headNow = Invoke-Fixture-Git $work @('rev-parse', 'HEAD')
+    $decoy = Invoke-Fixture-Git $work @('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'decoy')
+    $null = Invoke-Fixture-Git $work @('config', 'core.warnAmbiguousRefs', 'false')
+    $null = Invoke-Fixture-Git $work @('tag', 'origin/main', $decoy)
+    $v = Get-SyncVerdict $work
+    Check "tag named origin/main -> remote target, current" 'current' $v.status
+    Check "tag named origin/main -> HEAD not moved to the tag" $headNow (Invoke-Fixture-Git $work @('rev-parse', 'HEAD'))
+    $null = Invoke-Fixture-Git $work @('tag', '-d', 'origin/main')
+    $null = Invoke-Fixture-Git $work @('config', '--unset', 'core.warnAmbiguousRefs')
 
     Write-Host "sync-repo — lock and live daemon Python (r14)"
     $held = New-Object System.Threading.Mutex($false, $script:mutexName)

@@ -372,12 +372,13 @@ function Invoke-ConductorBoundedDaemon {
             # Gate PR-b r1 #4: the root has exited, so a descendant holding the pipe cannot be
             # reclaimed through it. Cleanup is reported unconfirmed (fail-closed), never as the
             # root's own exit code.
+            # Gate PR-b2 r1 #2: this holds after a tree kill the stopper confirmed too. A descendant
+            # that escaped the stopper's view still holds the pipe, so the kill event is kept but
+            # cleanup is never reported confirmed while a stream is open.
             $lines += 'WARNING: conductor output streams did not close after exit; output may be incomplete'
-            if (-not $result.killed) {
-                $result.confirmed = $false
-                $result.code = $ConductorKillUnconfirmedExitCode
-                $lines += "conductor.run_cleanup_unconfirmed pid=$($result.pid) reason=streams_unclosed_after_exit"
-            }
+            $result.confirmed = $false
+            $result.code = $ConductorKillUnconfirmedExitCode
+            $lines += "conductor.run_cleanup_unconfirmed pid=$($result.pid) reason=streams_unclosed_after_exit"
         }
         if ($result.killed) {
             $lines += "$ConductorRunKilledEventKind budget_s=$HardBudgetSeconds pid=$($result.pid)"

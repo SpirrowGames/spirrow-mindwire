@@ -588,6 +588,15 @@ try {
     $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $fakeStop
     Check "conductor: budget kill, unconfirmed -> exit 7, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
     CheckTrue "conductor: unconfirmed -> run_kill_unconfirmed line names the survivor" ((@($c.lines) -join "`n") -like '*conductor.run_kill_unconfirmed*survivors=99999*') (@($c.lines) -join ' | ')
+    # Gate PR-b2 r1 #2: the stopper confirms the kill, but a descendant it never saw still holds the
+    # output pipe. The kill event is kept; cleanup is reported unconfirmed (exit 7), never exit 6.
+    $escPid = Join-Path $root 'escaped-child.pid'
+    $escCode = 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); open(sys.argv[1], "w").write(str(c.pid)); time.sleep(60)'
+    $rootOnlyStop = { param($p, $g) try { $p.Kill($false) } catch { }; $null = $p.WaitForExit(5000); return @{ confirmed = $true; survivors = @(); listed = $true } }
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', $escCode, $escPid) -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $rootOnlyStop -KillGraceMs 1500
+    if (Test-Path -LiteralPath $escPid) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $escPid -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
+    Check "conductor: confirmed kill but escaped pipe holder -> exit 7, killed, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
+    CheckTrue "conductor: escaped pipe holder -> run_killed event kept and cleanup_unconfirmed line" (((@($c.lines) -join "`n") -like "*$ConductorRunKilledEventKind budget_s=3*") -and ((@($c.lines) -join "`n") -like '*conductor.run_cleanup_unconfirmed*streams_unclosed_after_exit*')) (@($c.lines) -join ' | ')
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -632,9 +641,20 @@ $probeLine = @(Select-String -LiteralPath (Join-Path $deployDir 'run-conductor-s
 Check "grep: exactly one probe default launcher left for PR-c" 1 $probeLine.Count
 $all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-scheduled.ps1:$($probeLine[0].LineNumber)" })
 Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
-# The sync-repo checks (it reaches uv only through Invoke-Uv, only as `sync --locked`) move to PR-b2
-# with sync-repo's change (Bohr r8): in PR-b1 sync-repo.ps1 is develop's, which still runs its
-# import check through `Invoke-Uv @('run', ...)`.
+# The sync-repo checks (Bohr r8, enforced here since PR-b2; gate PR-b2 r1 #10): sync-repo.ps1 reaches
+# uv only through Invoke-Uv, every Invoke-Uv call is exactly `sync --locked`, and $Uv is invoked
+# only inside Invoke-Uv. Still outstanding: the probes' default launcher (the PR-c exception above).
+Write-Host "grep: sync-repo reaches uv only as Invoke-Uv sync --locked"
+$srPath = Join-Path $deployDir 'sync-repo.ps1'
+$srAst = [System.Management.Automation.Language.Parser]::ParseFile($srPath, [ref]$null, [ref]$null)
+$srCalls = @($srAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Uv' }, $true))
+CheckTrue "grep: sync-repo calls Invoke-Uv at least once" ($srCalls.Count -ge 1) "$($srCalls.Count)"
+$srBad = @($srCalls | Where-Object { $_.Extent.Text -cne "Invoke-Uv @('sync', '--locked')" } | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
+Check "grep: every Invoke-Uv call is sync --locked (found: $($srBad -join '; '))" 0 $srBad.Count
+$uvFn = $srAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Uv' }, $true)
+$srUvUses = @($srAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -ne 'Unknown' -and $n.CommandElements[0].Extent.Text -eq '$Uv' }, $true) |
+    Where-Object { $_.Extent.StartOffset -lt $uvFn.Extent.StartOffset -or $_.Extent.EndOffset -gt $uvFn.Extent.EndOffset })
+Check "grep: `$Uv is invoked only inside Invoke-Uv" 0 $srUvUses.Count
 
 if ($script:failures -gt 0) { Write-Host "$script:failures check(s) FAILED"; exit 1 }
 Write-Host "all checks passed"

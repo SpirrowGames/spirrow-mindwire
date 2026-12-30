@@ -232,6 +232,18 @@ function Test-ReadyAndImport {
 }
 
 # $null when nothing daemon-owned is alive and the list was readable; else the reason.
+# Gate PR-b2 r1 #5: remove the update marker and confirm it is gone. Returns $null on success, or
+# the reason it could not be removed (a terminating delete error is caught, never escapes the verdict).
+function Remove-UpdateMarkerChecked {
+    try { Clear-DaemonUpdateMarker -Layout $layout }
+    catch { return "the update marker could not be removed: $($_.Exception.Message) - it is kept" }
+    $after = $null
+    try { $after = Get-DaemonUpdateMarker -Layout $layout }
+    catch { return "the update marker's absence could not be confirmed: $($_.Exception.Message)" }
+    if ($after.Present) { return 'the update marker is still present after removal' }
+    return $null
+}
+
 function Get-LivenessBlock {
     $live = Get-DaemonPythonLiveness -Layout $layout -Lister $lister
     if (-not $live.Ok) { return "cannot read the process list ($(Get-OneLine "$($live.Error)")) - not changing the checkout" }
@@ -290,7 +302,9 @@ if ($ClearUpdateMarker) {
     if (-not $recordedSha -and (Get-DeployedSha -Layout $layout) -cne $head) {
         & $refuse "HEAD $head could not be recorded as the deploy SHA and is not the persisted one - the update marker is kept"
     }
-    Clear-DaemonUpdateMarker -Layout $layout
+    # Gate PR-b2 r1 #5: a marker that cannot be removed (or is still there) refuses, structured.
+    $clearWhy = Remove-UpdateMarkerChecked
+    if ($clearWhy) { & $refuse "the deploy records are written but $clearWhy" }
     $script:ExitCode = 0
     Write-Result @{ status = 'cleared'; head = $head; recorded_sha = $recordedSha
         reason = $(if ($recordedSha) { 'HEAD is origin/main; recorded as the deploy SHA' } else { 'HEAD is the recorded deploy SHA; the next sync fast-forwards' }) }
@@ -309,7 +323,8 @@ if (-not $branchResult.Ok) {
 }
 $branch = $branchResult.Output
 
-if ($branch -ne 'main') {
+# Gate PR-b2 r1 #3: case-sensitive, like the recovery path; a branch named 'Main' is not main.
+if ($branch -cne 'main') {
     Write-Result @{
         status = "skipped"; branch = $branch
         reason = "not on main - a human is working on this checkout"
@@ -335,16 +350,18 @@ if (-not $fetch.Ok) {
 }
 
 $before = (Invoke-Git @('rev-parse', 'HEAD')).Output
-$targetR = Invoke-Git @('rev-parse', 'origin/main')
-if (-not $targetR.Ok) {
-    Write-Result @{ status = "failed"; branch = $branch; reason = "cannot resolve origin/main: $(Get-OneLine $targetR.Output)" }
+# Gate PR-b2 r1 #4: the full ref name, so a local tag named origin/main can never be the target;
+# the captured SHA is validated and used for the ancestry check and the merge alike.
+$targetR = Invoke-Git @('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main')
+if (-not $targetR.Ok -or -not (Test-DaemonSha $targetR.Output)) {
+    Write-Result @{ status = "failed"; branch = $branch; reason = "cannot resolve refs/remotes/origin/main to a 40-hex SHA: $(Get-OneLine $targetR.Output)" }
 }
 $target = $targetR.Output
 $needGit = ($before -ne $target)
 if ($needGit) {
     # Refuse anything that is not a pure fast-forward. A diverged checkout means someone committed
     # here; merging or resetting would be this script inventing a resolution nobody asked for.
-    $ff = Invoke-Git @('merge-base', '--is-ancestor', 'HEAD', 'origin/main')
+    $ff = Invoke-Git @('merge-base', '--is-ancestor', 'HEAD', $target)
     if (-not $ff.Ok) {
         Write-Result @{
             status = "blocked"; branch = $branch
@@ -417,7 +434,12 @@ if ($needGit -or $needDeps) {
         Write-Result @{ status = 'failed'; branch = $branch; update_marker_present = $true
             reason = "checked $head but could not record it as deployed: $recordError - the update marker is kept; $recovery" }
     }
-    Clear-DaemonUpdateMarker -Layout $layout
+    # Gate PR-b2 r1 #5: success only once the marker is verifiably gone.
+    $clearWhy = Remove-UpdateMarkerChecked
+    if ($clearWhy) {
+        Write-Result @{ status = 'failed'; branch = $branch; update_marker_present = $true
+            reason = "checked and recorded $head as deployed, but $clearWhy; $recovery" }
+    }
     $gitResult.synced_deps = $syncedDeps
     $gitResult.recorded_sha = $true
     Add-PycacheUsage $gitResult

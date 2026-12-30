@@ -384,7 +384,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 # --- the daemon's Python (T-daemon-venv-editable-install-points-at-slot r14) --------------------
 # The composer and the tick (through run-conductor.ps1) start the daemon Python through
-# Start-DaemonPython; the probes (Invoke-BoundedUvProbe's default launcher) follow in PR-c. And the
+# Start-DaemonPython; the probes (Invoke-BoundedUvProbe's default launcher) follow in PR-c, and
+# until then a uv probe refuses to start while the update marker is present (gate PR-b2 r1 #1). And the
 # venv-selecting variables are removed from THIS process first, so nothing started from here (the
 # conductor, and through it every agent turn in a clone slot) inherits the daemon venv: that
 # inheritance is how a slot's `uv run --active` re-installed the slot into the daemon venv on
@@ -1074,6 +1075,22 @@ function Invoke-BoundedUvProbe {
     catch {
         $result.error = "invalid command line: $($_.Exception.Message)"
         return $result
+    }
+    # Gate PR-b2 r1 #1: until the probes move to Start-DaemonPython (PR-c), a uv-launched probe
+    # honours the update marker the same way: an unfinished update (state/daemon-update.json, see
+    # deploy/sync-repo.ps1) means no `uv run` starts, so a probe can never sync or run a partially
+    # updated checkout. Fail-closed: without a daemon layout to check, the uv probe does not start
+    # either. Fake launchers (tests) are not uv and are unaffected. Pinned by
+    # tests/Test-BoundedProbe.ps1 ('update marker: ...').
+    if ((($commandLine[0] -split '[\\/]')[-1]) -imatch '^uv(\.exe)?$') {
+        if ($null -eq $daemonLayout -or -not $daemonLayout.MarkerPath) {
+            $result.error = "probe not started [no-daemon-layout]: cannot check the update marker"
+            return $result
+        }
+        if (Test-Path -LiteralPath $daemonLayout.MarkerPath) {
+            $result.error = "probe not started [update-marker-present]: an earlier update did not finish ($($daemonLayout.MarkerPath)); see `"Update marker recovery`" in deploy/DaemonPython.ps1"
+            return $result
+        }
     }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $commandLine[0]
@@ -6395,7 +6412,8 @@ $ReferBackTickTimeoutSeconds = 60
 # one bound over the run and its streams. With an explicit -Launcher it runs through
 # Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3); tests/Test-DecisionComposerWiring.ps1
 # ('refer-back tick adapter: ...') runs that path with a fake launcher for a hung child, malformed
-# output and a valid summary.
+# output and a valid summary, and ('refer-back tick default: ...') runs the default branch with a
+# stubbed Invoke-DaemonPythonBounded for the same cases plus a refused start (gate PR-b2 r1 #6).
 function Invoke-ReferBackTickCli {
     param(
         [string]$StateDir,
@@ -6409,16 +6427,18 @@ function Invoke-ReferBackTickCli {
     )
     $tickArgs = @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
     if ($Launcher.Count -gt 0) {
+        # Gate PR-b2 r1 #9: both branches pass the one $tickArgs vector, so they cannot drift.
         $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
-            -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
+            -Arguments $tickArgs
     }
     else {
         $d = Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments $tickArgs -TimeoutSeconds $TimeoutSeconds `
             -Label 'refer-back-tick' -WorkingDirectory $repoRoot -Log { param($m) Write-Log $m }
-        $p = @{ ok = $d.ok; timedOut = $d.timedOut; code = $d.code; stdout = $d.stdout; stderr = $d.stderr }
+        $p = @{ ok = $d.ok; timedOut = $d.timedOut; code = $d.code; stdout = $d.stdout; stderr = $d.stderr; error = $d.error }
     }
     if (-not $p.ok) {
-        $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } else { 'not run to completion' }
+        # Gate PR-b2 r1 #6: a refused daemon start keeps its reason (Invoke-DaemonPythonBounded's error).
+        $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } elseif ($p.error) { "$($p.error)" } else { 'not run to completion' }
         return @{ ok = $false; exitCode = $p.code; summary = $null; error = $why }
     }
     $line = Get-ProbeJsonLine -Result $p
