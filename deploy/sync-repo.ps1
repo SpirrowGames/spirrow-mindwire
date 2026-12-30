@@ -293,7 +293,8 @@ $needDeps = ($null -ne $depsBefore -and $depsBefore -ne (Get-RecordedDepsHash -P
 
 # Bohr r11: a missing or different deploy record means the last update did not finish (or this is the
 # first run): re-sync and re-check before recording, whatever the deps hash says.
-$needRecord = ((Get-DeployedSha -Layout $layout) -cne $target)
+$recordedAtStart = Get-DeployedSha -Layout $layout
+$needRecord = ($recordedAtStart -cne $target)
 
 if ($needGit -or $needDeps -or $needRecord) {
     $block = Get-LivenessBlock
@@ -324,6 +325,7 @@ if ($needGit -or $needDeps -or $needRecord) {
     # withdrawal and the uv run both follow it, so they cannot disagree on a flaky read.
     $runSync = (-not $failure -and $null -ne $depsHash -and ($needRecord -or $depsHash -ne (Get-RecordedDepsHash -Path $StatePath)))
     $withdrawFailed = $false
+    $withdrawn = $false
     if ($runSync) {
         # Gate #791 r1 #1: a record that already authorizes HEAD is withdrawn before uv touches the
         # venv, so a sync that fails (or stops) leaves no valid deploy SHA and Start-DaemonPython
@@ -336,6 +338,7 @@ if ($needGit -or $needDeps -or $needRecord) {
                         withdrawn_at = (Get-Date).ToUniversalTime().ToString('o')
                         reason = 'uv sync --locked started on this HEAD; re-recorded only after it and the checks pass'
                     })
+                $withdrawn = $true
             }
             catch {
                 # Gate #791 r2 #2: the old record may still stand, so this reason does not claim otherwise.
@@ -354,7 +357,15 @@ if ($needGit -or $needDeps -or $needRecord) {
         if ($why) { $failure = $(if ($syncedDeps) { "'uv sync --locked' exited 0 but $why" } else { $why }) }
     }
     if ($failure) {
-        $reason = if ($withdrawFailed) { $failure } else { "$failure - the deploy SHA is not recorded" }
+        # Gate #791 r3 #1: the reason states the record's state only as far as this run knows it. A
+        # record that named this HEAD (at the start or now) and was not withdrawn may still authorize
+        # launches; only then is "not recorded" left out.
+        # Pinned by tests/Test-SyncRepo.ps1 "authorized HEAD, checks fail -> reason says the record may stand".
+        $mayStand = (-not $withdrawn) -and (($recordedAtStart -ceq $head) -or ((Get-DeployedSha -Layout $layout) -ceq $head))
+        $reason = if ($withdrawFailed) { $failure }
+        elseif ($mayStand) { "$failure - the existing deploy record for $head was not withdrawn and may still authorize launches" }
+        elseif ($withdrawn) { "$failure - the deploy record for $head was withdrawn; launches are refused until a run passes" }
+        else { "$failure - the deploy SHA is not recorded" }
         $result = @{ status = "failed"; branch = $branch; reason = $reason }
         if ($null -ne $depsHash) { $result.deps_hash = $depsHash }
         if ($gitResult.status -eq 'updated') {

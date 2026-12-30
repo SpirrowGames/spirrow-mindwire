@@ -341,7 +341,7 @@ exit $code
     $env:STUB_UV_RECORD_AT_ENTRY = $entryCopy
     $env:STUB_UV_DEPLOYED_PATH = $deployedPath
     try { $v = Get-SyncVerdict $work }
-    finally { Remove-Item Env:STUB_UV_RECORD_AT_ENTRY -ErrorAction SilentlyContinue }
+    finally { Remove-Item Env:STUB_UV_RECORD_AT_ENTRY, Env:STUB_UV_DEPLOYED_PATH -ErrorAction SilentlyContinue }
     # Gate #791 r2 #3: observed as uv starts, not after it returns.
     CheckTrue "same-HEAD failed sync -> uv saw the deploy record" (Test-Path -LiteralPath $entryCopy)
     $atEntry = (Get-Content -LiteralPath $entryCopy -Raw | ConvertFrom-Json)
@@ -422,6 +422,21 @@ exit $code
     Check "broken module -> failed" 'failed' $v.status
     CheckTrue "broken module -> reason names the import" ($v.reason.Contains('do not import')) $v.reason
     Check "broken module -> the deploy SHA is not the broken HEAD" $true ((Get-RecordedSha) -cne (Invoke-Fixture-Git $work @('rev-parse', 'HEAD')))
+
+    Write-Host "sync-repo - checks failing on an already authorized HEAD do not claim it is unrecorded (gate #791 r3 #1)"
+    # The record names the broken HEAD C and the deps record (from the last passing run; the broken
+    # commit changes no manifest) matches, so the ff back to C runs no
+    # uv and no withdrawal; the import check fails and the record still names C.
+    $headC = Invoke-Fixture-Git $work @('rev-parse', 'HEAD')
+    Write-Utf8 $deployedPath (@{ deployed_sha = $headC } | ConvertTo-Json -Compress)
+    $null = Invoke-Fixture-Git $work @('reset', '--quiet', '--hard', 'HEAD~1')
+    Reset-UvStub
+    $v = Get-SyncVerdict $work
+    Check "authorized HEAD, checks fail -> failed" 'failed' $v.status
+    Check "authorized HEAD, checks fail -> uv not called" 0 (Get-UvCalls).Count
+    Check "authorized HEAD, checks fail -> the record still names C" $headC (Get-RecordedSha)
+    CheckTrue "authorized HEAD, checks fail -> reason says the record may stand" ("$($v.reason)" -like '*may still authorize launches*') "$($v.reason)"
+    CheckTrue "authorized HEAD, checks fail -> reason does not claim the SHA is unrecorded" (-not ("$($v.reason)" -like '*the deploy SHA is not recorded*')) "$($v.reason)"
 
     Write-Host "wrapper — Get-DeployHealthSignature keys venv-sync failures on deps_hash"
     $wrapper = Join-Path $repoRoot "deploy/run-conductor-scheduled.ps1"
