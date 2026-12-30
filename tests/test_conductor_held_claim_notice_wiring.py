@@ -209,7 +209,9 @@ def test_post_failure_logs_once_and_keeps_outcome(caplog: pytest.LogCaptureFixtu
     assert logs == [
         _COUNTS + " thread=" + conductor._thread_ref.thread_id + " post_failed=TimeoutError"
     ]
-    joined = " ".join(r.getMessage() for r in caplog.records)
+    # caplog.text is the formatted output, traceback included, so an exc_info=True
+    # added to the warning would also be caught here (getMessage() omits it).
+    joined = caplog.text
     assert "rid-" not in joined
     assert "secret-detail" not in joined
 
