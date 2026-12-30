@@ -48,8 +48,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -60,7 +63,12 @@ from typing import Any
 from spirrow_mindwire.lexora.client import ChatMessage, LexoraClient
 from spirrow_mindwire.naysayer import attach as at
 from spirrow_mindwire.naysayer.adr_index import load_adr_entries
+from spirrow_mindwire.naysayer.principles import build_preamble
 from spirrow_mindwire.naysayer.repo_read import RepoReader, RepoSource
+from spirrow_mindwire.naysayer.repo_read_verify import (
+    build_repo_read_preamble,
+    load_repo_read_rules,
+)
 
 MODES = ("today", "attached")
 DEFAULT_RESULTS = Path(".git") / "mindwire-scratch" / "attach_trial"
@@ -99,7 +107,77 @@ def _with_block(
     return msgs
 
 
-def gather_for_case(case: dict[str, Any], reader: RepoReader) -> at.Gathered:
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def with_repo_read_rules(base: Sequence[ChatMessage]) -> list[ChatMessage]:
+    """The attached mode's messages: the system message's SOT preamble becomes the repo-read one.
+
+    msg-13974 §1A / msg-14746 §3: the attached mode carries rules 1-14 after the principles, as
+    :func:`build_repo_read_preamble` renders them; today's mode keeps the plain preamble. A system
+    message without the plain preamble cannot take the rules in the agreed place, so it raises
+    (``tests/test_attach_trial_script.py::test_rules_need_the_plain_preamble``). A baseline that
+    already carries the rules would give today the rules and attached a second copy, so it raises
+    too (``tests/test_attach_trial_script.py::test_an_already_ruled_baseline_is_refused``).
+    """
+    plain = build_preamble()
+    rules_text, _version = load_repo_read_rules()
+    msgs = list(base)
+    first = msgs[0]
+    if first.role != "system" or plain not in first.content:
+        raise ValueError("system message does not carry the principles preamble")
+    if any(rules_text in m.content for m in msgs):
+        raise ValueError("baseline already carries the repo-read rules")
+    msgs[0] = ChatMessage("system", first.content.replace(plain, build_repo_read_preamble(), 1))
+    return msgs
+
+
+# Variables that make git pick a repository other than the one found from the working
+# directory (the set ``git rev-parse --local-env-vars`` lists, plus discovery controls).
+_GIT_REPO_ENV = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
+
+
+def _harness_commit() -> str:
+    """HEAD of the checkout this script lives in, not of the caller's working directory.
+
+    Inherited repository-selection variables (``GIT_DIR``, ``GIT_WORK_TREE``,
+    ``GIT_COMMON_DIR`` and the rest of ``_GIT_REPO_ENV``) are dropped for the subprocess, so an
+    override pointing at another checkout cannot be recorded as the harness commit.
+    Pinned by ``tests/test_attach_trial_script.py::test_harness_commit_is_the_scripts_checkout``.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV}
+    res = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parent,
+        env=env,
+    )
+    return res.stdout.strip() if res.returncode == 0 else "unknown"
+
+
+def gather_for_case(
+    case: dict[str, Any], reader: RepoReader, capped: list[str] | None = None
+) -> at.Gathered:
     requests = [
         at.SpanRequest(
             "head",
@@ -114,6 +192,8 @@ def gather_for_case(case: dict[str, Any], reader: RepoReader) -> at.Gathered:
     for sym in case.get("symbols", []):
         spans, note = at.caller_spans(reader, "head", sym)
         requests += spans
+        if spans and note and capped is not None:
+            capped.append(note)
         if not spans and note:
             # A failed lookup is recorded, so it can't be read as "no callers" (advisory 11).
             missing.append(at.NotAttached(f"callers of {sym} ({note})", "unreadable"))
@@ -161,11 +241,37 @@ def cmd_build(case_path: Path, results: Path) -> int:
     reader = RepoReader([RepoSource("head", Path(case["git_dir"]), case["sha"])])
     measure: dict[str, Any] = {"kind": case.get("kind", "pr_gate")}
 
+    try:
+        ruled = with_repo_read_rules(base)
+    except ValueError as exc:
+        print(f"{cid}: {exc}", file=sys.stderr)
+        return 2
     today = at.fit_prompt(lambda _a, _m: list(base), at.Gathered())
-    gathered = gather_for_case(case, reader)
+    capped: list[str] = []
+    gathered = gather_for_case(case, reader, capped)
+    callers_requested = sum(1 for a in gathered.attachments if a.priority is at.Priority.CALLER)
     attached = at.fit_prompt(
-        lambda a, m: _with_block(base, a, m), gathered, received=reader.received
+        lambda a, m: _with_block(ruled, a, m), gathered, received=reader.received
     )
+    rules_text, rules_version = load_repo_read_rules()
+    # What was delivered, read from the finished prompts (msg-14748 advisory 4).
+    measure["rules"] = {
+        "version": rules_version,
+        "sha256": _sha256(rules_text),
+        "harness_commit": _harness_commit(),
+        "in_attached": bool(attached.messages) and rules_text in attached.messages[0].content,
+        "in_today": bool(today.messages) and rules_text in today.messages[0].content,
+    }
+    measure["callers"] = {
+        "symbols": list(case.get("symbols", [])),
+        "spans_selected": callers_requested,
+        "spans_surviving": sum(1 for a in attached.attachments if a.priority is at.Priority.CALLER),
+        "grep_capped": capped,
+    }
+    measure["baseline"] = {
+        "today_prompt_sha256": _sha256(json.dumps([[m.role, m.content] for m in today.messages])),
+        "reconstruction": case.get("reconstruction", ""),
+    }
     for mode, res in (("today", today), ("attached", attached)):
         measure[mode] = {
             "comparable": res.comparable,
@@ -195,6 +301,8 @@ async def _send(prompt: list[ChatMessage], model: str, max_tokens: int) -> dict[
             "usage": comp.usage,
             "model": comp.model,
             "finish_reason": comp.finish_reason,
+            "requested_model": model,
+            "max_tokens": max_tokens,
         }
     finally:
         await client.aclose()

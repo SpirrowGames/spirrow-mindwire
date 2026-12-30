@@ -1081,8 +1081,17 @@ wrong acknowledgement. Clear rows only inside this stop → check → edit → r
    ```
 4. **Resume.** Re-enable the task: `$t | Enable-ScheduledTask | Out-Null`.
 
-Do not delete the file while a project might have an orphaned conductor: a missing file is
-re-created with the `*` sentinel, so deleting it clears nothing and only discards the rows.
+With `[executor_pool].executor_recover = true` (ADR-2026-10-09-23 4c-3b), every launch — local or remote, every project — stops until the row or `*` marker is removed (log line `executor-recover-stop reason=...`).
+A remote run also has an entry in `state/remote-dispatch-ledger.json`, and that entry alone keeps
+launches stopped (`reason=inflight-row`) even when `conductor-inflight.json` is already `{}` — a
+dispatch interrupted after its ledger write. Recovery clears both once Magickit reports the request
+done with the claim token; to clear it by hand, remove that run's entry from `dispatches`. A ledger
+that cannot be read or has the wrong shape is `reason=remote-ledger-unreadable`: fix the file by
+hand, never delete it while a remote run may be outstanding.
+
+Do not delete `state/conductor-inflight.json` while a project might have an orphaned conductor: a
+missing `conductor-inflight.json` is re-created with the `*` sentinel, so deleting it clears
+nothing and only discards the rows.
 
 **One-time step after deploying this change.** Every tick starts by creating a missing file with the
 `*` (`absent`) sentinel, before it looks at any candidate — so the first tick after the deploy
