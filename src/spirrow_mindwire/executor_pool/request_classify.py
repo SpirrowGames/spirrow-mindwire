@@ -38,8 +38,8 @@ REJECT_MALFORMED = "malformed-request"
 
 @dataclass(frozen=True)
 class RowVerdict:
-    """``action`` is ``take`` (``request`` set), ``reject`` (``request_id`` and ``reason`` set)
-    or ``ignore`` (nothing set)."""
+    """``action`` is ``take`` (``request_id`` and ``request`` set), ``reject``
+    (``request_id`` and ``reason`` set) or ``ignore`` (nothing set)."""
 
     action: Literal["take", "reject", "ignore"]
     request_id: str | None = None
