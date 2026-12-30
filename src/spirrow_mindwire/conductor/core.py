@@ -233,6 +233,7 @@ from .gate_resume import (
     ReviewSource,
     log_resume_check,
     resume_candidate,
+    resume_trigger_body,
     verify_resume,
 )
 from .handoff import (
@@ -1972,10 +1973,16 @@ class Conductor:
                 if stalled is not None:
                     return stalled
                 if check.outcome is ResumeOutcome.VERIFIED:
+                    # msg-15132 Obj-1-1: the post is unauthenticated, so the implementer is
+                    # handed an instruction rebuilt from what the check read on GitHub; the
+                    # ``msg_id`` is kept, so processed-head tracking and the watchdog are as
+                    # before. Kinds not rebuilt yet keep the post (see resume_trigger_body).
+                    rebuilt = resume_trigger_body(candidate, check, resume_identity)
+                    trigger = latest if rebuilt is None else {**latest, "content": rebuilt}
                     gave_up = await self._dispatch_implementer(
                         sessions,
                         resume_identity,
-                        latest,
+                        trigger,
                         messages,
                         round_index=round_index,
                         forced=forced,
@@ -6229,9 +6236,12 @@ class Conductor:
           ``conductor.gate_only.ignored reason=resume_unavailable`` and the run goes on inline;
         - ``posted`` is exactly what the next tick's :func:`~.gate_resume.resume_candidate` will
           accept (same function, same author / body / handoff test). This is what keeps "sliced
-          but not resumable" structurally impossible: anything the resume would not pick up — an
-          advisory APPROVE routed to the implementer (U3'), a relay missing its verdict footer —
-          is logged as ``reason=not_resumable`` and dispatched inline, as before.
+          but not resumable" structurally impossible: anything the resume would not pick up — a
+          relay missing its verdict footer, say — is logged as ``reason=not_resumable`` and
+          dispatched inline, as before. A MERGE or advisory-triage (U3') relay is resumable only
+          through the merge source, so without it the slice logs ``reason=resume_unavailable``
+          (tests/test_gate_resume_triage.py::test_gate_only_slices_a_triage_relay_only_when_the_
+          merge_source_is_wired).
 
         The post itself is left as the head: no ``processed_msg_id`` is recorded for it, so the
         next tick's decide sees an unprocessed head naming the implementer (``LAUNCH lane=role``).
@@ -6253,7 +6263,10 @@ class Conductor:
         if candidate is None:
             logger.info("conductor.gate_only.ignored reason=not_resumable")
             return False
-        if candidate.kind is ResumeKind.MERGE and self._merge_source is None:
+        if (
+            candidate.kind in (ResumeKind.MERGE, ResumeKind.ADVISORY_TRIAGE)
+            and self._merge_source is None
+        ):
             # A MERGE relay is resumable only through the merge source; without it the next
             # tick's check is CONTRADICTED, so slicing would strand the merge (msg-6316 PR-B).
             # Pinned: tests/test_gate_resume_merge.py::test_gate_only_slices_a_merge_relay_only_
