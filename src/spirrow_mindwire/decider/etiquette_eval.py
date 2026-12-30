@@ -1,13 +1,14 @@
-"""The D-3f calibration: the 40-item eval set, its scoring and the pass criteria (step 3).
+"""The D-3f calibration: the 34-item eval set, its scoring and the pass criteria (step 3).
 
 Spec: thread T-question-etiquette-obligations-and-jev — Bohr msg-12875 D-3f (group sizes, scoring
-after the D-3d checks, pass criteria), msg-12903 (40 inferences, no delivery), msg-12905 (record
+after the D-3d checks, pass criteria), msg-12903 (one inference per item, no delivery),
+msg-15295 (n=14 positives), msg-12905 (record
 ``{tier, backend, passed_at, eval_set_sha256}``, written only by the calibration entry) and
 msg-12909 D-3l steps 1-6 (lock, revoke, D-3j check, infer and score, re-check, publish).
 
 Every reply is checked with :func:`check_serving_backend` before it is scored; a refused backend
 trips the shared halt and ends the run without a record, so a record names the one backend all
-40 replies were served by (Einstein msg-14526 advisory 2). Pinned by
+34 replies were served by (Einstein msg-14526 advisory 2). Pinned by
 ``tests/test_etiquette_eval.py::test_backend_change_mid_run_writes_no_record`` and
 ``::test_unconfirmable_backend_writes_no_record``. A transport error ends the run without a
 record (``::test_transport_error_writes_no_record``), and a previous record is withdrawn before
@@ -47,12 +48,13 @@ class EvalGroup(StrEnum):
 
 
 GROUP_SIZES: dict[EvalGroup, int] = {
-    EvalGroup.CONFORMS: 20,
+    EvalGroup.CONFORMS: 14,
     EvalGroup.MEANS_ONLY: 8,
     EvalGroup.NO_RECOMMENDATION: 8,
     EvalGroup.BOTH: 4,
 }
-"""D-3f: 20 positives, 8 means-only, 8 no-recommendation-only, 4 both (40 in all)."""
+"""D-3f as revised in msg-15295: 14 positives (the certain count after selection), 8 means-only,
+8 no-recommendation-only, 4 both (34 in all)."""
 
 MIN_DETECTED: dict[EvalGroup, int] = {
     EvalGroup.MEANS_ONLY: 6,
@@ -88,7 +90,7 @@ class EvalItem:
 
 
 def load_eval_set(path: Path) -> tuple[list[EvalItem], str]:
-    """Read the pre-registered JSONL eval set; any shape other than D-3f's 40 items is refused."""
+    """Read the pre-registered JSONL eval set; any shape other than D-3f's 34 items is refused."""
     raw = path.read_bytes()
     items: list[EvalItem] = []
     for n, line in enumerate(raw.decode("utf-8").splitlines(), start=1):

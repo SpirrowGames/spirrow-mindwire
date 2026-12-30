@@ -119,7 +119,7 @@ async def test_pass_writes_record_with_tier_and_backend(tmp_path: Path) -> None:
     calls: list[str] = []
     result = await _run(tmp_path, _client(calls))
     assert result.outcome is CalibrationOutcome.PASSED
-    assert result.inferences == 40 and len(calls) == 40
+    assert result.inferences == 34 and len(calls) == 34
     data = json.loads((tmp_path / CALIBRATION_RECORD_FILENAME).read_text(encoding="utf-8"))
     assert data["tier"] == "light" and data["backend"] == "light"
     assert data["eval_set_sha256"] == "e" * 64 and data["passed_at"]
@@ -156,14 +156,14 @@ async def test_boundary_of_criteria_passes(tmp_path: Path) -> None:
 
 def test_unjudgeable_positives_count_against_min_conforms() -> None:
     score = EvalScore()
-    for _ in range(15):
+    for _ in range(11):
         score.add(EvalGroup.CONFORMS, EtiquetteVerdict.CONFORMS)
-    for _ in range(5):
+    for _ in range(3):
         score.add(EvalGroup.CONFORMS, EtiquetteVerdict.UNJUDGEABLE)
     for g in (EvalGroup.MEANS_ONLY, EvalGroup.NO_RECOMMENDATION, EvalGroup.BOTH):
         for _ in range(GROUP_SIZES[g]):
             score.add(g, EtiquetteVerdict.VIOLATES)
-    assert not score.passed  # 15 conforms < 16
+    assert not score.passed  # 11 conforms < 12 = min_conforms(14)
     score.add(EvalGroup.CONFORMS, EtiquetteVerdict.CONFORMS)
     assert score.passed
 
@@ -238,7 +238,7 @@ def test_load_eval_set_accepts_d3f_shape(tmp_path: Path) -> None:
     p = tmp_path / "eval.jsonl"
     p.write_text(_eval_lines(GROUP_SIZES), encoding="utf-8")
     items, sha = load_eval_set(p)
-    assert len(items) == 40 and len(sha) == 64
+    assert len(items) == 34 and len(sha) == 64
 
 
 @pytest.mark.parametrize(

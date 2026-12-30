@@ -509,7 +509,7 @@ _SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "eval" / "tierc" / "rul
 _ETIQUETTE_EVAL_SET = (
     Path(__file__).resolve().parent.parent / "eval" / "etiquette" / "eval_set.jsonl"
 )
-"""Default ``--etiquette-eval-set``: the pre-registered D-3f 40-item set (msg-12875)."""
+"""Default ``--etiquette-eval-set``: the pre-registered D-3f 34-item set (msg-12875/15295)."""
 
 
 def etiquette_calibrate_main(argv: list[str]) -> int:
@@ -519,7 +519,7 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
     Conductor (``load_settings`` / ``resolve_tierc_docs_clone``), so the halt flag and the pass
     record it writes are the ones production reads. An empty ``[decider.tierc] etiquette_tier``
     refuses to start, and so does an eval set of any shape but D-3f's.
-    It calls the real Lexora (40 calls per run). Do not run it until condition 1 and the
+    It calls the real Lexora (34 calls per run). Do not run it until condition 1 and the
     production deployment of Lexora ``6a9af5d`` are confirmed and the Article 1 cost check is
     done: a person decides if the extra calls, including this calibration's 40, are estimated at
     500 yen a month or more, or cannot be estimated (msg-12789, Einstein msg-14526 advisory 3).
