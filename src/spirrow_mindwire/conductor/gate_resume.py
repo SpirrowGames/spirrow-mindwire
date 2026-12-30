@@ -320,7 +320,9 @@ def find_triaged_relay(
     ``messages`` are oldest first; they are read newest first, and the first of these for
     ``head`` decides:
 
-    * an advisory promotion note for ``head`` → ``None`` (a head is promoted at most once);
+    * an advisory promotion note for ``head`` whose admission heading names ``pr_ref``, or that
+      has no readable heading (fail-closed) → ``None`` (a PR's head is promoted at most once);
+      a note naming another PR is skipped;
     * a ``pr-gate-relay`` verdict relay on ``head`` (and on ``base`` when ``base`` is read) whose
       relay heading names ``pr_ref`` on its full ``owner/repo#number`` → that relay, if it came
       before ``nomination``, awaits advisory triage
@@ -351,7 +353,17 @@ def find_triaged_relay(
             continue
         body = str(msg.get("content", ""))
         if advisory_promoted_route(body, sha) is not None:
-            return None
+            # A promotion note is matched on its admission heading too, so B's promotion on a
+            # shared head never suppresses A's triage. A note with no readable heading (legacy,
+            # or forged) cannot be ruled out as the target's own, so it fails closed and still
+            # suppresses (tests/test_gate_resume_promoted.py::
+            # test_another_prs_promotion_on_the_same_head_does_not_suppress and
+            # test_a_head_already_promoted_is_not_found_again).
+            note_ref = admission_heading_pr_ref(body)
+            note_pr = parse_pr_ref(note_ref) if note_ref is not None else None
+            if note_pr is None or note_pr.slug == target.slug:
+                return None
+            continue
         if sha not in verdict_heads([body]):
             continue
         if base is not None and verdict_base(body) != base:
@@ -429,8 +441,11 @@ async def verify_resume(
     before the promotion note, oldest first, its last one the implementer's hand-back) and
     ``implementer``; see :func:`_verify_merge`.
 
-    A :attr:`ResumeKind.MERGE` candidate reads ``merge_source`` and ``review_source`` only (see
-    :func:`_verify_merge`) and is the only kind that can come back ``ALREADY_MERGED``.
+    The two merge kinds, :attr:`ResumeKind.MERGE` and :attr:`ResumeKind.PROMOTED_MERGE`, read
+    ``merge_source`` and ``review_source`` only (see :func:`_verify_merge`, whose merged check
+    comes first), and they are the only kinds that can come back ``ALREADY_MERGED``
+    (tests/test_gate_resume_merge.py::test_already_merged_at_the_reviewed_head,
+    tests/test_gate_resume_promoted.py::test_promoted_already_merged_at_the_reviewed_head).
 
     The two kinds read the PR head from different places (T-gate-resume-private-repo-pat-
     forbidden-stalls, Bohr msg-7563 修正 1 / 修正 2):
