@@ -588,14 +588,17 @@ try {
     $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $fakeStop
     Check "conductor: budget kill, unconfirmed -> exit 7, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
     CheckTrue "conductor: unconfirmed -> run_kill_unconfirmed line names the survivor" ((@($c.lines) -join "`n") -like '*conductor.run_kill_unconfirmed*survivors=99999*') (@($c.lines) -join ' | ')
-    # Gate PR-b2 r1 #2: confirmed kill, but an unseen descendant holds the pipe -> exit 7.
-    $escPid = Join-Path $root 'escaped-child.pid'
-    $escCode = 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); open(sys.argv[1], "w").write(str(c.pid)); time.sleep(60)'
-    $rootOnlyStop = { param($p, $g) try { $p.Kill($false) } catch { }; $null = $p.WaitForExit(5000); return @{ confirmed = $true; survivors = @(); listed = $true } }
-    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', $escCode, $escPid) -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $rootOnlyStop -KillGraceMs 1500
-    if (Test-Path -LiteralPath $escPid) { try { Stop-Process -Id ([int](Get-Content -LiteralPath $escPid -Raw)) -Force -ErrorAction SilentlyContinue } catch { } }
-    Check "conductor: confirmed kill but escaped pipe holder -> exit 7, killed, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
-    CheckTrue "conductor: escaped pipe holder -> run_killed event kept and cleanup_unconfirmed line" (((@($c.lines) -join "`n") -like "*$ConductorRunKilledEventKind budget_s=3*") -and ((@($c.lines) -join "`n") -like '*conductor.run_cleanup_unconfirmed*streams_unclosed_after_exit*')) (@($c.lines) -join ' | ')
+    # Gate PR-b2 r1 #2: the stopper reports a confirmed kill, but a process it missed still holds the
+    # pipe (here the root itself, so the case does not depend on OS orphan semantics) -> exit 7.
+    # The start's own visibility-timeout Terminator also claims success without killing, so the
+    # root is still alive when the stream wait runs (the finally block kills it afterwards).
+    $script:rootStopCalled = $false
+    $missStop = { param($p, $g) $script:rootStopCalled = $true; return @{ confirmed = $true; survivors = @(); listed = $true } }
+    $missOpts = @{ MutexName = $mutexName; Lister = $noList; Terminator = { param($p) $true } }
+    $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $missOpts -DaemonTreeStopper $missStop -KillGraceMs 1500
+    CheckTrue "conductor: missed pipe holder -> the stopper ran" $script:rootStopCalled
+    Check "conductor: confirmed kill but pipe still open -> exit 7, killed, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
+    CheckTrue "conductor: pipe still open -> run_killed event kept and cleanup_unconfirmed line" (((@($c.lines) -join "`n") -like "*$ConductorRunKilledEventKind budget_s=3*") -and ((@($c.lines) -join "`n") -like '*conductor.run_cleanup_unconfirmed*streams_unclosed_after_exit*')) (@($c.lines) -join ' | ')
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
