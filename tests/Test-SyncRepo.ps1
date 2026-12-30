@@ -132,6 +132,12 @@ try {
 
     Set-Content -LiteralPath $script:uvStub -Encoding utf8 -Value @'
 Add-Content -LiteralPath $env:STUB_UV_LOG -Value ($args -join ' ') -Encoding utf8
+# Gate #791 r2 #3: when STUB_UV_RECORD_AT_ENTRY is set, copy the deploy record as uv starts.
+if ($env:STUB_UV_RECORD_AT_ENTRY) {
+    $src = $env:STUB_UV_DEPLOYED_PATH
+    $txt = if (Test-Path -LiteralPath $src -PathType Leaf) { Get-Content -LiteralPath $src -Raw } else { '<missing>' }
+    Set-Content -LiteralPath $env:STUB_UV_RECORD_AT_ENTRY -Value $txt -Encoding utf8
+}
 $code = [int]$env:STUB_UV_SYNC_EXIT
 if ($code -ne 0) { Write-Output "stub uv failure $([guid]::NewGuid())" }
 exit $code
@@ -328,10 +334,19 @@ exit $code
     # HEAD and the record both B, venv-sync.json missing: uv sync runs. If it fails, B must no longer
     # be authorized; a later passing run records B again.
     $headB = Invoke-Fixture-Git $work @('rev-parse', 'HEAD')
-    $savedDeps = Get-Content -LiteralPath $script:venvStatePath -Raw
     Remove-Item -LiteralPath $script:venvStatePath -Force
     Reset-UvStub -SyncExit 2
-    $v = Get-SyncVerdict $work
+    $entryCopy = Join-Path $root "deployed-at-uv-entry.json"
+    if (Test-Path -LiteralPath $entryCopy) { Remove-Item -LiteralPath $entryCopy -Force }
+    $env:STUB_UV_RECORD_AT_ENTRY = $entryCopy
+    $env:STUB_UV_DEPLOYED_PATH = $deployedPath
+    try { $v = Get-SyncVerdict $work }
+    finally { Remove-Item Env:STUB_UV_RECORD_AT_ENTRY -ErrorAction SilentlyContinue }
+    # Gate #791 r2 #3: observed as uv starts, not after it returns.
+    CheckTrue "same-HEAD failed sync -> uv saw the deploy record" (Test-Path -LiteralPath $entryCopy)
+    $atEntry = (Get-Content -LiteralPath $entryCopy -Raw | ConvertFrom-Json)
+    Check "same-HEAD failed sync -> record already withdrawn when uv started" $null $atEntry.deployed_sha
+    Check "same-HEAD failed sync -> withdrawal names B" $headB $atEntry.withdrawn_sha
     Check "same-HEAD failed sync -> failed" 'failed' $v.status
     Check "same-HEAD failed sync -> uv sync --locked ran" 'sync --locked' (Get-UvCalls)[0]
     Check "same-HEAD failed sync -> record withdrawn" $null (Get-RecordedSha)
@@ -342,6 +357,26 @@ exit $code
     $v = Get-SyncVerdict $work
     Check "same-HEAD sync passes -> current" 'current' $v.status
     Check "same-HEAD sync passes -> record is B again" $headB (Get-RecordedSha)
+
+    Write-Host "sync-repo - a withdrawal that cannot be written skips uv and says the record may stand (gate #791 r2 #2)"
+    # HEAD and record both B again, deps record missing: the withdrawal is due, and a directory at
+    # its temp path makes the atomic write fail while the existing record stays readable.
+    Remove-Item -LiteralPath $script:venvStatePath -Force
+    $blockTmp = "$deployedPath.tmp"
+    New-Item -ItemType Directory -Path $blockTmp -Force | Out-Null
+    Reset-UvStub
+    try { $v = Get-SyncVerdict $work }
+    finally { Remove-Item -LiteralPath $blockTmp -Recurse -Force }
+    Check "withdrawal fails -> failed" 'failed' $v.status
+    Check "withdrawal fails -> uv not called" 0 (Get-UvCalls).Count
+    Check "withdrawal fails -> the record still names B" $headB (Get-RecordedSha)
+    CheckTrue "withdrawal fails -> reason says the record may still authorize" ("$($v.reason)" -like '*may still authorize launches*') "$($v.reason)"
+    CheckTrue "withdrawal fails -> reason does not claim the SHA is unrecorded" (-not ("$($v.reason)" -like '*the deploy SHA is not recorded*')) "$($v.reason)"
+    Check "withdrawal fails -> deps_hash reported" (Get-ExpectedDepsHash $work) $v.deps_hash
+    Reset-UvStub
+    $v = Get-SyncVerdict $work
+    Check "withdrawal writable again -> current" 'current' $v.status
+    Check "withdrawal writable again -> record is B" $headB (Get-RecordedSha)
 
     Write-Host "sync-repo - a deps record that cannot be written fails and records no new SHA (gate #791 r1 #2/#3)"
     # The record names the previous commit A, so the pending ff to B is a new deployment (no withdrawal).

@@ -320,7 +320,11 @@ if ($needGit -or $needDeps -or $needRecord) {
     # Bohr r11: when manifests exist, the deploy SHA is recorded only after a `uv sync --locked` in
     # this same run succeeded. A checkout without pyproject.toml/uv.lock ($depsHash null) has no
     # venv sync to run: it is recorded after the readiness and import checks alone.
-    if (-not $failure -and $null -ne $depsHash -and ($needRecord -or $depsHash -ne (Get-RecordedDepsHash -Path $StatePath))) {
+    # Gate #791 r2 #1: the sync decision is taken once, from one read of the deps record, and the
+    # withdrawal and the uv run both follow it, so they cannot disagree on a flaky read.
+    $runSync = (-not $failure -and $null -ne $depsHash -and ($needRecord -or $depsHash -ne (Get-RecordedDepsHash -Path $StatePath)))
+    $withdrawFailed = $false
+    if ($runSync) {
         # Gate #791 r1 #1: a record that already authorizes HEAD is withdrawn before uv touches the
         # venv, so a sync that fails (or stops) leaves no valid deploy SHA and Start-DaemonPython
         # refuses until a later run passes every check and records it again.
@@ -333,10 +337,14 @@ if ($needGit -or $needDeps -or $needRecord) {
                         reason = 'uv sync --locked started on this HEAD; re-recorded only after it and the checks pass'
                     })
             }
-            catch { $failure = "could not withdraw the deploy record before 'uv sync --locked': $($_.Exception.Message)" }
+            catch {
+                # Gate #791 r2 #2: the old record may still stand, so this reason does not claim otherwise.
+                $failure = "could not withdraw the deploy record before 'uv sync --locked': $($_.Exception.Message) - uv was skipped; the existing deploy record for $head may still authorize launches"
+                $withdrawFailed = $true
+            }
         }
     }
-    if (-not $failure -and $null -ne $depsHash -and ($needRecord -or $depsHash -ne (Get-RecordedDepsHash -Path $StatePath))) {
+    if ($runSync -and -not $failure) {
         $sync = Invoke-Uv @('sync', '--locked')
         if ($sync.Code -ne 0) { $failure = "'uv sync --locked' failed (exit $($sync.Code)): $($sync.Output)" }
         else { $syncedDeps = $true }
@@ -346,7 +354,8 @@ if ($needGit -or $needDeps -or $needRecord) {
         if ($why) { $failure = $(if ($syncedDeps) { "'uv sync --locked' exited 0 but $why" } else { $why }) }
     }
     if ($failure) {
-        $result = @{ status = "failed"; branch = $branch; reason = "$failure - the deploy SHA is not recorded" }
+        $reason = if ($withdrawFailed) { $failure } else { "$failure - the deploy SHA is not recorded" }
+        $result = @{ status = "failed"; branch = $branch; reason = $reason }
         if ($null -ne $depsHash) { $result.deps_hash = $depsHash }
         if ($gitResult.status -eq 'updated') {
             $result.from = $gitResult.from; $result.to = $gitResult.to
