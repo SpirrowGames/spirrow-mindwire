@@ -376,8 +376,6 @@ exit 3
     Remove-Item function:Invoke-BoundedUvProbe -ErrorAction SilentlyContinue
     Import-SweepFunction 'Invoke-BoundedUvProbe'
     $PredictedResourceProbeTimeoutSeconds = 120
-    # A layout whose update marker is absent, so the real uv probe is allowed to start (gate PR-b2 r1 #1).
-    $script:daemonLayout = @{ MarkerPath = (Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-no-marker-" + [guid]::NewGuid().ToString('N') + '.json')) }
     $script:logLines.Clear()
     $map = Invoke-PredictedResourceProbe -RepoDirs @('not-absolute', 'also-not-absolute')
     CheckTrue "real run returned a map (log: $($script:logLines -join ' / '))" ($null -ne $map)
@@ -408,29 +406,6 @@ exit 3
     # Both separators, on every OS: CI runs on Linux, where System.IO.Path does not split on `\`.
     Check 'a POSIX path-qualified uv launcher is accepted' '/usr/local/bin/uv|run|--quiet|python|x' `
         ((Get-BoundedProbeCommandLine -Launcher @('/usr/local/bin/uv', 'run', 'python') -UvOptions @('--quiet') -Arguments @('x')) -join '|')
-    # Gate PR-b2 r1 #1: a uv probe never starts while the update marker is present; once it is gone
-    # the probe is attempted (a missing uv path, so nothing real runs); a non-uv launcher is unaffected.
-    $savedLayout = Get-Variable -Name daemonLayout -Scope Script -ValueOnly -ErrorAction SilentlyContinue
-    $mkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-probe-marker-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $mkDir | Out-Null
-    try {
-        $script:daemonLayout = @{ MarkerPath = (Join-Path $mkDir 'daemon-update.json') }
-        Set-Content -LiteralPath $script:daemonLayout.MarkerPath -Value '{"phase":"deps"}'
-        $r = Invoke-BoundedUvProbe -Launcher @('uv', 'run', 'python') -Arguments @('-c', '1') -TimeoutSeconds 5 -Label 'm1'
-        Check 'update marker: present -> uv probe not ok' $false $r.ok
-        CheckTrue 'update marker: present -> refused, nothing started' (($r.error -like 'probe not started `[update-marker-present`]*') -and ($null -eq $r.pid)) "$($r.error) pid=$($r.pid)"
-        $r = Invoke-BoundedUvProbe -Launcher @('C:\bin\uv.exe', 'run', 'python') -Arguments @('-c', '1') -TimeoutSeconds 5 -Label 'm2'
-        CheckTrue 'update marker: present -> path-qualified uv.exe refused too' ($r.error -like 'probe not started `[update-marker-present`]*') "$($r.error)"
-        Remove-Item -LiteralPath $script:daemonLayout.MarkerPath -Force
-        $r = Invoke-BoundedUvProbe -Launcher @('mindwire-no-such-uv-dir/uv', 'run', 'python') -Arguments @('-c', '1') -TimeoutSeconds 5 -Label 'm3'
-        CheckTrue 'update marker: absent -> the uv probe is not refused by the gate' ($r.error -notlike 'probe not started*') "$($r.error)"
-        $r = Invoke-BoundedUvProbe -Launcher @('mindwire-no-such-executable-xyz') -Arguments @('x') -TimeoutSeconds 5 -Label 'm4'
-        CheckTrue 'update marker: a non-uv launcher is not gated by it' ($r.error -notlike 'probe not started*') "$($r.error)"
-    }
-    finally {
-        $script:daemonLayout = $savedLayout
-        Remove-Item -LiteralPath $mkDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
     $r = Invoke-BoundedUvProbe -Launcher @('pwsh', '-File') -UvOptions @('--quiet') -Arguments @('x') -TimeoutSeconds 5 -Label 'u1'
     Check 'the helper turns that refusal into an error result (ok = $false)' $false $r.ok
     CheckTrue 'error names the invalid command line' ($r.error -like 'invalid command line:*')

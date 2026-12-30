@@ -384,8 +384,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 # --- the daemon's Python (T-daemon-venv-editable-install-points-at-slot r14) --------------------
 # The composer and the tick (through run-conductor.ps1) start the daemon Python through
-# Start-DaemonPython; the probes (Invoke-BoundedUvProbe's default launcher) follow in PR-c, and
-# until then a uv probe refuses to start while the update marker is present (gate PR-b2 r1 #1). And the
+# Start-DaemonPython; the probes (Invoke-BoundedUvProbe's default launcher) follow in PR-c. And the
 # venv-selecting variables are removed from THIS process first, so nothing started from here (the
 # conductor, and through it every agent turn in a clone slot) inherits the daemon venv: that
 # inheritance is how a slot's `uv run --active` re-installed the slot into the daemon venv on
@@ -1075,14 +1074,6 @@ function Invoke-BoundedUvProbe {
     catch {
         $result.error = "invalid command line: $($_.Exception.Message)"
         return $result
-    }
-    # Gate PR-b2 r1 #1: until PR-c, a uv probe does not start while the update marker is present
-    # ($daemonLayout is set at the top of this script). Pinned by tests/Test-BoundedProbe.ps1 ('update marker: ...').
-    if ((($commandLine[0] -split '[\\/]')[-1]) -imatch '^uv(\.exe)?$' -and $null -ne $daemonLayout -and $daemonLayout.MarkerPath) {
-        if (Test-Path -LiteralPath $daemonLayout.MarkerPath) {
-            $result.error = "probe not started [update-marker-present]: an earlier update did not finish ($($daemonLayout.MarkerPath)); see `"Update marker recovery`" in deploy/DaemonPython.ps1"
-            return $result
-        }
     }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $commandLine[0]
@@ -7824,12 +7815,6 @@ function Invoke-RepoSync {
     }
 }
 
-# True when sync-repo reported the update marker (state/daemon-update.json) as present.
-function Test-DeployVerdictHasMarker {
-    param($Sync)
-    return [bool]($Sync.PSObject.Properties.Name -contains 'update_marker_present' -and $Sync.update_marker_present)
-}
-
 # The dedup signature of a non-happy deploy verdict (skipped / blocked / failed) for the
 # `__deploy_health__` notification. A verdict carrying `deps_hash` is a venv-sync failure
 # (T-composer-entrypoint-missing-drops-decision-cards D-2' + Einstein's closing [edge-case] advisory): it is
@@ -7838,9 +7823,6 @@ function Test-DeployVerdictHasMarker {
 # and a new commit that still fails (new hash) alerts again. Git-step verdicts keep their old key.
 function Get-DeployHealthSignature {
     param($Sync)
-    # The update marker (T-daemon-venv-editable-install-points-at-slot r14) is one state however
-    # its reason text varies: one alert until a person clears it.
-    if ($Sync.status -eq 'deferred' -and (Test-DeployVerdictHasMarker -Sync $Sync)) { return 'deferred:update_marker_present' }
     $hash = if ($Sync.PSObject.Properties.Name -contains 'deps_hash') { "$($Sync.deps_hash)" } else { '' }
     if ($hash) { return "$($Sync.status):deps:$hash" }
     return "$($Sync.status):$($Sync.reason)"
@@ -8220,14 +8202,8 @@ try {
             }
             else { Write-Log "repo up to date ($($sync.head))" }
         }
-        elseif ($sync.status -eq 'deferred' -and -not (Test-DeployVerdictHasMarker -Sync $sync)) {
-            # Lock busy or a daemon python still alive (T-daemon-venv-editable-install-points-at-slot
-            # r14): transient by design — the next tick tries again — so a log line, not an alert.
-            Write-Log "repo sync deferred: $($sync.reason)"
-        }
         else {
-            # skipped / blocked / failed, and deferred on an unfinished update (the update marker;
-            # nothing starts until a person recovers). Deliberately NOT committed to the log on its own: the log is
+            # skipped / blocked / failed. Deliberately NOT committed to the log on its own: the log is
             # not a channel anyone watches, so the notification is the report and the log line is
             # context that flushes with any tick that does something. Suppressed while unchanged, so a
             # week on a feature branch costs one alert, not 2016.

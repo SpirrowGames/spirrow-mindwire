@@ -643,20 +643,8 @@ $probeLine = @(Select-String -LiteralPath (Join-Path $deployDir 'run-conductor-s
 Check "grep: exactly one probe default launcher left for PR-c" 1 $probeLine.Count
 $all = @($all | Where-Object { $probeLine.Count -ne 1 -or $_ -ne "run-conductor-scheduled.ps1:$($probeLine[0].LineNumber)" })
 Check "grep: no uv run / sync / pip launch under deploy/ (found: $($all -join ', '))" 0 $all.Count
-# The sync-repo checks (Bohr r8, enforced here since PR-b2; gate PR-b2 r1 #10): sync-repo.ps1 reaches
-# uv only through Invoke-Uv, every Invoke-Uv call is exactly `sync --locked`, and $Uv is invoked
-# only inside Invoke-Uv. Still outstanding: the probes' default launcher (the PR-c exception above).
-Write-Host "grep: sync-repo reaches uv only as Invoke-Uv sync --locked"
-$srPath = Join-Path $deployDir 'sync-repo.ps1'
-$srAst = [System.Management.Automation.Language.Parser]::ParseFile($srPath, [ref]$null, [ref]$null)
-$srCalls = @($srAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Uv' }, $true))
-CheckTrue "grep: sync-repo calls Invoke-Uv at least once" ($srCalls.Count -ge 1) "$($srCalls.Count)"
-$srBad = @($srCalls | Where-Object { $_.Extent.Text -cne "Invoke-Uv @('sync', '--locked')" } | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
-Check "grep: every Invoke-Uv call is sync --locked (found: $($srBad -join '; '))" 0 $srBad.Count
-$uvFn = $srAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Uv' }, $true)
-$srUvUses = @($srAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -ne 'Unknown' -and $n.CommandElements[0].Extent.Text -eq '$Uv' }, $true) |
-    Where-Object { $_.Extent.StartOffset -lt $uvFn.Extent.StartOffset -or $_.Extent.EndOffset -gt $uvFn.Extent.EndOffset })
-Check "grep: `$Uv is invoked only inside Invoke-Uv" 0 $srUvUses.Count
+# The sync-repo checks (it reaches uv only through Invoke-Uv, only as `sync --locked`) move to PR-b2b
+# with sync-repo's change (Bohr msg-15319): here sync-repo.ps1 is develop's.
 
 if ($script:failures -gt 0) { Write-Host "$script:failures check(s) FAILED"; exit 1 }
 Write-Host "all checks passed"
