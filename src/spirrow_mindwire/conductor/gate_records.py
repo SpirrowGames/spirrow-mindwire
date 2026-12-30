@@ -700,6 +700,24 @@ ADVISORY_SELF_TRIAGE_INSTRUCTION = (
     "頼まないこと。"
 )
 
+#: The cap-round variant of :data:`ADVISORY_SELF_TRIAGE_INSTRUCTION` (T-advisory-triage-text-at-
+#: review-cap v0.2, Bohr msg-15080 / msg-15082, Einstein go). The relay appends it instead of the
+#: pre-cap text only when the outcome says the APPROVE was judged on the review-cap round
+#: (``PrReviewOutcome.at_review_cap``): a push there becomes the final check and reaches the human
+#: as ``changed_after_approve``, so the advisories are recorded as deferred rather than fixed.
+#: Same constraints as the pre-cap text: one line, no column-zero objections sentinel, verdict
+#: footer, ``MERGE-WAIT:`` / ``MERGE-SELF:`` line, and ``NEXT:`` only inside backticks
+#: (tests/test_advisory_triage_at_review_cap.py::test_cap_instruction_is_inert_to_relay_readers).
+ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP = (
+    "Advisory のみの APPROVE (レビュー上限の回)。この PR にはもう push しないこと: 上限に達して"
+    "いるので、push すると再レビューではなく最終確認になり、承認後の変更として human に回る。"
+    "advisory は 1 件ずつ `DECIDED: <どれを> — <理由>` で見送りを記録する。見送るだけのものと、"
+    "後で直すと約束するものを分けて書き、約束するものには追跡先の thread ID を DECIDED に添える。"
+    "最後に `NEXT: pr-review <この PR>` を書いて gate に戻す (head が同じなので前回の APPROVE が"
+    "再掲され、PR の base に応じて自動 merge か merge 待ちに進む)。`TIER-C:` 行や `NEXT: human` "
+    "で merge を頼まないこと。"
+)
+
 
 #: The column-zero mark a MERGE-route relay carries (D5). 1b
 #: (:mod:`~spirrow_mindwire.pr_event_advance`) reads it off the relay tail and stays silent when the
@@ -1073,6 +1091,7 @@ __all__ = [
     "ADVISORY_PROMOTED_MERGE",
     "ADVISORY_PROMOTED_MERGE_WAIT",
     "ADVISORY_SELF_TRIAGE_INSTRUCTION",
+    "ADVISORY_SELF_TRIAGE_INSTRUCTION_AT_CAP",
     "AUTO_MERGE_BASES",
     "CI_ROUTE_CI_RED",
     "CI_ROUTE_CONFLICT",
