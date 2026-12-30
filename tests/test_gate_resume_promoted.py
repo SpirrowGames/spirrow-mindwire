@@ -327,13 +327,14 @@ class _Merged(_Merge):
 
 @pytest.mark.anyio
 async def test_promoted_already_merged_at_the_reviewed_head() -> None:
+    """The merged check comes first: with no history the triage check would refuse (round 2)."""
     check = await verify_resume(
         _promoted(),
         rollup_source=None,
         review_source=_Reviews(_gh_review_body()),
         review_login=_GATE_LOGIN,
         merge_source=_Merged(),
-        history=_history(),
+        history=[],
         implementer="Heisenberg",
     )
     assert check.outcome is ResumeOutcome.ALREADY_MERGED
