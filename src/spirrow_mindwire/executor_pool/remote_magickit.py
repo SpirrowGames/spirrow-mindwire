@@ -118,6 +118,8 @@ def _row(data: Any, expected_id: str) -> RequestRow:
         status=status,
         result=result,
         reject_reason=reason if isinstance(reason, str) else None,
+        state=data.get("state"),
+        completion_auth=data.get("completion_auth"),
     )
 
 

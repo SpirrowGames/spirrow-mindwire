@@ -232,6 +232,10 @@ def _driver(
     *,
     live: Callable[[str], bool] = lambda _name: True,
 ) -> _Driver:
+    # The driver records every dispatch in conductor-inflight.json, which must exist (4c-3b).
+    inflight = tmp_path / "conductor-inflight.json"
+    if not inflight.exists():
+        inflight.write_text("{}", encoding="utf-8")
     d = _Driver(
         store=InflightStore(tmp_path),
         requests=requests,
@@ -851,9 +855,40 @@ def test_request_id_mismatch_parks_and_never_withdraws(tmp_path: Path) -> None:
     assert "withdraw" not in req.calls and "ack" not in req.calls
 
 
+def test_request_id_mismatch_cleanup_failure_never_withdraws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #761 gate round 4, obj 3: the dispatch cleanup raises (a lock timeout, an unreadable
+    file) after ``request_id_mismatch``; the saved state is already ``parked``, so a restarted
+    driver's step never withdraws, polls or acks the other request."""
+    from spirrow_mindwire.executor_pool import remote as remote_mod
+
+    req = FakeRequests()
+    req.rows["r1"] = _Row(state="queued")
+
+    async def mismatch(**kw: Any) -> RequestRow:
+        req.calls.append("create")
+        raise TurnRequestConflictError("request_id_mismatch")
+
+    def cleanup_fails(*_a: Any, **_k: Any) -> None:
+        raise TimeoutError("writer lock")
+
+    req.create = mismatch  # type: ignore[method-assign]
+    monkeypatch.setattr(remote_mod, "forget_dispatch", cleanup_fails)
+    with pytest.raises(TimeoutError):
+        _start(_driver(tmp_path, req, FakePoster()))
+    restarted = _driver(tmp_path, req, FakePoster())
+    assert restarted.inflight().state == "parked"  # type: ignore[union-attr]
+    again = _run(restarted.step())
+    assert isinstance(again, RemotePark) and again.code == "executor.request_id_conflict"
+    assert req.calls == ["create"]
+    assert req.rows["r1"].state == "queued" and not req.rows["r1"].acked
+
+
 def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
     """PR #718 finding 1 (cut): ids are minted, never supplied."""
     assert "request_id" not in inspect.signature(RemoteTurnDriver.start).parameters
+    (tmp_path / "conductor-inflight.json").write_text("{}", encoding="utf-8")
     req = FakeRequests()
     d = RemoteTurnDriver(
         store=InflightStore(tmp_path),
@@ -867,7 +902,8 @@ def test_start_takes_no_caller_id_and_mints_fresh_ones(tmp_path: Path) -> None:
     assert isinstance(_run(d.start(**_START_KW)), Pending)
     first = d.inflight().request_id  # type: ignore[union-attr]
     InflightStore(tmp_path).save(None)
-    assert isinstance(_run(d.start(**_START_KW)), Pending)
+    # Another thread: the first one still holds its dispatch records (PR #761 gate round 3, obj 1).
+    assert isinstance(_run(d.start(**{**_START_KW, "thread_id": "T-other"})), Pending)
     second = d.inflight().request_id  # type: ignore[union-attr]
     assert first != second
     assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in (first, second))
