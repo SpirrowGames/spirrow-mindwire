@@ -441,6 +441,23 @@ $iDisable = $proc.IndexOf('Disable-ScheduledTask'); $iWait = $proc.IndexOf("-mat
 $iProc = $proc.IndexOf('**Check the processes.**'); $iSet = $proc.IndexOf('Set-Content -LiteralPath $p'); $iEnable = $proc.IndexOf('Enable-ScheduledTask')
 Check 'stop -> wait for the running sweep -> process check -> edit -> resume, in that order' ($iDisable -gt 0 -and $iWait -gt $iDisable -and $iProc -gt $iWait -and $iSet -gt $iProc -and $iEnable -gt $iSet)
 
+# --- writer lock shared with the Python writers (PR #761 gate round 1, objection 4) -------------
+$lt = Join-Path ([System.IO.Path]::GetTempPath()) ("ifl-lock-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $lt | Out-Null
+try {
+    $lp = Join-Path $lt 'conductor-inflight.json'
+    [System.IO.File]::WriteAllText($lp, '{}')
+    $held = Open-InflightWriterLock -Path $lp -TimeoutMs 1000
+    Check 'writer lock acquired when free' ($null -ne $held)
+    $r = Update-InflightLedger -Path $lp -NowIso '2026-12-26T00:00:00Z' -LockTimeoutMs 200 -Mutate { param($rows) $rows['x'] = [ordered]@{ project = 'p' } }
+    Check 'held writer lock: update refused, file unchanged' ((-not $r.ok) -and ([System.IO.File]::ReadAllText($lp) -eq '{}')) $r.error
+    $held.Dispose()
+    $r = Update-InflightLedger -Path $lp -NowIso '2026-12-26T00:00:00Z' -LockTimeoutMs 1000 -Mutate { param($rows) $rows['x'] = [ordered]@{ project = 'p' } }
+    Check 'released writer lock: update applied' ($r.ok -and (Read-InflightLedger -Path $lp).rows.ContainsKey('x')) $r.error
+    Check 'lock file kept, no temp file left' ((Test-Path (Join-Path $lt 'conductor-inflight.lock')) -and -not (Get-ChildItem $lt -Filter '*.tmp-*'))
+}
+finally { Remove-Item -LiteralPath $lt -Recurse -Force -ErrorAction SilentlyContinue }
+
 if ($script:failures -gt 0) { Write-Host "$script:failures check(s) FAILED"; exit 1 }
 Write-Host "all checks passed"
 exit 0

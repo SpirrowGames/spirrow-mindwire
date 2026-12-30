@@ -480,6 +480,7 @@ def test_composition_root_wires_reports_and_tag_for_remote_rows(
             offline_park_after_s=600,
             version_match_park_after_s=600,
             magickit_url="http://mk:8000",
+            executor_recover=True,
         ),
     )
     settings.loop.repo_dir = tmp_path
