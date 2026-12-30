@@ -90,7 +90,7 @@ def _cycle_row(cycle: Cycle, waiters: Sequence[Waiter]) -> dict[str, Any]:
     ring = " → ".join(u.partition(":")[2] or u for u in (*cycle.ring, cycle.ring[0]))
     row: dict[str, Any] = {
         "unit": cycle.id,
-        "since": _z(min(s.since for s in cycle.stops)),
+        "since": _z(_cycle_earliest(cycle).since),
         "next": None,
         "reason": f"{CYCLE_REASON}: {ring}" + waiting_suffix(waiters),
         "next_action": CYCLE_ACTION,
@@ -100,13 +100,12 @@ def _cycle_row(cycle: Cycle, waiters: Sequence[Waiter]) -> dict[str, Any]:
     return row
 
 
-def _cycle_anchor(cycle: Cycle, stops: Sequence[OpenStop]) -> str:
-    """The unit whose place the cycle row takes: its earliest stop, the first seen on a tie."""
-    best = cycle.stops[0]
-    for stop in cycle.stops[1:]:
-        if stop.since < best.since:
-            best = stop
-    return best.unit
+def _cycle_earliest(cycle: Cycle) -> OpenStop:
+    """The cycle's earliest stop, the first in board order on a tie (``min`` keeps the first).
+
+    The cycle row takes this stop's place and its ``since``: one choice for both.
+    """
+    return min(cycle.stops, key=lambda s: s.since)
 
 
 def board_rows(
@@ -136,7 +135,9 @@ def board_rows(
     tests/test_stall_ledger_chains.py.
     """
     folding = fold(stops, heads) if heads else Folding()
-    cycle_anchor = {cid: _cycle_anchor(c, stops) for cid, c in folding.cycles.items()}
+    cycle_anchor = {cid: _cycle_earliest(c).unit for cid, c in folding.cycles.items()}
+    #: Board order of every stop given, so a bundle lists its waiters as the board met them.
+    board_order = {s.unit: i for i, s in reversed(list(enumerate(stops)))}
     stops = [s for s in stops if s.unit not in folding.root_of]
     held: dict[str, list[OpenStop]] = {}
     #: Per repo, the index of its earliest member (lowest ``since``; on a tie, the first seen).
@@ -165,17 +166,20 @@ def board_rows(
             f"#{m.unit.rpartition('#')[2]} (停止から {max((now - m.since).days, 0)} 日)"
             for m in members
         )
-        # Every member's waiters, each unit once, in the board's order (msg-15061).
-        waiting: dict[str, Waiter] = {}
-        for m in members:
-            for w in folding.waiters.get(m.unit, ()):
-                waiting.setdefault(w.unit, w)
+        # Every member's waiters in the board's order (msg-15061), not member-then-waiter order.
+        # No dedup here: ``fold`` attaches each unit at most once, so a waiter is under one member
+        # only. Pinned by tests/test_stall_ledger_chains.py::test_bundle_waiters_in_board_order
+        # and tests/test_stall_ledger_chains.py::test_same_waiter_counts_once_on_the_bundle.
+        waiting: list[Waiter] = sorted(
+            (w for m in members for w in folding.waiters.get(m.unit, ())),
+            key=lambda w: board_order[w.unit],
+        )
         row: dict[str, Any] = {
             "unit": f"pr-held:{repo}",
             # The anchor is the earliest member, so placement and timestamp share one choice.
             "since": _z(stop.since),
             "next": None,
-            "reason": f"{HELD_REASON}: {listed}" + waiting_suffix(list(waiting.values())),
+            "reason": f"{HELD_REASON}: {listed}" + waiting_suffix(waiting),
             # Assumes the ``pr_held`` play step is fixed text, not per PR, so one member's action
             # stands for the repo; a PR-specific step there would need agreement handling here.
             "next_action": members[0].next_action,

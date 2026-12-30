@@ -228,9 +228,26 @@ def test_waits_on_two_held_prs_both_stay_on_the_bundle() -> None:
 
 
 def test_same_waiter_counts_once_on_the_bundle() -> None:
-    stops = [held(688), expired("A", 1)]
-    folding = fold(stops, waits(A="pr o/r#688"))
+    # PR #784 round-1 Obj-2: a repeated waiter stop is attached once by ``fold``, and the
+    # rendered bundle counts and names it once.
+    a = expired("A", 1)
+    stops = [held(688), a, held(697, 2), replace(a, notice_id="dup")]
+    heads = waits(A="pr o/r#688")
+    folding = fold(stops, heads)
     assert [w.unit for w in folding.waiters["pr:o/r#688"]] == [_t("A")]
+    rows = board_rows(stops, now=NOW, heads=heads)
+    assert units(rows) == ["pr-held:o/r"]
+    assert rows[0]["reason"].endswith("／これを待っている 1 本：p/T-A")
+    assert rows[0]["reason"].count("p/T-A") == 1
+
+
+def test_bundle_waiters_in_board_order() -> None:
+    # PR #784 round-1 Obj-1: A waits on #697 and B on #688; the bundle lists them in the order
+    # the board met them (A, B), not member order (#688's B first).
+    stops = [held(688), expired("A", 1), expired("B", 2), held(697, 3)]
+    rows = board_rows(stops, now=NOW, heads=waits(A="pr o/r#697", B="pr o/r#688"))
+    assert units(rows) == ["pr-held:o/r"]
+    assert rows[0]["reason"].endswith("／これを待っている 2 本：p/T-A, p/T-B")
 
 
 def test_root_row_keeps_the_roots_mover() -> None:

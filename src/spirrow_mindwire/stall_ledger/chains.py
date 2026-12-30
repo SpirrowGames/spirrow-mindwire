@@ -47,7 +47,12 @@ CYCLE_PREFIX = "cycle:"
 
 @dataclass(frozen=True)
 class Waiter:
-    """A stop folded under a row, and the stop-less vertices it waited through."""
+    """A stop folded under a row, and every vertex it waited through to get there.
+
+    ``via`` holds each intermediate vertex between the stop and its row, whether or not that
+    vertex has an open stop of its own (an expired wait passed through is listed too; pinned by
+    tests/test_stall_ledger_chains.py::test_wait_on_a_quarantine_unit).
+    """
 
     unit: str
     via: tuple[str, ...] = ()
@@ -115,7 +120,14 @@ def fold(stops: Sequence[OpenStop], heads: Mapping[str, Any]) -> Folding:
     """Work out where every stop sits on the board. Pure; ``stops`` keeps its order.
 
     Pinned by tests/test_stall_ledger_chains.py (the five-row table of msg-12958 and the
-    acceptance cases of msg-15061).
+    acceptance cases of msg-15061). Each unit is attached under at most one row: a start that
+    is already placed is skipped, so a duplicate stop of one unit adds no second waiter (pinned by
+    tests/test_stall_ledger_chains.py::test_same_waiter_counts_once_on_the_bundle).
+
+    Cost: every start walks its own suffix, so an N-stop linear chain takes O(N^2) steps and the
+    ``via`` tuples hold O(N^2) references in total, although a row names at most
+    :data:`MAX_NAMED` waiters. No size or latency limit is known to be exceeded; the walk is left
+    uncapped for correctness (PR #784 round-1 advisory 5).
     """
     by_unit: dict[str, OpenStop] = {}
     for stop in stops:
