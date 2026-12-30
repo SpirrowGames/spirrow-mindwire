@@ -70,6 +70,9 @@ class EntryClass(StrEnum):
     OPEN = "open"
     NOT_A_LEDGER = "not-a-ledger"
     DESIGN_THREAD = "design-thread"
+    #: Scheduled ticks only (msg-12597 S-2, Obj-75-2): an otherwise passing ledger whose PR
+    #: repository is no configured project's ``owner/repo``. Never closed, never a stop.
+    FOREIGN_REPO = "foreign-repo"
 
 
 @dataclass(frozen=True)
@@ -101,15 +104,21 @@ def title_refs(title: str) -> list[PrRef]:
     return refs
 
 
+def repo_key(owner: str, repo: str) -> tuple[str, str]:
+    """A repository's identity: ``owner`` and ``repo`` casefolded.
+
+    The one normalisation for both the title-vs-id check (:func:`_same`) and the scheduled
+    tick's repository membership (``scheduled.exclude_foreign``), so the two cannot drift
+    apart (PR #715 gate round 1 advisory)."""
+    return (owner.casefold(), repo.casefold())
+
+
 def _same(a: PrRef, b: PrRef) -> bool:
-    return (
-        a.owner.casefold() == b.owner.casefold()
-        and a.repo.casefold() == b.repo.casefold()
-        and a.number == b.number
-    )
+    return repo_key(a.owner, a.repo) == repo_key(b.owner, b.repo) and a.number == b.number
 
 
-def _ref_from_slug(slug: str | None) -> PrRef | None:
+def ref_from_slug(slug: str | None) -> PrRef | None:
+    """``owner/repo#n`` as a :class:`PrRef`, or ``None`` when it is not one."""
     if not slug or "#" not in slug or "/" not in slug:
         return None
     owner_repo, number = slug.rsplit("#", 1)
@@ -119,7 +128,7 @@ def _ref_from_slug(slug: str | None) -> PrRef | None:
 
 def id_mismatch(thread_id: str, id_row: LedgerRow | None, ref: PrRef) -> str | None:
     """Why the id's PR is not the title's PR, or ``None`` when they agree or the id names none."""
-    from_row = _ref_from_slug(id_row.pr) if id_row is not None else None
+    from_row = ref_from_slug(id_row.pr) if id_row is not None else None
     if from_row is not None and not _same(from_row, ref):
         return f"id names {from_row.slug} but the title names {ref.slug}"
     tail = _ID_TAIL_RE.match(thread_id)
@@ -410,6 +419,8 @@ __all__ = [
     "id_mismatch",
     "judge_ledger",
     "read_ledger_thread",
+    "ref_from_slug",
+    "repo_key",
     "run_only_tick",
     "title_refs",
 ]

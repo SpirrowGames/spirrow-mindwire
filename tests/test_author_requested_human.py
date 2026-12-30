@@ -210,7 +210,9 @@ async def test_conductor_does_not_read_a_non_mismatch_escalation_as_an_author_re
     def _escalate(*args: Any, **kwargs: Any) -> Handoff:
         return Handoff(HandoffKind.HUMAN, token="human")
 
-    monkeypatch.setattr(core_mod, "resolve_handoff", _escalate)
+    # The conductor resolves its head through ``resolve_head_handoff`` (shared with
+    # ``mindwire turn-eligible``, T-conductor-passes-thread-to-session-tools).
+    monkeypatch.setattr(core_mod, "resolve_head_handoff", _escalate)
     calls = await _hook_calls(monkeypatch, content="revised\n\nNEXT: Heisenberg")
     assert calls, "a HUMAN head must reach the hook"
     assert calls[0]["author_requested_human"] is False

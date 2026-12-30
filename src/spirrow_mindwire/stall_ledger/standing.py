@@ -99,6 +99,7 @@ def clone_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -123,6 +124,7 @@ def hold_stops(controls: Mapping[str, ProjectControl | None], *, now: datetime) 
                 reason=diagnosis.reason,
                 remind_every=HOLD_REMIND_EVERY,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -177,6 +179,7 @@ def spawn_refused_stops(
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -184,7 +187,11 @@ def spawn_refused_stops(
 
 
 #: head_skip's terminal stop reasons: the conductor parked the thread on a machine cause (it is the
-#: conductor, not a person, that wrote ``NEXT: human``). Mirrors ``conductor.head_skip``.
+#: conductor, not a person, that wrote ``NEXT: human``). Mirrors ``conductor.head_skip``'s
+#: ``TERMINAL_STOP_REASONS`` minus ``PERSON_TERMINAL_STOP_REASONS``: ``go_gate_to_human`` is a
+#: design go waiting on a person's approval, not a machine cause (pinned by
+#: tests/test_unified_stop_watchdog_pr2b.py::
+#: test_the_machine_parks_are_head_skips_terminal_reasons_and_the_wrappers).
 MACHINE_PARKS = frozenset(
     {
         "malformed_handoff",
@@ -249,6 +256,7 @@ def early_thread_stops(
             next_token=None,
             reason=diagnosis.reason,
             next_action=diagnosis.next_action,
+            next_who=diagnosis.next_who,
             causes=diagnosis.causes,
         )
     by_thread: dict[str, list[str]] = {}
@@ -278,6 +286,7 @@ def early_thread_stops(
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
     return sorted(found.values(), key=lambda s: (s.since, s.unit))
@@ -318,6 +327,7 @@ def unwoken_stops(
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )
@@ -345,6 +355,7 @@ def sweep_deferral_stops(files: StateFiles, *, now: datetime) -> list[OpenStop]:
                 next_token=None,
                 reason=diagnosis.reason,
                 next_action=diagnosis.next_action,
+                next_who=diagnosis.next_who,
                 causes=diagnosis.causes,
             )
         )

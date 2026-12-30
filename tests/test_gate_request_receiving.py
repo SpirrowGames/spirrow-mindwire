@@ -138,6 +138,8 @@ async def test_receiving_thread_verdict_dispatches_nobody_and_settles(
     assert gate.implementers == [None]
     assert disp.dispatches == []
     assert outcome.stop_reason is StopReason.SETTLED
+    # msg-13237: a SETTLED gate stop is excluded from the shared pr_gate_unrouted notice.
+    assert [p for p in mcp.posts if p["author"] == "conductor-relay"] == []
 
 
 @pytest.mark.anyio

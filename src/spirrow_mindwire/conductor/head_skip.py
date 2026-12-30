@@ -257,8 +257,12 @@ def stage1_skips(head_body: str, *, posted_at: datetime | None = None) -> bool:
 # ``malformed_handoff`` joined with T-done-disposition-auto-close (design v2.4 msg-8185, boundary
 # 2): a refused terminal form is decided by the head alone, exactly like ``no_handoff_to_human``,
 # so running the same head again refuses it again. Its notice moves the head when it lands.
+# ``go_gate_to_human`` joined with T-naysayer-go-to-implementer-stalls-without-stop-record (Bohr
+# msg-11624 D1 / msg-13034 §3): the go waits on a person's approval, which the same head cannot
+# produce by running again.
 TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
     {
+        "go_gate_to_human",
         "malformed_handoff",
         "no_handoff_to_human",
         "no_progress_to_human",
@@ -266,6 +270,14 @@ TERMINAL_STOP_REASONS: frozenset[str] = frozenset(
         "stalled_to_human",
     }
 )
+
+
+#: The terminal reasons a person resolves (an approval), not a machine cause. The stall ledger's
+#: ``MACHINE_PARKS`` and the sweep's ``Test-MachineParkReason`` are :data:`TERMINAL_STOP_REASONS`
+#: minus this set, so such a park keeps the decision notification (pinned by
+#: tests/test_unified_stop_watchdog_pr2b.py::
+#: test_the_machine_parks_are_head_skips_terminal_reasons_and_the_wrappers).
+PERSON_TERMINAL_STOP_REASONS: frozenset[str] = frozenset({"go_gate_to_human"})
 
 
 # T-session-board-recover-without-claim-store (Bohr msg-11737 D-1, kept in msg-11741): a run
@@ -423,6 +435,23 @@ class Record:
     # Carried by :func:`commit_observation` / :func:`commit_terminal`; dropped by
     # :func:`commit_launch`, whose caller refuses to launch while its audit file is missing.
     release_journal: dict[str, Any] | None = None
+    # T-stall-ledger-shows-symptoms-not-roots (Bohr msg-12955 item 3, msg-12957): why the last run
+    # on this head spawned nothing because the session board claim did not clear, or ``None``.
+    # ``{"verdict": str, "holders": [{"uuid": str, "class": str}, ...], "head_msg_id": str}`` with
+    # no token in it. Outcome family: :func:`commit_terminal` sets it on a ``claim_refused`` run
+    # that named its verdict and clears it on every other outcome; :func:`commit_launch` drops it
+    # (the new run's own outcome replaces it); an observation and an operator release carry it.
+    # The stop board reads it only while its ``head_msg_id`` is the thread's current head. Pinned
+    # by tests/test_claim_refusal_reason.py::test_refusal_is_set_and_cleared_with_the_outcome.
+    terminal_claim_refusal: dict[str, Any] | None = None
+    # T-role-lane-starves-under-one-launch-per-tick (design v4, Bohr msg-12272 / msg-12270 /
+    # msg-12268): did the head at ``last_observed_head_msg_id`` carry the column-zero
+    # ``MERGE-SELF:`` line (:func:`~.gate_records.is_merge_self_relay`)? Observation family,
+    # refreshed with ``last_observed_nomination``: a cache hit synthesises ``NEXT: <token>`` and so
+    # cannot see the mark, and this is what the cache replays instead. It feeds only the sweep's
+    # role-lane ORDER (``turn_class``); no decision of this module reads it. ``False`` = not seen,
+    # never observed, or a record written before the field existed (all read as ``normal``).
+    last_observed_merge_self: bool = False
 
 
 # --- Parser --------------------------------------------------------------------------------------
@@ -775,6 +804,7 @@ def commit_launch(
     head_fetched: bool = True,
     prior_record: Record | None = None,
     thread_status: str = "",
+    merge_self: bool = False,
 ) -> Record:
     """Build the Record to persist BEFORE actually starting the conductor session.
 
@@ -810,6 +840,7 @@ def commit_launch(
         obs_nomination = verdict.token
         obs_at: datetime | None = now
         obs_status = thread_status
+        obs_merge_self = merge_self
     else:
         # Fail-open LAUNCH on a failed fetch — the observation-side of the record must NOT move
         # (empty observation would poison the cache for HEAD_CACHE_TTL). Carry forward whatever
@@ -819,6 +850,7 @@ def commit_launch(
         obs_nomination = prior_record.last_observed_nomination if prior_record else ""
         obs_at = prior_record.head_observed_at if prior_record else None
         obs_status = prior_record.last_observed_status if prior_record else ""
+        obs_merge_self = prior_record.last_observed_merge_self if prior_record else False
     # T42: the same-head run grows only when this launch is on the head the last launch was on.
     # An empty head id (the probe could not say) never grows it — an unknown head is not evidence
     # of a stall, and a false STALLED would park a live thread.
@@ -848,6 +880,7 @@ def commit_launch(
         last_observed_nomination=obs_nomination,
         last_observed_status=obs_status,
         launches_same_head=launches_same_head,
+        last_observed_merge_self=obs_merge_self,
     )
 
 
@@ -858,6 +891,7 @@ def commit_observation(
     token: str,
     record: Record | None,
     thread_status: str = "",
+    merge_self: bool = False,
 ) -> Record:
     """Update the observation fields for a NON-LAUNCH evaluation (SKIP, DEFER, or passive re-parse).
 
@@ -886,6 +920,7 @@ def commit_observation(
             last_observed_head_msg_id=head_msg_id,
             last_observed_nomination=token,
             last_observed_status=thread_status,
+            last_observed_merge_self=merge_self,
         )
     return Record(
         last_launch_at=record.last_launch_at,
@@ -897,6 +932,7 @@ def commit_observation(
         last_observed_head_msg_id=head_msg_id,
         last_observed_nomination=token,
         last_observed_status=thread_status,
+        last_observed_merge_self=merge_self,
         # Carried, not dropped. An observation is not an outcome: the SKIP this function is most
         # often called after IS the terminal skip, so rebuilding the record without these two
         # fields would erase the terminal state on the very next tick and re-open the retry loop
@@ -907,6 +943,8 @@ def commit_observation(
         launches_same_head=record.launches_same_head,
         # Carried: an unaudited release must survive to the next decide, which completes it.
         release_journal=record.release_journal,
+        # Carried: an observation is not an outcome (the backoff DEFER after a refusal is one).
+        terminal_claim_refusal=record.terminal_claim_refusal,
     )
 
 
@@ -915,6 +953,7 @@ def commit_terminal(
     reason: str,
     head_msg_id: str,
     record: Record | None,
+    claim_refusal: dict[str, Any] | None = None,
 ) -> Record:
     """Record that a conductor run ended on ``head_msg_id`` with a terminal ``reason``.
 
@@ -934,8 +973,19 @@ def commit_terminal(
     One reason also moves the launch family: :data:`CLAIM_REFUSED_STOP_REASON` takes back the
     ``launches_same_head`` step of the launch it ends (never below 0), because a refused claim
     spawned nothing and is not evidence that this head stalls.
+
+    ``claim_refusal`` (``{"verdict", "holders"}``, see :attr:`Record.terminal_claim_refusal`) is
+    kept, with ``head_msg_id``, only on a :data:`CLAIM_REFUSED_STOP_REASON` run that named its
+    verdict; every other call clears the field, so a refusal never outlives the run it describes.
     """
     terminal = reason in TERMINAL_STOP_REASONS
+    refusal: dict[str, Any] | None = None
+    if reason == CLAIM_REFUSED_STOP_REASON and claim_refusal and claim_refusal.get("verdict"):
+        refusal = {
+            "verdict": str(claim_refusal["verdict"]),
+            "holders": [dict(h) for h in claim_refusal.get("holders") or []],
+            "head_msg_id": head_msg_id,
+        }
     base = record if record is not None else Record()
     launches_same_head = base.launches_same_head
     if reason == CLAIM_REFUSED_STOP_REASON:
@@ -952,6 +1002,7 @@ def commit_terminal(
         last_observed_head_msg_id=base.last_observed_head_msg_id,
         last_observed_nomination=base.last_observed_nomination,
         last_observed_status=base.last_observed_status,
+        last_observed_merge_self=base.last_observed_merge_self,
         terminal_stop_reason=reason if terminal else "",
         terminal_head_msg_id=head_msg_id if terminal and head_msg_id else "",
         # Launch family — an outcome moves it only to take back a refused claim's launch (above).
@@ -960,6 +1011,7 @@ def commit_terminal(
         launches_same_head=launches_same_head,
         # Carried: an unaudited release must survive to the next decide, which completes it.
         release_journal=base.release_journal,
+        terminal_claim_refusal=refusal,
     )
 
 
@@ -968,8 +1020,8 @@ def commit_terminal(
 # An operator who has removed the cause of a terminal park asks for a release by dropping a
 # request file (``scripts/head_skip_decide.py --mode request-release``); the sweep's own
 # ``decide`` applies it, so ``head_skip.json`` keeps its single writer. These two pure functions
-# are the part of that path that touches a Record. Not available in this release: while
-# ``RELEASES_SHIPPED`` in that script is False, it refuses requests and ``decide`` applies none.
+# are the part of that path that touches a Record. ``RELEASES_SHIPPED`` in that script can turn
+# the path off again: while it is False, the script refuses requests and ``decide`` applies none.
 
 #: Longest ``reason`` a release request keeps (design msg-11795 D1).
 RELEASE_REASON_MAX_CHARS = 500
@@ -1028,10 +1080,13 @@ def operator_release(*, record: Record, journal: dict[str, Any]) -> Record:
         last_observed_head_msg_id=record.last_observed_head_msg_id,
         last_observed_nomination=record.last_observed_nomination,
         last_observed_status=record.last_observed_status,
+        last_observed_merge_self=record.last_observed_merge_self,
         terminal_stop_reason="",
         terminal_head_msg_id="",
         launches_same_head=0,
         release_journal=dict(journal),
+        # Carried: a release lifts a terminal park; it says nothing about the session board.
+        terminal_claim_refusal=record.terminal_claim_refusal,
     )
 
 
@@ -1119,6 +1174,11 @@ def record_to_json(record: Record) -> dict[str, Any]:
     # Only when set, so a record that never had a release serialises exactly as before.
     if record.release_journal is not None:
         out["release_journal"] = record.release_journal
+    if record.terminal_claim_refusal is not None:
+        out["terminal_claim_refusal"] = record.terminal_claim_refusal
+    # Only when set, for the same reason: a record that never saw a MERGE-SELF head is unchanged.
+    if record.last_observed_merge_self:
+        out["last_observed_merge_self"] = True
     return out
 
 
@@ -1152,6 +1212,14 @@ def record_from_json(data: dict[str, Any] | None) -> Record | None:
         release_journal=(
             dict(data["release_journal"]) if isinstance(data.get("release_journal"), dict) else None
         ),
+        # A record written before this field existed reads ``None``: no refusal is known.
+        terminal_claim_refusal=(
+            dict(data["terminal_claim_refusal"])
+            if isinstance(data.get("terminal_claim_refusal"), dict)
+            else None
+        ),
+        # Only a JSON ``true`` reads as seen; anything else (absent, a string) is ``False``.
+        last_observed_merge_self=data.get("last_observed_merge_self") is True,
     )
 
 

@@ -51,8 +51,10 @@ from spirrow_mindwire.pr_event_advance.auto_gate.decide import (
     resolve_thread_link,
     tail_decision,
 )
+from spirrow_mindwire.pr_event_advance.auto_gate.request import request_post
 from spirrow_mindwire.pr_event_advance.auto_gate.request_runner import (
     RECEIVING_OWNER,
+    WAIT_QUEUED_BEHIND,
     undeliverable_digest_line,
 )
 from spirrow_mindwire.pr_event_advance.auto_gate.runner import (
@@ -1529,6 +1531,114 @@ async def test_request_open_failure_is_noticed_once_then_fires_on_recovery(
         assert _fires(mcp) == 1  # ``fired`` is the day's running total, so count the posts
         assert report.noops.get("request-already-fired") == [f"{_REPO}#7"]
     assert len(_notices(gh)) == 1
+
+
+def _parked_receiving_thread(tail: str, *, next_participant: str | None) -> RequestMcp:
+    """A receiving thread whose earlier request (event 10) fired and whose tail is ``tail``."""
+    fired = request_post(repo=_REPO, number=7, event=_ev(10), thread_refs=()).render()
+    head = _msg(tail, "conductor", "msg-3")
+    head["next_participant"] = next_participant
+    return RequestMcp(
+        {
+            _RECV: [
+                _msg(fired, "orchestrator", "msg-1"),
+                _msg("VERDICT\n\nSTOP: done", RELAY_AUTHOR, "msg-2"),
+                head,
+            ]
+        }
+    )
+
+
+async def test_request_behind_a_human_tail_is_noticed_once_then_fires(tmp_path: Path) -> None:
+    """T-gate-request-receiving-thread-leftovers §1 (v1.1): a receiving thread parked on
+    ``NEXT: human`` tells the PR once (D6); the tick after the tail is cleared, the same
+    request fires once, and the notice is not repeated."""
+    mcp = _parked_receiving_thread(
+        "本文と項目が食い違っています。\n\nNEXT: human", next_participant="human"
+    )
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    # Tick 1: one notice, no fire.
+    report = await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 0 and report.waits == {}
+    [notice] = _notices(gh)
+    assert '"event": 11, "reason": "receiving-thread-stopped"' in notice
+    assert "確認が終わった時点でレビュー依頼が残っていれば" in notice
+    # Tick 2: the same wait is not told again.
+    await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 0 and len(_notices(gh)) == 1
+    # Tick 3: the operator settles the tail; the pending request fires once.
+    mcp.threads[_RECV].append(_msg("片付けました。\n\nSTOP: done", "Takahito", "msg-4"))
+    report = await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 1
+    assert '"event": 11' in mcp.posts[-1]["content"]
+    # Tick 4: fired already; nothing more, notices still one.
+    report = await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 1
+    assert report.noops.get("request-already-fired") == [f"{_REPO}#7"]
+    assert len(_notices(gh)) == 1
+
+
+@pytest.mark.parametrize(
+    ("tail", "next_participant"),
+    [
+        ("異常を検知しました。\n\nNEXT: human", None),  # the body only
+        (f"gate を回しています。\n\nNEXT: pr-review {_REPO}#7", "human"),  # the field only
+    ],
+)
+async def test_human_tail_by_body_or_field_alone_is_noticed(
+    tmp_path: Path, tail: str, next_participant: str | None
+) -> None:
+    """v1.1 §1 (advisory 4): body and field disagreeing lean to the side a person must see."""
+    mcp = _parked_receiving_thread(tail, next_participant=next_participant)
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 0
+    [notice] = _notices(gh)
+    assert '"reason": "receiving-thread-stopped"' in notice
+
+
+@pytest.mark.parametrize(
+    ("tail", "noticed"),
+    [
+        # An earlier human handoff superseded by the gate: the gate is running, so silence.
+        (
+            f"異常を検知しました。\n\nNEXT: human\n\n再開します。\n\nNEXT: pr-review {_REPO}#7",
+            False,
+        ),
+        # The reverse: the last line hands to a person, so the stop is noticed.
+        (
+            f"gate を回しています。\n\nNEXT: pr-review {_REPO}#7\n\n異常です。\n\nNEXT: human",
+            True,
+        ),
+    ],
+)
+async def test_only_the_last_next_line_of_the_body_decides_a_human_tail(
+    tmp_path: Path, tail: str, noticed: bool
+) -> None:
+    """PR #739 gate round 1: a historical ``NEXT: human`` does not count, only the last line."""
+    mcp = _parked_receiving_thread(tail, next_participant=None)
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    report = await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 0
+    if noticed:
+        [notice] = _notices(gh)
+        assert '"reason": "receiving-thread-stopped"' in notice
+    else:
+        assert _notices(gh) == []
+        assert report.waits == {WAIT_QUEUED_BEHIND: [f"{_REPO}#7"]}
+
+
+async def test_request_behind_a_running_gate_waits_silently(tmp_path: Path) -> None:
+    """v1.1 §1: a tail handed to ``pr-review`` (the gate is running) waits with no notice."""
+    mcp = _parked_receiving_thread(f"gate\n\nNEXT: pr-review {_REPO}#7", next_participant=None)
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    report = await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 0 and _notices(gh) == []
+    assert report.waits == {WAIT_QUEUED_BEHIND: [f"{_REPO}#7"]}
 
 
 async def test_request_ignores_a_changed_thread_line(tmp_path: Path) -> None:

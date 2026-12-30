@@ -7,11 +7,13 @@ context through these tools, so it cannot be quoted back into the chatroom (whic
 off the host and read by an external model). It is applied at READ time; the post-time chokepoint
 of ``T-agent-context-redaction-and-post-chokepoint`` (E1/E2/E3) is a separate, still-open piece.
 
-The result is walked as parsed JSON. Every string leaf (and every dict key) is rewritten by the
-pattern rules below; numbers, booleans and ``null`` are left as they are. A string leaf under a
-key that names a host / address / path / secret (:func:`_key_category`) is replaced whole,
-whatever it looks like — that is what catches a single-label hostname in a structured field, which
-no text pattern can tell from an ordinary word.
+The result is walked as parsed JSON. Every string leaf and every dict key is rewritten by the
+pattern rules below, JSON embedded in a key included
+(``tests/test_readonly_redact.py::test_embedded_json_in_dict_key_is_walked``); numbers,
+booleans and ``null`` are left as they are. A string leaf under a key that names a host /
+address / path / secret (:func:`_key_category`) is replaced whole, whatever it looks like — that
+is what catches a single-label hostname in a structured field, which no text pattern can tell
+from an ordinary word.
 
 Placeholders are ``<HOST_n>`` / ``<IP_n>`` / ``<ENDPOINT_n>`` / ``<PATH_n>`` / ``<EMAIL_n>`` /
 ``<REDACTED>``. Within one call the same raw value always gets the same placeholder, so a reader
@@ -22,11 +24,26 @@ JSON inside a string (an MCP ``text`` envelope, a message body quoting a config)
 walked with the same key rules, recursively, within :data:`MAX_DEPTH` / :data:`MAX_EMBED_LEVELS` /
 :data:`MAX_JSON_CANDIDATES`; past any bound the call fails closed. Hostnames in free text are
 dotted names whose last label is in the bundled TLD snapshot (``data/tlds.txt``), except a plain
-``name.ext`` whose extension is in :data:`FILE_EXTENSIONS`. A dotless single-label hostname in free
-text is NOT detectable and remains a residual risk (only the key rules catch it).
+``name.ext`` whose extension is in :data:`FILE_EXTENSIONS`. A ``name.ext`` with a port
+(``name.ext:NN``) is kept only as the last element of a path (``src/x.py:12``, a line reference);
+on its own it is a host and port and is hidden
+(``tests/test_readonly_redact.py::test_filename_exemption_refused_with_port``). A dotless
+single-label hostname in free text is NOT detectable and remains a residual risk (only the key
+rules catch it).
 
 Chatroom message bodies, tags, ids, authors and timestamps stay readable — reading specs is what
 these tools are for — but the same patterns are applied to them.
+
+**Boundaries are ASCII; values are Unicode.** Where a pattern asks "is the neighbouring character
+a word character" (``\b`` and the look-arounds), it asks with a scoped ``(?a:...)``, so Japanese
+text written right against a value does not hide it, and ``(?i)`` cannot make U+212A KELVIN SIGN,
+U+017F, U+0131 or U+0130 count as a word character there
+(``tests/test_readonly_redact.py::test_japanese_adjacent_values_are_redacted``,
+``tests/test_readonly_redact.py::test_ignorecase_extra_letters_do_not_block_boundary``). The
+classes that read the value itself (an e-mail local part and its left look-behind, the digits of
+an address, an IPv6 zone) stay Unicode, so a non-ASCII local part is still hidden
+(``tests/test_readonly_redact.py::test_unicode_local_part_email_is_redacted``). A blanket
+``re.ASCII`` would have narrowed those and is deliberately not used.
 
 **Fail closed.** A value that is not a JSON tree (``dict`` / ``list`` / ``str`` / ``int`` /
 ``float`` / ``bool`` / ``None``), or anything raising inside the walk, makes :func:`redact_result`
@@ -90,11 +107,11 @@ _TOKEN_SHAPES = re.compile(
 )
 
 # ``Authorization: Bearer x`` / ``Bearer x``.
-_BEARER = re.compile(r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})")
+_BEARER = re.compile(r"(?i)(?<!(?a:\w))(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})")
 
 # ``password=x`` / ``api_key: x`` / ``"secret": "x"`` in free text: keep the name, drop the value.
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"(?i)(?<!(?a:\w))([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
     r"private[_-]?key|credential)s?)"
     r"(\s*[\"']?\s*[:=]\s*[\"']?)"
     r"([^\s\"'<>,;]{4,})"
@@ -104,24 +121,25 @@ _SECRET_ASSIGNMENT = re.compile(
 
 # Any ``scheme://...`` — the whole thing, so a host cannot survive inside a path or query.
 # ``chatroom://<project>/<thread>`` is mindwire's own thread locator (no host in it) and is kept.
-_URL = re.compile(r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>`)\]}]+")
+_URL = re.compile(r"(?i)(?<!(?a:\w))(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>`)\]}]+")
 
-_EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b")
+_EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?!(?a:\w))")
 
 # Absolute filesystem paths that identify a host or a user: Windows drive paths, UNC paths, and
 # POSIX paths under the usual host roots. Repo-relative paths (``src/x.py``) and API routes
 # (``/v1/projects/...``) are not touched.
-_WINDOWS_PATH = re.compile(r"(?i)(?<![\w/\\])[a-z]:[\\/][^\s\"'<>|*?`]*")
-_UNC_PATH = re.compile(r"(?<![\w\\])\\\\[^\s\\\"'<>|]+\\[^\s\"'<>|`]*")
+_WINDOWS_PATH = re.compile(r"(?i)(?<!(?a:[\w/\\]))[a-z]:[\\/][^\s\"'<>|*?`]*")
+_UNC_PATH = re.compile(r"(?<!(?a:[\w\\]))\\\\[^\s\\\"'<>|]+\\[^\s\"'<>|`]*")
 _POSIX_HOST_PATH = re.compile(
-    r"(?<![\w./~-])(?:~/[^\s\"'<>|`]*|/(?:home|Users|root|srv|opt|var|etc|mnt|media|data|tmp|"
+    r"(?<!(?a:[\w./~-]))(?:~/[^\s\"'<>|`]*|/(?:home|Users|root|srv|opt|var|etc|mnt|media|data|tmp|"
     r"private|usr/local)(?:/[^\s\"'<>|`]*)?(?=$|[\s\"'<>|`,;)\]}]))"
 )
 
-_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?!\w|\.\d)")
+_IPV4 = re.compile(r"(?<!(?a:[\w.]))(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?!(?a:\w)|\.\d)")
 # Candidates only; each is confirmed with :mod:`ipaddress`, so ``12:34:56`` or ``std::x`` stay.
 _IPV6 = re.compile(
-    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?:/\d{1,3})?(?![\w:])"
+    r"(?<!(?a:[\w:.]))(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?:/\d{1,3})?"
+    r"(?!(?a:[\w:]))"
 )
 
 
@@ -154,7 +172,10 @@ TLDS: frozenset[str] = _load_tlds() | SPECIAL_USE_TLDS
 # File-name carve-out (ADR-2026-12-06-26 §D-4). Many file extensions are also TLDs (``.py``,
 # ``.md``, ``.sh``, ``.rs``, ``.zip``, ``.mov``, ``.pl``, ``.so``, ...). A name is kept as a FILE
 # only when it is exactly ``name.ext`` — ONE dot — and ``ext`` is in this set. More dotted
-# structure (``host.example.py``) is treated as a hostname: when it is ambiguous, hide it.
+# structure (``host.example.py``) is treated as a hostname: when it is ambiguous, hide it. With a
+# port, ``name.ext:NN`` is kept only right after ``/`` or ``\`` (a line reference such as
+# ``src/x.py:12``); a bare ``server.py:232`` is hidden as a host and port
+# (``tests/test_readonly_redact.py::test_bare_filename_line_reference_is_hidden``).
 # Extensions that are not TLDs never match the hostname rule at all and need no entry; they are
 # listed anyway so the set reads as "file extensions", not as a TLD subset that can silently drift.
 FILE_EXTENSIONS: frozenset[str] = frozenset(
@@ -168,10 +189,14 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 )  # fmt: skip
 
 _DOTTED_NAME = re.compile(
-    r"(?i)(?<![\w.@-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62})"
-    r"(?::\d{2,5})?(?![\w-])(?!\.\w)"
+    # The label classes are ASCII-scoped too: under a Unicode ``(?i)`` ``[a-z]`` would also take
+    # U+0130 / U+0131 / U+017F / U+212A, and ``invalid\u212a`` would miss the TLD set and stay raw
+    # (``tests/test_readonly_redact.py::test_ignorecase_extra_letters_after_tld_do_not_block``).
+    r"(?i)(?<!(?a:[\w.@-]))(?a:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62}))"
+    r"(?::\d{1,5})?(?!(?a:[\w-]))(?!\.(?a:\w))"
 )
-_LOCALHOST = re.compile(r"(?i)(?<![\w.-])localhost(?::\d{2,5})?\b")
+_PORT_AFTER = re.compile(r":\d")
+_LOCALHOST = re.compile(r"(?i)(?<!(?a:[\w.-]))localhost(?::\d{2,5})?(?!(?a:\w))")
 
 # Bounds on JSON found inside strings (an MCP text envelope, a message body holding a config).
 # Exceeding any of them FAILS CLOSED with RedactionError — never a raw pass-through.
@@ -278,8 +303,21 @@ class Redactor:
         if last not in TLDS:
             return raw  # ``conductor.handoff``, ``settings.local.json``: not a TLD at the end
         name = raw.split(":", 1)[0]
-        if last in FILE_EXTENSIONS and name.count(".") == 1:
-            return raw  # plain ``name.ext``: a file, not a host
+        is_filename = last in FILE_EXTENSIONS and name.count(".") == 1
+        # A port is any ``:`` + digit right after the name, also one the match did not take
+        # (``x.zip:123456``):
+        # ``tests/test_readonly_redact.py::test_overlong_port_refuses_the_exemption``.
+        has_port = ":" in raw or _PORT_AFTER.match(match.string, match.end()) is not None
+        # ``start > 0`` / ``start > 1`` first: at index 0, ``[-1]`` would read the END of the
+        # string. ``//name.ext`` is a protocol-relative authority, with or without a port,
+        # never a file name
+        # (``tests/test_readonly_redact.py::test_protocol_relative_authority_is_hidden``).
+        start = match.start()
+        text = match.string
+        after_sep = start > 0 and text[start - 1] in "/\\"
+        after_double_sep = after_sep and start > 1 and text[start - 2] in "/\\"
+        if is_filename and not after_double_sep and (not has_port or after_sep):
+            return raw  # plain ``name.ext``, or ``dir/name.ext:NN`` (a line reference): a file
         return self.placeholder("HOST", raw)
 
     def _url(self, raw: str) -> str:
@@ -324,7 +362,9 @@ class Redactor:
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise RedactionError("result has a non-string key")
-                new_key = self.text(key)
+                # A key gets the same embedded-JSON walk as a value (magickit gate Obj-1-9),
+                # carrying this walk's depth / embed counters so the bounds still hold.
+                new_key = self.string(key, embed=embed, depth=depth)
                 if new_key in out:
                     raise RedactionError("two keys collapsed to one placeholder")
                 out[new_key] = self.walk(item, under=key, depth=depth + 1, embed=embed)

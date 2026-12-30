@@ -28,6 +28,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from spirrow_mindwire.lexora.hold import KNOWN_REASONS as KNOWN_LEXORA_REASONS
+
 
 @dataclass(frozen=True)
 class FailureSignature:
@@ -77,6 +79,24 @@ _SIGNATURES: tuple[FailureSignature, ...] = (
         # distance bound needed.
         pattern=re.compile(r"ChatroomThreadResolvedError|\bThreadResolvedError\b"),
         description="Role reply was discarded: the thread was resolved before post",
+    ),
+    # T-transient-naysayer-502-should-not-quarantine D-5: the one fixed line loop_runner prints
+    # (``spirrow_mindwire.lexora.hold.lexora_failure_line``) when a run ends on a Lexora 502 whose
+    # reason it classified. Matched ONLY at the start of a line, on the marker and its JSON
+    # ``lexora_reason`` value, so a quoted copy of Lexora's prose inside another line never
+    # matches. Right after ``thread-resolved-on-post`` (which stays first: a refused post is the
+    # more specific cause): this names the cause the run itself classified, and the same tail
+    # also carries traceback text that the broader signatures below would steal.
+    *(
+        FailureSignature(
+            label=f"lexora_{_reason}",
+            pattern=re.compile(
+                rf'^MINDWIRE_LEXORA_FAILURE \{{[^\n]*"lexora_reason": "{_reason}"[,}}]',
+                re.MULTILINE,
+            ),
+            description=f"Lexora naysayer backend returned 502 (reason={_reason})",
+        )
+        for _reason in sorted(KNOWN_LEXORA_REASONS)
     ),
     FailureSignature(
         label="sdk-error-during-execution",

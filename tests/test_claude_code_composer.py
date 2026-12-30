@@ -47,9 +47,11 @@ from spirrow_mindwire.decision_request import (
     ThreadTailMessage,
 )
 from spirrow_mindwire.decision_request.claude_code import (
+    _PROMPTS_BY_VERSION,
     _SYSTEM_PROMPT,
     DEFAULT_COMPOSER_IDENTITY,
     DEFAULT_MODEL,
+    DEFAULT_PROMPT_VERSION,
     PROMPT_DIGESTS,
     PROMPT_VERSION,
     SubprocessResult,
@@ -207,7 +209,7 @@ class TestHappyPath:
         assert composer.last_extras["duration_ms"] == "14320"
         assert composer.last_extras["total_cost_usd"] == "0.0287"
         assert composer.last_extras["num_turns"] == "1"
-        assert composer.last_extras["prompt_version"] == PROMPT_VERSION
+        assert composer.last_extras["prompt_version"] == DEFAULT_PROMPT_VERSION
         assert composer.last_extras["cwd"] == "/tmp"
         # argv_digest is a 16-char lowercase hex string.
         assert len(composer.last_extras["argv_digest"]) == 16
@@ -718,7 +720,7 @@ class TestPromptVersion:
         runner = FakeRunner(result=SubprocessResult(0, _cli_json_bytes(), b""))
         composer = ClaudeCodeComposer(runner=runner)
         composer.compose(_sample_request())
-        assert composer.last_extras["prompt_version"] == PROMPT_VERSION
+        assert composer.last_extras["prompt_version"] == DEFAULT_PROMPT_VERSION
 
 
 # --------------------------------------------------------------------------- #
@@ -766,6 +768,21 @@ class TestPromptDigestPin:
             "existing row. If it was not, revert the prompt edit."
         )
 
+    def test_every_runnable_prompt_matches_its_pinned_digest(self) -> None:
+        """Each version the composer can still run (v3 behind the v4 flag) keeps its row.
+
+        Not a per-version duplicate of the case above: v3 stays RUNNABLE while v4 is off
+        (thread T-decision-composer-prompt-v4-question-etiquette, design rev.5 §2), so an
+        edit to the v3 text would change live output under an unchanged version string.
+        """
+        import hashlib
+
+        assert DEFAULT_PROMPT_VERSION in _PROMPTS_BY_VERSION
+        assert _PROMPTS_BY_VERSION[PROMPT_VERSION] is _SYSTEM_PROMPT
+        for version, text in _PROMPTS_BY_VERSION.items():
+            actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            assert actual == PROMPT_DIGESTS[version], version
+
 
 # --------------------------------------------------------------------------- #
 # 7. compose_once integration
@@ -782,7 +799,7 @@ class TestComposeOnceIntegration:
         assert env.composer_status is ComposerStatus.OK
         assert env.extras["backend"] == "claude-code"
         assert env.extras["model"] == "claude-3-5-sonnet-20241022"
-        assert env.extras["prompt_version"] == PROMPT_VERSION
+        assert env.extras["prompt_version"] == DEFAULT_PROMPT_VERSION
         # The output tail_used was set to len(request.tail) by the composer.
         assert env.tail_used == 2
 
@@ -810,7 +827,7 @@ class TestComposeOnceIntegration:
         assert env.composer_status is ComposerStatus.ERROR
         assert env.output is None
         assert env.extras["backend"] == "claude-code"
-        assert env.extras["prompt_version"] == PROMPT_VERSION
+        assert env.extras["prompt_version"] == DEFAULT_PROMPT_VERSION
         assert env.extras["cwd"] == "/tmp"
         # Model / cost telemetry not folded in because the CLI JSON was never parsed
         # (exit fired first). This is the correct partial state.
@@ -840,7 +857,7 @@ class TestComposeOnceIntegration:
         # Baseline extras survived the raise — these are the four keys
         # populated before the runner call.
         assert env.extras["backend"] == "claude-code"
-        assert env.extras["prompt_version"] == PROMPT_VERSION
+        assert env.extras["prompt_version"] == DEFAULT_PROMPT_VERSION
         assert env.extras["cwd"] == "/tmp"
         assert len(env.extras["argv_digest"]) == 16
         # Telemetry that requires the child's JSON is absent (never got parsed).
@@ -861,7 +878,7 @@ class TestComposeOnceIntegration:
         assert env.composer_status is ComposerStatus.ERROR
         assert env.output is None
         assert env.extras["backend"] == "claude-code"
-        assert env.extras["prompt_version"] == PROMPT_VERSION
+        assert env.extras["prompt_version"] == DEFAULT_PROMPT_VERSION
         assert env.extras["cwd"] == "/tmp"
         assert len(env.extras["argv_digest"]) == 16
 

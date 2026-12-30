@@ -85,6 +85,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Final, Literal
 
+from ..gate_admission import GateAdmission
 from ..github.client import CiState, ReviewEvent
 from ..github.reviews import parse_verdict_footer
 from ..naysayer.pr_review import (
@@ -406,6 +407,42 @@ def admission_heading_pr_ref(body: str) -> str | None:
     return ref or None
 
 
+def render_admission_line(admission: GateAdmission, rule: str) -> str:
+    """The ``ADMISSION:`` line every admission post carries directly under its heading.
+
+    One writer for the string, read back by :func:`admission_line` (the decision material's
+    human-stop kind, :mod:`.human_stop`). The five admission posts in ``conductor.core`` all write
+    ``{heading}\n\n{this line}\n\n...``.
+    """
+    return f"{_ADMISSION_LINE_PREFIX}{admission.value} (rule={rule})"
+
+
+_ADMISSION_LINE_PREFIX = "ADMISSION: "
+_ADMISSION_LINE_RE = re.compile(
+    "^" + re.escape(_ADMISSION_LINE_PREFIX) + r"([a-z_]+) \(rule=([^()\s]+)\)$"
+)
+
+
+def admission_line(body: str) -> tuple[str, str] | None:
+    """``(admission, rule)`` from an admission post's ``ADMISSION:`` line, else ``None``.
+
+    Read only where :func:`render_admission_line` puts it: the body's first line must be the
+    admission heading (:func:`admission_heading_pr_ref`) and the line must be the first non-blank
+    line after it. A post quoting an ``ADMISSION:`` line further down reads as nothing, for the
+    same reason :func:`verdict_heads` reads first lines only. ``admission`` is the raw value
+    (compare it with ``GateAdmission.<X>.value``); an unknown value is returned as written.
+    """
+    if admission_heading_pr_ref(body) is None:
+        return None
+    following = [line.strip() for line in body.strip().splitlines()[1:] if line.strip()]
+    if not following:
+        return None
+    match = _ADMISSION_LINE_RE.match(following[0])
+    if match is None:
+        return None
+    return match.group(1), match.group(2)
+
+
 def relay_heading_pr_ref(body: str) -> str | None:
     """The PR ref named on a verdict relay's heading (:func:`render_relay_heading`).
 
@@ -417,6 +454,21 @@ def relay_heading_pr_ref(body: str) -> str | None:
         return None
     ref = _RELAY_HEAD_RE.sub("", line[len(_RELAY_HEADING_PREFIX) :]).strip()
     return ref or None
+
+
+def relay_heading_head(body: str) -> str | None:
+    """The normalised ``@ <sha>`` a verdict relay's heading names, or ``None``.
+
+    ``None`` both when the first line is not the relay heading and when it is one written with
+    ``head=None`` by :func:`render_relay_heading`. First line only, like
+    :func:`relay_heading_pr_ref`. The round trip is pinned by
+    ``tests/test_pr_ownership.py::test_relay_heading_head_round_trips_render_relay_heading``.
+    """
+    line = _first_line(body)
+    if not line.startswith(_RELAY_HEADING_PREFIX):
+        return None
+    found = _RELAY_HEAD_RE.search(line)
+    return normalize_sha(found.group(1)) if found is not None else None
 
 
 def render_relay_heading(pr_ref: str, head: str | None) -> str:
@@ -961,6 +1013,16 @@ def advisory_promoted_route(body: str, head: str) -> str | None:
     return None
 
 
+def has_advisory_promoted_marker(body: str) -> bool:
+    """Does ``body`` carry a promotion marker (:func:`render_advisory_promoted_marker`), any head?
+
+    The head-agnostic read of the same marker :func:`advisory_promoted_route` reads, for a reader
+    that has the post but not the head it was written for (the decision material's human stop,
+    :mod:`.human_stop`).
+    """
+    return _ADVISORY_PROMOTED_RE.search(body) is not None
+
+
 def awaits_advisory_triage(body: str) -> bool:
     """Is ``body`` a verdict relay that sent an advisory APPROVE to the implementer for triage?
 
@@ -1034,6 +1096,7 @@ __all__ = [
     "ci_wait",
     "ci_wait_head",
     "decide_relay_route",
+    "has_advisory_promoted_marker",
     "is_merge_self_relay",
     "is_merge_wait_relay",
     "is_receiving_thread",

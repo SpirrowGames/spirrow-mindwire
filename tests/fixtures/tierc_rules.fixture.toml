@@ -1,5 +1,5 @@
 # テスト用の fixture。正本ではない (T-tierc-rules-source-in-spirrow-docs, Bohr msg-11809 §5)。
-# 六ヶ条の正本は spirrow-docs main の spirrow-mindwire/spec/tierc_rules.toml。
+# 六ヶ条の正本は spirrow-docs main の docs/platform/tierc_rules.toml。
 # 中身は旧 src/spirrow_mindwire/decider/tierc_rules.default.toml の条文。
 
 [[rule]]

@@ -125,8 +125,13 @@ def test_any_other_tool_raises(tool: str) -> None:
     assert mcp.calls == []
 
 
-def test_receiving_threads_close_with_their_pr() -> None:
-    """T-gate-fires-on-review-request §C-10: a receiving thread is closed on its PR's close."""
+def test_phase1_classifies_receiving_threads_against_their_pr() -> None:
+    """Phase 1 still classifies a receiving thread against its PR.
+
+    §C-10 ("closes with its PR") is withdrawn (T-gate-request-receiving-thread-leftovers
+    v1.2 item 3): Phase 2 reports such a row as ``not-a-ledger`` and never closes it — see
+    ``::test_phase2_skips_a_receiving_thread_and_closes_the_ledger_after_it``.
+    """
     threads = [
         {"thread_id": "T-gate-request-spirrow-mindwire-4", "status": "active"},
         {"thread_id": "T-gate-request-spirrow-mindwire-5", "status": "active"},
@@ -178,3 +183,98 @@ def test_receiving_thread_parser_keys_on_repo_not_project() -> None:
     assert rows[0].cls is Phase1Class.TERMINAL_MERGED
     assert rows[0].is_close_candidate
     assert github.asked == [7]
+
+
+class _Phase2Chat:
+    """Phase 2's chatroom: a receiving thread holding a post-2026-12-11 relay, and a ledger."""
+
+    def __init__(self, relay_tid: str, ledger_tid: str, head: str) -> None:
+        self.relay_tid, self.ledger_tid, self.head = relay_tid, ledger_tid, head
+        self.status: dict[str, str] = {}
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        self.calls.append((name, arguments))
+        tid = arguments["thread_id"]
+        if name == "chatroom_close_thread":
+            self.status[tid] = "resolved"
+            return {"ok": True}
+        if name == "chatroom_get_thread" and arguments.get("mode") == "full":
+            if tid == self.relay_tid:
+                # The relay carries both markers; check (V) raises on it (msg-13339).
+                content = (
+                    f"<!-- mindwire:verdict head_sha={self.head} event=APPROVE -->\n"
+                    f"<!-- mindwire:verdict-base base_sha={'e' * 40} -->"
+                )
+                author, role = "pr-gate-relay", None
+            else:
+                content = f"<!-- mindwire:verdict head_sha={self.head} event=APPROVE -->"
+                author, role = "naysayer-pr-review", "naysayer"
+            messages = [
+                {"msg_id": "msg-0", "author": "orchestrator", "content": "open"},
+                {"msg_id": "msg-1", "author": author, "role": role, "content": content},
+            ]
+            return {
+                "thread": {"status": self.status.get(tid, "active"), "msg_count": 2},
+                "messages": messages,
+            }
+        if name == "chatroom_get_thread":
+            return {"thread": {"status": self.status.get(tid, "active")}}
+        raise AssertionError(name)
+
+
+def test_phase2_skips_a_receiving_thread_and_closes_the_ledger_after_it() -> None:
+    """T-gate-request-receiving-thread-leftovers v1.2 item 3 (a), Phase 1 -> Phase 2.
+
+    A merged PR's receiving thread is reported ``not-a-ledger``: no check (V) read, no close.
+    It sorts before the ledger (``order_candidates``), so before the fix check (V) raised on
+    its relay and the tick stopped; now the ledger behind it is closed.
+    """
+    from spirrow_mindwire.pr_review_sweep.phase2 import (
+        Phase2Settings,
+        order_candidates,
+        report_to_json,
+        run_tick,
+    )
+
+    head = "a" * 40
+    relay_tid = "T-gate-request-spirrow-mindwire-4"
+    ledger_tid = "T-pr-review-spirrow-mindwire-9"
+    threads = [
+        {"thread_id": ledger_tid, "status": "active"},
+        {"thread_id": relay_tid, "status": "active"},
+    ]
+
+    def merged(n: int) -> PrState:
+        return PrState(
+            ref=PrRef("SpirrowGames", "spirrow-mindwire", n),
+            resolution=PrResolution.CLOSED,
+            closed_at=_CLOSED_AT,
+            merged=True,
+            head_sha=head,
+        )
+
+    rows, _ = asyncio.run(
+        _MODULE.sweep_project(
+            _MODULE.ReadOnlyMcp(_Mcp(threads, [])), _GitHub({4: merged(4), 9: merged(9)}), _ENTRY
+        )
+    )
+    by_id = {r.thread_id: r for r in rows}
+    assert by_id[relay_tid].cls is Phase1Class.TERMINAL_MERGED
+    assert by_id[ledger_tid].cls is Phase1Class.TERMINAL_MERGED
+    # The real processing order puts the receiving thread first.
+    assert [r.thread_id for r in order_candidates(rows, {})] == [relay_tid, ledger_tid]
+
+    chat = _Phase2Chat(relay_tid, ledger_tid, head)
+    now = _CLOSED_AT + timedelta(days=1)
+    report = asyncio.run(run_tick(chat, rows, {}, now, Phase2Settings(enabled=True)))
+
+    assert report.aborted is None
+    assert [r.thread_id for r in report.not_a_ledger] == [relay_tid]
+    assert all(a.get("thread_id") != relay_tid for _, a in chat.calls)
+    assert [a["thread_id"] for n, a in chat.calls if n == "chatroom_close_thread"] == [ledger_tid]
+    assert [a.row.thread_id for a in report.closed] == [ledger_tid]
+    assert chat.status[ledger_tid] == "resolved"
+    assert report_to_json(report)["not_a_ledger"] == [
+        {"project": "spirrow-mindwire", "thread_id": relay_tid, "pr": by_id[relay_tid].pr}
+    ]

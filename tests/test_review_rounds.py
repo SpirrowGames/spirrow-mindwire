@@ -397,6 +397,15 @@ def test_authors_are_told_the_obj_line_and_only_the_implementer_about_merging() 
     assert "merge commit" not in proposer
 
 
+def test_only_the_proposer_may_decline_a_blocking_objection() -> None:
+    """``採用=none`` is a design-thread answer; a PR author must still fix a blocking objection."""
+    proposer = build_handoff_protocol_block(Role.PROPOSER)
+    implementer = build_handoff_protocol_block(Role.IMPLEMENTER)
+    assert "`採用=none — <reason>`" in proposer
+    assert "採用=none" not in implementer
+    assert "take the cut by default" in proposer
+
+
 # ── D2: design-time line ──────────────────────────────────────────────────────────────────────
 
 
@@ -412,8 +421,11 @@ def _event(notice: str | None) -> ChatroomEvent:
 
 
 def test_review_round_line_leads_the_prompt_and_round_one_has_none() -> None:
-    line = render_review_round_line(3, "msg-9")
-    assert line == "REVIEW ROUND: 3 / SCOPE: msg-9 より後の全投稿（作者を問わない）"  # noqa: RUF001
+    line = render_review_round_line(3, "msg-9", 1)
+    assert line == (
+        "REVIEW ROUND: 3 / HAND-BACKS SINCE LAST GO: 1 / "
+        "SCOPE: msg-9 より後の全投稿（作者を問わない）"  # noqa: RUF001
+    )
     with_line = build_turn_prompt(_event(line), Role.NAYSAYER, "closing")
     assert with_line.index(line) < with_line.index("New message from")
     assert "REVIEW ROUND" not in build_turn_prompt(_event(None), Role.NAYSAYER, "closing")
@@ -576,7 +588,7 @@ def test_tally_reads_arrays_and_author_lines_and_finds_unanswered() -> None:
             ("Einstein", round_one),
             (
                 "Bohr",
-                "Obj-1-1: 採用=cut — small\nObj-1-2: 採用=as-proposed — ok\nObj-9-9: 採用=min — x",
+                "Obj-1-1: 採用=cut — small\nObj-1-2: 採用=none — ok\nObj-9-9: 採用=min — x",
             ),
             ("Einstein", round_two),
             ("Einstein", "no block"),
@@ -588,7 +600,7 @@ def test_tally_reads_arrays_and_author_lines_and_finds_unanswered() -> None:
     assert (stats.blocking, stats.advisory, stats.late) == (2, 1, 1)
     assert stats.objections_unparsed == 1
     assert stats.late_by_backend == {"gemini": 1}
-    assert stats.dispositions == {"cut": 1, "as-proposed": 1}
+    assert stats.dispositions == {"cut": 1, "none": 1}
     assert stats.unanswered == 1  # 2-1; the Obj-9-9 line answers nothing
     assert median_rounds([stats]) == 3
 
@@ -642,13 +654,42 @@ def test_conductor_counts_rounds_from_naysayer_posts_only() -> None:
     ]
     assert conductor._review_round(Role.NAYSAYER, thread) == (
         3,
-        render_review_round_line(3, "msg-4"),
+        render_review_round_line(3, "msg-4", 0),
     )
     assert conductor._review_round(Role.PROPOSER, thread) == (None, None)
 
 
-def _msg(msg_id: str, author: str) -> dict[str, Any]:
-    return {"msg_id": msg_id, "author": author, "content": "x"}
+@pytest.mark.parametrize(
+    ("naysayer_targets", "expected"),
+    [
+        (["Bohr"], 1),
+        (["Bohr", "Bohr"], 2),
+        (["Bohr", "Heisenberg"], 0),  # a go resets
+        (["Bohr", "Heisenberg", "Bohr"], 1),
+        (["Bohr", "human"], 1),  # neither counts nor resets
+    ],
+)
+def test_hand_backs_are_counted_since_the_latest_go(
+    naysayer_targets: list[str], expected: int
+) -> None:
+    conductor = Conductor.__new__(Conductor)
+    conductor._roster = {
+        "Bohr": Role.PROPOSER,
+        "Einstein": Role.NAYSAYER,
+        "Heisenberg": Role.IMPLEMENTER,
+    }
+    thread: list[dict[str, Any]] = []
+    for i, target in enumerate(naysayer_targets):
+        # The proposer handing to the naysayer is never a hand-back.
+        thread.append(_msg(f"msg-{2 * i + 1}", "Bohr", "design\n\nNEXT: Einstein"))
+        thread.append(_msg(f"msg-{2 * i + 2}", "Einstein", f"critique\n\nNEXT: {target}"))
+    _, line = conductor._review_round(Role.NAYSAYER, thread)
+    assert line is not None
+    assert f"HAND-BACKS SINCE LAST GO: {expected} /" in line
+
+
+def _msg(msg_id: str, author: str, content: str = "x") -> dict[str, Any]:
+    return {"msg_id": msg_id, "author": author, "content": content}
 
 
 def _compare_status(response: httpx.Response) -> str:

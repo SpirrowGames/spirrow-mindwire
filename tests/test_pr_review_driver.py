@@ -1124,8 +1124,12 @@ def test_pr_review_outcome_construction_site_count_is_bounded() -> None:
 
     walk(tree, None)
 
-    assert len(counted_lines) == 4, (
-        f"expected 4 JUDGMENT PrReviewOutcome construction sites (the closed set the "
+    # The fifth site is the post-cap final check's one outcome helper,
+    # ``_final_check_outcome`` (T-pr-gate-cap-final-closure-check). Its behavioural leg lives in
+    # tests/test_final_check_gate.py::test_cap_hit_new_head_runs_final_check_and_approves: a
+    # fresh final check carries today's version, a restored earlier decision carries none.
+    assert len(counted_lines) == 5, (
+        f"expected 5 JUDGMENT PrReviewOutcome construction sites (the closed set the "
         f"principles_version pin enumerates); found {len(counted_lines)} at lines "
         f"{counted_lines}. Excluded (reuse paths in {sorted(reuse_excluded)!r}, which "
         f"re-emit a prior verdict and do NOT produce a new judgment): {excluded_lines}. "

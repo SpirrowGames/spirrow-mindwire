@@ -8,9 +8,18 @@ tick, no Magickit call — §7 (d)) and runs :func:`~.select.select_executor` on
 answer is always :class:`~.select.Dispatch` and the turn runs exactly as before (INV-0).
 
 Any other outcome raises :class:`ExecutorNotSelectedError` before the pin write, so the clone is
-left as found. In 4a a remote row is refused at load (Obj-1-6), so only an explicit, local-only
-ledger can produce one (e.g. a ``REQUIRES:`` line the local row does not satisfy). Turning that
-into a park reason / a remote turn request is 4c's (D5); until then it fails loudly.
+left as found (e.g. a ``REQUIRES:`` line the local row does not satisfy). Turning that into a park
+reason / a remote turn request is 4c-3's (D5); until then it fails loudly.
+
+Remote executors (unit 4c-2, msg-12450 / 12452). When the ledger has ``transport = "remote"``
+rows, the selector also gets their observations, read from Magickit's dynamic reports
+(:mod:`.report_http`), so the ``no_match_since`` / ``offline_since`` timers run on them. The
+version a remote executor must report is the ``executor/v*`` tag the Conductor's own checkout is
+on (D11); with no such tag ``remote_enabled`` is false and a candidate only a remote can take
+waits ``remote_disabled``. A :class:`~.select.Dispatch` to a remote executor creates no request
+in 4c-2: it is logged at WARNING and refused with :class:`ExecutorNotSelectedError`, and the
+thread's ``last_executor`` is left as it was (the turn did not run there). Pinned by
+``tests/test_executor_pool_local_gate.py::test_remote_selection_is_refused_without_a_request``.
 
 ``requires`` (D2): the candidate's static declaration is the default — no config key declares
 one yet, so it is empty — and the trigger message may override it with a line
@@ -20,15 +29,31 @@ one yet, so it is empty — and the trigger message may override it with a line
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 from ..config import ExecutorConfig, ExecutorPoolConfig
 from .ledger import Ledger, build_ledger
-from .select import Candidate, Dispatch, Observation, Outcome, ProjectClones, select_executor
+from .report_http import observations_from_reports
+from .select import (
+    Candidate,
+    Dispatch,
+    Observation,
+    Outcome,
+    ProjectClones,
+    role_may_run_remote,
+    select_executor,
+)
 from .state import ExecutorStateStore, ThreadExecState, TimerPark, advance_timers
+
+logger = logging.getLogger(__name__)
+
+ReportSource = Callable[[float], list[Any]]
+"""Reads the executors' dynamic report rows no older than the given seconds (Magickit's GET)."""
 
 REQUIRES_NONE = "none"
 _REQUIRES_PREFIX = "REQUIRES:"
@@ -89,6 +114,8 @@ class LocalExecutorGate:
         pool: ExecutorPoolConfig,
         state_store: ExecutorStateStore | None,
         clock: Callable[[], float] = time.time,
+        reports: ReportSource | None = None,
+        want_version: str | None = None,
     ) -> None:
         if ledger.local is None:
             raise ValueError("the local dispatch path needs a transport='local' executor")
@@ -96,6 +123,11 @@ class LocalExecutorGate:
         self._pool = pool
         self._store = state_store if not ledger.implicit else None
         self._clock = clock
+        self._has_remote = any(e.transport == "remote" for e in ledger.executors)
+        if self._has_remote and reports is None:
+            raise ValueError("a ledger with remote executors needs a report source")
+        self._reports = reports
+        self._want_version = want_version
 
     @classmethod
     def from_settings(
@@ -106,9 +138,35 @@ class LocalExecutorGate:
         hostname: str,
         sweep_projects: Iterable[str],
         state_store: ExecutorStateStore | None,
+        reports: ReportSource | None = None,
+        want_version: Callable[[], str | None] | None = None,
     ) -> LocalExecutorGate:
+        """``reports`` / ``want_version`` are used only when the ledger has remote rows; neither
+        is called otherwise (no Magickit read, no git — INV-0)."""
         ledger = build_ledger(executors, hostname=hostname, sweep_projects=sweep_projects)
-        return cls(ledger, pool=pool, state_store=state_store)
+        if not any(e.transport == "remote" for e in ledger.executors):
+            return cls(ledger, pool=pool, state_store=state_store)
+        return cls(
+            ledger,
+            pool=pool,
+            state_store=state_store,
+            reports=reports,
+            want_version=want_version() if want_version is not None else None,
+        )
+
+    def observations(self, project: str, *, with_remote: bool = True) -> dict[str, Observation]:
+        """The local observation, and — with remote rows and ``with_remote`` — the remote ones
+        from the reports. ``with_remote=False`` reads no report (no Magickit call)."""
+        local = self.ledger.local
+        assert local is not None
+        out = {local.name: self.local_observation(project)}
+        if with_remote and self._has_remote and self._reports is not None:
+            ttl = self._pool.liveness_ttl_s
+            assert ttl is not None  # MindwireSettings requires it with [executors]
+            remote = observations_from_reports(self._reports(ttl), self.ledger)
+            remote.pop(local.name, None)
+            out.update(remote)
+        return out
 
     def local_observation(self, project: str) -> Observation:
         """The local executor as the clone guard saw it this tick: one slot, its clone clean.
@@ -144,18 +202,22 @@ class LocalExecutorGate:
             stranded_on=None if entry is None else entry.stranded_on,
             last_executor=None if entry is None else entry.last_executor,
         )
-        local = self.ledger.local
-        assert local is not None
+        # A role that may not run remote (role_may_run_remote, the predicate select_executor's
+        # filter 2 also uses) reads no report: an unreachable Magickit cannot slow local-only
+        # work. Pinned by
+        # tests/test_executor_pool_local_gate.py::test_local_only_role_still_runs_with_remote_rows.
+        observations = self.observations(project, with_remote=role_may_run_remote(role))
         now = self._clock()
         outcome = select_executor(
             self.ledger,
             candidate,
-            {local.name: self.local_observation(project)},
+            observations,
             now=now,
             liveness_ttl_s=self._pool.liveness_ttl_s,
-            want_version=None,
-            remote_enabled=False,
+            want_version=self._want_version,
+            remote_enabled=self._has_remote and self._want_version is not None,
         )
+        remote_pick = isinstance(outcome, Dispatch) and outcome.executor.transport == "remote"
         park: TimerPark | None = None
         if self._store is not None:
             nxt, park = advance_timers(
@@ -165,8 +227,20 @@ class LocalExecutorGate:
                 offline_park_after_s=self._pool.offline_park_after_s,
                 version_match_park_after_s=self._pool.version_match_park_after_s,
             )
+            if remote_pick:
+                # The turn does not run there in 4c-2, so it is not the thread's last executor.
+                nxt = replace(nxt, last_executor=(entry or ThreadExecState()).last_executor)
             threads[thread_id] = nxt
             self._store.save(threads)
         if isinstance(outcome, Dispatch) and outcome.executor.transport == "local":
             return GateDecision(dispatch=outcome, requires=requires)
+        if remote_pick:
+            assert isinstance(outcome, Dispatch)
+            logger.warning(
+                "executor %s (remote) selected for %s/%s, but this build creates no remote "
+                "request (unit 4c-2); the turn is not dispatched",
+                outcome.executor.name,
+                project,
+                thread_id,
+            )
         raise ExecutorNotSelectedError(outcome, park)

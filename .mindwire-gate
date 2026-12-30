@@ -11,6 +11,7 @@ uv run mypy src tests
 # where being wrong parks the loop silently instead of loudly. pwsh ships on the CI runner and on
 # the loop host; a missing pwsh is a real breakage of this gate, not a reason to skip the check.
 pwsh -NoProfile -File tests/Test-SweepHeadCache.ps1
+pwsh -NoProfile -File tests/Test-ExecutorRecoverSetting.ps1
 pwsh -NoProfile -File tests/Test-SweepHoldGate.ps1
 pwsh -NoProfile -File tests/Test-SweepQuarantine.ps1
 pwsh -NoProfile -File tests/Test-SweepRetry.ps1
@@ -19,6 +20,7 @@ pwsh -NoProfile -File tests/Test-ProjectLiveness.ps1
 pwsh -NoProfile -File tests/Test-ClearQuarantine.ps1
 pwsh -NoProfile -File tests/Test-Lease.ps1
 pwsh -NoProfile -File tests/Test-SyncRepo.ps1
+pwsh -NoProfile -File tests/Test-DaemonPython.ps1
 pwsh -NoProfile -File tests/Test-DecisionComposerWiring.ps1
 pwsh -NoProfile -File tests/Test-StopReasonPhrase.ps1
 pwsh -NoProfile -File tests/Test-SweepSequentiality.ps1
@@ -36,15 +38,18 @@ pwsh -NoProfile -File tests/Test-RefSnapshotUnrecorded.ps1
 pwsh -NoProfile -File tests/Test-PreflightDeferred.ps1
 pwsh -NoProfile -File tests/Test-PreflightRefused.ps1
 pwsh -NoProfile -File tests/Test-SpawnRefusedBeforeStart.ps1
+pwsh -NoProfile -File tests/Test-NaysayerHold.ps1
 pwsh -NoProfile -File tests/Test-TurnIsolationStop.ps1
 pwsh -NoProfile -File tests/Test-UnregisteredIntake.ps1
 pwsh -NoProfile -File tests/Test-PreLoopBudget.ps1
 pwsh -NoProfile -File tests/Test-SettledClose.ps1
 pwsh -NoProfile -File tests/Test-WipGc.ps1
+pwsh -NoProfile -File tests/Test-OwnershipPush.ps1
 pwsh -NoProfile -File tests/Test-LedgerDrift.ps1
 pwsh -NoProfile -File tests/Test-PrReviewSweep.ps1
 pwsh -NoProfile -File tests/Test-HoldAckViaPark.ps1
 pwsh -NoProfile -File tests/Test-CloneSlot.ps1
 pwsh -NoProfile -File tests/Test-TomlString.ps1
 pwsh -NoProfile -File tests/Test-BoardParkedSync.ps1
+pwsh -NoProfile -File tests/Test-ExecutorRecoverGate.ps1
 uv run pytest
