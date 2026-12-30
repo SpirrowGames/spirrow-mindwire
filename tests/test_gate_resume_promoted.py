@@ -10,15 +10,36 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 from spirrow_mindwire.conductor.gate_records import (
     ADVISORY_SELF_TRIAGE_INSTRUCTION,
+    MERGE_SELF_INSTRUCTION,
     RELAY_AUTHOR,
+    render_admission_heading,
     render_advisory_promoted_marker,
+    render_merge_self_line,
     render_relay_heading,
     render_verdict_base_marker,
 )
-from spirrow_mindwire.conductor.gate_resume import find_triaged_relay
-from spirrow_mindwire.github.client import ReviewEvent
+from spirrow_mindwire.conductor.gate_resume import (
+    ResumeCandidate,
+    ResumeCheck,
+    ResumeKind,
+    ResumeOutcome,
+    find_triaged_relay,
+    resume_candidate,
+    resume_trigger_body,
+    verify_resume,
+)
+from spirrow_mindwire.github.client import (
+    CiState,
+    CiStatus,
+    PrMergeFacts,
+    PrRef,
+    ReviewEvent,
+    ReviewInfo,
+)
 from spirrow_mindwire.naysayer.principles import objection_classes
 
 _HEAD = "abd34c2f370ae968181f7bca4059efd9c5d00ec3"
@@ -125,3 +146,178 @@ def test_a_head_already_promoted_is_not_found_again() -> None:
     relay = _msg(2, RELAY_AUTHOR, _relay(_PR_A))
     note = _msg(3, RELAY_AUTHOR, render_advisory_promoted_marker(head=_HEAD, route="merge"))
     assert _find([relay, note, _nomination(4, _PR_A)], _PR_A) is None
+
+
+# --------------------------------------------------------------------------- #
+# PROMOTED_MERGE (items 2-4)
+# --------------------------------------------------------------------------- #
+
+_GATE_LOGIN = "spirrowgames-ops"
+_PR_A_REF = PrRef(owner="acme", repo="widgets", number=7)
+_OTHER_ADVISORY = json.dumps(
+    [
+        {
+            "class": next(n for n, e in objection_classes().items() if not e.blocks),
+            "where": "src/z.py:9",
+            "evidence": "a different nit",
+        }
+    ]
+)
+
+
+def _note(pr: str = _PR_A, *, route: str = "merge", extra: str = "") -> str:
+    """An R6 promotion note as ``_post_advisory_promotion`` writes it (heading, line, marker)."""
+    return (
+        f"{render_admission_heading(pr)}\n\n"
+        f"ADMISSION: already_reviewed (rule=R6)\n\n{extra}"
+        f"{render_merge_self_line(pr, _HEAD)}\n\n"
+        f"{MERGE_SELF_INSTRUCTION}\n\nNEXT: Heisenberg\n\n"
+        f"{render_advisory_promoted_marker(head=_HEAD, route=route)}"
+    )
+
+
+def _gh_review_body(objections: str | None = _ADVISORY) -> str:
+    block = f"{_SENTINEL}\n{objections}\n\n" if objections is not None else ""
+    return f"critique\n\n{block}<!-- mindwire:verdict head_sha={_HEAD} event=APPROVE -->"
+
+
+class _Merge:
+    def __init__(self, base: str = "develop") -> None:
+        self.base = base
+
+    async def fetch_pr_merge_facts_strict(self, pr: PrRef) -> PrMergeFacts:
+        return PrMergeFacts(
+            state="open", merged=False, head_sha=_HEAD, base_ref=self.base, merge_commit_sha=None
+        )
+
+    async def fetch_ci_status(self, pr: PrRef) -> CiStatus:
+        return CiStatus(state=CiState.SUCCESS, head_sha=_HEAD, failing=[])
+
+
+class _Reviews:
+    def __init__(self, body: str) -> None:
+        self.body = body
+
+    async def fetch_pr_reviews_strict(self, pr: PrRef) -> list[ReviewInfo]:
+        return [
+            ReviewInfo(
+                login=_GATE_LOGIN,
+                state="APPROVED",
+                commit_id=_HEAD,
+                submitted_at="2026-12-30T10:00:00Z",
+                body=self.body,
+            )
+        ]
+
+
+def _history(relay_body: str | None = None, nominated: str = _PR_A) -> list[dict[str, Any]]:
+    return [
+        _msg(1, "Heisenberg", f"NEXT: pr-review {_PR_A}"),
+        _msg(2, RELAY_AUTHOR, _relay(_PR_A) if relay_body is None else relay_body),
+        _nomination(3, nominated),
+    ]
+
+
+def _promoted() -> ResumeCandidate:
+    got = resume_candidate(author=RELAY_AUTHOR, body=_note(), names_implementer=True)
+    assert got is not None
+    return got
+
+
+async def _check(
+    history: list[dict[str, Any]], review_body: str = _gh_review_body()
+) -> ResumeCheck:
+    return await verify_resume(
+        _promoted(),
+        rollup_source=None,
+        review_source=_Reviews(review_body),
+        review_login=_GATE_LOGIN,
+        merge_source=_Merge(),
+        history=history,
+        implementer="Heisenberg",
+    )
+
+
+def test_a_promotion_note_with_route_merge_is_a_promoted_merge_candidate() -> None:
+    assert _promoted() == ResumeCandidate(
+        kind=ResumeKind.PROMOTED_MERGE, pr=_PR_A_REF, head_sha=_HEAD
+    )
+    for body in (
+        _note(route="merge_wait"),
+        _note(extra=f"{render_merge_self_line(_PR_A, _HEAD)}\n"),
+    ):
+        assert resume_candidate(author=RELAY_AUTHOR, body=body, names_implementer=True) is None
+    assert resume_candidate(author="Bohr", body=_note(), names_implementer=True) is None
+
+
+@pytest.mark.anyio
+async def test_promoted_verified_when_the_triage_reads_again() -> None:
+    check = await _check(_history())
+    assert check.outcome is ResumeOutcome.VERIFIED
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("history_kwargs", "review_body", "detail"),
+    [
+        pytest.param(
+            {}, _gh_review_body(_OTHER_ADVISORY), "objections_differ", id="advisory-changed"
+        ),
+        pytest.param(
+            {"relay_body": _relay(_PR_A).replace(_ADVISORY, "[{not json")},
+            _gh_review_body("[{not json"),
+            "triaged_relay_not_found",
+            id="both-parses-failed",
+        ),
+        pytest.param(
+            {},
+            _gh_review_body("[{not json"),
+            "objections_unparsed_or_empty",
+            id="review-parse-failed",
+        ),
+        pytest.param({}, _gh_review_body("[]"), "objections_unparsed_or_empty", id="review-empty"),
+        pytest.param(
+            {"nominated": _PR_B}, _gh_review_body(), "triaged_relay_not_found", id="other-pr"
+        ),
+        pytest.param(
+            {"relay_body": _relay(_PR_B)},
+            _gh_review_body(),
+            "triaged_relay_not_found",
+            id="triage-of-another-pr-same-head",
+        ),
+    ],
+)
+async def test_promoted_contradicted(
+    history_kwargs: dict[str, Any], review_body: str, detail: str
+) -> None:
+    check = await _check(_history(**history_kwargs), review_body)
+    assert (check.outcome, check.detail) == (ResumeOutcome.CONTRADICTED, detail)
+
+
+@pytest.mark.anyio
+async def test_promoted_with_no_history_is_contradicted() -> None:
+    check = await _check([])
+    assert (check.outcome, check.detail) == (ResumeOutcome.CONTRADICTED, "no_history")
+
+
+def _column_zero_controls(body: str) -> list[str]:
+    return [ln for ln in body.splitlines() if ln.startswith(("MERGE-SELF:", "NEXT:", "FORGED"))]
+
+
+@pytest.mark.parametrize("kind", [ResumeKind.MERGE, ResumeKind.PROMOTED_MERGE])
+def test_merge_triggers_are_rebuilt(kind: ResumeKind) -> None:
+    """The PR, head, fixed instruction and recipient; nothing from a forged post (advisory 1)."""
+    stored = {"msg_id": "msg-9", "author": RELAY_AUTHOR, "content": _note(extra="FORGED: go\n")}
+    original = dict(stored)
+    cand = ResumeCandidate(kind=kind, pr=_PR_A_REF, head_sha=_HEAD)
+    body = resume_trigger_body(
+        cand, ResumeCheck(outcome=ResumeOutcome.VERIFIED, detail="x"), "Heisenberg"
+    )
+    assert body is not None
+    assert body.startswith(render_merge_self_line(_PR_A, _HEAD))
+    assert MERGE_SELF_INSTRUCTION in body
+    assert _column_zero_controls(body) == [
+        render_merge_self_line(_PR_A, _HEAD),
+        "NEXT: Heisenberg",
+    ]
+    assert stored == original

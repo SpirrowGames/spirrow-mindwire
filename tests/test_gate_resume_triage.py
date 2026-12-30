@@ -301,7 +301,7 @@ def test_no_trigger_is_rebuilt_for_an_unverified_check_or_other_kinds() -> None:
         )
         is None
     )
-    for kind in (ResumeKind.MERGE, ResumeKind.CI_ROUTE, ResumeKind.CONFLICT_ROUTE):
+    for kind in (ResumeKind.CI_ROUTE, ResumeKind.CONFLICT_ROUTE):
         cand = ResumeCandidate(kind=kind, pr=_PR_REF, head_sha=_SHA)
         assert resume_trigger_body(cand, verified, "H") is None
 

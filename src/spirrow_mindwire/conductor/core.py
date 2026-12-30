@@ -2032,6 +2032,8 @@ class Conductor:
                     review_login=self._review_login,
                     head_source=self._head_source,
                     merge_source=self._merge_source,
+                    history=_history_before(messages, latest),
+                    implementer=resume_identity,
                 )
                 log_resume_check(candidate, check)
                 stalled = await self._stand_down_if_stalled(
@@ -6335,7 +6337,8 @@ class Conductor:
             logger.info("conductor.gate_only.ignored reason=not_resumable")
             return False
         if (
-            candidate.kind in (ResumeKind.MERGE, ResumeKind.ADVISORY_TRIAGE)
+            candidate.kind
+            in (ResumeKind.MERGE, ResumeKind.ADVISORY_TRIAGE, ResumeKind.PROMOTED_MERGE)
             and self._merge_source is None
         ):
             # A MERGE relay is resumable only through the merge source; without it the next
@@ -7034,6 +7037,19 @@ def _thread_tags(result: Any) -> tuple[str, ...] | None:
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         return None
     return tuple(tags)
+
+
+def _history_before(messages: list[dict[str, Any]], latest: dict[str, Any]) -> list[dict[str, Any]]:
+    """``messages`` before ``latest`` (oldest first); all of them if ``latest`` is not found.
+
+    The PROMOTED_MERGE resume reads the triage again from the history the promotion note
+    answered (T-advisory-approve-relay-not-resumable PR-2 item 2).
+    """
+    latest_id = _msg_id(latest)
+    for i in range(len(messages) - 1, -1, -1):
+        if latest_id and _msg_id(messages[i]) == latest_id:
+            return messages[:i]
+    return list(messages)
 
 
 def _msg_id(msg: dict[str, Any]) -> str:
