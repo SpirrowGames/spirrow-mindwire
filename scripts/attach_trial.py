@@ -362,6 +362,19 @@ _DESIGN_TAIL = re.compile(
 
 _DETAILS_CLOSE = re.compile(r"[ \t]*\r?\n(?:[ \t]*\r?\n)*</details>[ \t]*(?=\r?\n|\Z)")
 _DETAILS_OPEN = re.compile(r"^<details>", re.MULTILINE)
+_DETAILS_CLOSE_LINE = re.compile(r"^</details>", re.MULTILINE)
+
+
+def _details_open_at(prefix: str) -> bool:
+    """True when a column-zero ``<details>`` opened in ``prefix`` is still unclosed at its end:
+    the last opener comes after the last column-zero ``</details>``. Pinned by
+    ``tests/test_attach_trial_script.py::test_design_review_details_close_is_strict`` (the
+    already-closed earlier block case) and ``::test_design_review_in_details_block_is_finished``."""
+    opens = [m.start() for m in _DETAILS_OPEN.finditer(prefix)]
+    if not opens:
+        return False
+    closes = [m.start() for m in _DETAILS_CLOSE_LINE.finditer(prefix)]
+    return not closes or opens[-1] > closes[-1]
 
 
 _PREFIX_VERDICT = re.compile(r"^VERDICT:", re.MULTILINE)
@@ -372,7 +385,7 @@ def review_format_ok(content: str, kind: str) -> bool:
     (optionally fenced, the closing fence on its own line) and then, on the original suffix,
     exactly one column-zero ``VERDICT:`` line for a PR review (and none before the marker), or
     only column-zero control lines for a design review (after one ``</details>`` line when the
-    fenced array sits in a ``<details>`` block opened before the marker).
+    fenced array sits in a ``<details>`` block opened before the marker and still open there).
     Pinned by ``tests/test_attach_trial_script.py::
     test_marker_without_terminal_format_is_incomplete``,
     ``::test_design_review_with_malformed_suffix_is_incomplete``,
@@ -401,7 +414,7 @@ def review_format_ok(content: str, kind: str) -> bool:
             return False
         tail = tail[m.end() :]
     if kind == "design_review":
-        if fenced and _DETAILS_OPEN.search(content[:idx]) is not None:
+        if fenced and _details_open_at(content[:idx]):
             d = _DETAILS_CLOSE.match(tail)
             if d is not None:
                 tail = tail[d.end() :]

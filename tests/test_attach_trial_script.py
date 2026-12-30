@@ -302,6 +302,8 @@ def test_design_review_in_details_block_is_finished(content: str) -> None:
     [
         # No <details> opened before the marker: a stray closing tag is still a suffix.
         f"r\n{M}\n```json\n[]\n```\n</details>\nNEXT: Bohr",
+        # An earlier <details> block already closed before the marker: the tag is still stray.
+        f"r\n{D}\nEarlier discussion\n</details>\n{M}\n```json\n[]\n```\n</details>\nNEXT: Bohr",
         # Unfenced array: the closing tag is not accepted.
         f"r\n{D}\n{M}\n[]\n</details>\nNEXT: Bohr",
         # Two closing tags, prose after the tag, an indented or same-line tag.
