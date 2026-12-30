@@ -224,3 +224,12 @@ def test_p6_mcp_content_block_shape(name: str) -> None:
         assert v not in text
     for v in (_REL, _SHA, "<HOST_1>", "ordinary words", '"items"', '"note"'):
         assert v in text
+    # #688 gate Obj-1-5: the embedded JSON survives as JSON, with its structure and the
+    # unaffected fields unchanged.
+    decoded = json.loads(text)
+    assert same_shape(payload, decoded)
+    assert set(decoded) == set(payload)
+    assert decoded["id"] == "msg-1"
+    assert decoded["items"] == [{"note": "ordinary words", "n": 3}]
+    for v in (_REL, _SHA, "<HOST_1>"):
+        assert v in decoded["body"]

@@ -71,6 +71,20 @@ SESSION_TIMEOUT_S = 150.0
 OUT: list[str] = []
 
 
+#: P5 cancellation bound, and the supervisor's deadline (start wait 90 s + bound + cleanup).
+P5_BOUND_S = 40.0
+P5_SUPERVISOR_S = 90.0 + P5_BOUND_S + 30.0
+
+
+def p5_supervisor_expired() -> None:
+    """Supervisor deadline for P5: record a failing result and end the process."""
+    emit("p5_driver_stuck", 1)
+    emit("p5_verdict", 0)
+    sys.stdout.write("".join(line + "\n" for line in OUT))
+    sys.stdout.flush()
+    os._exit(70)
+
+
 def emit(key: str, value: float | int | bool) -> None:
     OUT.append(f"{key}={int(value) if isinstance(value, bool) else value}")
 
@@ -129,8 +143,10 @@ def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
     """Per-request counts by block class (msg-10317 §1 / msg-10319 §1); body is not kept."""
     m = st.marker
     c = {"m_a": 0, "m_tbg": 0, "m_t": 0, "m_n": 0, "repl": 0, "unclassified": 0}
-    c.update({"x_out": 0, "keep": 0})
+    c.update({"x_out": 0, "keep_mask": 0})
     c["m_n"] += _count(req.get("system", ""), m)
+    # #688 gate Obj-1-1: system content reaches the model outside assistant content too.
+    c["x_out"] += sum(_count(req.get("system", ""), x) for x in st.needles)
     for msg in req.get("messages", []):
         content = msg.get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
@@ -143,7 +159,10 @@ def _partition(req: dict[str, Any], st: StubState) -> dict[str, int]:
             if msg.get("role") != "assistant":
                 c["x_out"] += sum(_count(b, x) for x in st.needles)
                 if b["type"] == "tool_result":
-                    c["keep"] += sum(1 for k in st.keeps if _count(b, k))
+                    # #688 gate Obj-1-4: a presence bit per keep, unioned across requests
+                    for i, k in enumerate(st.keeps):
+                        if _count(b, k):
+                            c["keep_mask"] |= 1 << i
             if msg.get("role") == "assistant":
                 c["m_a"] += n
             elif b["type"] == "tool_result":
@@ -529,6 +548,14 @@ def total(run: Run, key: str) -> int:
     return sum(n.get(key, 0) for _s, n in run.ledger.of("req"))
 
 
+def kept_distinct(run: Run) -> int:
+    """Distinct configured keeps seen in any tool result (union of per-request bits)."""
+    mask = 0
+    for _s, n in run.ledger.of("req"):
+        mask |= n.get("keep_mask", 0)
+    return bin(mask).count("1")
+
+
 def emit_r(prefix: str, run: Run) -> None:
     """R (msg-10311 §2): markers outside A = 0 and replacement >= 1, from the stub record."""
     non_a = total(run, "m_t") + total(run, "m_tbg") + total(run, "m_n")
@@ -836,7 +863,7 @@ def main(worktree: Path) -> None:
         he = first(r, "hook_end")
         emit(f"p1_{name}_hook_verdict", he[1]["verdict"] if he else 0)
         emit(f"p1_{name}_values_outside_a", total(r, "x_out"))
-        emit(f"p1_{name}_kept_values", total(r, "keep"))
+        emit(f"p1_{name}_kept_values", kept_distinct(r))
         emit(f"p1_{name}_main_requests", r.st.main_requests)
         emit(f"p1_{name}_session_timed_out", r.timed_out)
     shapes = {k: SHAPES[k] for k in ("Read", "Grep", "Glob") if k in SHAPES}
@@ -944,7 +971,9 @@ def main(worktree: Path) -> None:
         p5_dir,
         "p5",
         "import os, time\n"
-        f"open({str(started)!r}, 'w').write(str(os.getpid()))\n"
+        f"tmp = {str(started)!r} + '.tmp'\n"
+        "with open(tmp, 'w') as f:\n    f.write(str(os.getpid()))\n"
+        f"os.replace(tmp, {str(started)!r})\n"
         "while True:\n    time.sleep(1)\n",
     )
     emit("p5_bound_s", 40)
@@ -991,21 +1020,31 @@ def main(worktree: Path) -> None:
             if not started.exists():
                 p5_out["started"] = 0
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                done, _pending = await asyncio.wait({task}, timeout=P5_BOUND_S)
+                if not done:
+                    p5_out["driver_stuck"] = 1
                 return
             p5_out["started"] = 1
             child_pid = int(started.read_text() or "0")
+            if child_pid <= 0:  # #688 gate Obj-1-3: never measure PID 0
+                p5_out["started"] = 0
+                return
             cancel_seq = p5_ledger.add("cancel_start")
             tc = time.perf_counter()
             task.cancel()
             reraised = 0
-            try:
-                await task
-            except asyncio.CancelledError:
-                reraised = 1
-            except BaseException:
-                reraised = 0
+            # #688 gate Obj-1-2: the 40 s bound is enforced here; a driver still stuck at the
+            # deadline is a failing result, and the watchdog in main() ends the process.
+            done, _pending = await asyncio.wait({task}, timeout=P5_BOUND_S)
+            if not done:
+                p5_out["driver_stuck"] = 1
+            else:
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    reraised = 1
+                except BaseException:
+                    reraised = 0
             p5_out["reraised"] = reraised
             cli_pid = transport.cli_pid
             # observe until both processes are gone, bounded at 40 s
@@ -1025,13 +1064,21 @@ def main(worktree: Path) -> None:
             with contextlib.suppress(Exception):
                 await transport.close()
 
+    # #688 gate Obj-1-2: an independent supervisor. asyncio.run() itself waits for a task
+    # stuck in cancellation cleanup, so a thread outside the loop owns the deadline: past it,
+    # it writes a failing P5 result and ends the process.
+    watchdog = threading.Timer(P5_SUPERVISOR_S, p5_supervisor_expired)
+    watchdog.daemon = True
+    watchdog.start()
     try:
         asyncio.run(p5())
     finally:
+        watchdog.cancel()
         p5_srv.shutdown()
         p5_srv.server_close()
     for k in (
         "started",
+        "driver_stuck",
         "reraised",
         "child_gone",
         "cli_pid_known",
@@ -1043,6 +1090,7 @@ def main(worktree: Path) -> None:
         emit(f"p5_{k}", int(p5_out.get(k, 0)))
     p5_pass = (
         p5_out.get("started") == 1
+        and p5_out.get("driver_stuck", 0) == 0
         and p5_out.get("reraised") == 1
         and p5_out.get("child_gone") == 1
         and p5_out.get("cli_gone") == 1
