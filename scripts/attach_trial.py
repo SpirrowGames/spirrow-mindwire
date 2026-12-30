@@ -361,20 +361,24 @@ _DESIGN_TAIL = re.compile(
 
 
 _DETAILS_CLOSE = re.compile(r"[ \t]*\r?\n(?:[ \t]*\r?\n)*</details>[ \t]*(?=\r?\n|\Z)")
-_DETAILS_OPEN = re.compile(r"^<details>", re.MULTILINE)
-_DETAILS_CLOSE_LINE = re.compile(r"^</details>", re.MULTILINE)
+_DETAILS_TAG = re.compile(r"^(</?)details>", re.MULTILINE)
 
 
 def _details_open_at(prefix: str) -> bool:
-    """True when a column-zero ``<details>`` opened in ``prefix`` is still unclosed at its end:
-    the last opener comes after the last column-zero ``</details>``. Pinned by
+    """True when a column-zero ``<details>`` opened in ``prefix`` is still unclosed at its end.
+    Column-zero ``<details>`` / ``</details>`` lines are walked in source order with a
+    nonnegative depth counter (a closer at depth 0 is ignored), so a closed inner block does not
+    hide an enclosing block that is still open. Pinned by
     ``tests/test_attach_trial_script.py::test_design_review_details_close_is_strict`` (the
-    already-closed earlier block case) and ``::test_design_review_in_details_block_is_finished``."""
-    opens = [m.start() for m in _DETAILS_OPEN.finditer(prefix)]
-    if not opens:
-        return False
-    closes = [m.start() for m in _DETAILS_CLOSE_LINE.finditer(prefix)]
-    return not closes or opens[-1] > closes[-1]
+    already-closed earlier block case) and ``::test_design_review_in_details_block_is_finished``
+    (the closed-inner, open-outer case)."""
+    depth = 0
+    for m in _DETAILS_TAG.finditer(prefix):
+        if m.group(1) == "<":
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+    return depth > 0
 
 
 _PREFIX_VERDICT = re.compile(r"^VERDICT:", re.MULTILINE)

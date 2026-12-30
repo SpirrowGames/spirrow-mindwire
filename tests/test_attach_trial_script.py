@@ -290,6 +290,8 @@ D = "<details><summary>objections</summary>"
         f"r\n{D}\n\n{M}\n```json\n[]\n```\n\n</details>\n\nNEXT: Bohr",
         f"r\n{D}\n{M}\n```json\n[]\n```\n</details>\nTIER-C-CHECK: none\nNEXT: Bohr\n",
         f"r\n{D}\n{M}\n```\n[]\n```\n</details>",
+        # A closed inner block inside the outer block that is still open at the marker.
+        f"r\n{D}\n{D}\nInner\n</details>\n{M}\n```json\n[]\n```\n</details>\nNEXT: Bohr",
     ],
 )
 def test_design_review_in_details_block_is_finished(content: str) -> None:
