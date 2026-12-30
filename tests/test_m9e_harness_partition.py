@@ -113,7 +113,8 @@ sys.modules["h"] = h
 spec.loader.exec_module(h)
 child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
 print(f"child={child.pid}", file=sys.stderr, flush=True)
-sup = h.P5Supervisor(cleanup_s=5.0)
+h.OUT.extend(["x" * 100] * (int(sys.argv[3]) if len(sys.argv) > 3 else 0))
+sup = h.P5Supervisor(cleanup_s=5.0, report_s=2.0)
 sup.own(child.pid)
 sup.arm(float(sys.argv[2]))
 
@@ -156,6 +157,74 @@ def test_p5_supervisor_expiry_fails_and_ends_owned_processes(tmp_path: Path) -> 
         with contextlib.suppress(psutil.NoSuchProcess):
             gone = psutil.Process(child).status() == psutil.STATUS_ZOMBIE
     assert gone
+
+
+def _run_stuck(tmp_path: Path, filler: int) -> subprocess.Popen[bytes]:
+    script = tmp_path / "stuck.py"
+    script.write_text(_STUCK, encoding="utf-8")
+    return subprocess.Popen(
+        [sys.executable, "-I", str(script), str(_PATH), "1.0", str(filler)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def test_p5_supervisor_exits_with_closed_stdout(tmp_path: Path) -> None:
+    """#688 gate Obj-3-2: a consumer that closed its pipe cannot keep the harness alive."""
+    proc = _run_stuck(tmp_path, 20000)
+    assert proc.stdout is not None
+    proc.stdout.close()
+    try:
+        assert proc.wait(timeout=60) == h.P5_SUPERVISOR_EXIT
+    finally:
+        proc.kill()
+
+
+def test_p5_supervisor_exits_with_undrained_stdout(tmp_path: Path) -> None:
+    """#688 gate Obj-3-2: a full pipe nobody reads cannot block the exit (2 MB > pipe buffer)."""
+    proc = _run_stuck(tmp_path, 20000)
+    try:
+        assert proc.wait(timeout=60) == h.P5_SUPERVISOR_EXIT
+    finally:
+        proc.kill()
+        assert proc.stdout is not None
+        proc.stdout.close()
+
+
+class _ReusedPid:
+    """A process double whose PID now belongs to someone else: is_running() answers False."""
+
+    pid = 4242
+
+    def is_running(self) -> bool:
+        return False
+
+    def children(self, recursive: bool = False) -> list[Any]:
+        raise AssertionError("descendants of a reused PID were enumerated")
+
+    def terminate(self) -> None:
+        raise AssertionError("a reused PID was signalled")
+
+    def kill(self) -> None:
+        raise AssertionError("a reused PID was signalled")
+
+
+def test_p5_supervisor_skips_a_reused_pid() -> None:
+    """#688 gate Obj-3-1: identity is checked against the registration handle before signalling."""
+    sup = h.P5Supervisor(cleanup_s=0.1)
+    sup.owned.append(_ReusedPid())
+    assert sup._end_owned() == 0
+
+
+def test_p5_supervisor_owns_by_handle_not_by_number() -> None:
+    """The handle taken at registration stops matching once its process is gone."""
+    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    sup = h.P5Supervisor(cleanup_s=0.1)
+    sup.own(child.pid)
+    child.wait(timeout=30)
+    assert all(isinstance(p, psutil.Process) for p in sup.owned)
+    assert not any(p.is_running() for p in sup.owned)
+    assert sup._end_owned() == 0
 
 
 def test_p5_bound_has_one_source() -> None:

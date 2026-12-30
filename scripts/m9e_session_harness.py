@@ -90,14 +90,20 @@ class P5Supervisor:
     ``tests/test_m9e_harness_partition.py::test_p5_supervisor_expiry_fails_and_ends_owned_processes``.
     """
 
-    def __init__(self, cleanup_s: float = 5.0) -> None:
-        self.owned: list[int] = []
+    def __init__(self, cleanup_s: float = 5.0, report_s: float = 5.0) -> None:
+        # psutil handles taken at registration carry the process's creation time, so a PID the
+        # OS later reuses is not mistaken for the owned process (#688 gate Obj-3-1). Pinned by
+        # tests/test_m9e_harness_partition.py::test_p5_supervisor_skips_a_reused_pid.
+        self.owned: list[psutil.Process] = []
         self.cleanup_s = cleanup_s
+        self.report_s = report_s
         self._timer: threading.Timer | None = None
 
     def own(self, pid: int | None) -> None:
-        if pid is not None and pid > 0 and pid not in self.owned:
-            self.owned.append(pid)
+        if pid is None or pid <= 0 or any(p.pid == pid for p in self.owned):
+            return
+        with contextlib.suppress(psutil.Error):
+            self.owned.append(psutil.Process(pid))
 
     def arm(self, deadline_s: float) -> None:
         self._timer = threading.Timer(deadline_s, self.expired)
@@ -110,32 +116,56 @@ class P5Supervisor:
 
     def _end_owned(self) -> int:
         procs: list[psutil.Process] = []
-        for pid in self.owned:
+        for p in self.owned:
             with contextlib.suppress(psutil.Error):
-                p = psutil.Process(pid)
+                # is_running() compares the creation time captured at registration: a reused
+                # PID answers False, and neither it nor its descendants are touched.
+                if not p.is_running():
+                    continue
                 procs.extend(p.children(recursive=True))
                 procs.append(p)
         for p in procs:
             with contextlib.suppress(psutil.Error):
-                p.terminate()
+                if p.is_running():
+                    p.terminate()
         _gone, alive = psutil.wait_procs(procs, timeout=self.cleanup_s)
         for p in alive:
             with contextlib.suppress(psutil.Error):
-                p.kill()
+                if p.is_running():
+                    p.kill()
         _gone, alive = psutil.wait_procs(alive, timeout=self.cleanup_s)
         return len(alive)
 
+    def _report(self) -> None:
+        """Write OUT from a separate thread, waited on for at most ``report_s``.
+
+        A closed pipe (the writer swallows the error) or a full undrained pipe (the writer
+        blocks) cannot keep ``expired`` from reaching ``os._exit`` (#688 gate Obj-3-2). Pinned
+        by tests/test_m9e_harness_partition.py::test_p5_supervisor_exits_with_closed_stdout and
+        ::test_p5_supervisor_exits_with_undrained_stdout.
+        """
+        text = "".join(line + "\n" for line in OUT)
+
+        def write() -> None:
+            with contextlib.suppress(BaseException):
+                sys.stdout.write(text)
+                sys.stdout.flush()
+
+        t = threading.Thread(target=write, daemon=True)
+        t.start()
+        t.join(self.report_s)
+
     def expired(self) -> None:
-        # the failing measurement is recorded before, and independently of, cleanup
-        emit("p5_driver_stuck", 1)
-        emit("p5_verdict", 0)
-        survivors = -1
         try:
-            survivors = self._end_owned()
-        finally:
+            # the failing measurement is recorded before, and independently of, cleanup
+            emit("p5_driver_stuck", 1)
+            emit("p5_verdict", 0)
+            survivors = -1
+            with contextlib.suppress(BaseException):
+                survivors = self._end_owned()
             emit("p5_supervisor_survivors", survivors)
-            sys.stdout.write("".join(line + "\n" for line in OUT))
-            sys.stdout.flush()
+            self._report()
+        finally:
             os._exit(P5_SUPERVISOR_EXIT)
 
 
