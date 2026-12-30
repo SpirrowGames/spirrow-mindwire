@@ -1361,8 +1361,10 @@ class Conductor:
         - A read that fails gives LOG
           (::test_read_failure_logs_and_posts_nothing); a later post by the same author under a
           different id gives LOG (::test_later_post_same_author_logs_and_posts_nothing); a
-          resolved thread or a failed post gives the log line once
-          (::test_resolved_thread_logs_once).
+          resolved thread gives the log line once (::test_resolved_thread_logs_once), and so
+          does a post that raises (::test_post_failure_logs_once_and_keeps_outcome).
+        - The read and the post are two separate calls with no conditional write: a post made
+          between them is not detected, so the notice reflects the read's snapshot only.
         - Anything else this raises is logged and swallowed
           (::test_notice_failure_does_not_replace_outcome).
         """

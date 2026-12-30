@@ -13,6 +13,7 @@ counting fakes, so each test sees exactly how often the conductor read, posted a
 | test_later_post_same_author_logs_and_posts_nothing | lost reply: same author, other id |
 | test_incomplete_kinds_logs_once_and_posts_nothing | classification failed |
 | test_resolved_thread_logs_once | the post is refused (resolved thread) |
+| test_post_failure_logs_once_and_keeps_outcome | the relay post raises (#783 round 1) |
 | test_notice_failure_does_not_replace_outcome | the notice step raises |
 """
 
@@ -41,6 +42,7 @@ class _Fakes:
         self.posted_id = posted_id
         self.reads = 0
         self.posts: list[str] = []
+        self.post_exc: BaseException | None = None
 
     def install(self, conductor: Conductor) -> None:
         async def _read() -> tuple[list[dict[str, Any]], int | None, str | None]:
@@ -51,6 +53,8 @@ class _Fakes:
 
         async def _post(body: str) -> dict[str, Any]:
             self.posts.append(body)
+            if self.post_exc is not None:
+                raise self.post_exc
             return {"msg_id": self.posted_id}
 
         conductor._read_thread_for_stop = _read  # type: ignore[method-assign]
@@ -180,6 +184,34 @@ def test_resolved_thread_logs_once(caplog: pytest.LogCaptureFixture) -> None:
     assert len(logs) == 1
     assert logs[0] == _COUNTS + " thread=" + conductor._thread_ref.thread_id + " post_refused"
     assert "rid-" not in logs[0]
+
+
+def test_post_failure_logs_once_and_keeps_outcome(caplog: pytest.LogCaptureFixture) -> None:
+    # The relay raises: the dedicated fallback writes the counts line once, with no claim id and
+    # no exception text, and the run's outcome is kept (PR #783 gate round 1 Obj 1).
+    fakes = _Fakes([_msg("msg-10", "done\nNEXT: Bohr")])
+    fakes.post_exc = TimeoutError("secret-detail rid-A")
+    conductor, handles = _setup()
+    fakes.install(conductor)
+
+    async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
+        sessions.update(handles)
+        conductor._last_role_post_id = "msg-10"  # as a round records the role's reply
+        return "outcome"
+
+    conductor._run_rounds = _rounds  # type: ignore[method-assign]
+    conductor._finalize_stop_row = _noop  # type: ignore[method-assign]
+    with caplog.at_level(logging.DEBUG):
+        outcome: Any = asyncio.run(conductor.run())
+    assert outcome == "outcome"
+    assert len(fakes.posts) == 1
+    logs = _notice_logs(caplog)
+    assert logs == [
+        _COUNTS + " thread=" + conductor._thread_ref.thread_id + " post_failed=TimeoutError"
+    ]
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "rid-" not in joined
+    assert "secret-detail" not in joined
 
 
 def test_notice_failure_does_not_replace_outcome(
