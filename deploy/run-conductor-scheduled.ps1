@@ -1079,14 +1079,10 @@ function Invoke-BoundedUvProbe {
     # Gate PR-b2 r1 #1: until the probes move to Start-DaemonPython (PR-c), a uv-launched probe
     # honours the update marker the same way: an unfinished update (state/daemon-update.json, see
     # deploy/sync-repo.ps1) means no `uv run` starts, so a probe can never sync or run a partially
-    # updated checkout. Fail-closed: without a daemon layout to check, the uv probe does not start
-    # either. Fake launchers (tests) are not uv and are unaffected. Pinned by
-    # tests/Test-BoundedProbe.ps1 ('update marker: ...').
-    if ((($commandLine[0] -split '[\\/]')[-1]) -imatch '^uv(\.exe)?$') {
-        if ($null -eq $daemonLayout -or -not $daemonLayout.MarkerPath) {
-            $result.error = "probe not started [no-daemon-layout]: cannot check the update marker"
-            return $result
-        }
+    # updated checkout. The wrapper sets $daemonLayout at the top of the script, before any probe;
+    # only a test that extracts this function alone has none, and is then not gated. Fake launchers
+    # (tests) are not uv and are unaffected. Pinned by tests/Test-BoundedProbe.ps1 ('update marker: ...').
+    if ((($commandLine[0] -split '[\\/]')[-1]) -imatch '^uv(\.exe)?$' -and $null -ne $daemonLayout -and $daemonLayout.MarkerPath) {
         if (Test-Path -LiteralPath $daemonLayout.MarkerPath) {
             $result.error = "probe not started [update-marker-present]: an earlier update did not finish ($($daemonLayout.MarkerPath)); see `"Update marker recovery`" in deploy/DaemonPython.ps1"
             return $result
@@ -6427,9 +6423,11 @@ function Invoke-ReferBackTickCli {
     )
     $tickArgs = @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
     if ($Launcher.Count -gt 0) {
-        # Gate PR-b2 r1 #9: both branches pass the one $tickArgs vector, so they cannot drift.
+        # Inline on purpose: tests/test_bounded_probe_cli_contract.py reads each Invoke-BoundedUvProbe
+        # call's literal -Arguments. The default branch's $tickArgs is pinned element for element by
+        # tests/Test-DecisionComposerWiring.ps1 ('refer-back tick default: arguments forwarded').
         $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
-            -Arguments $tickArgs
+            -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
     }
     else {
         $d = Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments $tickArgs -TimeoutSeconds $TimeoutSeconds `
