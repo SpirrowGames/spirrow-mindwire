@@ -26,6 +26,7 @@ from spirrow_mindwire.decider.etiquette_eval import (
     EvalScore,
     EvalSetError,
     load_eval_set,
+    min_conforms,
     run_calibration,
 )
 from spirrow_mindwire.decider.etiquette_factory import lexora_infer, load_pass_record
@@ -263,3 +264,34 @@ def test_load_eval_set_refuses_duplicate_id_and_bad_group(tmp_path: Path) -> Non
     p.write_text(text.replace('"group": "both"', '"group": "other"', 1), encoding="utf-8")
     with pytest.raises(EvalSetError):
         load_eval_set(p)
+
+
+def _score(n: int, conforms: int, violates: int) -> EvalScore:
+    score = EvalScore(n_conforms=n)
+    for _ in range(conforms):
+        score.add(EvalGroup.CONFORMS, EtiquetteVerdict.CONFORMS)
+    for _ in range(violates):
+        score.add(EvalGroup.CONFORMS, EtiquetteVerdict.VIOLATES)
+    for g in (EvalGroup.MEANS_ONLY, EvalGroup.NO_RECOMMENDATION, EvalGroup.BOTH):
+        for _ in range(GROUP_SIZES[g]):
+            score.add(g, EtiquetteVerdict.VIOLATES)
+    return score
+
+
+@pytest.mark.parametrize(("n", "need"), [(14, 12), (15, 12), (16, 13), (20, 16)])
+def test_min_conforms_rounds_up(n: int, need: int) -> None:
+    assert min_conforms(n) == need
+
+
+@pytest.mark.parametrize(("n", "need"), [(14, 12), (15, 12), (16, 13)])
+def test_positive_threshold_scales_with_n(n: int, need: int) -> None:
+    assert not _score(n, need - 1, 0).passed
+    assert _score(n, need, 0).passed
+    assert _score(n, need, 1).passed
+    assert not _score(n, need, 2).passed  # the absolute cap of one false violates stays
+
+
+def test_short_positive_run_is_not_rescaled() -> None:
+    # n=15 fixed at selection; only 13 positives scored, 11 conforms: ceil(0.8*13)=11 would
+    # pass, but the threshold stays min_conforms(15)=12.
+    assert not _score(15, 11, 0).passed

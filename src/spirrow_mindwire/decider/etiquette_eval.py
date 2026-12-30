@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -59,7 +60,20 @@ MIN_DETECTED: dict[EvalGroup, int] = {
     EvalGroup.BOTH: 3,
 }
 MAX_FALSE_VIOLATES = 1
-MIN_CONFORMS = 16
+
+
+def min_conforms(n: int) -> int:
+    """Positives judged ``conforms`` needed out of ``n``: ceil(0.8 * n) (Bohr msg-15295).
+
+    Pinned by ``tests/test_etiquette_eval.py::test_min_conforms_rounds_up`` and
+    ``::test_positive_threshold_scales_with_n``.
+    """
+    if n <= 0:
+        raise ValueError("n must be positive")
+    return math.ceil(4 * n / 5)
+
+
+MIN_CONFORMS = min_conforms(GROUP_SIZES[EvalGroup.CONFORMS])
 
 
 class EvalSetError(ValueError):
@@ -104,6 +118,11 @@ class EvalScore:
     counts: dict[EvalGroup, Counter[EtiquetteVerdict]] = field(
         default_factory=lambda: {g: Counter() for g in EvalGroup}
     )
+    n_conforms: int = GROUP_SIZES[EvalGroup.CONFORMS]
+    """The positive count fixed when the set was chosen, never the count scored (Einstein's
+    review of msg-15295, advisory 1): a short run is judged against this ``n``, so missing
+    positives count against it.
+    Pinned by ``tests/test_etiquette_eval.py::test_short_positive_run_is_not_rescaled``."""
 
     def add(self, group: EvalGroup, verdict: EtiquetteVerdict) -> None:
         self.counts[group][verdict] += 1
@@ -113,7 +132,7 @@ class EvalScore:
         pos = self.counts[EvalGroup.CONFORMS]
         if pos[EtiquetteVerdict.VIOLATES] > MAX_FALSE_VIOLATES:
             return False
-        if pos[EtiquetteVerdict.CONFORMS] < MIN_CONFORMS:
+        if pos[EtiquetteVerdict.CONFORMS] < min_conforms(self.n_conforms):
             return False
         return all(
             self.counts[g][EtiquetteVerdict.VIOLATES] >= need for g, need in MIN_DETECTED.items()
