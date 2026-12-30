@@ -529,6 +529,12 @@ def _quoted(text: str) -> str:
     return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
 
 
+#: The fixed line a rebuilt resume trigger carries after its heading (msg-15132 Obj-1-1).
+REBUILT_TRIGGER_NOTE = (
+    "(再開: GitHub の gate review を読み直して組み立てた指示。元の投稿の本文は使っていない)"
+)
+
+
 def resume_trigger_body(
     candidate: ResumeCandidate, check: ResumeCheck, implementer: str
 ) -> str | None:
@@ -558,7 +564,7 @@ def resume_trigger_body(
         return None
     parts = [
         render_relay_heading(candidate.pr.slug, candidate.head_sha),
-        "(再開: GitHub の gate review を読み直して組み立てた指示。元の投稿の本文は使っていない)",
+        REBUILT_TRIGGER_NOTE,
         _quoted(check.review_body),
         *tail,
         f"NEXT: {implementer}",
