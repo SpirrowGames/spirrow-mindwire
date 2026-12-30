@@ -8224,6 +8224,11 @@ try {
             }
             else { Write-Log "repo up to date ($($sync.head))" }
         }
+        elseif ($sync.status -eq 'deferred') {
+            # Lock busy or a daemon python still alive (PR-b2w): transient by design, the next tick
+            # tries again, so a log line, not an alert.
+            Write-Log "repo sync deferred: $($sync.reason)"
+        }
         else {
             # skipped / blocked / failed. Deliberately NOT committed to the log on its own: the log is
             # not a channel anyone watches, so the notification is the report and the log line is
