@@ -207,7 +207,6 @@ from .gate_records import (
     RelayRoute,
     advisory_promoted_route,
     advisory_promotion_route,
-    awaits_advisory_triage,
     ci_route_heads,
     is_merge_wait_relay,
     is_receiving_thread,
@@ -231,6 +230,7 @@ from .gate_resume import (
     ResumeKind,
     ResumeOutcome,
     ReviewSource,
+    find_triaged_relay,
     log_resume_check,
     resume_candidate,
     resume_trigger_body,
@@ -1301,13 +1301,27 @@ class Conductor:
                     type(cleanup_exc).__name__,
                 )
             self._record_held_claim_kinds()
+            # T48 A2b-2b-2 (raised end): only for an ``Exception``; a cancel or interrupt does
+            # not wait on a read and a post. Nothing the notice raises, a cancel included,
+            # replaces ``orig`` (tests/test_conductor_held_claim_notice_wiring.py::
+            # test_raised_end_post_failure_keeps_original_exception and
+            # test_raised_end_notice_raising_keeps_original_exception).
+            if isinstance(orig, Exception):
+                try:
+                    await self._notify_held_claims()
+                except BaseException as notice_exc:
+                    logger.error(
+                        "identity_claim.notice_failed thread=%s (%s)",
+                        self._thread_ref.thread_id,
+                        type(notice_exc).__name__,
+                    )
             raise orig
         try:
             await self._end_board_sessions(sessions)
             self._record_held_claim_kinds()
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
-            # T48 A2b-2b (normal end only): after the stop row, so its re-read is not moved.
+            # T48 A2b-2b (normal end): after the stop row, so its re-read is not moved.
             await self._notify_held_claims()
         finally:
             # A board end that raises skips the re-read; the waiting row is still written, as
@@ -1346,12 +1360,16 @@ class Conductor:
             )
 
     async def _notify_held_claims(self) -> None:
-        """At the normal end of a run, post or log one notice for the claims it still holds.
+        """At the end of a run, post or log one notice for the claims it still holds.
 
-        T48 A2b-2b, normal-end half (msg-14962, msg-14964). Intended reader: the person who
-        releases the claims; the post hands the thread to ``human`` in place of the role's last
-        handoff. Fallback surface when the thread is gone or the post fails: the one ID-free
-        operator log line of :func:`held_claims_log_line` (surface 1, the tick's own log).
+        T48 A2b-2b (msg-14962, msg-14964): called at most once per run, from the normal end or,
+        for a run whose rounds raised an ``Exception``, from the raised end; never from both, and
+        not at all when the rounds were cancelled or the normal end's board end raised
+        (tests/test_conductor_held_claim_notice_wiring.py::test_notice_called_once_per_run).
+        Intended reader: the person who releases the claims; the post hands the thread to
+        ``human`` in place of the role's last handoff. Fallback surface when the thread is gone or
+        the post fails: the one ID-free operator log line of :func:`held_claims_log_line`
+        (surface 1, the tick's own log).
 
         - No held claim: returns before anything, so nothing is read, posted or logged
           (tests/test_conductor_held_claim_notice_wiring.py::test_no_held_claim_reads_nothing).
@@ -2032,6 +2050,8 @@ class Conductor:
                     review_login=self._review_login,
                     head_source=self._head_source,
                     merge_source=self._merge_source,
+                    history=_history_before(messages, latest),
+                    implementer=resume_identity,
                 )
                 log_resume_check(candidate, check)
                 stalled = await self._stand_down_if_stalled(
@@ -5352,7 +5372,7 @@ class Conductor:
         * a verdict relay: a merge-wait relay is a merge wait (:data:`MERGE_WAIT_LINE`, which
           keeps the thread in the board's merge-wait lane, ``parked_lane``). An advisory APPROVE
           that the relay sent to the implementer for triage is PROMOTED when the implementer it
-          named handed it back after it (:meth:`_advisory_triaged_by`): the route is decided
+          named handed it back after it (:meth:`_advisory_triaged_relay`): the route is decided
           again by :func:`decide_relay_route` as the second advisory APPROVE on this PR, so a
           develop-bound PR with green CI goes to MERGE and every other base, or an unread base, to
           the merge wait. The gate is not fired again (T-gate-advisory-approve-pr-review-rejected-
@@ -5365,12 +5385,7 @@ class Conductor:
         # pick the same relay (None, an unread base, keeps the pre-base choice: newest on head).
         base_now = await self._read_pr_base_ref(pr_ref)
         merge_wait = False
-        promote_from: dict[str, Any] | None = None
-        seen_latest = False
-        latest_id = _msg_id(latest)
         for msg in reversed(messages):
-            if latest_id and _msg_id(msg) == latest_id:
-                seen_latest = True
             if _author(msg) != RELAY_AUTHOR:
                 continue
             body = _content(msg)
@@ -5382,9 +5397,8 @@ class Conductor:
                 base_now is None or verdict_base(body) == base_now
             ):
                 merge_wait = is_merge_wait_relay(body)
-                if seen_latest and self._advisory_triaged_by(body, latest):
-                    promote_from = msg
                 break
+        promote_from = self._advisory_triaged_relay(messages, pr_ref, head, base_now, latest)
         if promote_from is not None:
             return await self._post_advisory_promotion(
                 pr_ref, decision, rollup, promote_from, latest
@@ -5416,16 +5430,24 @@ class Conductor:
         route = _R6Route.MERGE_WAIT if merge_wait else _R6Route.HUMAN
         return await self._post_as_relay(body), route
 
-    def _advisory_triaged_by(self, relay_body: str, latest: dict[str, Any]) -> bool:
-        """Did ``latest`` hand back the advisory triage ``relay_body`` asked for? (v0.2 D1 (a)-(e))
+    def _advisory_triaged_relay(
+        self,
+        messages: list[dict[str, Any]],
+        pr_ref: str,
+        head: str,
+        base: str | None,
+        latest: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """The advisory-triage relay ``latest`` handed back for ``pr_ref``, or ``None``.
 
-        The relay must be an advisory APPROVE on the IMPLEMENTER route
-        (:func:`awaits_advisory_triage`), and the nomination's author must be both the persona the
-        relay's ``NEXT:`` named and this thread's implementer (Einstein msg-11439 Obj-1-1).
-        Identities compare by their ADR-11 key. The caller checks (f), that ``latest`` came after
-        the relay. Author strings are not authenticated (the chatroom's trust model); a forged
-        hand-off can reach only the MERGE / merge-wait rows :func:`decide_relay_route` already
-        has, never a merge of a PR whose base is off :data:`AUTO_MERGE_BASES`.
+        :func:`~.gate_resume.find_triaged_relay` decides (v0.2 D1 (a)-(f), plus the full
+        ``owner/repo#number`` match of T-advisory-approve-relay-not-resumable PR-2): the relay is
+        an advisory APPROVE on the IMPLEMENTER route for this PR, ``latest`` names this PR and
+        came after it, and its author is both the persona the relay named and this thread's
+        implementer (Einstein msg-11439 Obj-1-1). Author strings are not authenticated (the
+        chatroom's trust model); a forged hand-off can reach only the MERGE / merge-wait rows
+        :func:`decide_relay_route` already has, never a merge of a PR whose base is off
+        :data:`AUTO_MERGE_BASES`.
         """
         if self._receiving_thread:
             # A review-request receiving thread is never promoted: its R6 keeps the existing
@@ -5433,17 +5455,14 @@ class Conductor:
             # dispatched (PR #675 gate round 1; tests/test_advisory_promotion.py::
             # test_8_a_receiving_thread_is_never_promoted). Explicit, not left to
             # ``_implementer_identity`` being cleared in ``__init__``.
-            return False
-        implementer = self._implementer_identity
-        if not implementer or not awaits_advisory_triage(relay_body):
-            return False
-        named = parse_next_token(relay_body)
-        author = normalize_identity_key(_author(latest))
-        return (
-            named is not None
-            and bool(author)
-            and normalize_identity_key(named) == author
-            and normalize_identity_key(implementer) == author
+            return None
+        return find_triaged_relay(
+            messages,
+            pr_ref=pr_ref,
+            head=head,
+            base=base,
+            nomination=latest,
+            implementer=self._implementer_identity,
         )
 
     async def _post_advisory_promotion(
@@ -6336,7 +6355,8 @@ class Conductor:
             logger.info("conductor.gate_only.ignored reason=not_resumable")
             return False
         if (
-            candidate.kind in (ResumeKind.MERGE, ResumeKind.ADVISORY_TRIAGE)
+            candidate.kind
+            in (ResumeKind.MERGE, ResumeKind.ADVISORY_TRIAGE, ResumeKind.PROMOTED_MERGE)
             and self._merge_source is None
         ):
             # A MERGE relay is resumable only through the merge source; without it the next
@@ -7035,6 +7055,19 @@ def _thread_tags(result: Any) -> tuple[str, ...] | None:
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         return None
     return tuple(tags)
+
+
+def _history_before(messages: list[dict[str, Any]], latest: dict[str, Any]) -> list[dict[str, Any]]:
+    """``messages`` before ``latest`` (oldest first); all of them if ``latest`` is not found.
+
+    The PROMOTED_MERGE resume reads the triage again from the history the promotion note
+    answered (T-advisory-approve-relay-not-resumable PR-2 item 2).
+    """
+    latest_id = _msg_id(latest)
+    for i in range(len(messages) - 1, -1, -1):
+        if latest_id and _msg_id(messages[i]) == latest_id:
+            return messages[:i]
+    return list(messages)
 
 
 def _msg_id(msg: dict[str, Any]) -> str:

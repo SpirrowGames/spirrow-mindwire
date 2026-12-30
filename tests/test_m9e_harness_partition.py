@@ -93,9 +93,10 @@ def test_p5_child_publishes_a_complete_pid_atomically(tmp_path: Path) -> None:
                 break
             time.sleep(0.001)
         assert first is not None, "the child never published its PID"
-        assert first.strip() and int(first) > 0
+        pid_s, ns_s = first.split()  # "<pid> <perf_counter_ns>", published whole
+        assert int(pid_s) > 0 and int(ns_s) > 0
         assert proc.poll() is None  # observed while the child is still running
-        assert _owns(proc, int(first))
+        assert _owns(proc, int(pid_s))
         assert not (tmp_path / "started.pid.tmp").exists()
     finally:
         with contextlib.suppress(psutil.Error):
@@ -238,7 +239,103 @@ def test_p5_supervisor_owns_by_handle_not_by_number() -> None:
 
 
 def test_p5_bound_has_one_source() -> None:
-    src = _PATH.read_text(encoding="utf-8")
-    body = src.split("# P5 (msg-11907")[1].split("# S1 and S3a")[0]
-    assert "40" not in body.replace("P5_BOUND_S", "")
+    import inspect
+
+    for fn in (h.p5_case, h.p5_verdict, h.emit_p5):
+        assert "40" not in inspect.getsource(fn).replace("P5_BOUND_S", "")
     assert h.P5_SUPERVISOR_S > h.P5_BOUND_S
+
+
+_CASE_STUCK = """
+import asyncio, importlib.util, subprocess, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("h", sys.argv[1])
+h = importlib.util.module_from_spec(spec)
+sys.modules["h"] = h
+spec.loader.exec_module(h)
+worktree = Path(sys.argv[2])
+(worktree / ".m9e").mkdir(exist_ok=True)
+
+class Killer:
+    # stands in for a CliKiller whose intervention succeeded just before expiry (race)
+    established_flag = True
+    def release(self):
+        pass
+
+sup = h.P5Supervisor(
+    cleanup_s=5.0,
+    report_s=2.0,
+    prefix="m9g2_r3_p5",
+    extra=(
+        ("m9g2_r3_k_established", 0),
+        ("m9g2_stuck_run", 3),
+        ("m9g2_runs_not_run", 17),
+        ("m9g2_eval", h.EVAL["undecidable"]),
+    ),
+)
+
+def stuck_run(coro):
+    coro.close()
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+    print(f"child={child.pid}", file=sys.stderr, flush=True)
+    sup.own(child.pid)
+    while True:  # a driver that never returns: only the supervisor can end this process
+        time.sleep(1)
+
+h.asyncio.run = stuck_run
+end = h.Step("text")
+read = h.Step("tool", "Read", {"file_path": str(worktree / "x.txt")})
+h.p5_case(worktree, "m", ("v",), read, end, killer=Killer(), supervisor=sup, deadline_s=1.0)
+print("p5_case returned", file=sys.stderr, flush=True)
+"""
+
+
+def test_p5_case_supervisor_expiry_fails_the_run(tmp_path: Path) -> None:
+    """msg-15501 §2: p5_case arms its per-run supervisor; on expiry the run fails, is not counted
+    as established even when the intervention had just succeeded, the remaining runs are
+    recorded as not run, the owned process is ended, and the harness exits 70."""
+    script = tmp_path / "case_stuck.py"
+    script.write_text(_CASE_STUCK, encoding="utf-8")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [sys.executable, "-I", str(script), str(_PATH), str(worktree)],
+        capture_output=True,
+        text=True,
+        timeout=120,  # independent of the supervisor
+    )
+    assert time.monotonic() - t0 < 60
+    assert r.returncode == h.P5_SUPERVISOR_EXIT, r.stderr[-2000:]
+    assert "p5_case returned" not in r.stderr
+    out = r.stdout.splitlines()
+    for line in (
+        "m9g2_r3_p5_driver_stuck=1",
+        "m9g2_r3_p5_verdict=0",
+        "m9g2_r3_k_established=0",
+        "m9g2_stuck_run=3",
+        "m9g2_runs_not_run=17",
+        f"m9g2_eval={h.EVAL['undecidable']}",
+        "p5_supervisor_survivors=0",
+    ):
+        assert line in out
+    assert "m9g2_r3_k_established=1" not in out
+    child = int(r.stderr.split("child=")[1].split()[0])
+    gone = not psutil.pid_exists(child)
+    if not gone:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            gone = psutil.Process(child).status() == psutil.STATUS_ZOMBIE
+    assert gone
+
+
+def test_p5_verdict_fails_a_stuck_driver() -> None:
+    ok = {
+        "started": 1,
+        "reraised": 1,
+        "child_gone": 1,
+        "cli_gone": 1,
+        "end_ms": 10,
+        "values_after_cancel": 0,
+    }
+    assert h.p5_verdict(ok) == 1
+    assert h.p5_verdict({**ok, "driver_stuck": 1}) == 0
