@@ -1,7 +1,7 @@
-"""Run-end notice for held identity claims, wired into the normal end of ``run()`` (T48 A2b-2b).
+"""Run-end notice for held identity claims, wired into both ends of ``run()`` (T48 A2b-2b).
 
-Bohr msg-14962 / msg-14964, Einstein's go msg-14965. This is the normal-end half; the raised end
-is a separate increment (msg-14962 split rule). ``_setup`` (from the A2b-1b tests) holds four
+Bohr msg-14962 / msg-14964, Einstein's go msg-14965. The normal end came in #783; the raised end
+(A2b-2b-2, msg-15334) adds the last three tests. ``_setup`` (from the A2b-1b tests) holds four
 claims with complete kinds once the board end has run. The read and the post are replaced by
 counting fakes, so each test sees exactly how often the conductor read, posted and logged.
 
@@ -15,6 +15,9 @@ counting fakes, so each test sees exactly how often the conductor read, posted a
 | test_resolved_thread_logs_once | the post is refused (resolved thread) |
 | test_post_failure_logs_once_and_keeps_outcome | the relay post raises (#783 round 1) |
 | test_notice_failure_does_not_replace_outcome | the notice step raises |
+| test_raised_end_post_failure_keeps_original_exception | raised end: post raises B, A kept |
+| test_raised_end_notice_raising_keeps_original_exception | raised end: notice raises, A kept |
+| test_notice_called_once_per_run | one call per run; none on a cancel |
 """
 
 from __future__ import annotations
@@ -239,3 +242,83 @@ def test_notice_failure_does_not_replace_outcome(
     assert outcome == "outcome"
     assert fakes.posts == []
     assert [m for m in _notice_logs(caplog) if m.startswith("identity_claim.notice_failed")]
+
+
+def test_raised_end_post_failure_keeps_original_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # T48 A2b-2b-2: the rounds raise A, the notice's post raises B; the caller gets A itself.
+    fakes = _Fakes([_msg("msg-10", "done\nNEXT: Bohr")])
+    fakes.post_exc = TimeoutError("secret-detail rid-A")
+    conductor, handles = _setup()
+    fakes.install(conductor)
+    original_exc = RuntimeError("rounds failed")
+
+    async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
+        sessions.update(handles)
+        conductor._last_role_post_id = "msg-10"
+        raise original_exc
+
+    conductor._run_rounds = _rounds  # type: ignore[method-assign]
+    with caplog.at_level(logging.DEBUG), pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(conductor.run())
+    assert exc_info.value is original_exc
+    assert fakes.reads == 1
+    assert len(fakes.posts) <= 1
+    joined = caplog.text
+    assert "rid-" not in joined
+    assert "secret-detail" not in joined
+
+
+def test_raised_end_notice_raising_keeps_original_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Even a notice step that raises past its own handler does not replace A.
+    conductor, handles = _setup()
+    original_exc = RuntimeError("rounds failed")
+
+    async def _notice_boom() -> None:
+        raise KeyError("rid-A")
+
+    async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
+        sessions.update(handles)
+        raise original_exc
+
+    conductor._run_rounds = _rounds  # type: ignore[method-assign]
+    conductor._notify_held_claims = _notice_boom  # type: ignore[method-assign]
+    with caplog.at_level(logging.DEBUG), pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(conductor.run())
+    assert exc_info.value is original_exc
+    assert [m for m in _notice_logs(caplog) if m.startswith("identity_claim.notice_failed")]
+    assert "rid-A" not in caplog.text
+
+
+@pytest.mark.parametrize("end", ["normal", "raised", "cancelled"])
+def test_notice_called_once_per_run(end: str) -> None:
+    # Counts the calls of _notify_held_claims itself, so an early return on an empty claim set
+    # cannot hide a second call (Einstein advisory on A2b-2b-2).
+    conductor, handles = _setup()
+    calls: list[int] = []
+
+    async def _count() -> None:
+        calls.append(1)
+
+    async def _rounds(sessions: dict[str, SessionHandle]) -> Any:
+        sessions.update(handles)
+        if end == "raised":
+            raise RuntimeError("A")
+        if end == "cancelled":
+            raise asyncio.CancelledError()
+        return "outcome"
+
+    conductor._run_rounds = _rounds  # type: ignore[method-assign]
+    conductor._finalize_stop_row = _noop  # type: ignore[method-assign]
+    conductor._notify_held_claims = _count  # type: ignore[method-assign]
+    if end == "normal":
+        outcome: Any = asyncio.run(conductor.run())
+        assert outcome == "outcome"
+    else:
+        expected: type[BaseException] = RuntimeError if end == "raised" else asyncio.CancelledError
+        with pytest.raises(expected):
+            asyncio.run(conductor.run())
+    assert len(calls) == (0 if end == "cancelled" else 1)

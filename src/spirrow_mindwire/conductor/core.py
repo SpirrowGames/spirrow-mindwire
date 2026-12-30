@@ -1301,13 +1301,26 @@ class Conductor:
                     type(cleanup_exc).__name__,
                 )
             self._record_held_claim_kinds()
+            # T48 A2b-2b-2 (raised end): only for an ``Exception``; a cancel or interrupt does
+            # not wait on a read and a post. Nothing the notice raises replaces ``orig``
+            # (tests/test_conductor_held_claim_notice_wiring.py::
+            # test_raised_end_post_failure_keeps_original_exception).
+            if isinstance(orig, Exception):
+                try:
+                    await self._notify_held_claims()
+                except BaseException as notice_exc:
+                    logger.error(
+                        "identity_claim.notice_failed thread=%s (%s)",
+                        self._thread_ref.thread_id,
+                        type(notice_exc).__name__,
+                    )
             raise orig
         try:
             await self._end_board_sessions(sessions)
             self._record_held_claim_kinds()
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
-            # T48 A2b-2b (normal end only): after the stop row, so its re-read is not moved.
+            # T48 A2b-2b (normal end): after the stop row, so its re-read is not moved.
             await self._notify_held_claims()
         finally:
             # A board end that raises skips the re-read; the waiting row is still written, as
@@ -1346,12 +1359,15 @@ class Conductor:
             )
 
     async def _notify_held_claims(self) -> None:
-        """At the normal end of a run, post or log one notice for the claims it still holds.
+        """At the end of a run, post or log one notice for the claims it still holds.
 
-        T48 A2b-2b, normal-end half (msg-14962, msg-14964). Intended reader: the person who
-        releases the claims; the post hands the thread to ``human`` in place of the role's last
-        handoff. Fallback surface when the thread is gone or the post fails: the one ID-free
-        operator log line of :func:`held_claims_log_line` (surface 1, the tick's own log).
+        T48 A2b-2b (msg-14962, msg-14964): called once per run, from the normal end or, for a run
+        whose rounds raised an ``Exception``, from the raised end; never from both
+        (tests/test_conductor_held_claim_notice_wiring.py::test_notice_called_once_per_run).
+        Intended reader: the person who releases the claims; the post hands the thread to
+        ``human`` in place of the role's last handoff. Fallback surface when the thread is gone or
+        the post fails: the one ID-free operator log line of :func:`held_claims_log_line`
+        (surface 1, the tick's own log).
 
         - No held claim: returns before anything, so nothing is read, posted or logged
           (tests/test_conductor_held_claim_notice_wiring.py::test_no_held_claim_reads_nothing).
