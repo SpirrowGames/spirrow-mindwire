@@ -218,10 +218,20 @@ def test_p5_supervisor_skips_a_reused_pid() -> None:
 
 def test_p5_supervisor_owns_by_handle_not_by_number() -> None:
     """The handle taken at registration stops matching once its process is gone."""
-    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    # the child stays alive until stdin closes, so registration sees a live process
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+    )
     sup = h.P5Supervisor(cleanup_s=0.1)
-    sup.own(child.pid)
-    child.wait(timeout=30)
+    try:
+        sup.own(child.pid)
+        assert len(sup.owned) == 1
+        assert sup.owned[0].pid == child.pid
+        assert sup.owned[0].is_running()
+    finally:
+        assert child.stdin is not None
+        child.stdin.close()
+        child.wait(timeout=30)
     assert all(isinstance(p, psutil.Process) for p in sup.owned)
     assert not any(p.is_running() for p in sup.owned)
     assert sup._end_owned() == 0
