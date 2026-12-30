@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ import pytest
 
 pytest.importorskip("claude_agent_sdk")
 pytest.importorskip("psutil")
+import psutil
 
 _PATH = Path(__file__).resolve().parents[1] / "scripts" / "m9e_session_harness.py"
 _spec = importlib.util.spec_from_file_location("m9e_session_harness_t688", _PATH)
@@ -66,26 +69,97 @@ def test_replayed_history_counts_each_keep_once_and_unions_across_requests() -> 
     assert h.kept_distinct(_run([first, second])) == 3
 
 
+def _owns(proc: subprocess.Popen[bytes], pid: int) -> bool:
+    """``pid`` is ``proc`` or one of its descendants (a venv launcher may re-spawn python)."""
+    if pid == proc.pid:
+        return True
+    with contextlib.suppress(psutil.Error):
+        return pid in {c.pid for c in psutil.Process(proc.pid).children(recursive=True)}
+    return False
+
+
 def test_p5_child_publishes_a_complete_pid_atomically(tmp_path: Path) -> None:
-    """The started file only ever appears with its positive PID (rename after write)."""
+    """The harness's own child source: the first observed contents are the running child's PID."""
     started = tmp_path / "started.pid"
-    code = (
-        "import os\n"
-        f"tmp = {str(started)!r} + '.tmp'\n"
-        "with open(tmp, 'w') as f:\n    f.write(str(os.getpid()))\n"
-        f"os.replace(tmp, {str(started)!r})\n"
+    script = tmp_path / "child.py"
+    script.write_text(h.p5_child_source(started), encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, "-I", str(script)])
+    try:
+        deadline = time.monotonic() + 30
+        first = None
+        while time.monotonic() < deadline and proc.poll() is None:
+            if started.exists():
+                first = started.read_text()
+                break
+            time.sleep(0.001)
+        assert first is not None, "the child never published its PID"
+        assert first.strip() and int(first) > 0
+        assert proc.poll() is None  # observed while the child is still running
+        assert _owns(proc, int(first))
+        assert not (tmp_path / "started.pid.tmp").exists()
+    finally:
+        with contextlib.suppress(psutil.Error):
+            for c in psutil.Process(proc.pid).children(recursive=True):
+                c.kill()
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+_STUCK = """
+import asyncio, importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location("h", sys.argv[1])
+h = importlib.util.module_from_spec(spec)
+sys.modules["h"] = h
+spec.loader.exec_module(h)
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+print(f"child={child.pid}", file=sys.stderr, flush=True)
+sup = h.P5Supervisor(cleanup_s=5.0)
+sup.own(child.pid)
+sup.arm(float(sys.argv[2]))
+
+async def stuck():
+    while True:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            pass  # a driver whose cancellation cleanup never finishes
+
+async def main():
+    t = asyncio.create_task(stuck())
+    await asyncio.sleep(0)
+    t.cancel()
+    await t  # hangs: only the supervisor can end this process
+
+asyncio.run(main())
+"""
+
+
+def test_p5_supervisor_expiry_fails_and_ends_owned_processes(tmp_path: Path) -> None:
+    script = tmp_path / "stuck.py"
+    script.write_text(_STUCK, encoding="utf-8")
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [sys.executable, "-I", str(script), str(_PATH), "1.0"],
+        capture_output=True,
+        text=True,
+        timeout=120,  # independent of the supervisor
     )
-    src = _PATH.read_text(encoding="utf-8")
-    # the harness's child body is exactly this publish sequence
-    assert "os.replace(tmp, {str(started)!r})" in src
-    assert "open({str(started)!r}, 'w').write" not in src
-    subprocess.run([sys.executable, "-I", "-c", code], check=True)
-    assert int(started.read_text()) > 0
-    assert not (tmp_path / "started.pid.tmp").exists()
+    assert time.monotonic() - t0 < 60
+    assert r.returncode == h.P5_SUPERVISOR_EXIT
+    out = r.stdout.splitlines()
+    assert "p5_driver_stuck=1" in out
+    assert "p5_verdict=0" in out
+    assert "p5_supervisor_survivors=0" in out
+    child = int(r.stderr.split("child=")[1].split()[0])
+    gone = not psutil.pid_exists(child)
+    if not gone:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            gone = psutil.Process(child).status() == psutil.STATUS_ZOMBIE
+    assert gone
 
 
-def test_p5_supervisor_writes_a_failing_result() -> None:
+def test_p5_bound_has_one_source() -> None:
     src = _PATH.read_text(encoding="utf-8")
-    assert "asyncio.wait({task}, timeout=P5_BOUND_S)" in src
-    assert "await task\n" not in src.split("async def p5()")[1].split("asyncio.run(p5())")[0]
+    body = src.split("# P5 (msg-11907")[1].split("# S1 and S3a")[0]
+    assert "40" not in body.replace("P5_BOUND_S", "")
     assert h.P5_SUPERVISOR_S > h.P5_BOUND_S

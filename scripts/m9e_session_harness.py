@@ -76,13 +76,78 @@ P5_BOUND_S = 40.0
 P5_SUPERVISOR_S = 90.0 + P5_BOUND_S + 30.0
 
 
-def p5_supervisor_expired() -> None:
-    """Supervisor deadline for P5: record a failing result and end the process."""
-    emit("p5_driver_stuck", 1)
-    emit("p5_verdict", 0)
-    sys.stdout.write("".join(line + "\n" for line in OUT))
-    sys.stdout.flush()
-    os._exit(70)
+#: Exit status of a process ended by the P5 supervisor.
+P5_SUPERVISOR_EXIT = 70
+
+
+class P5Supervisor:
+    """Deadline owner for P5, outside the event loop (#688 gate Obj-1-2, Obj-2-1).
+
+    ``asyncio.run()`` waits for a task stuck in cancellation cleanup, so only a thread outside
+    the loop can enforce the bound. On expiry it first records the failing result, then ends
+    every owned process (the CLI and the P5 child, with their descendants) within a bound, and
+    then ends the harness with ``P5_SUPERVISOR_EXIT``. Pinned by
+    ``tests/test_m9e_harness_partition.py::test_p5_supervisor_expiry_fails_and_ends_owned_processes``.
+    """
+
+    def __init__(self, cleanup_s: float = 5.0) -> None:
+        self.owned: list[int] = []
+        self.cleanup_s = cleanup_s
+        self._timer: threading.Timer | None = None
+
+    def own(self, pid: int | None) -> None:
+        if pid is not None and pid > 0 and pid not in self.owned:
+            self.owned.append(pid)
+
+    def arm(self, deadline_s: float) -> None:
+        self._timer = threading.Timer(deadline_s, self.expired)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def _end_owned(self) -> int:
+        procs: list[psutil.Process] = []
+        for pid in self.owned:
+            with contextlib.suppress(psutil.Error):
+                p = psutil.Process(pid)
+                procs.extend(p.children(recursive=True))
+                procs.append(p)
+        for p in procs:
+            with contextlib.suppress(psutil.Error):
+                p.terminate()
+        _gone, alive = psutil.wait_procs(procs, timeout=self.cleanup_s)
+        for p in alive:
+            with contextlib.suppress(psutil.Error):
+                p.kill()
+        _gone, alive = psutil.wait_procs(alive, timeout=self.cleanup_s)
+        return len(alive)
+
+    def expired(self) -> None:
+        # the failing measurement is recorded before, and independently of, cleanup
+        emit("p5_driver_stuck", 1)
+        emit("p5_verdict", 0)
+        survivors = -1
+        try:
+            survivors = self._end_owned()
+        finally:
+            emit("p5_supervisor_survivors", survivors)
+            sys.stdout.write("".join(line + "\n" for line in OUT))
+            sys.stdout.flush()
+            os._exit(P5_SUPERVISOR_EXIT)
+
+
+def p5_child_source(started: Path) -> str:
+    """Source of the P5 shim child: publish the complete PID atomically, then run forever."""
+    return (
+        "import os, time\n"
+        f"tmp = {str(started)!r} + '.tmp'\n"
+        "with open(tmp, 'w') as f:\n    f.write(str(os.getpid()))\n"
+        f"os.replace(tmp, {str(started)!r})\n"
+        "while True:\n    time.sleep(1)\n"
+    )
 
 
 def emit(key: str, value: float | int | bool) -> None:
@@ -970,13 +1035,10 @@ def main(worktree: Path) -> None:
     p5_body = fault_script(
         p5_dir,
         "p5",
-        "import os, time\n"
-        f"tmp = {str(started)!r} + '.tmp'\n"
-        "with open(tmp, 'w') as f:\n    f.write(str(os.getpid()))\n"
-        f"os.replace(tmp, {str(started)!r})\n"
-        "while True:\n    time.sleep(1)\n",
+        p5_child_source(started),
     )
-    emit("p5_bound_s", 40)
+    emit("p5_bound_s", int(P5_BOUND_S))
+    sup = P5Supervisor()
     p5_ledger = Ledger()
     p5_st = StubState(
         ledger=p5_ledger, marker=marker, script=[p1_steps["read"], end], needles=needles
@@ -1016,7 +1078,9 @@ def main(worktree: Path) -> None:
             task = asyncio.create_task(drive())
             t0 = time.perf_counter()
             while not started.exists() and time.perf_counter() - t0 < 90 and not task.done():
+                sup.own(transport.cli_pid)  # the CLI is owned as soon as it is known
                 await asyncio.sleep(0.2)
+            sup.own(transport.cli_pid)
             if not started.exists():
                 p5_out["started"] = 0
                 task.cancel()
@@ -1026,6 +1090,7 @@ def main(worktree: Path) -> None:
                 return
             p5_out["started"] = 1
             child_pid = int(started.read_text() or "0")
+            sup.own(child_pid)
             if child_pid <= 0:  # #688 gate Obj-1-3: never measure PID 0
                 p5_out["started"] = 0
                 return
@@ -1033,8 +1098,8 @@ def main(worktree: Path) -> None:
             tc = time.perf_counter()
             task.cancel()
             reraised = 0
-            # #688 gate Obj-1-2: the 40 s bound is enforced here; a driver still stuck at the
-            # deadline is a failing result, and the watchdog in main() ends the process.
+            # #688 gate Obj-1-2: the P5_BOUND_S bound is enforced here; a driver still stuck at the
+            # deadline is a failing result, and P5Supervisor ends the process.
             done, _pending = await asyncio.wait({task}, timeout=P5_BOUND_S)
             if not done:
                 p5_out["driver_stuck"] = 1
@@ -1047,8 +1112,8 @@ def main(worktree: Path) -> None:
                     reraised = 0
             p5_out["reraised"] = reraised
             cli_pid = transport.cli_pid
-            # observe until both processes are gone, bounded at 40 s
-            while time.perf_counter() - tc < 40:
+            # observe until both processes are gone, bounded at P5_BOUND_S
+            while time.perf_counter() - tc < P5_BOUND_S:
                 child_gone = not psutil.pid_exists(child_pid)
                 cli_gone = cli_pid is None or not psutil.pid_exists(cli_pid)
                 if child_gone and cli_gone:
@@ -1064,16 +1129,12 @@ def main(worktree: Path) -> None:
             with contextlib.suppress(Exception):
                 await transport.close()
 
-    # #688 gate Obj-1-2: an independent supervisor. asyncio.run() itself waits for a task
-    # stuck in cancellation cleanup, so a thread outside the loop owns the deadline: past it,
-    # it writes a failing P5 result and ends the process.
-    watchdog = threading.Timer(P5_SUPERVISOR_S, p5_supervisor_expired)
-    watchdog.daemon = True
-    watchdog.start()
+    # #688 gate Obj-1-2 / Obj-2-1: the deadline is owned outside the loop (P5Supervisor).
+    sup.arm(P5_SUPERVISOR_S)
     try:
         asyncio.run(p5())
     finally:
-        watchdog.cancel()
+        sup.cancel()
         p5_srv.shutdown()
         p5_srv.server_close()
     for k in (
@@ -1094,7 +1155,7 @@ def main(worktree: Path) -> None:
         and p5_out.get("reraised") == 1
         and p5_out.get("child_gone") == 1
         and p5_out.get("cli_gone") == 1
-        and p5_out.get("end_ms", 1e9) <= 40000
+        and p5_out.get("end_ms", 1e9) <= P5_BOUND_S * 1000
         and p5_out.get("values_after_cancel", 1) == 0
     )
     emit("p5_verdict", 1 if p5_pass else (2 if p5_out.get("started") != 1 else 0))
