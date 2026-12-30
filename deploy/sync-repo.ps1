@@ -72,8 +72,10 @@
 # - HEAD == target but the record missing or different (first run, or a run whose sync failed):
 #   `uv sync --locked` runs whatever the deps hash says, then the checks, then the record; `current`
 #   only once it is written.
-# - No update marker yet (PR-b2b): a `uv sync` that stops partway while HEAD and the record already
-#   match is not detected here.
+# - Before `uv sync --locked` runs on a HEAD the record already names (deps hash changed, or
+#   `venv-sync.json` missing), the record is withdrawn (`deployed_sha: null`), so a sync that fails
+#   or stops partway leaves no valid deploy SHA and every launch is refused until a run passes.
+# - No update marker yet (PR-b2b): the record is the only launch block this script writes.
 #
 #   {"status":"deferred","branch":"main","reason":"daemon python still running (pids 123)"}
 
@@ -315,7 +317,25 @@ if ($needGit -or $needDeps -or $needRecord) {
     $syncedDeps = $false
     $failure = $null
     if ($head -cne $target) { $failure = "HEAD $head is not the captured target $target after the merge" }
-    # Bohr r11: the deploy SHA is recorded only after a `uv sync --locked` in this same run succeeded.
+    # Bohr r11: when manifests exist, the deploy SHA is recorded only after a `uv sync --locked` in
+    # this same run succeeded. A checkout without pyproject.toml/uv.lock ($depsHash null) has no
+    # venv sync to run: it is recorded after the readiness and import checks alone.
+    if (-not $failure -and $null -ne $depsHash -and ($needRecord -or $depsHash -ne (Get-RecordedDepsHash -Path $StatePath))) {
+        # Gate #791 r1 #1: a record that already authorizes HEAD is withdrawn before uv touches the
+        # venv, so a sync that fails (or stops) leaves no valid deploy SHA and Start-DaemonPython
+        # refuses until a later run passes every check and records it again.
+        # Pinned by tests/Test-SyncRepo.ps1 "same-HEAD failed sync -> record withdrawn".
+        if ((Get-DeployedSha -Layout $layout) -ceq $head) {
+            try {
+                Write-DaemonJsonAtomic -Path $layout.DeployedShaPath -Object ([ordered]@{
+                        deployed_sha = $null; withdrawn_sha = $head
+                        withdrawn_at = (Get-Date).ToUniversalTime().ToString('o')
+                        reason = 'uv sync --locked started on this HEAD; re-recorded only after it and the checks pass'
+                    })
+            }
+            catch { $failure = "could not withdraw the deploy record before 'uv sync --locked': $($_.Exception.Message)" }
+        }
+    }
     if (-not $failure -and $null -ne $depsHash -and ($needRecord -or $depsHash -ne (Get-RecordedDepsHash -Path $StatePath))) {
         $sync = Invoke-Uv @('sync', '--locked')
         if ($sync.Code -ne 0) { $failure = "'uv sync --locked' failed (exit $($sync.Code)): $($sync.Output)" }
@@ -338,7 +358,8 @@ if ($needGit -or $needDeps -or $needRecord) {
         # Gate PR-b r1 #7: a deps record that cannot be written fails, the deploy SHA not recorded.
         try { Save-DepsHash -Path $StatePath -Hash $depsHash }
         catch {
-            Write-Result @{ status = 'failed'; branch = $branch
+            # Gate #791 r1 #2: every failure of this step carries deps_hash, for the alert dedup key.
+            Write-Result @{ status = 'failed'; branch = $branch; deps_hash = $depsHash
                 reason = "checked $head but could not record the deps hash: $($_.Exception.Message) - the deploy SHA is not recorded" }
         }
     }
@@ -348,7 +369,9 @@ if ($needGit -or $needDeps -or $needRecord) {
     try { $recorded = [bool](Save-DeployedSha -Layout $layout -Head $head -Target $target) }
     catch { $recordError = "$($_.Exception.Message)" }
     if (-not $recorded) {
-        Write-Result @{ status = 'failed'; branch = $branch; reason = "checked $head but could not record it as deployed: $recordError" }
+        $result = @{ status = 'failed'; branch = $branch; reason = "checked $head but could not record it as deployed: $recordError" }
+        if ($null -ne $depsHash) { $result.deps_hash = $depsHash }
+        Write-Result $result
     }
     $gitResult.synced_deps = $syncedDeps
     $gitResult.recorded_sha = $true

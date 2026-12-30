@@ -43,21 +43,18 @@ function Invoke-Fixture-Git {
     return (($out | ForEach-Object { "$_" }) -join "`n").Trim()
 }
 
-# Runs the script under test inside $work and returns its parsed JSON verdict (plus .exit_code).
+# Runs the script under test inside $work and returns its parsed JSON verdict.
 # -StatePath, -DataDir, -Uv, -MutexName and -ProcessListPath are always passed: every record lands
 # in the fixture, never in the host's data root; uv is a stub; the lock is the test's own; and the
 # process list is the fixture's, so this host's real Python processes never decide a check.
 function Get-SyncVerdict {
-    param([string]$WorkDir, [string[]]$Extra = @())
+    param([string]$WorkDir)
     $raw = & pwsh -NoProfile -File (Join-Path $WorkDir "deploy/sync-repo.ps1") `
         -StatePath $script:venvStatePath -Uv $script:uvStub -DataDir $script:dataDir `
-        -MutexName $script:mutexName -ProcessListPath $script:procList -LockTimeoutMs 2000 @Extra 2>&1
-    $code = $LASTEXITCODE
+        -MutexName $script:mutexName -ProcessListPath $script:procList -LockTimeoutMs 2000 2>&1
     $json = $raw | ForEach-Object { "$_" } | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1
     if (-not $json) { throw "sync-repo.ps1 produced no JSON. Output: $(($raw | ForEach-Object { "$_" }) -join ' / ')" }
-    $v = $json | ConvertFrom-Json
-    $v | Add-Member -NotePropertyName exit_code -NotePropertyValue $code -Force
-    return $v
+    return ($json | ConvertFrom-Json)
 }
 
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ("mindwire-syncrepo-" + [guid]::NewGuid().ToString('N'))
@@ -74,11 +71,9 @@ $deployedPath = Join-Path $script:dataDir "state/deployed-sha.json"
 
 # The uv stub: logs each call's argument list as one line and exits with STUB_UV_SYNC_EXIT, printing
 # a per-call-varying message on failure (so the dedup-key check proves the key ignores uv's text).
-# STUB_UV_SLEEP keeps it running, for the killed-parent tests.
 function Reset-UvStub {
-    param([int]$SyncExit = 0, [int]$Sleep = 0)
+    param([int]$SyncExit = 0)
     $env:STUB_UV_SYNC_EXIT = "$SyncExit"
-    $env:STUB_UV_SLEEP = "$Sleep"
     if (Test-Path -LiteralPath $script:uvLog) { Remove-Item -LiteralPath $script:uvLog -Force }
 }
 function Get-UvCalls {
@@ -124,7 +119,9 @@ try {
     $null = Invoke-Fixture-Git $origin @('init', '--quiet', '-b', 'main')
     Write-Utf8 (Join-Path $origin ".gitignore") ".venv/`n__pycache__/`n"
     Write-Utf8 (Join-Path $origin "src/spirrow_mindwire/__init__.py") ""
-    Write-Utf8 (Join-Path $origin "src/spirrow_mindwire/loop_runner.py") "OK = 1`n"
+    # Gate #791 r1 #4: importing loop_runner appends a line to $env:FIXTURE_IMPORT_LOG (when set), so a
+    # test can see whether the import check ran.
+    Write-Utf8 (Join-Path $origin "src/spirrow_mindwire/loop_runner.py") "import os`n_p = os.environ.get('FIXTURE_IMPORT_LOG')`nif _p:`n    open(_p, 'a').write('loop_runner\n')`nOK = 1`n"
     Write-Utf8 (Join-Path $origin "src/spirrow_mindwire/decision_request/__init__.py") ""
     Write-Utf8 (Join-Path $origin "src/spirrow_mindwire/decision_request/cli.py") "OK = 1`n"
     Set-Content -LiteralPath (Join-Path $origin "file.txt") -Value "one" -Encoding utf8
@@ -135,7 +132,6 @@ try {
 
     Set-Content -LiteralPath $script:uvStub -Encoding utf8 -Value @'
 Add-Content -LiteralPath $env:STUB_UV_LOG -Value ($args -join ' ') -Encoding utf8
-if ([int]$env:STUB_UV_SLEEP -gt 0) { Start-Sleep -Seconds ([int]$env:STUB_UV_SLEEP) }
 $code = [int]$env:STUB_UV_SYNC_EXIT
 if ($code -ne 0) { Write-Output "stub uv failure $([guid]::NewGuid())" }
 exit $code
@@ -271,7 +267,11 @@ exit $code
     Add-Content -LiteralPath (Join-Path $origin "pyproject.toml") -Value "version = '2'" -Encoding utf8
     $null = Invoke-Fixture-Git $origin @('commit', '--quiet', '-a', '-m', 'pyproject only')
     Reset-UvStub
+    $importLog = Join-Path $root 'import-evidence.log'
+    $env:FIXTURE_IMPORT_LOG = $importLog
     $v = Get-SyncVerdict $work
+    $env:FIXTURE_IMPORT_LOG = $null
+    Check "pyproject.toml-only change -> the import check ran (import evidence written)" $true (Test-Path -LiteralPath $importLog)
     Check "pyproject.toml-only change -> synced" $true $v.synced_deps
     Check "pyproject.toml-only change -> uv sync --locked ran" 'sync --locked' (Get-UvCalls)[0]
     Check "pyproject.toml-only change -> new hash recorded" (Get-ExpectedDepsHash $work) (Get-RecordedHash)
@@ -282,13 +282,17 @@ exit $code
     $hashBefore = Get-RecordedHash
     $shaBefore = Get-RecordedSha
     Reset-UvStub -SyncExit 2
+    if (Test-Path -LiteralPath $importLog) { Remove-Item -LiteralPath $importLog -Force }
+    $env:FIXTURE_IMPORT_LOG = $importLog
     $v1 = Get-SyncVerdict $work
+    $env:FIXTURE_IMPORT_LOG = $null
     Check "lock mismatch -> failed" 'failed' $v1.status
     Check "lock mismatch -> deps_hash reported" (Get-ExpectedDepsHash $work) $v1.deps_hash
     Check "lock mismatch -> record untouched" $hashBefore (Get-RecordedHash)
     Check "lock mismatch -> deploy SHA untouched" $shaBefore (Get-RecordedSha)
     Check "lock mismatch -> no marker written" $false (Test-Marker)
-    Check "lock mismatch -> no import check after a failed sync" 1 (Get-UvCalls).Count
+    Check "lock mismatch -> only the failed uv sync ran" 1 (Get-UvCalls).Count
+    Check "lock mismatch -> no import check after a failed sync (no import evidence)" $false (Test-Path -LiteralPath $importLog)
     CheckTrue "lock mismatch after a pull -> reason says pulled, and names --locked" `
         ($v1.reason.StartsWith('pulled, but') -and $v1.reason.Contains('--locked')) $v1.reason
     Check "lock mismatch -> the tracked uv.lock was not rewritten (worktree clean)" '' `
@@ -320,6 +324,44 @@ exit $code
     $v = Get-SyncVerdict $work
     Check "r11: record matches afterwards -> current, uv not called" 'current|0' ("$($v.status)|$((Get-UvCalls).Count)")
 
+    Write-Host "sync-repo - a same-HEAD sync withdraws the matching record first (gate #791 r1 #1)"
+    # HEAD and the record both B, venv-sync.json missing: uv sync runs. If it fails, B must no longer
+    # be authorized; a later passing run records B again.
+    $headB = Invoke-Fixture-Git $work @('rev-parse', 'HEAD')
+    $savedDeps = Get-Content -LiteralPath $script:venvStatePath -Raw
+    Remove-Item -LiteralPath $script:venvStatePath -Force
+    Reset-UvStub -SyncExit 2
+    $v = Get-SyncVerdict $work
+    Check "same-HEAD failed sync -> failed" 'failed' $v.status
+    Check "same-HEAD failed sync -> uv sync --locked ran" 'sync --locked' (Get-UvCalls)[0]
+    Check "same-HEAD failed sync -> record withdrawn" $null (Get-RecordedSha)
+    Check "same-HEAD failed sync -> deps_hash reported" (Get-ExpectedDepsHash $work) $v.deps_hash
+    $layoutT = Get-DaemonLayout -CheckoutRoot $work -DataDir $script:dataDir
+    Check "same-HEAD failed sync -> Get-DeployedSha gives nothing (launch refused)" $null (Get-DeployedSha -Layout $layoutT)
+    Reset-UvStub
+    $v = Get-SyncVerdict $work
+    Check "same-HEAD sync passes -> current" 'current' $v.status
+    Check "same-HEAD sync passes -> record is B again" $headB (Get-RecordedSha)
+
+    Write-Host "sync-repo - a deps record that cannot be written fails and records no new SHA (gate #791 r1 #2/#3)"
+    # The record names the previous commit A, so the pending ff to B is a new deployment (no withdrawal).
+    $null = Invoke-Fixture-Git $work @('reset', '--quiet', '--hard', 'HEAD~1')
+    $shaKept = Invoke-Fixture-Git $work @('rev-parse', 'HEAD')
+    Write-Utf8 $deployedPath (@{ deployed_sha = $shaKept } | ConvertTo-Json -Compress)
+    Remove-Item -LiteralPath $script:venvStatePath -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $script:venvStatePath -Force | Out-Null
+    Reset-UvStub
+    $v = Get-SyncVerdict $work
+    Check "deps record fails -> failed" 'failed' $v.status
+    CheckTrue "deps record fails -> reason names the deps hash" ("$($v.reason)" -match 'could not record the deps hash') $v.reason
+    Check "deps record fails -> deps_hash reported (dedup key)" (Get-ExpectedDepsHash $work) $v.deps_hash
+    Check "deps record fails -> deploy SHA unchanged" $shaKept (Get-RecordedSha)
+    Remove-Item -LiteralPath $script:venvStatePath -Recurse -Force
+    Reset-UvStub
+    $v = Get-SyncVerdict $work
+    Check "deps record writable again -> current" 'current' $v.status
+    Check "deps record writable again -> deploy SHA is HEAD" (Invoke-Fixture-Git $work @('rev-parse', 'HEAD')) (Get-RecordedSha)
+
     Write-Host "sync-repo - success is reported only once the deploy SHA is recorded (gate r1 #2, PR-b)"
     # A directory where deployed-sha.json belongs makes the atomic record write throw. The ff to the
     # captured target still happens, but the run must fail and not report success.
@@ -331,6 +373,7 @@ exit $code
     $v = Get-SyncVerdict $work
     Check "record fails -> failed, not updated" 'failed' $v.status
     CheckTrue "record fails -> reason names the record" ("$($v.reason)" -match 'could not record')
+    Check "record fails -> deps_hash reported (gate #791 r1 #2)" (Get-ExpectedDepsHash $work) $v.deps_hash
     Check "record fails -> HEAD is the captured target (ff to the SHA, not a moving ref)" $tgt (Invoke-Fixture-Git $work @('rev-parse', 'HEAD'))
     Remove-Item -LiteralPath $deployedPath -Recurse -Force
     $v = Get-SyncVerdict $work
