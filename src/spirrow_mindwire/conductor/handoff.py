@@ -1747,6 +1747,21 @@ def _resolve_terminal(
     return Handoff(HandoffKind.NONE, token=token, stop_line=terminal)
 
 
+def pr_review_target(body: str) -> str | None:
+    """The PR slug of ``body``'s last ``NEXT: pr-review <ref>``, or ``None``.
+
+    ``None`` when the last ``NEXT:`` is not the PR-gate sentinel, or its operand is not a PR ref
+    :func:`~spirrow_mindwire.github.client.parse_pr_ref` recognises. The same parse
+    :func:`_resolve_body` makes (T-advisory-approve-relay-not-resumable PR-2: R6 and the resume
+    match the nomination's PR on its full ``owner/repo#number``).
+    """
+    resolved = _resolve_body(body, {})
+    if resolved.kind is not HandoffKind.PR_REVIEW or not resolved.token:
+        return None
+    ref = parse_pr_ref(resolved.token)
+    return ref.slug if ref is not None else None
+
+
 def _resolve_body(body: str, roster: Mapping[str, Role]) -> Handoff:
     """The body-only resolution — the pre-Layer-3 path, factored out for reuse by the lint."""
     raw = _last_next_raw(body)
@@ -2660,6 +2675,7 @@ __all__ = [
     "operator_refused_after_cutoff",
     "parse_next_token",
     "posted_at_of",
+    "pr_review_target",
     "refused_by_terminal_form",
     "resolve_handoff",
     "resolve_head_handoff",

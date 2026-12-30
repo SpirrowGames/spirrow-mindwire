@@ -134,7 +134,9 @@ def with_repo_read_rules(base: Sequence[ChatMessage]) -> list[ChatMessage]:
 
 
 # Variables that make git pick a repository other than the one found from the working
-# directory (the set ``git rev-parse --local-env-vars`` lists, plus discovery controls).
+# directory: a selected subset of the repository-local variables ``git rev-parse
+# --local-env-vars`` lists (the config variables it also lists are left alone), plus the
+# discovery controls.
 _GIT_REPO_ENV = frozenset(
     {
         "GIT_DIR",
@@ -346,6 +348,8 @@ COMPLETION_MARKER = "<!-- mindwire:objections v1 -->"
 # own column-zero line. A PR review then has exactly one column-zero ``VERDICT:`` line and
 # nothing after it; a design review has only column-zero control lines (``TIER-C-CHECK:``,
 # ``NEXT:`` and the like). Blank lines between them are allowed; same-line suffixes are not.
+# A design review whose objections sit in a ``<details>`` block (the form the naysayer posts,
+# e.g. msg-11030) may close it with one column-zero ``</details>`` line after the closing fence.
 _FENCE_CLOSE = re.compile(r"[ \t]*\r?\n(?:[ \t]*\r?\n)*```[ \t]*")
 _PR_TAIL = re.compile(
     r"[ \t]*\r?\n(?:[ \t]*\r?\n)*VERDICT: (?:APPROVE|REQUEST_CHANGES)[ \t]*(?:\r?\n[ \t]*)*\Z"
@@ -356,6 +360,27 @@ _DESIGN_TAIL = re.compile(
 )
 
 
+_DETAILS_CLOSE = re.compile(r"[ \t]*\r?\n(?:[ \t]*\r?\n)*</details>[ \t]*(?=\r?\n|\Z)")
+_DETAILS_TAG = re.compile(r"^(</?)details>", re.MULTILINE)
+
+
+def _details_open_at(prefix: str) -> bool:
+    """True when a column-zero ``<details>`` opened in ``prefix`` is still unclosed at its end.
+    Column-zero ``<details>`` / ``</details>`` lines are walked in source order with a
+    nonnegative depth counter (a closer at depth 0 is ignored), so a closed inner block does not
+    hide an enclosing block that is still open. Pinned by
+    ``tests/test_attach_trial_script.py::test_design_review_details_close_is_strict`` (the
+    already-closed earlier block case) and ``::test_design_review_in_details_block_is_finished``
+    (the closed-inner, open-outer case)."""
+    depth = 0
+    for m in _DETAILS_TAG.finditer(prefix):
+        if m.group(1) == "<":
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+    return depth > 0
+
+
 _PREFIX_VERDICT = re.compile(r"^VERDICT:", re.MULTILINE)
 
 
@@ -363,10 +388,12 @@ def review_format_ok(content: str, kind: str) -> bool:
     """The terminal review format: the objections marker followed by a decodable JSON array
     (optionally fenced, the closing fence on its own line) and then, on the original suffix,
     exactly one column-zero ``VERDICT:`` line for a PR review (and none before the marker), or
-    only column-zero control lines for a design review.
+    only column-zero control lines for a design review (after one ``</details>`` line when the
+    fenced array sits in a ``<details>`` block opened before the marker and still open there).
     Pinned by ``tests/test_attach_trial_script.py::
     test_marker_without_terminal_format_is_incomplete``,
-    ``::test_design_review_with_malformed_suffix_is_incomplete`` and
+    ``::test_design_review_with_malformed_suffix_is_incomplete``,
+    ``::test_design_review_in_details_block_is_finished`` and
     ``::test_terminal_format_is_finished``."""
     idx = content.rfind(COMPLETION_MARKER)
     if idx < 0:
@@ -391,6 +418,10 @@ def review_format_ok(content: str, kind: str) -> bool:
             return False
         tail = tail[m.end() :]
     if kind == "design_review":
+        if fenced and _details_open_at(content[:idx]):
+            d = _DETAILS_CLOSE.match(tail)
+            if d is not None:
+                tail = tail[d.end() :]
         return _DESIGN_TAIL.match(tail) is not None
     # A PR review carries exactly one verdict, the one after the array (Obj-4-1): a column-zero
     # verdict line anywhere before the marker fails the format.
