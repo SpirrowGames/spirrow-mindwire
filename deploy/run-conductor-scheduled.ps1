@@ -1076,12 +1076,8 @@ function Invoke-BoundedUvProbe {
         $result.error = "invalid command line: $($_.Exception.Message)"
         return $result
     }
-    # Gate PR-b2 r1 #1: until the probes move to Start-DaemonPython (PR-c), a uv-launched probe
-    # honours the update marker the same way: an unfinished update (state/daemon-update.json, see
-    # deploy/sync-repo.ps1) means no `uv run` starts, so a probe can never sync or run a partially
-    # updated checkout. The wrapper sets $daemonLayout at the top of the script, before any probe;
-    # only a test that extracts this function alone has none, and is then not gated. Fake launchers
-    # (tests) are not uv and are unaffected. Pinned by tests/Test-BoundedProbe.ps1 ('update marker: ...').
+    # Gate PR-b2 r1 #1: until PR-c, a uv probe does not start while the update marker is present
+    # ($daemonLayout is set at the top of this script). Pinned by tests/Test-BoundedProbe.ps1 ('update marker: ...').
     if ((($commandLine[0] -split '[\\/]')[-1]) -imatch '^uv(\.exe)?$' -and $null -ne $daemonLayout -and $daemonLayout.MarkerPath) {
         if (Test-Path -LiteralPath $daemonLayout.MarkerPath) {
             $result.error = "probe not started [update-marker-present]: an earlier update did not finish ($($daemonLayout.MarkerPath)); see `"Update marker recovery`" in deploy/DaemonPython.ps1"
@@ -6408,8 +6404,7 @@ $ReferBackTickTimeoutSeconds = 60
 # one bound over the run and its streams. With an explicit -Launcher it runs through
 # Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3); tests/Test-DecisionComposerWiring.ps1
 # ('refer-back tick adapter: ...') runs that path with a fake launcher for a hung child, malformed
-# output and a valid summary, and ('refer-back tick default: ...') runs the default branch with a
-# stubbed Invoke-DaemonPythonBounded for the same cases plus a refused start (gate PR-b2 r1 #6).
+# output and a valid summary; ('refer-back tick default: ...') stubs Invoke-DaemonPythonBounded.
 function Invoke-ReferBackTickCli {
     param(
         [string]$StateDir,
@@ -6423,9 +6418,7 @@ function Invoke-ReferBackTickCli {
     )
     $tickArgs = @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
     if ($Launcher.Count -gt 0) {
-        # Inline on purpose: tests/test_bounded_probe_cli_contract.py reads each Invoke-BoundedUvProbe
-        # call's literal -Arguments. The default branch's $tickArgs is pinned element for element by
-        # tests/Test-DecisionComposerWiring.ps1 ('refer-back tick default: arguments forwarded').
+        # Inline: tests/test_bounded_probe_cli_contract.py reads the literal -Arguments.
         $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
             -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
     }
@@ -6435,7 +6428,6 @@ function Invoke-ReferBackTickCli {
         $p = @{ ok = $d.ok; timedOut = $d.timedOut; code = $d.code; stdout = $d.stdout; stderr = $d.stderr; error = $d.error }
     }
     if (-not $p.ok) {
-        # Gate PR-b2 r1 #6: a refused daemon start keeps its reason (Invoke-DaemonPythonBounded's error).
         $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } elseif ($p.error) { "$($p.error)" } else { 'not run to completion' }
         return @{ ok = $false; exitCode = $p.code; summary = $null; error = $why }
     }

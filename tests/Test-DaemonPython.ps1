@@ -588,8 +588,7 @@ try {
     $c = Invoke-ConductorBounded -FilePath 'unused' -Arguments @('-c', 'import time; time.sleep(60)') -HardBudgetSeconds 3 -TempDirectory $tmpC -DaemonLayout $layout -DaemonStartOptions $copts -DaemonTreeStopper $fakeStop
     Check "conductor: budget kill, unconfirmed -> exit 7, not confirmed" "$ConductorKillUnconfirmedExitCode|True|False" "$($c.code)|$($c.killed)|$($c.confirmed)"
     CheckTrue "conductor: unconfirmed -> run_kill_unconfirmed line names the survivor" ((@($c.lines) -join "`n") -like '*conductor.run_kill_unconfirmed*survivors=99999*') (@($c.lines) -join ' | ')
-    # Gate PR-b2 r1 #2: the stopper confirms the kill, but a descendant it never saw still holds the
-    # output pipe. The kill event is kept; cleanup is reported unconfirmed (exit 7), never exit 6.
+    # Gate PR-b2 r1 #2: confirmed kill, but an unseen descendant holds the pipe -> exit 7.
     $escPid = Join-Path $root 'escaped-child.pid'
     $escCode = 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); open(sys.argv[1], "w").write(str(c.pid)); time.sleep(60)'
     $rootOnlyStop = { param($p, $g) try { $p.Kill($false) } catch { }; $null = $p.WaitForExit(5000); return @{ confirmed = $true; survivors = @(); listed = $true } }

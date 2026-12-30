@@ -232,8 +232,7 @@ function Test-ReadyAndImport {
 }
 
 # $null when nothing daemon-owned is alive and the list was readable; else the reason.
-# Gate PR-b2 r1 #5: remove the update marker and confirm it is gone. Returns $null on success, or
-# the reason it could not be removed (a terminating delete error is caught, never escapes the verdict).
+# Gate PR-b2 r1 #5: remove the marker and confirm it is gone; $null, or why not (never throws).
 function Remove-UpdateMarkerChecked {
     try { Clear-DaemonUpdateMarker -Layout $layout }
     catch { return "the update marker could not be removed: $($_.Exception.Message) - it is kept" }
@@ -350,8 +349,7 @@ if (-not $fetch.Ok) {
 }
 
 $before = (Invoke-Git @('rev-parse', 'HEAD')).Output
-# Gate PR-b2 r1 #4: the full ref name, so a local tag named origin/main can never be the target;
-# the captured SHA is validated and used for the ancestry check and the merge alike.
+# Gate PR-b2 r1 #4: the full ref (never a tag named origin/main), validated, used for ancestry and merge.
 $targetR = Invoke-Git @('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main')
 if (-not $targetR.Ok -or -not (Test-DaemonSha $targetR.Output)) {
     Write-Result @{ status = "failed"; branch = $branch; reason = "cannot resolve refs/remotes/origin/main to a 40-hex SHA: $(Get-OneLine $targetR.Output)" }

@@ -129,8 +129,7 @@ function Invoke-KilledMidSync {
     $argList = @('-NoProfile', '-File', (Join-Path $work 'deploy/sync-repo.ps1'), '-StatePath', $script:venvStatePath,
         '-Uv', $script:uvStub, '-DataDir', $script:dataDir, '-MutexName', $script:mutexName,
         '-ProcessListPath', $script:procList, '-LockTimeoutMs', '2000') + $Extra
-    # Gate PR-b2 r1 #7: ProcessStartInfo.ArgumentList keeps each argument's boundary, so a temp root
-    # with spaces (C:\Users\Jane Doe\...) is passed intact; Start-Process -ArgumentList would join it.
+    # Gate PR-b2 r1 #7: ArgumentList keeps boundaries for temp paths with spaces.
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = (Get-Process -Id $PID).Path
     foreach ($a in $argList) { $psi.ArgumentList.Add([string]$a) }
