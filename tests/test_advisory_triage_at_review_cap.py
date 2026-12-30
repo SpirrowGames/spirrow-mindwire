@@ -97,16 +97,15 @@ async def test_shadow_is_not_at_cap(codex_backend: list[str]) -> None:  # noqa: 
     assert outcome.at_review_cap is False
 
 
-async def test_cap_one_with_a_truly_empty_review_list_is_not_at_cap(
+async def test_cap_one_with_a_truly_empty_review_list_is_at_cap(
     codex_backend: list[str],  # noqa: F811
 ) -> None:
-    # Cap 1: a genuinely first review reads the same as a failed read (Einstein msg-15081 Obj-1-1),
-    # so the pre-cap text is kept.
+    # Cap 1: the verdict judged now is round 1, so it is the cap round (PR #786 gate round 1).
     outcome = await _content_driver(_GitHub(), cap=1, prior_verdicts=0).review(
         _pr(), post_critique=_post
     )
     assert outcome.verdict is ReviewEvent.APPROVE
-    assert outcome.at_review_cap is False
+    assert outcome.at_review_cap is True
 
 
 class _UnreadableReviewsGitHub(_GitHub):
@@ -121,20 +120,32 @@ class _UnreadableReviewsGitHub(_GitHub):
         return []  # the PR really has prior verdicts; the read failed and came back empty
 
 
-async def test_cap_one_with_an_unreadable_review_list_is_not_at_cap(
-    codex_backend: list[str],  # noqa: F811
-) -> None:
+async def _unreadable_review(cap: int):  # type: ignore[no-untyped-def]
     gh = _UnreadableReviewsGitHub()
     driver = NaysayerPrReviewDriver(
         lexora=_Lexora("fine\n\nVERDICT: APPROVE"),
         github=gh,  # type: ignore[arg-type]
-        max_review_rounds=1,
+        max_review_rounds=cap,
         review_login=GATE,
     )
     outcome = await driver.review(_pr(), post_critique=_post)
     assert gh.reads == 1
     assert outcome.verdict is ReviewEvent.APPROVE
-    assert outcome.at_review_cap is False
+    return outcome
+
+
+async def test_cap_one_with_an_unreadable_review_list_is_at_cap(
+    codex_backend: list[str],  # noqa: F811
+) -> None:
+    # A failed read can only under-count; at cap 1 the current verdict alone reaches the cap.
+    assert (await _unreadable_review(1)).at_review_cap is True
+
+
+async def test_cap_two_with_an_unreadable_review_list_is_not_at_cap(
+    codex_backend: list[str],  # noqa: F811
+) -> None:
+    # Cap above 1: the under-count keeps the pre-cap text (msg-15044: undeterminable -> current).
+    assert (await _unreadable_review(2)).at_review_cap is False
 
 
 async def test_final_check_fresh_approve_is_at_cap_and_its_restore_is_not(
@@ -226,5 +237,6 @@ def test_cap_instruction_is_inert_to_relay_readers() -> None:
     assert parse_objections(instr).status is ObjectionParse.MISSING
     assert _SENTINEL not in instr
     assert "NEXT: pr-review" in instr
-    # It never asks for a push: the pre-cap "直して push する" sentence is absent.
+    # It forbids the push outright, and the pre-cap "直して push する" sentence is absent.
+    assert "この PR にはもう push しないこと" in instr
     assert "直して push する" not in instr

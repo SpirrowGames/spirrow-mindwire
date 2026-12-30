@@ -3381,12 +3381,14 @@ class NaysayerPrReviewDriver:
             would_cap=would_cap,
             adr_pointer_selection=pass2_selection,
             base_ref=base_ref,
-            # ``verdict_rounds >= 1``: an unreadable review list reads as empty, so only a list
-            # that carried a prior verdict proves the count (Einstein msg-15081 Obj-1-1).
+            # An unreadable review list reads as empty, which can only under-count: with a cap
+            # above 1 that keeps the pre-cap text (tests/test_advisory_triage_at_review_cap.py::
+            # test_cap_two_with_an_unreadable_review_list_is_not_at_cap). With cap 1 the verdict
+            # judged now is itself round 1, so it is at the cap whatever the list read
+            # (::test_cap_one_with_an_unreadable_review_list_is_at_cap; PR #786 gate round 1).
             at_review_cap=(
                 self._max_review_rounds > 0
                 and not self._shadow
-                and verdict_rounds >= 1
                 and verdict_rounds + 1 >= self._max_review_rounds
             ),
         )
