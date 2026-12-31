@@ -1,16 +1,25 @@
-"""D-3f eval-set manifest: resolve hash-only entries to eval items from chatroom bodies.
+"""D-3f eval-set manifest: a public hash-only file joined to a private file by ``sha256``.
 
-Spec: thread T-question-etiquette-obligations-and-jev — msg-15040 (only ``msg_id``, the
-classification and hashes live in the repo), Bohr msg-15233 (locate by body hash, then check
-``msg_id``), msg-15295 step 3 and msg-15399 Turn A (placeholder numbers normalised to
-``<TYPE_n>`` with the type kept, ``span`` offsets on the normalised body, run-time count of
-positives equal to the ``n`` fixed at selection), Einstein msg-15234 advisories 1-2 and
-msg-15400 advisory 4.
+Spec: thread T-question-etiquette-obligations-and-jev — Takahito msg-15040 (only msg-id, the
+classification and sha256 in the public repo; derived negatives stay outside it), Bohr
+msg-15224 design 1-3, msg-15227 (``sha256`` is the only key, ``msg_id`` is a label, duplicate
+keys stop the run, a derived item's ``msg_id`` equals its source's), msg-15228 (the single §4
+verbatim ``both`` item carries ``msg_id: null`` and ``derived_from: null``), msg-15295 /
+msg-15399 Turn A (placeholder numbers normalised to ``<TYPE_n>``, ``span`` on the normalised
+body, locate by body hash then check ``msg_id``) and msg-15575 step R; Einstein msg-15234
+advisories 1-2, msg-15400 advisory 4 and the msg-15575-round advisories 1-2.
 
-The manifest holds no chat text. Bodies are fetched at run time through ``fetch_thread``
-(the caller passes the same reader the casebook uses); this module only hashes and slices.
-The casebook's own ``checked_body`` hash rule is not touched: the manifest computes its own
-hash over the normalised body.
+Public file (``eval/etiquette/manifest.jsonl``): each line is exactly
+``{msg_id, group, sha256}``.
+
+Private file (``<data_dir>/eval/etiquette/private.jsonl``), keyed by the public ``sha256``:
+
+- ``conforms``: ``{sha256, project, thread, span, ask_sha256}``; the public ``sha256`` is that of
+  the whole normalised body, fetched read-only at run time.
+- derived: ``{sha256, derived_from, ask}``; the public ``sha256`` is that of ``ask``.
+
+This module only hashes, joins and slices. It writes nothing; the caller stores the two
+file hashes it returns in the pass record.
 """
 
 from __future__ import annotations
@@ -30,6 +39,10 @@ _PLACEHOLDER = re.compile(r"<([A-Z][A-Z0-9_]*?)_\d+>")
 FetchThread = Callable[[str, str], Sequence[Mapping[str, Any]]]
 """``(project, thread_id) -> messages``; each message carries ``id`` and ``content``."""
 
+_PUBLIC_KEYS = frozenset({"msg_id", "group", "sha256"})
+_CONFORMS_KEYS = frozenset({"sha256", "project", "thread", "span", "ask_sha256"})
+_DERIVED_KEYS = frozenset({"sha256", "derived_from", "ask"})
+
 
 def normalise_placeholders(text: str) -> str:
     """Replace only the number of each placeholder token: ``<IP_9>`` -> ``<IP_n>``.
@@ -41,111 +54,278 @@ def normalise_placeholders(text: str) -> str:
     return _PLACEHOLDER.sub(lambda m: f"<{m.group(1)}_n>", text)
 
 
-def _sha256(text: str) -> str:
+def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-@dataclass(frozen=True)
-class ManifestEntry:
-    item_id: str
-    group: EvalGroup
-    project: str
-    thread_id: str
-    msg_id: str
-    body_sha256: str
-    span: tuple[int, int]
-    ask_sha256: str
 
 
 class ManifestError(EvalSetError):
     pass
 
 
-def parse_manifest(raw: str) -> list[ManifestEntry]:
-    entries: list[ManifestEntry] = []
+@dataclass(frozen=True)
+class PublicEntry:
+    msg_id: str | None
+    group: EvalGroup
+    sha256: str
+
+
+@dataclass(frozen=True)
+class PrivateConforms:
+    sha256: str
+    project: str
+    thread: str
+    span: tuple[int, int]
+    ask_sha256: str
+
+
+@dataclass(frozen=True)
+class PrivateDerived:
+    sha256: str
+    derived_from: str | None
+    ask: str
+
+
+PrivateEntry = PrivateConforms | PrivateDerived
+
+
+@dataclass(frozen=True)
+class LoadedManifest:
+    items: list[EvalItem]
+    eval_set_sha256: str
+    """sha256 of the public file's bytes."""
+    private_sha256: str
+    """sha256 of the private file's bytes (msg-15224 design 3)."""
+
+
+def _lines(raw: str, what: str) -> list[tuple[int, dict[str, Any]]]:
+    out: list[tuple[int, dict[str, Any]]] = []
     for n, line in enumerate(raw.splitlines(), start=1):
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
-            start, end = obj["span"]
-            entry = ManifestEntry(
-                item_id=str(obj["id"]),
-                group=EvalGroup(obj["group"]),
-                project=str(obj["project"]),
-                thread_id=str(obj["thread_id"]),
-                msg_id=str(obj["msg_id"]),
-                body_sha256=str(obj["body_sha256"]),
-                span=(int(start), int(end)),
-                ask_sha256=str(obj["ask_sha256"]),
-            )
-        except (ValueError, KeyError, TypeError) as exc:
-            raise ManifestError(f"line {n}: {exc}") from exc
-        if not 0 <= entry.span[0] < entry.span[1]:
-            raise ManifestError(f"line {n}: bad span {entry.span}")
-        entries.append(entry)
-    ids = [e.item_id for e in entries]
-    if len(set(ids)) != len(ids):
-        raise ManifestError("duplicate id")
+        except ValueError as exc:
+            raise ManifestError(f"{what} line {n}: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ManifestError(f"{what} line {n}: not an object")
+        out.append((n, obj))
+    return out
+
+
+def _no_duplicate(keys: list[str], what: str) -> None:
+    if len(set(keys)) != len(keys):
+        raise ManifestError(f"{what}: duplicate sha256")
+
+
+def parse_public(raw: str) -> list[PublicEntry]:
+    """Parse the public file; any key other than ``msg_id``/``group``/``sha256`` is refused.
+
+    Pinned by ``tests/test_etiquette_manifest.py::test_public_extra_key_is_refused`` and
+    ``::test_duplicate_public_key_is_refused``.
+    """
+    entries: list[PublicEntry] = []
+    for n, obj in _lines(raw, "public"):
+        if set(obj) != _PUBLIC_KEYS:
+            raise ManifestError(f"public line {n}: keys {sorted(obj)} != {sorted(_PUBLIC_KEYS)}")
+        msg_id = obj["msg_id"]
+        if msg_id is not None and not isinstance(msg_id, str):
+            raise ManifestError(f"public line {n}: msg_id must be a string or null")
+        try:
+            group = EvalGroup(obj["group"])
+        except ValueError as exc:
+            raise ManifestError(f"public line {n}: {exc}") from exc
+        if not isinstance(obj["sha256"], str):
+            raise ManifestError(f"public line {n}: sha256 must be a string")
+        entries.append(PublicEntry(msg_id, group, obj["sha256"]))
+    _no_duplicate([e.sha256 for e in entries], "public")
     return entries
 
 
-def _resolve_one(entry: ManifestEntry, messages: Sequence[Mapping[str, Any]]) -> str:
+def parse_private(raw: str) -> dict[str, PrivateEntry]:
+    """Parse the private file; each line is exactly the conforms or the derived key set.
+
+    Pinned by ``tests/test_etiquette_manifest.py::test_duplicate_private_key_is_refused`` and
+    ``::test_private_unknown_shape_is_refused``.
+    """
+    entries: list[PrivateEntry] = []
+    for n, obj in _lines(raw, "private"):
+        keys = set(obj)
+        try:
+            if keys == _CONFORMS_KEYS:
+                start, end = obj["span"]
+                entry: PrivateEntry = PrivateConforms(
+                    sha256=str(obj["sha256"]),
+                    project=str(obj["project"]),
+                    thread=str(obj["thread"]),
+                    span=(int(start), int(end)),
+                    ask_sha256=str(obj["ask_sha256"]),
+                )
+                if not 0 <= start < end:
+                    raise ManifestError(f"private line {n}: bad span {(start, end)}")
+            elif keys == _DERIVED_KEYS:
+                derived_from = obj["derived_from"]
+                if derived_from is not None and not isinstance(derived_from, str):
+                    raise ManifestError(f"private line {n}: derived_from must be string or null")
+                if not isinstance(obj["ask"], str) or not obj["ask"].strip():
+                    raise ManifestError(f"private line {n}: ask must be a non-empty string")
+                entry = PrivateDerived(str(obj["sha256"]), derived_from, obj["ask"])
+            else:
+                raise ManifestError(f"private line {n}: unknown key set {sorted(keys)}")
+        except (ValueError, TypeError) as exc:
+            if isinstance(exc, ManifestError):
+                raise
+            raise ManifestError(f"private line {n}: {exc}") from exc
+        entries.append(entry)
+    _no_duplicate([e.sha256 for e in entries], "private")
+    return {e.sha256: e for e in entries}
+
+
+def _resolve_conforms(
+    pub: PublicEntry, priv: PrivateConforms, messages: Sequence[Mapping[str, Any]]
+) -> str:
+    key = pub.sha256[:12]
     found = [
         m
         for m in messages
         if isinstance(m.get("content"), str)
-        and _sha256(normalise_placeholders(m["content"])) == entry.body_sha256
+        and sha256_text(normalise_placeholders(m["content"])) == pub.sha256
     ]
     if not found:
-        raise ManifestError(f"{entry.item_id}: no message with the manifest body hash")
-    if all(str(m.get("id")) != entry.msg_id for m in found):
-        raise ManifestError(f"{entry.item_id}: body hash found, but not under {entry.msg_id}")
-    body = normalise_placeholders(
-        next(m for m in found if str(m.get("id")) == entry.msg_id)["content"]
-    )
-    start, end = entry.span
+        raise ManifestError(f"{key}: no message with the manifest body hash")
+    match = [m for m in found if str(m.get("id")) == pub.msg_id]
+    if not match:
+        raise ManifestError(f"{key}: body hash found, but not under {pub.msg_id}")
+    body = normalise_placeholders(match[0]["content"])
+    start, end = priv.span
     if end > len(body):
-        raise ManifestError(f"{entry.item_id}: span beyond the body")
+        raise ManifestError(f"{key}: span beyond the body")
     excerpt = body[start:end]
-    if _sha256(excerpt) != entry.ask_sha256:
-        raise ManifestError(f"{entry.item_id}: ask_sha256 mismatch")
+    if sha256_text(excerpt) != priv.ask_sha256:
+        raise ManifestError(f"{key}: ask_sha256 mismatch")
     if _PLACEHOLDER.search(excerpt) or "_n>" in excerpt:
-        raise ManifestError(f"{entry.item_id}: placeholder inside the judged excerpt")
+        raise ManifestError(f"{key}: placeholder inside the judged excerpt")
     return excerpt
 
 
+def _check_derived(
+    pub: PublicEntry,
+    priv: PrivateDerived,
+    public: Mapping[str, PublicEntry],
+    section4_sha256: str,
+) -> bool:
+    """Check one derived item; return True when it is the §4 verbatim exception."""
+    key = pub.sha256[:12]
+    if sha256_text(priv.ask) != pub.sha256:
+        raise ManifestError(f"{key}: derived ask does not match its public sha256")
+    if _PLACEHOLDER.search(priv.ask):
+        raise ManifestError(f"{key}: placeholder inside the derived ask")
+    if pub.msg_id is None or priv.derived_from is None:
+        if pub.msg_id is not None or priv.derived_from is not None:
+            raise ManifestError(f"{key}: msg_id and derived_from must both be null or neither")
+        if pub.group is not EvalGroup.BOTH:
+            raise ManifestError(f"{key}: a sourceless item must be in group both")
+        if pub.sha256 != section4_sha256:
+            raise ManifestError(f"{key}: sourceless item is not the §4 verbatim example")
+        return True
+    source = public.get(priv.derived_from)
+    if source is None or source.group is not EvalGroup.CONFORMS:
+        raise ManifestError(f"{key}: derived_from does not point to a conforms item")
+    if source.msg_id != pub.msg_id:
+        raise ManifestError(f"{key}: msg_id {pub.msg_id} != its source's {source.msg_id}")
+    return False
+
+
 def resolve_manifest(
-    entries: Sequence[ManifestEntry],
+    public_entries: Sequence[PublicEntry],
+    private: Mapping[str, PrivateEntry],
     fetch_thread: FetchThread,
     *,
+    section4_sha256: str,
     group_sizes: Mapping[EvalGroup, int] = GROUP_SIZES,
 ) -> list[EvalItem]:
-    """Resolve every entry or refuse the whole set (fail-closed, no partial set).
+    """Join and resolve every entry, or refuse the whole set (fail-closed, no partial set).
 
-    Each message is located by its normalised body hash, then its ``msg_id`` is checked and
-    the excerpt checked against ``ask_sha256``. The group counts must equal ``group_sizes``;
-    a short positive load is refused, never rescaled. Pinned by
-    ``tests/test_etiquette_manifest.py::test_short_positive_load_fails`` and
-    ``::test_changed_excerpt_fails_at_ask_sha256``.
+    Refusals, each pinned in ``tests/test_etiquette_manifest.py``: group counts other than
+    ``group_sizes`` (``::test_short_positive_load_fails``, ``::test_short_violation_load_fails``);
+    differing key sets (``::test_key_sets_must_match``); a private shape that does not fit the
+    public group (``::test_private_shape_must_fit_group``); a source used twice in one group
+    (``::test_source_twice_in_one_group_is_refused``); and the §4 exception cases
+    (``::test_section4_*``). The item id is the public ``sha256``.
     """
     counts: dict[EvalGroup, int] = {}
-    for e in entries:
+    for e in public_entries:
         counts[e.group] = counts.get(e.group, 0) + 1
-    if counts != dict(group_sizes):
+    if counts != {g: n for g, n in group_sizes.items() if n}:
         raise ManifestError(f"group sizes {counts} != {dict(group_sizes)}")
+    _no_duplicate([e.sha256 for e in public_entries], "public")
+    public = {e.sha256: e for e in public_entries}
+    if set(public) != set(private):
+        raise ManifestError(
+            f"key sets differ: {len(set(public) - set(private))} public-only, "
+            f"{len(set(private) - set(public))} private-only"
+        )
     cache: dict[tuple[str, str], Sequence[Mapping[str, Any]]] = {}
+    sources: dict[EvalGroup, set[str]] = {}
+    section4 = 0
     items: list[EvalItem] = []
-    for e in entries:
-        key = (e.project, e.thread_id)
-        if key not in cache:
-            cache[key] = fetch_thread(*key)
-        items.append(EvalItem(e.item_id, e.group, _resolve_one(e, cache[key])))
+    for pub in public_entries:
+        priv = private[pub.sha256]
+        if pub.group is EvalGroup.CONFORMS:
+            if not isinstance(priv, PrivateConforms) or pub.msg_id is None:
+                raise ManifestError(f"{pub.sha256[:12]}: conforms needs a msg_id and a span")
+            loc = (priv.project, priv.thread)
+            if loc not in cache:
+                cache[loc] = fetch_thread(*loc)
+            ask = _resolve_conforms(pub, priv, cache[loc])
+        else:
+            if not isinstance(priv, PrivateDerived):
+                raise ManifestError(f"{pub.sha256[:12]}: derived group needs a derived entry")
+            if _check_derived(pub, priv, public, section4_sha256):
+                section4 += 1
+            else:
+                assert priv.derived_from is not None
+                used = sources.setdefault(pub.group, set())
+                if priv.derived_from in used:
+                    raise ManifestError(
+                        f"{pub.sha256[:12]}: source {priv.derived_from[:12]} used twice "
+                        f"in group {pub.group}"
+                    )
+                used.add(priv.derived_from)
+            ask = priv.ask
+        items.append(EvalItem(pub.sha256, pub.group, ask))
+    wanted = 1 if group_sizes.get(EvalGroup.BOTH, 0) else 0
+    if section4 != wanted:
+        raise ManifestError(f"§4 verbatim items: {section4}, expected {wanted}")
     return items
 
 
-def load_manifest(path: Path, fetch_thread: FetchThread) -> tuple[list[EvalItem], str]:
-    """Read a manifest file and resolve it; the returned hash is of the manifest bytes."""
-    raw = path.read_bytes()
-    items = resolve_manifest(parse_manifest(raw.decode("utf-8")), fetch_thread)
-    return items, hashlib.sha256(raw).hexdigest()
+def load_eval_manifest(
+    public_path: Path,
+    private_path: Path,
+    fetch_thread: FetchThread,
+    *,
+    section4_sha256: str,
+    group_sizes: Mapping[EvalGroup, int] = GROUP_SIZES,
+) -> LoadedManifest:
+    """Read both files and resolve them; a missing or unreadable file is a refusal.
+
+    Pinned by ``tests/test_etiquette_manifest.py::test_load_returns_both_file_hashes`` and
+    ``::test_missing_private_file_is_refused``.
+    """
+    try:
+        public_raw = public_path.read_bytes()
+        private_raw = private_path.read_bytes()
+    except OSError as exc:
+        raise ManifestError(f"manifest file unreadable: {exc}") from exc
+    items = resolve_manifest(
+        parse_public(public_raw.decode("utf-8")),
+        parse_private(private_raw.decode("utf-8")),
+        fetch_thread,
+        section4_sha256=section4_sha256,
+        group_sizes=group_sizes,
+    )
+    return LoadedManifest(
+        items,
+        hashlib.sha256(public_raw).hexdigest(),
+        hashlib.sha256(private_raw).hexdigest(),
+    )
