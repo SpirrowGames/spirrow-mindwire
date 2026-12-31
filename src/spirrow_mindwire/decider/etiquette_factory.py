@@ -107,6 +107,7 @@ class EtiquetteDepsFactory:
 
 
 ETIQUETTE_MAX_TOKENS = 512
+"""Reply budget for one etiquette check: one short JSON object (``SYSTEM_PROMPT``)."""
 
 ETIQUETTE_CLIENT_TIMEOUT_S = 40.0
 """The per-call HTTP limit of the stage's Lexora client (msg-12901 D-3c, kept by msg-12903 D-3c').
@@ -116,7 +117,6 @@ It is a per-request limit, not the stage's overall deadline (that is
 the client for :func:`lexora_infer` passes it as ``timeout_seconds``; the calibration CLI does
 (tests/test_etiquette_eval.py::test_cli_builds_the_client_with_the_stage_timeout).
 """
-"""Reply budget for one etiquette check: one short JSON object (``SYSTEM_PROMPT``)."""
 
 
 class _RawChat(Protocol):
