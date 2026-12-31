@@ -41,6 +41,30 @@ STAGE_DEADLINE_S = 45.0
 NOTIFY_TIMEOUT_S = 30.0
 """The notification task's own limit (msg-12903)."""
 
+
+class DeliverySignal(asyncio.Event):
+    """One hook call's delivery boundary, set once by the Conductor (#799 Obj-2-1).
+
+    :meth:`delivered` marks the question as acted on; :meth:`abort` marks a run that ended
+    (raised or cancelled) before it was. A waiting notification reads :attr:`aborted` once the
+    signal is set; there is no timeout, so it is never sent before the boundary. Pinned by
+    tests/test_etiquette_runner.py::test_notification_waits_for_delivery_signal and
+    tests/test_etiquette_runner.py::test_aborted_delivery_sends_recovery_notice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.aborted = False
+
+    def delivered(self) -> None:
+        self.set()
+
+    def abort(self) -> None:
+        if not self.is_set():
+            self.aborted = True
+        self.set()
+
+
 RECOVERY_STEPS = (
     "1. Find the cause: in the production Lexora config, check where light / heavy point.\n"
     "2. Remove the etiquette halt flag file.\n"
@@ -79,9 +103,15 @@ class StageOutcome:
 
 @dataclass
 class _Slot:
-    """The request's verdict slot; ``closed`` is set only when the deadline passed."""
+    """The request's verdict slot.
+
+    ``closed`` is set when the caller stops waiting (the deadline passed, or the caller was
+    cancelled); after that the done-callback owns the outcome. ``seen`` records that the
+    done-callback already ran while the slot was open, so the caller owns it (#799 Obj-1-4).
+    """
 
     closed: bool = False
+    seen: bool = False
 
 
 def reply_text(response: Mapping[str, Any]) -> str:
@@ -153,6 +183,7 @@ class EtiquetteRunner:
         tier: str,
         canonical_text: str,
         ask: str,
+        delivered: asyncio.Event | None = None,
     ) -> StageOutcome:
         """Run one second stage; return within the deadline whether or not the task finished.
 
@@ -175,6 +206,8 @@ class EtiquetteRunner:
 
         def on_done(t: asyncio.Task[Any]) -> None:
             exc = self._collect(t)
+            if not slot.closed:
+                slot.seen = True
             if t.cancelled() or exc is not None or not slot.closed:
                 return
             late = t.result()
@@ -182,10 +215,27 @@ class EtiquetteRunner:
             logger.info("etiquette_late=%s", verdict)
             if late.mismatch:
                 logger.error("etiquette_backend_mismatch late=1")
-                self.schedule_notification(late)
+                self.schedule_notification(late, after=delivered)
 
         self._track(task, on_done)
-        done, _ = await asyncio.wait({task}, timeout=self._deadline_s)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._deadline_s)
+        except asyncio.CancelledError:
+            # The caller was cancelled (#799 Obj-1-4). Exactly one path collects the outcome:
+            # if the done-callback already ran with the slot open, the result is handled here;
+            # otherwise the slot closes and the done-callback's late branch handles it. Pinned by
+            # tests/test_etiquette_runner.py::test_caller_cancel_pending_late_mismatch_notifies
+            # and ::test_caller_cancel_after_done_mismatch_notifies.
+            slot.closed = True
+            if (
+                slot.seen
+                and not task.cancelled()
+                and task.exception() is None
+                and task.result().mismatch
+            ):
+                logger.error("etiquette_backend_mismatch caller_cancelled=1")
+                self.schedule_notification(task.result(), after=delivered)
+            raise
         if not done:
             task.cancel()  # requested only; not awaited
             slot.closed = True
@@ -197,8 +247,17 @@ class EtiquetteRunner:
             return StageOutcome(error=type(exc).__name__)
         return task.result()
 
-    def schedule_notification(self, outcome: StageOutcome) -> None:
-        """Send the mismatch notification as its own task, bounded by its own limit."""
+    def schedule_notification(
+        self, outcome: StageOutcome, *, after: asyncio.Event | None = None
+    ) -> None:
+        """Send the mismatch notification as its own task, bounded by its own limit.
+
+        With *after* (the request's delivery signal, set by the Conductor), the task first waits
+        for it with no timeout, so the notification follows delivery (#799 Obj-1-3, Obj-2-1); an
+        aborted boundary sends the recovery notice instead.
+        Pinned by tests/test_etiquette_runner.py::test_notification_waits_for_delivery_signal and
+        tests/test_etiquette_conductor.py::test_conductor_releases_delivery_signal.
+        """
         backend = outcome.backend
         refusal = backend.refusal if backend is not None else None
         text = (
@@ -208,7 +267,15 @@ class EtiquetteRunner:
         )
 
         async def send() -> None:
-            await asyncio.wait_for(self._notify(text), timeout=self._notify_timeout_s)
+            body = text
+            if after is not None:
+                await after.wait()
+                if getattr(after, "aborted", False):
+                    body = (
+                        "The run ended before the question was delivered; the halt below is "
+                        "latched regardless.\n" + text
+                    )
+            await asyncio.wait_for(self._notify(body), timeout=self._notify_timeout_s)
 
         task = asyncio.create_task(send(), name=f"{_NOTIFY_PREFIX}-{id(outcome)}")
         self._track(task, self._collect_notification)
@@ -218,6 +285,7 @@ __all__ = [
     "NOTIFY_TIMEOUT_S",
     "RECOVERY_STEPS",
     "STAGE_DEADLINE_S",
+    "DeliverySignal",
     "EtiquetteRunner",
     "EtiquetteVerdict",
     "StageOutcome",

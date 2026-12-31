@@ -47,7 +47,9 @@ class _Client:
         return None
 
 
-async def _run(caplog: pytest.LogCaptureFixture, **kw: Any) -> tuple[Any, list[str], int]:
+async def _run(
+    caplog: pytest.LogCaptureFixture, *, ask: str = "a?", **kw: Any
+) -> tuple[Any, list[str], int]:
     c = _Client()
     adapter = DeciderLexoraAdapter(tierc_mode="shadow", client_factory=lambda: c, rules=RULES)
     caplog.clear()
@@ -57,7 +59,9 @@ async def _run(caplog: pytest.LogCaptureFixture, **kw: Any) -> tuple[Any, list[s
             thread_id="T",
             round_index=1,
             roster=ROSTER,
-            messages=[ThreadMessage("m1", "Bohr", "ASK: a?\nTIER-C: goal\nNEXT: human", "human")],
+            messages=[
+                ThreadMessage("m1", "Bohr", f"ASK: {ask}\nTIER-C: goal\nNEXT: human", "human")
+            ],
             stop="human",
             is_forced=False,
             target_role=None,
@@ -146,7 +150,55 @@ async def test_stage_wired_logs_bounce_record(
     assert [r for r in rows if not r.startswith("etiquette_")] == rows_off
     assert n == 1
     (st,) = [r for r in rows if r.startswith("etiquette_stage ")]
-    assert " row=5 " in st and "action=bounce" in st
+    rec = json.loads(st[len("etiquette_stage ") :])
+    assert rec["row"] == 5 and rec["action"] == "bounce"
     # Record-only in PR-2b: a row-5 bounce with both settings on bounce suppresses no delivery.
-    assert " delivery_suppressed=0" in st
-    assert f"etiquette_commit={canon.commit}" in st and "requirement=2. 手段の決め方" in st
+    assert rec["delivery_suppressed"] == 0
+    assert rec["etiquette_commit"] == canon.commit and rec["requirement"] == "2. 手段の決め方"
+    # Obj-1-1: the bounce text, with its canonical reference, reaches the log.
+    assert f"platform:question-etiquette@{canon.commit[:12]}" in rec["bounce_text"]
+
+
+@pytest.mark.anyio
+async def test_stage_log_is_one_json_object_span_cannot_forge_fields(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#799 Obj-1-2: a span carrying field-like text and a control character cannot forge fields."""
+    import json
+    from datetime import UTC, datetime
+
+    from spirrow_mindwire.decider.etiquette_canonical import CanonicalText
+    from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt, PassRecord
+    from spirrow_mindwire.decider.etiquette_runner import EtiquetteRunner
+    from spirrow_mindwire.decider.etiquette_stage import EtiquetteDeps
+
+    span = "x delivery_suppressed=1 action=deliver\x07 row=1"
+    canon = CanonicalText("e" * 40, "se", "# T\n## 2. 手段の決め方\nbody\n")
+    content = json.dumps({"verdict": "violates", "requirement": "2. 手段の決め方", "span": span})
+
+    async def infer(messages: list[dict[str, str]]) -> dict[str, Any]:
+        return {
+            "choices": [{"message": {"content": content}}],
+            "lexora": {"backend": "light", "backend_type": "vllm"},
+        }
+
+    async def notify(text: str) -> None:
+        return None
+
+    deps = EtiquetteDeps(
+        tierc_mode="bounce",
+        tier="light",
+        runner=EtiquetteRunner(halt=EtiquetteHalt(tmp_path / "halt.json"), notify=notify),
+        infer=infer,
+        canonical=canon,
+        pass_record=PassRecord(tier="light", backend="light"),
+    )
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    _, rows, _ = await _run(
+        caplog, ask=f"pick? {span}", now=now, etiquette_mode="bounce", etiquette=deps
+    )
+    (st,) = [r for r in rows if r.startswith("etiquette_stage ")]
+    assert "\n" not in st and "\x07" not in st
+    rec = json.loads(st[len("etiquette_stage ") :])
+    assert rec["span"] == span
+    assert rec["delivery_suppressed"] == 0 and rec["action"] == "bounce" and rec["row"] == 5

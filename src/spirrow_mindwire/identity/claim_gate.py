@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -57,6 +56,7 @@ from spirrow_mindwire.conductor.session_claim_store import (
     ClaimStoreRefused,
     _replace_durably,
     _sync_dir,
+    create_owner_only_temp,
     default_guard,
 )
 from spirrow_mindwire.identity.normalize import normalize_identity_key
@@ -236,25 +236,20 @@ class IdentityClaimStore:
             raise
         except Exception as exc:
             raise ClaimStoreRefused("could not prepare the identity-claim store") from exc
-        tmp = self._dir / f"{_TMP_PREFIX}{secrets.token_hex(8)}"
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+        tmp: Path | None = None
         data = json.dumps(record.to_json(), sort_keys=True).encode()
         try:
-            fd = os.open(tmp, flags, 0o600)
-            try:
-                _write_all(fd, data)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            tmp = create_owner_only_temp(self._dir, _TMP_PREFIX, data)
             self._replace(tmp, final)
             guard.verify_file(final)
             self._sync_dir(self._dir)
         except ClaimStoreRefused:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             raise
         except Exception as exc:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             raise ClaimStoreRefused(f"claim request not written ({type(exc).__name__})") from None
 
     def load(self, request_id: str) -> ClaimRequest | None:
@@ -301,21 +296,34 @@ class ClaimDecision:
     verdict: Verdict
     request: ClaimRequest | None
     reason: str = ""
+    #: The holder of the claim that refused this request, from Magickit's refused answer
+    #: ``holder.thread_id`` / ``holder.executor`` (spirrow-magickit ``bcc5a185``
+    #: ``tools.py:221-236``; T48-OPEN-1). ``None`` when the answer carried no usable holder.
+    #: Shown in the refused notice only, never logged. Pinned by
+    #: ``tests/test_identity_claim_gate.py::test_refused_answer_carries_holder``.
+    holder_thread_id: str | None = None
+    holder_executor: str | None = None
+    #: ``True`` only when Magickit said ``outcome == "replayed"``: a replayed answer carries no
+    #: holder (``tools.py:40-41``), so the notice can say why the holder is missing.
+    replayed: bool = False
 
     @property
     def may_spawn(self) -> bool:
         return self.verdict == "spawn"
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    """Write every byte of ``data`` or raise; a zero-progress write is a failure (gate #759
-    obj 6). Pinned by ``tests/test_identity_claim_gate.py::test_short_write_is_completed``."""
-    view = memoryview(data)
-    while view:
-        n = os.write(fd, view)
-        if n <= 0:
-            raise OSError("no progress writing the claim request")
-        view = view[n:]
+def _holder_fields(raw: Any) -> tuple[str | None, str | None]:
+    """``(holder.thread_id, holder.executor)`` from a refused answer; a missing, empty or
+    non-string value is ``None``. Pure."""
+    holder = raw.get("holder") if isinstance(raw, dict) else None
+    if not isinstance(holder, dict):
+        return None, None
+
+    def one(key: str) -> str | None:
+        value = holder.get(key)
+        return value if isinstance(value, str) and value.strip() else None
+
+    return one("thread_id"), one("executor")
 
 
 #: Notice de-duplication shared by every gate in this process (gate #759 obj 10), keyed on the
@@ -323,6 +331,39 @@ def _write_all(fd: int, data: bytes) -> None:
 _NOTICED: set[str] = set()
 
 _REFUSING_STATES = frozenset({"refused", "released", "released_by_human"})
+
+
+#: The ``identity_heartbeat`` error codes Magickit returns (spirrow-magickit ``bcc5a185``,
+#: ``src/magickit/identity_claim/tools.py:277-294``). Only these reach a log line; any other value
+#: is logged as :data:`HEARTBEAT_BAD_ANSWER` (T48 B, Einstein msg-15612 advisory 4).
+HEARTBEAT_ERROR_CODES = frozenset({"stale", "owner_unknown", "not_owner", "not_found"})
+HEARTBEAT_BAD_ANSWER = "bad_answer"
+
+
+def heartbeat_succeeded(raw: Any) -> bool:
+    """Whether an ``identity_heartbeat`` answer is a success. Pure.
+
+    Magickit's success answer is ``{"ok": true, "state": "active", "last_heartbeat_at": ...}``
+    (spirrow-magickit ``bcc5a185`` ``tools.py:286-288``; T48 B0 msg-15610 item 2). Success needs
+    ``ok is True``, ``state == "active"`` and no ``error`` key; anything else is not. Pinned by
+    ``tests/test_identity_claim_gate.py::test_heartbeat_real_success_shape_is_true`` and
+    ``::test_heartbeat_rejection_is_false``."""
+    return (
+        isinstance(raw, dict)
+        and raw.get("ok") is True
+        and raw.get("state") == "active"
+        and "error" not in raw
+    )
+
+
+def heartbeat_error_code(raw: Any) -> str:
+    """The code a refused heartbeat is logged with: a known Magickit code, else ``bad_answer``.
+    The ``message`` text and any other value never reach the log. Pinned by
+    ``tests/test_identity_claim_gate.py::test_heartbeat_unknown_error_logs_bad_answer_only``."""
+    error = raw.get("error") if isinstance(raw, dict) else None
+    if isinstance(error, str) and error in HEARTBEAT_ERROR_CODES:
+        return error
+    return HEARTBEAT_BAD_ANSWER
 
 
 class IdentityClaimGate:
@@ -381,7 +422,15 @@ class IdentityClaimGate:
             return ClaimDecision("refused", record, "request_id_mismatch")
         if state in _REFUSING_STATES:
             self._settle(record)
-            return ClaimDecision("refused", record, f"state={state}")
+            holder_thread, holder_executor = _holder_fields(raw)
+            return ClaimDecision(
+                "refused",
+                record,
+                f"state={state}",
+                holder_thread_id=holder_thread,
+                holder_executor=holder_executor,
+                replayed=isinstance(raw, dict) and raw.get("outcome") == "replayed",
+            )
         claim_id = raw.get("claim_id") if isinstance(raw, dict) else None
         if error is not None or (isinstance(raw, dict) and raw.get("ok", True) is not True):
             # An error-bearing or ok!=True answer is contradictory: no spawn, row stays pending
@@ -419,10 +468,10 @@ class IdentityClaimGate:
         except Exception as exc:
             log.warning("identity claim: heartbeat failed (%s)", type(exc).__name__)
             return False
-        # Only the single-key ``{"ok": true}`` dict is a success (gate #759 round 3 obj 1, fix_cut):
-        # any extra key (``state``, ``error`` of any value) or a non-``True`` ``ok`` is not.
-        # Pinned by ``tests/test_identity_claim_gate.py::test_heartbeat_rejection_is_false``.
-        return isinstance(raw, dict) and raw.keys() == {"ok"} and raw["ok"] is True
+        if heartbeat_succeeded(raw):
+            return True
+        log.warning("identity claim: heartbeat refused (%s)", heartbeat_error_code(raw))
+        return False
 
     def notice_once(self, request: ClaimRequest, kind: NoticeKind) -> str | None:
         """The notice text the first time for this request in this process, else ``None``.

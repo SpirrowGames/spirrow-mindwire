@@ -8,6 +8,7 @@ act on; it never changes delivery itself. Any exception keeps the existing deliv
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ async def run_etiquette(
     first_stage_confirmed_to_human: bool,
     head: str,
     ask: str | None,
+    delivered: asyncio.Event | None = None,
 ) -> EtiquetteResult | None:
     """One turn through rows 1-6. ``None`` means the stage failed: keep the existing delivery.
 
@@ -90,13 +92,18 @@ async def run_etiquette(
             )
         messages = build_messages(canonical, ask)
         outcome = await deps.runner.run(
-            lambda: deps.infer(messages), tier=deps.tier, canonical_text=canonical.text, ask=ask
+            lambda: deps.infer(messages),
+            tier=deps.tier,
+            canonical_text=canonical.text,
+            ask=ask,
+            delivered=delivered,
         )
         disposition = after_stage(
             outcome, tierc_mode=deps.tierc_mode, etiquette_mode=etiquette_mode
         )
         if outcome.mismatch and not outcome.deadline_passed:
-            deps.runner.schedule_notification(outcome)  # own task; never delays delivery
+            # Own task, sent only once ``delivered`` is set (#799 Obj-1-3); never delays delivery.
+            deps.runner.schedule_notification(outcome, after=delivered)
         if disposition.action is EtiquetteAction.BOUNCE and outcome.reply is not None:
             return EtiquetteResult(
                 disposition,

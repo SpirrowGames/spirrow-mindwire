@@ -75,3 +75,51 @@ def test_check_reply_exception_is_unjudgeable(monkeypatch: pytest.MonkeyPatch) -
     got = check_reply(_reply(), canonical_text=CANON, ask=ASK)
     assert got.verdict is EtiquetteVerdict.UNJUDGEABLE
     assert got.reason == "check_error:RuntimeError"
+
+
+def test_canonical_headings_grammar() -> None:
+    """#799 Obj-1-5: ATX headings only, closing marks removed, fenced / indented code ignored."""
+    text = (
+        "## Example ##\n"
+        "   ### Indented three ###   \n"
+        "    # Indented four is code\n"
+        "#hashtag\n"
+        "```md\n# Fenced backtick\n```\n"
+        "~~~~\n# Fenced tilde\n~~~\n# Still fenced\n~~~~\n"
+        "#### C# notes #\n"
+        "# After fences\n"
+        "####### seven is text\n"
+    )
+    assert canonical_headings(text) == {
+        "Example",
+        "Indented three",
+        "C# notes",
+        "After fences",
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- ```python\n  # Example\n  ```\n\n## Actual requirement\n",
+        "> ~~~\n> # Quoted code\n> ~~~\n",
+        "1. ```\n   # Numbered\n   ```\n",
+        "- > ```\n",
+        # Obj-3-1: a fence on a list continuation line (4 spaces), and a tab-led fence.
+        "- Example\n    ```python\n  # Fabricated requirement\n  ```\n\n## Actual requirement\n",
+        "\t```\n# Tabbed\n```\n",
+        # Obj-4-1: a fence on a 2- or 3-space list continuation line, and any indented fence.
+        "- Example\n  ```python\n  example()\n\n## Actual requirement\n\n```\n# Fabricated\n```\n",
+        "- Example\n   ```\n   example()\n   ```\n",
+        " ```\n# One space\n```\n",
+        "```\n# Code\n  ```\n",
+    ],
+)
+def test_container_fence_is_unsupported(text: str) -> None:
+    """#799 Obj-2-2: a fence opened inside a list item or block quote is outside the grammar."""
+    assert etiquette_verdict.canonical_supported(text) is False
+
+
+def test_plain_canonical_is_supported() -> None:
+    text = "## Example ##\n- item\n> quote\n```md\n# Fenced\n```\n# After\n"
+    assert etiquette_verdict.canonical_supported(text) is True

@@ -15,7 +15,11 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt
-from spirrow_mindwire.decider.etiquette_runner import RECOVERY_STEPS, EtiquetteRunner
+from spirrow_mindwire.decider.etiquette_runner import (
+    RECOVERY_STEPS,
+    DeliverySignal,
+    EtiquetteRunner,
+)
 from spirrow_mindwire.decider.etiquette_verdict import EtiquetteVerdict
 
 CANON = "## 5. トレードオフを聞くとき\n"
@@ -221,5 +225,130 @@ def test_in_time_exception_is_an_error_outcome(tmp_path: Path) -> None:
         assert out.error == "ValueError" and not out.usable
         await asyncio.sleep(0)
         assert r.pending_tasks == 0 and not r.halt.latched
+
+    asyncio.run(main())
+
+
+WRONG = {"backend": "deep", "backend_type": "vllm"}
+
+
+def test_caller_cancel_pending_late_mismatch_notifies(tmp_path: Path) -> None:
+    """#799 Obj-1-4: the caller is cancelled while inference is pending; the late mismatch still
+    halts and notifies exactly once, through the done-callback, and the cancellation propagates."""
+
+    async def main() -> None:
+        notes = Notes()
+        r = _runner(tmp_path, notes, deadline=5.0)
+
+        async def slow_wrong() -> dict[str, Any]:
+            await asyncio.sleep(0.1)
+            return _response(lexora=WRONG)
+
+        caller = asyncio.create_task(_run(r, slow_wrong))
+        await asyncio.sleep(0.02)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.sleep(0.4)
+        assert r.halt.latched and r.halt.flag_present()
+        assert len(notes.sent) == 1 and RECOVERY_STEPS in notes.sent[0]
+        assert r.pending_tasks == 0
+
+    asyncio.run(main())
+
+
+def test_caller_cancel_after_done_mismatch_notifies(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#799 Obj-1-4: inference finished (done-callback ran, slot open) and then the caller is
+    cancelled before resuming; the caller's except path notifies exactly once."""
+
+    async def main() -> None:
+        notes = Notes()
+        r = _runner(tmp_path, notes, deadline=5.0)
+        loop = asyncio.get_running_loop()
+        holder: dict[str, asyncio.Task[Any]] = {}
+
+        async def fast_wrong() -> dict[str, Any]:
+            # Queued ahead of the task's done-callbacks; cancels the caller one step after them.
+            loop.call_soon(lambda: loop.call_soon(holder["caller"].cancel))
+            return _response(lexora=WRONG)
+
+        holder["caller"] = asyncio.create_task(_run(r, fast_wrong))
+        with pytest.raises(asyncio.CancelledError):
+            await holder["caller"]
+        await asyncio.sleep(0.3)
+        assert r.halt.latched
+        assert len(notes.sent) == 1 and RECOVERY_STEPS in notes.sent[0]
+        assert r.pending_tasks == 0
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(main())
+    assert any("caller_cancelled=1" in rec.getMessage() for rec in caplog.records)
+
+
+def test_notification_waits_for_delivery_signal(tmp_path: Path) -> None:
+    """#799 Obj-1-3: an in-time mismatch is not notified until the delivery signal is set, and
+    a late mismatch waits the same way (no timeout)."""
+
+    async def main() -> None:
+        notes = Notes()
+        r = _runner(tmp_path, notes, deadline=0.05)
+        delivered = asyncio.Event()
+
+        async def wrong() -> dict[str, Any]:
+            return _response(lexora=WRONG)
+
+        out = await r.run(wrong, tier="light", canonical_text=CANON, ask=ASK, delivered=delivered)
+        r.schedule_notification(out, after=delivered)
+        await asyncio.sleep(0.1)
+        assert notes.sent == []
+        delivered.set()
+        await asyncio.sleep(0.05)
+        assert len(notes.sent) == 1
+
+        late_delivered = asyncio.Event()
+
+        async def slow_wrong() -> dict[str, Any]:
+            try:
+                await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)  # the deadline's cancel is only requested
+            return _response(lexora=WRONG)
+
+        out = await r.run(
+            slow_wrong, tier="light", canonical_text=CANON, ask=ASK, delivered=late_delivered
+        )
+        assert out.deadline_passed
+        await asyncio.sleep(0.2)
+        assert len(notes.sent) == 1  # late mismatch found, still waiting for delivery
+        late_delivered.set()
+        await asyncio.sleep(0.05)
+        assert len(notes.sent) == 2
+
+    asyncio.run(main())
+
+
+def test_aborted_delivery_sends_recovery_notice(tmp_path: Path) -> None:
+    """#799 Obj-2-1: no timeout sends early; an aborted boundary sends the recovery notice."""
+
+    async def main() -> None:
+        notes = Notes()
+        halt = EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json")
+        r = EtiquetteRunner(halt=halt, notify=notes, deadline_s=0.2, notify_timeout_s=0.1)
+
+        async def wrong() -> dict[str, Any]:
+            return _response(lexora=WRONG)
+
+        out = await _run(r, wrong)
+        sig = DeliverySignal()
+        r.schedule_notification(out, after=sig)
+        await asyncio.sleep(0.3)
+        assert notes.sent == [] and r.pending_tasks == 1
+        sig.abort()
+        sig.delivered()  # a later delivered() does not undo the abort
+        await asyncio.sleep(0.05)
+        assert len(notes.sent) == 1 and notes.sent[0].startswith("The run ended before")
+        assert sig.aborted and r.pending_tasks == 0
 
     asyncio.run(main())

@@ -151,7 +151,6 @@ from .decider.etiquette_canonical import CanonicalPerTick
 from .decider.etiquette_factory import (
     EtiquetteDepsFactory,
     canonical_fetch,
-    lexora_infer,
     load_pass_record,
 )
 from .decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
@@ -190,7 +189,6 @@ from .github.client import (
     naysayer_github_token,
 )
 from .identity.claim_gate import IdentityClaimGate
-from .lexora.client import LexoraClient
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -653,10 +651,16 @@ def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
 def build_etiquette_deps_factory(settings: MindwireSettings) -> EtiquetteDepsFactory:
     """The Conductor's ``etiquette_deps`` factory (T-question-etiquette step 2, msg-14360).
 
-    One process is one tick (the sweep spawns the daemon per tick), so the tick key is constant
-    and the runner and halt live for the process. The canonical text comes from the same clone
-    and fetch interval as :func:`build_question_etiquette`. ``infer`` is a Lexora call on
-    ``[decider.tierc] etiquette_tier``; empty tier means no ``infer``.
+    The factory is built once per conductor run (the only caller is :func:`build_conductor`;
+    read at 99c84143 on 2026-12-31 with ``grep -rn 'build_etiquette_deps_factory('``), so the tick
+    key is constant for that run and the runner and halt live for it. The canonical text comes
+    from the same clone and fetch interval as :func:`build_question_etiquette`.
+
+    Production inference stays off (#799 Obj-1-6, fix_cut): ``infer`` is ``None`` whatever
+    ``[decider.tierc] etiquette_tier`` says, until condition 1 and the Lexora deploy are
+    confirmed, so the factory returns ``None`` and a non-off mode stops at D-3b row 3 with the
+    existing delivery kept. Pinned by
+    ``tests/test_etiquette_factory.py::test_production_builder_never_wires_inference``.
     """
     data_dir = settings.paths.data_dir
     tier = settings.decider.tierc.etiquette_tier
@@ -675,9 +679,8 @@ def build_etiquette_deps_factory(settings: MindwireSettings) -> EtiquetteDepsFac
         tier=tier,
         runner=EtiquetteRunner(halt=halt, notify=notify),
         canonical=CanonicalPerTick(canonical_fetch(source)),
-        # No tier configured → no infer → the factory returns None (row 3). With a tier, inference
-        # still needs a pass record and an untripped halt (check_before_send).
-        infer=lexora_infer(LexoraClient(), tier=tier) if tier else None,
+        # Production inference is not wired (Obj-1-6): no infer → the factory returns None (row 3).
+        infer=None,
         pass_record=lambda: load_pass_record(data_dir),
         tick_key=lambda: 0,
     )
@@ -1667,9 +1670,8 @@ def build_conductor(
             # Tier-C admission gate, enforced (DECIDED 2e-1b); ``None`` under mode="off".
             tierc_gate=tierc_gate,
             # T-question-etiquette-obligations-and-jev step 2 (msg-14360): the setting and the deps
-            # factory. The inference function is not wired (production inference stays off until
-            # condition 1 and the Lexora deploy are confirmed), so the factory returns ``None`` and
-            # a non-off mode stops at D-3b row 3, existing delivery kept.
+            # factory. Production inference is not wired (see build_etiquette_deps_factory), so the
+            # factory returns ``None`` and a non-off mode stops at D-3b row 3, delivery kept.
             etiquette_mode=dec_cfg.tierc.etiquette,
             etiquette_deps=(
                 build_etiquette_deps_factory(settings) if dec_cfg.tierc.etiquette != "off" else None
