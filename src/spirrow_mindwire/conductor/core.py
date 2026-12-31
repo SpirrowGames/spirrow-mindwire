@@ -1520,6 +1520,9 @@ class Conductor:
                 executor=request.executor if request else self._identity_claim_executor,
                 last_role_post=body,
                 list_command=RECOVER_LIST_COMMAND,
+                holder_thread_id=decision.holder_thread_id,
+                holder_executor=decision.holder_executor,
+                replayed=decision.replayed,
             )
             try:
                 posted = await self._post_as_conductor_relay(text)

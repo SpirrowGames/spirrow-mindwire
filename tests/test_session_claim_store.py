@@ -342,3 +342,21 @@ def test_processes_naming_skips_itself_but_finds_another() -> None:
     finally:
         other.kill()
         other.wait(timeout=30)
+
+
+# T48 B advisory 11: the board writes through the shared owner-only helper, so a short
+# os.write is completed instead of leaving a truncated record.
+def test_short_write_is_completed_for_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.write
+
+    def short(fd: int, data: object) -> int:
+        return real(fd, bytes(data)[:3])  # type: ignore[call-overload]
+
+    store = ClaimStore(tmp_path, guard=_OpenGuard())
+    rec = _record()
+    monkeypatch.setattr(os, "write", short)
+    store.write(rec)
+    monkeypatch.setattr(os, "write", real)
+    assert store.load(rec.cc_session_uuid) == rec
