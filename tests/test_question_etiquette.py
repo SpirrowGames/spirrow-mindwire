@@ -43,6 +43,7 @@ from spirrow_mindwire.loop_runner import (
     build_question_etiquette,
 )
 from spirrow_mindwire.naysayer.n3_routing import route_tier
+from spirrow_mindwire.naysayer.pr_review import _build_messages, _build_pass2_messages
 from spirrow_mindwire.obligations import Obligation, ObligationsError, load_manifest
 from spirrow_mindwire.ports import SpawnContext
 from spirrow_mindwire.question_etiquette import (
@@ -563,12 +564,8 @@ HWR_A = "# 人に作業を頼む\n\n本文 H。\n"
 
 
 def _hwr(source: CanonicalDocSource) -> QuestionEtiquette:
-    return QuestionEtiquette(
-        source,
-        heading=HUMAN_WORK_REQUEST_HEADING,
-        doc_id=HUMAN_WORK_REQUEST_DOC_ID,
-        docs_path=HUMAN_WORK_REQUEST_DOCS_PATH,
-    )
+    """The production builder on a test source (PR #794 round 1 advisory 2)."""
+    return build_human_work_request(QuestionEtiquette(source))
 
 
 @pytest.fixture
@@ -749,9 +746,19 @@ async def test_naysayer_turn_prompt_carries_both_blocks_and_obligations(
     assert "HUMAN WORK REQUEST (canonical: platform:human-work-request @ " in prompt
 
 
-def test_human_work_request_obligation_not_for_the_pr_gate() -> None:
-    """The PR gate asks no person for work: neither etiquette obligation is filed under a role
-    other than the three (Bohr msg-15525 DECIDED 3)."""
+def test_pr_gate_messages_carry_neither_obligation_nor_block() -> None:
+    """The PR gate asks no person for work (Bohr msg-15525 DECIDED 3): the messages the gate
+    actually sends (pass 1 and pass 2) carry neither etiquette obligation nor either block, even
+    though the design-time naysayer receives them (PR #794 round 1 advisory 1)."""
+    rendered = "\n".join(
+        m.content
+        for m in (
+            *_build_messages("dummy-diff", "owner/repo#0"),
+            *_build_pass2_messages("dummy-diff", "owner/repo#0"),
+        )
+    )
     for oid in ("OBL-QUESTION-ETIQUETTE", "OBL-HUMAN-WORK-REQUEST"):
         (entry,) = [o for o in _OBLIGATIONS.obligations if o.id == oid]
-        assert set(entry.roles) == {Role.PROPOSER, Role.IMPLEMENTER, Role.NAYSAYER}
+        assert entry.body not in rendered and f"[{oid}]" not in rendered
+    assert "HUMAN WORK REQUEST (canonical:" not in rendered
+    assert "QUESTION ETIQUETTE (canonical:" not in rendered
