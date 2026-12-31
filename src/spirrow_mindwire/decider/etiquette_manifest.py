@@ -37,17 +37,21 @@ from spirrow_mindwire.magickit.readonly_redact import redact_result
 
 from .etiquette_eval import GROUP_SIZES, EvalGroup, EvalItem, EvalSetError
 
-_PLACEHOLDER = re.compile(r"<([A-Z][A-Z0-9_]*?)_\d+>")
-_ANY_PLACEHOLDER = re.compile(r"<[A-Z][A-Z0-9_]*?_(?:\d+|n)>")
+# One placeholder type grammar for both the normaliser and the refusal check.
+_PLACEHOLDER_TYPE = r"[A-Z][A-Z0-9_]*?"
+_PLACEHOLDER = re.compile(rf"<({_PLACEHOLDER_TYPE})_\d+>")
+_ANY_PLACEHOLDER = re.compile(rf"<{_PLACEHOLDER_TYPE}_(?:\d+|n)>")
 
 
 def has_placeholder(text: str) -> bool:
     """True for a numbered (``<IP_9>``) or a normalised (``<IP_n>``) placeholder token.
 
     One predicate for the conforms excerpt and the derived ask. Pinned by
-    ``tests/test_etiquette_manifest.py::test_derived_ask_with_placeholder_is_refused``.
+    ``tests/test_etiquette_manifest.py::test_derived_ask_with_placeholder_is_refused``. Text
+    with ``_n>`` outside that grammar (``<sample_n>``) is not a placeholder; pinned by
+    ``tests/test_etiquette_manifest.py::test_ordinary_n_suffix_is_not_a_placeholder``.
     """
-    return bool(_ANY_PLACEHOLDER.search(text)) or "_n>" in text
+    return bool(_ANY_PLACEHOLDER.search(text))
 
 
 FetchThread = Callable[[str, str], Sequence[Mapping[str, Any]]]

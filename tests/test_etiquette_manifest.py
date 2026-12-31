@@ -24,6 +24,7 @@ from spirrow_mindwire.decider.etiquette_manifest import (
     PrivateEntry,
     PublicEntry,
     chatroom_thread_fetcher,
+    has_placeholder,
     load_eval_manifest,
     normalise_placeholders,
     parse_private,
@@ -465,6 +466,29 @@ def test_derived_ask_with_placeholder_is_refused(ask: str) -> None:
     pairs += [_derived(ask, M, pairs[0][0])]
     with pytest.raises(ManifestError, match="placeholder inside the derived ask"):
         _resolve(pairs, threads, {C: 2, M: 1})
+
+
+# --- PR #798 gate round 2 (Obj-2-1) -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text", ["Should we retain <sample_n> as the template variable?", "a_n> b", "<Ip_n>"]
+)
+def test_ordinary_n_suffix_is_not_a_placeholder(text: str) -> None:
+    assert not has_placeholder(text)
+
+
+@pytest.mark.parametrize("text", ["see <IP_n> now", "see <IP_7> now", "<INFRA_HOST_n>"])
+def test_placeholder_tokens_are_recognised(text: str) -> None:
+    assert has_placeholder(text)
+
+
+def test_derived_ask_with_ordinary_n_suffix_is_accepted() -> None:
+    ask = "Should we retain <sample_n> as the template variable?"
+    pairs, threads = _base()
+    pairs += [_derived(ask, M, pairs[0][0])]
+    items = _resolve(pairs, threads, {C: 2, M: 1})
+    assert items[2].ask == ask
 
 
 def _conforms_line(span: object) -> str:
