@@ -65,6 +65,7 @@ to any chatroom thread, so no chatroom fallback surface is involved.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -541,6 +542,7 @@ async def run_tierc_hook(
     etiquette_mode: str = "off",
     etiquette_halted: bool = False,
     etiquette: EtiquetteDeps | None = None,
+    etiquette_delivered: asyncio.Event | None = None,
 ) -> DecisionResult | None:
     """Entry check → admission gate (compute-only) → evaluate + log. Never changes the routing.
 
@@ -642,6 +644,7 @@ async def run_tierc_hook(
             dr=dr,
             etiquette_mode=etiquette_mode,
             deps=etiquette,
+            delivered=etiquette_delivered,
         )
     elif etiquette_mode != "off":
         _log_etiquette_precheck(
@@ -713,6 +716,7 @@ async def _log_etiquette_stage(
     dr: DecisionResult,
     etiquette_mode: str,
     deps: EtiquetteDeps,
+    delivered: asyncio.Event | None = None,
 ) -> EtiquetteResult | None:
     """Rows 1-6 for this turn, logged with the D-3k fields. Record-only: delivery is unchanged.
 
@@ -725,6 +729,7 @@ async def _log_etiquette_stage(
         first_stage_confirmed_to_human=routed == "stop" and proceed_vetoed(dr),
         head=head.content,
         ask=extract_ask(head.content),
+        delivered=delivered,
     )
     if result is None:
         return None

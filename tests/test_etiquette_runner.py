@@ -281,3 +281,64 @@ def test_caller_cancel_after_done_mismatch_notifies(
     with caplog.at_level("ERROR"):
         asyncio.run(main())
     assert any("caller_cancelled=1" in rec.getMessage() for rec in caplog.records)
+
+
+def test_notification_waits_for_delivery_signal(tmp_path: Path) -> None:
+    """#799 Obj-1-3: an in-time mismatch is not notified until the delivery signal is set, and
+    a late mismatch waits the same way; an unset signal sends after the bound."""
+
+    async def main() -> None:
+        notes = Notes()
+        r = _runner(tmp_path, notes, deadline=0.05)
+        delivered = asyncio.Event()
+
+        async def wrong() -> dict[str, Any]:
+            return _response(lexora=WRONG)
+
+        out = await r.run(wrong, tier="light", canonical_text=CANON, ask=ASK, delivered=delivered)
+        r.schedule_notification(out, after=delivered)
+        await asyncio.sleep(0.1)
+        assert notes.sent == []
+        delivered.set()
+        await asyncio.sleep(0.05)
+        assert len(notes.sent) == 1
+
+        late_delivered = asyncio.Event()
+
+        async def slow_wrong() -> dict[str, Any]:
+            try:
+                await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)  # the deadline's cancel is only requested
+            return _response(lexora=WRONG)
+
+        out = await r.run(
+            slow_wrong, tier="light", canonical_text=CANON, ask=ASK, delivered=late_delivered
+        )
+        assert out.deadline_passed
+        await asyncio.sleep(0.2)
+        assert len(notes.sent) == 1  # late mismatch found, still waiting for delivery
+        late_delivered.set()
+        await asyncio.sleep(0.05)
+        assert len(notes.sent) == 2
+
+    asyncio.run(main())
+
+
+def test_notification_sends_after_bound_without_signal(tmp_path: Path) -> None:
+    async def main() -> None:
+        notes = Notes()
+        halt = EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json")
+        r = EtiquetteRunner(
+            halt=halt, notify=notes, deadline_s=0.2, notify_timeout_s=0.1, delivery_wait_s=0.05
+        )
+
+        async def wrong() -> dict[str, Any]:
+            return _response(lexora=WRONG)
+
+        out = await _run(r, wrong)
+        r.schedule_notification(out, after=asyncio.Event())
+        await asyncio.sleep(0.2)
+        assert len(notes.sent) == 1 and r.pending_tasks == 0
+
+    asyncio.run(main())

@@ -41,6 +41,12 @@ STAGE_DEADLINE_S = 45.0
 NOTIFY_TIMEOUT_S = 30.0
 """The notification task's own limit (msg-12903)."""
 
+DELIVERY_WAIT_S = 300.0
+"""How long a notification waits for its request's delivery signal before sending anyway.
+
+The bound keeps a missed signal from losing the notification (#799 Obj-1-3); the halt is already
+latched, so sending late is the fail-loud side."""
+
 RECOVERY_STEPS = (
     "1. Find the cause: in the production Lexora config, check where light / heavy point.\n"
     "2. Remove the etiquette halt flag file.\n"
@@ -108,11 +114,13 @@ class EtiquetteRunner:
         notify: Callable[[str], Awaitable[None]],
         deadline_s: float = STAGE_DEADLINE_S,
         notify_timeout_s: float = NOTIFY_TIMEOUT_S,
+        delivery_wait_s: float = DELIVERY_WAIT_S,
     ) -> None:
         self.halt = halt
         self._notify = notify
         self._deadline_s = deadline_s
         self._notify_timeout_s = notify_timeout_s
+        self._delivery_wait_s = delivery_wait_s
         self._etiquette_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -159,6 +167,7 @@ class EtiquetteRunner:
         tier: str,
         canonical_text: str,
         ask: str,
+        delivered: asyncio.Event | None = None,
     ) -> StageOutcome:
         """Run one second stage; return within the deadline whether or not the task finished.
 
@@ -190,7 +199,7 @@ class EtiquetteRunner:
             logger.info("etiquette_late=%s", verdict)
             if late.mismatch:
                 logger.error("etiquette_backend_mismatch late=1")
-                self.schedule_notification(late)
+                self.schedule_notification(late, after=delivered)
 
         self._track(task, on_done)
         try:
@@ -209,7 +218,7 @@ class EtiquetteRunner:
                 and task.result().mismatch
             ):
                 logger.error("etiquette_backend_mismatch caller_cancelled=1")
-                self.schedule_notification(task.result())
+                self.schedule_notification(task.result(), after=delivered)
             raise
         if not done:
             task.cancel()  # requested only; not awaited
@@ -222,8 +231,16 @@ class EtiquetteRunner:
             return StageOutcome(error=type(exc).__name__)
         return task.result()
 
-    def schedule_notification(self, outcome: StageOutcome) -> None:
-        """Send the mismatch notification as its own task, bounded by its own limit."""
+    def schedule_notification(
+        self, outcome: StageOutcome, *, after: asyncio.Event | None = None
+    ) -> None:
+        """Send the mismatch notification as its own task, bounded by its own limit.
+
+        With *after* (the request's delivery signal, set by the Conductor), the task first waits
+        for it, at most ``delivery_wait_s``, so the notification follows delivery (#799 Obj-1-3).
+        Pinned by tests/test_etiquette_runner.py::test_notification_waits_for_delivery_signal and
+        tests/test_etiquette_conductor.py::test_conductor_releases_delivery_signal.
+        """
         backend = outcome.backend
         refusal = backend.refusal if backend is not None else None
         text = (
@@ -233,6 +250,11 @@ class EtiquetteRunner:
         )
 
         async def send() -> None:
+            if after is not None:
+                try:
+                    await asyncio.wait_for(after.wait(), timeout=self._delivery_wait_s)
+                except TimeoutError:
+                    logger.warning("etiquette notification: no delivery signal; sending anyway")
             await asyncio.wait_for(self._notify(text), timeout=self._notify_timeout_s)
 
         task = asyncio.create_task(send(), name=f"{_NOTIFY_PREFIX}-{id(outcome)}")

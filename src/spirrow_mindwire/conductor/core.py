@@ -1075,6 +1075,9 @@ class Conductor:
         # (tests/test_etiquette_conductor.py::test_conductor_off_passes_develop_call).
         self._etiquette_mode = etiquette_mode
         self._etiquette_deps = etiquette_deps
+        # #799 Obj-1-3: one delivery signal per hook call, set once the Conductor has acted on
+        # that call's decision (the next hook call, or the end of the run).
+        self._etiquette_delivered: list[asyncio.Event] = []
         # Jev annotation (DECIDED 2e-2). ``None`` = nothing written (a bare Conductor, or a Decider
         # that is off / shadow). Written by ``_annotate_tierc`` only for a head that stops at the
         # human; display only — nothing reads it back into a stop, notice or route (D20).
@@ -1307,6 +1310,7 @@ class Conductor:
                     y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
+            self._release_etiquette_delivery()
             self._flush_stop_row_unread()
             try:
                 await self._end_board_sessions_after_raise(sessions)
@@ -1347,6 +1351,7 @@ class Conductor:
             # tests/test_conductor_stop_row.py::test_board_end_failure_still_writes_the_stop_row.
             self._flush_stop_row_unread()
             self._report_unresolved_claims()
+            self._release_etiquette_delivery()
         return outcome
 
     def _record_held_claim_kinds(self) -> None:
@@ -2594,6 +2599,10 @@ class Conductor:
         """The etiquette arguments for :func:`run_tierc_hook`; empty under ``off``."""
         if self._etiquette_mode == "off":
             return {}
+        # The previous call's decision has been acted on by now: release its notifications.
+        self._release_etiquette_delivery()
+        delivered = asyncio.Event()
+        self._etiquette_delivered.append(delivered)
         deps: EtiquetteDeps | None = None
         if self._etiquette_deps is not None:
             try:
@@ -2601,7 +2610,19 @@ class Conductor:
             except Exception:
                 # Fail-closed toward the human: no deps → row 3, existing delivery kept.
                 logger.warning("etiquette deps unavailable; row 3", exc_info=True)
-        return {"etiquette_mode": self._etiquette_mode, "etiquette": deps}
+        return {
+            "etiquette_mode": self._etiquette_mode,
+            "etiquette": deps,
+            "etiquette_delivered": delivered,
+        }
+
+    def _release_etiquette_delivery(self) -> None:
+        """Set every pending delivery signal (#799 Obj-1-3); called before the next hook call and
+        when the run ends, raised or not. Pinned by
+        tests/test_etiquette_conductor.py::test_conductor_releases_delivery_signal."""
+        for ev in self._etiquette_delivered:
+            ev.set()
+        self._etiquette_delivered.clear()
 
     async def _enforce_tierc_gate(
         self,

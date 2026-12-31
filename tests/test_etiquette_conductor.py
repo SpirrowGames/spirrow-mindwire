@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
 from spirrow_mindwire.conductor.core import Conductor
 
 
+def _fake(mode: str, factory: Any = None) -> Any:
+    fake: Any = SimpleNamespace(
+        _etiquette_mode=mode, _etiquette_deps=factory, _etiquette_delivered=[]
+    )
+    fake._release_etiquette_delivery = lambda: Conductor._release_etiquette_delivery(fake)
+    return fake
+
+
 def _kwargs(mode: str, factory: Any = None) -> dict[str, Any]:
-    fake: Any = SimpleNamespace(_etiquette_mode=mode, _etiquette_deps=factory)
-    return Conductor._etiquette_hook_kwargs(fake)
+    out = Conductor._etiquette_hook_kwargs(_fake(mode, factory))
+    if out:
+        assert isinstance(out.pop("etiquette_delivered"), asyncio.Event)
+    return out
 
 
 def test_conductor_off_passes_develop_call() -> None:
@@ -45,3 +56,15 @@ def test_conductor_off_never_calls_factory() -> None:
 
     assert _kwargs("off", factory) == {}
     assert calls == []
+
+
+def test_conductor_releases_delivery_signal() -> None:
+    """#799 Obj-1-3: each hook call gets its own unset signal; the next call (the previous
+    decision acted on) and the run's end set it."""
+    fake = _fake("shadow")
+    first = Conductor._etiquette_hook_kwargs(fake)["etiquette_delivered"]
+    assert not first.is_set()
+    second = Conductor._etiquette_hook_kwargs(fake)["etiquette_delivered"]
+    assert first.is_set() and not second.is_set() and second is not first
+    fake._release_etiquette_delivery()
+    assert second.is_set() and fake._etiquette_delivered == []
