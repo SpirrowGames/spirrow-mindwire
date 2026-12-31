@@ -24,8 +24,6 @@ from spirrow_mindwire.decider.etiquette_eval import (
     EvalGroup,
     EvalItem,
     EvalScore,
-    EvalSetError,
-    load_eval_set,
     min_conforms,
     run_calibration,
 )
@@ -105,6 +103,7 @@ async def _run(tmp_path: Path, client: LexoraClient, halt: EtiquetteHalt | None 
         infer=lexora_infer(client, tier="light"),
         items=_items(),
         eval_set_sha256="e" * 64,
+        private_sha256="p" * 64,
     )
 
 
@@ -123,6 +122,7 @@ async def test_pass_writes_record_with_tier_and_backend(tmp_path: Path) -> None:
     data = json.loads((tmp_path / CALIBRATION_RECORD_FILENAME).read_text(encoding="utf-8"))
     assert data["tier"] == "light" and data["backend"] == "light"
     assert data["eval_set_sha256"] == "e" * 64 and data["passed_at"]
+    assert data["private_sha256"] == "p" * 64
     assert load_pass_record(tmp_path) == PassRecord(tier="light", backend="light")
 
 
@@ -225,45 +225,6 @@ async def test_halt_flag_present_sends_nothing(tmp_path: Path) -> None:
     assert result.outcome is CalibrationOutcome.REFUSED_BEFORE_SEND
     assert calls == []
     assert not (tmp_path / CALIBRATION_RECORD_FILENAME).exists()
-
-
-def _eval_lines(sizes: dict[EvalGroup, int]) -> str:
-    lines = []
-    for g, n in sizes.items():
-        lines += [json.dumps({"id": f"{g}-{i}", "group": str(g), "ask": "x"}) for i in range(n)]
-    return "\n".join(lines) + "\n"
-
-
-def test_load_eval_set_accepts_d3f_shape(tmp_path: Path) -> None:
-    p = tmp_path / "eval.jsonl"
-    p.write_text(_eval_lines(GROUP_SIZES), encoding="utf-8")
-    items, sha = load_eval_set(p)
-    assert len(items) == 34 and len(sha) == 64
-
-
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda s: {**s, EvalGroup.BOTH: 3},
-        lambda s: {**s, EvalGroup.CONFORMS: 21},
-    ],
-)
-def test_load_eval_set_refuses_other_shapes(tmp_path: Path, mutate: Any) -> None:
-    p = tmp_path / "eval.jsonl"
-    p.write_text(_eval_lines(mutate(dict(GROUP_SIZES))), encoding="utf-8")
-    with pytest.raises(EvalSetError):
-        load_eval_set(p)
-
-
-def test_load_eval_set_refuses_duplicate_id_and_bad_group(tmp_path: Path) -> None:
-    p = tmp_path / "eval.jsonl"
-    text = _eval_lines(GROUP_SIZES)
-    p.write_text(text.replace('"both-1"', '"both-0"'), encoding="utf-8")
-    with pytest.raises(EvalSetError):
-        load_eval_set(p)
-    p.write_text(text.replace('"group": "both"', '"group": "other"', 1), encoding="utf-8")
-    with pytest.raises(EvalSetError):
-        load_eval_set(p)
 
 
 def _score(n: int, conforms: int, violates: int) -> EvalScore:

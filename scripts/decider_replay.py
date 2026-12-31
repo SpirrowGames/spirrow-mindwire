@@ -506,10 +506,11 @@ _SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "eval" / "tierc" / "rul
 """Default ``--rules-snapshot-dir``: ``eval/tierc/rules/`` in this repository (msg-4382)."""
 
 
-_ETIQUETTE_EVAL_SET = (
-    Path(__file__).resolve().parent.parent / "eval" / "etiquette" / "eval_set.jsonl"
+_ETIQUETTE_MANIFEST = (
+    Path(__file__).resolve().parent.parent / "eval" / "etiquette" / "manifest.jsonl"
 )
-"""Default ``--etiquette-eval-set``: the pre-registered D-3f 34-item set (msg-12875/15295)."""
+"""Default ``--etiquette-manifest``: the public D-3f 34-line ``{msg_id, group, sha256}`` file
+(msg-15224 / msg-15575). Its private half is ``<data_dir>/eval/etiquette/private.jsonl``."""
 
 
 def etiquette_calibrate_main(argv: list[str]) -> int:
@@ -518,7 +519,8 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
     It resolves the data_dir, tier and canonical clone with the same functions as the production
     Conductor (``load_settings`` / ``resolve_tierc_docs_clone``), so the halt flag and the pass
     record it writes are the ones production reads. An empty ``[decider.tierc] etiquette_tier``
-    refuses to start, and so does an eval set of any shape but D-3f's.
+    refuses to start, and so does an eval set of any shape but D-3f's, a missing private file
+    or a canonical text whose §4 bad example cannot be found exactly once.
     It calls the real Lexora (34 calls per run). Do not run it until condition 1 and the
     production deployment of Lexora ``6a9af5d`` are confirmed and the Article 1 cost check is
     done: a person decides if the extra calls, including this calibration's 40, are estimated at
@@ -528,16 +530,22 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
     from spirrow_mindwire.decider.etiquette_calibration import CalibrationNotStartedError
     from spirrow_mindwire.decider.etiquette_eval import (
         EvalSetError,
-        load_eval_set,
         run_calibration,
     )
     from spirrow_mindwire.decider.etiquette_factory import canonical_fetch, lexora_infer
     from spirrow_mindwire.decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
+    from spirrow_mindwire.decider.etiquette_manifest import (
+        chatroom_thread_fetcher,
+        load_eval_manifest,
+        section4_sha256,
+    )
+    from spirrow_mindwire.magickit.client import MagickitMcpError, StreamableHttpChatroomMcp
     from spirrow_mindwire.question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource
 
     parser = argparse.ArgumentParser(prog="decider_replay.py --etiquette-calibrate")
     parser.add_argument("--etiquette-calibrate", action="store_true", required=True)
-    parser.add_argument("--etiquette-eval-set", type=Path, default=_ETIQUETTE_EVAL_SET)
+    parser.add_argument("--etiquette-manifest", type=Path, default=_ETIQUETTE_MANIFEST)
+    parser.add_argument("--etiquette-private", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -548,11 +556,6 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
             "decider_replay: [decider.tierc] etiquette_tier is empty; not calibrating",
             file=sys.stderr,
         )
-        return 2
-    try:
-        items, sha = load_eval_set(args.etiquette_eval_set)
-    except (OSError, EvalSetError) as exc:
-        print(f"decider_replay: eval set refused: {exc}", file=sys.stderr)
         return 2
     canonical = canonical_fetch(
         CanonicalDocSource(
@@ -565,6 +568,17 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
         print("decider_replay: canonical etiquette text unavailable", file=sys.stderr)
         return 2
     data_dir = settings.paths.data_dir
+    private = args.etiquette_private or data_dir / "eval" / "etiquette" / "private.jsonl"
+    try:
+        loaded = load_eval_manifest(
+            args.etiquette_manifest,
+            private,
+            chatroom_thread_fetcher(StreamableHttpChatroomMcp().call_tool),
+            section4_sha256=section4_sha256(canonical.text),
+        )
+    except (OSError, EvalSetError, MagickitMcpError) as exc:
+        print(f"decider_replay: eval set refused: {exc}", file=sys.stderr)
+        return 2
     try:
         result = asyncio.run(
             run_calibration(
@@ -573,8 +587,9 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
                 tier=tier,
                 canonical=canonical,
                 infer=lexora_infer(LexoraClient(), tier=tier),
-                items=items,
-                eval_set_sha256=sha,
+                items=loaded.items,
+                eval_set_sha256=loaded.eval_set_sha256,
+                private_sha256=loaded.private_sha256,
             )
         )
     except CalibrationNotStartedError as exc:

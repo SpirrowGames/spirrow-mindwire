@@ -24,13 +24,16 @@ file hashes it returns in the pass record.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from spirrow_mindwire.magickit.readonly_redact import redact_result
 
 from .etiquette_eval import GROUP_SIZES, EvalGroup, EvalItem, EvalSetError
 
@@ -60,6 +63,67 @@ def sha256_text(text: str) -> str:
 
 class ManifestError(EvalSetError):
     pass
+
+
+_SECTION_HEADING = re.compile(r"^## (\d+)\.", re.M)
+_SECTION4_BAD = re.compile("悪い例\uff1a「([^」]*)」")
+
+
+def section4_sha256(canonical_text: str) -> str:
+    """sha256 of the §4 bad example: the text inside 「」 after the 悪い例 label (msg-15592).
+
+    Only the §4 section (from its ``## 4.`` heading to the next ``## `` heading) is searched;
+    the list marker, the label and the brackets are excluded. No §4 heading, more than one, or
+    a passage found zero or several times is a refusal (fail-closed). mindwire keeps no copy of
+    the text (§7). Pinned by ``tests/test_etiquette_manifest.py::test_section4_sha256_*``.
+    """
+    heads = [m for m in _SECTION_HEADING.finditer(canonical_text) if m.group(1) == "4"]
+    if len(heads) != 1:
+        raise ManifestError(f"§4 heading found {len(heads)} times, expected 1")
+    start = heads[0].end()
+    nxt = re.search(r"^## ", canonical_text[start:], re.M)
+    section = canonical_text[start : start + nxt.start()] if nxt else canonical_text[start:]
+    found = _SECTION4_BAD.findall(section)
+    if len(found) != 1:
+        raise ManifestError(f"§4 bad example found {len(found)} times, expected 1")
+    return sha256_text(found[0])
+
+
+def chatroom_thread_fetcher(
+    call_tool: Callable[[str, dict[str, Any]], Coroutine[Any, Any, Any]],
+    *,
+    redact: Callable[[Any], Any] = redact_result,
+) -> FetchThread:
+    """A :data:`FetchThread` over ``chatroom_get_thread(mode="full")``, one call per thread.
+
+    The whole reply goes through the read-only tools' redaction first, so bodies carry the same
+    placeholders as the read-only view the manifest hashes were taken from (measured on
+    2026-12-31 on this host against msg-14467, msg-12820 and msg-3699: redacted hashes equal,
+    unredacted ones differ). Each message is returned as ``{"id": msg_id, "content": content}``;
+    a reply without a message list is a refusal. Pinned by
+    ``tests/test_etiquette_manifest.py::test_chatroom_thread_fetcher_maps_messages`` and
+    ``::test_chatroom_thread_fetcher_redacts_by_default``.
+    """
+
+    def fetch(project: str, thread: str) -> list[dict[str, Any]]:
+        result = redact(
+            asyncio.run(
+                call_tool(
+                    "chatroom_get_thread",
+                    {"project": project, "thread_id": thread, "mode": "full"},
+                )
+            )
+        )
+        messages = result.get("messages") if isinstance(result, dict) else None
+        if not isinstance(messages, list):
+            raise ManifestError(f"{project}/{thread}: no message list in reply")
+        return [
+            {"id": m.get("msg_id"), "content": m.get("content")}
+            for m in messages
+            if isinstance(m, dict)
+        ]
+
+    return fetch
 
 
 @dataclass(frozen=True)
