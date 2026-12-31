@@ -3,7 +3,8 @@
 Spec: thread T-question-etiquette-obligations-and-jev — Bohr msg-12875 D-3f (group sizes, scoring
 after the D-3d checks, pass criteria), msg-12903 (one inference per item, no delivery),
 msg-15295 (n=14 positives), msg-12905 (record
-``{tier, backend, passed_at, eval_set_sha256}``, written only by the calibration entry) and
+``{tier, backend, passed_at, eval_set_sha256, private_sha256}``, written only by the
+calibration entry; ``private_sha256`` per msg-15576 advisory 1) and
 msg-12909 D-3l steps 1-6 (lock, revoke, D-3j check, infer and score, re-check, publish).
 
 Every reply is checked with :func:`check_serving_backend` before it is scored; a refused backend
@@ -17,8 +18,6 @@ the first inference, so a failed re-run leaves none (``::test_failed_rerun_leave
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import math
 from collections import Counter
@@ -89,30 +88,6 @@ class EvalItem:
     ask: str
 
 
-def load_eval_set(path: Path) -> tuple[list[EvalItem], str]:
-    """Read the pre-registered JSONL eval set; any shape other than D-3f's 34 items is refused."""
-    raw = path.read_bytes()
-    items: list[EvalItem] = []
-    for n, line in enumerate(raw.decode("utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-            item = EvalItem(str(obj["id"]), EvalGroup(obj["group"]), obj["ask"])
-        except (ValueError, KeyError, TypeError) as exc:
-            raise EvalSetError(f"line {n}: {exc}") from exc
-        if not isinstance(item.ask, str) or not item.ask.strip():
-            raise EvalSetError(f"line {n}: ask must be a non-empty string")
-        items.append(item)
-    ids = [i.item_id for i in items]
-    if len(set(ids)) != len(ids):
-        raise EvalSetError("duplicate id")
-    sizes = Counter(i.group for i in items)
-    if dict(sizes) != GROUP_SIZES:
-        raise EvalSetError(f"group sizes {dict(sizes)} != {GROUP_SIZES}")
-    return items, hashlib.sha256(raw).hexdigest()
-
-
 @dataclass
 class EvalScore:
     """Counts per group of the verdict left after the D-3d checks."""
@@ -174,6 +149,7 @@ async def run_calibration(
     infer: Infer,
     items: Sequence[EvalItem],
     eval_set_sha256: str,
+    private_sha256: str,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> CalibrationResult:
     """D-3l steps 1-6. Raises ``CalibrationNotStartedError`` for steps 1-2 (no inference sent)."""
@@ -223,6 +199,7 @@ async def run_calibration(
             "backend": TIER_BACKENDS[tier],
             "passed_at": now().isoformat(),
             "eval_set_sha256": eval_set_sha256,
+            "private_sha256": private_sha256,
         }
         if not publish_record(data_dir, halt, record):
             return CalibrationResult(CalibrationOutcome.PUBLISH_REFUSED, score, sent)

@@ -23,11 +23,13 @@ from spirrow_mindwire.decider.etiquette_manifest import (
     PrivateDerived,
     PrivateEntry,
     PublicEntry,
+    chatroom_thread_fetcher,
     load_eval_manifest,
     normalise_placeholders,
     parse_private,
     parse_public,
     resolve_manifest,
+    section4_sha256,
     sha256_text,
 )
 
@@ -394,3 +396,61 @@ def test_missing_private_file_is_refused(tmp_path: Path) -> None:
         load_eval_manifest(
             public, private, fetch, section4_sha256=_S4_SHA, group_sizes={C: 2, M: 1}
         )
+
+
+_S4_DOC = (
+    "# t\n\n## 3. x\n\n- 悪い例\uff1a「§3 のもの」\n\n## 4. 到達点\n\n"
+    "- 問いは到達点の形で書く。\n  - 悪い例\uff1a「方法 A ですか、方法 B ですか\uff1f」\n"
+    "  - 良い例\uff1a「何を良しとしますか」\n\n## 5. y\n\n- 悪い例\uff1a「§5 のもの」\n"
+)
+
+
+def test_section4_sha256_takes_only_the_quoted_bad_example() -> None:
+    want = hashlib.sha256("方法 A ですか、方法 B ですか\uff1f".encode()).hexdigest()
+    assert section4_sha256(_S4_DOC) == want
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        _S4_DOC.replace("  - 悪い例\uff1a「方法 A ですか、方法 B ですか\uff1f」\n", ""),
+        _S4_DOC.replace("  - 良い例\uff1a", "  - 悪い例\uff1a「二つ目」\n  - 良い例\uff1a"),
+        _S4_DOC.replace("## 4. 到達点", "## 6. z"),
+        _S4_DOC + "\n## 4. again\n",
+    ],
+    ids=["none", "twice", "no-heading", "two-headings"],
+)
+def test_section4_sha256_refuses_unless_found_exactly_once(doc: str) -> None:
+    with pytest.raises(ManifestError):
+        section4_sha256(doc)
+
+
+def test_chatroom_thread_fetcher_maps_messages() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_tool(name: str, args: dict[str, Any]) -> Any:
+        calls.append((name, args))
+        return {"thread": {}, "messages": [{"msg_id": "msg-1", "content": "c", "x": 1}]}
+
+    got = chatroom_thread_fetcher(call_tool, redact=lambda r: r)("proj", "T-a")
+    assert got == [{"id": "msg-1", "content": "c"}]
+    assert calls == [
+        ("chatroom_get_thread", {"project": "proj", "thread_id": "T-a", "mode": "full"})
+    ]
+
+
+def test_chatroom_thread_fetcher_refuses_a_reply_without_messages() -> None:
+    async def call_tool(name: str, args: dict[str, Any]) -> Any:
+        return {"thread": {}}
+
+    with pytest.raises(ManifestError):
+        chatroom_thread_fetcher(call_tool)("proj", "T-a")
+
+
+def test_chatroom_thread_fetcher_redacts_by_default() -> None:
+    async def call_tool(name: str, args: dict[str, Any]) -> Any:
+        return {"thread": {}, "messages": [{"msg_id": "msg-1", "content": "at 100.79.1.2 now"}]}
+
+    (got,) = chatroom_thread_fetcher(call_tool)("proj", "T-a")
+    assert "100.79.1.2" not in got["content"]
+    assert normalise_placeholders(got["content"]) == "at <IP_n> now"
