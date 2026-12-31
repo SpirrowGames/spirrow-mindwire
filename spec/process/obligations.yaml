@@ -799,7 +799,7 @@ obligations:
     role: [proposer, implementer, naysayer]
     # Net-new formulation (no origin). Thread T-distribute-human-work-request-to-roles: request
     # (C) filed by Fermi msg-15464 (spirrow-docs/T-human-work-request-asks-for-completion-post
-    # msg-321), design Bohr msg-15525 DECIDED 3, endorsed Einstein (go after msg-15525). The rules
+    # msg-321), design Bohr msg-15525 DECIDED 3, endorsed Einstein msg-15526. The rules
     # are NOT copied here: the canonical text is spirrow-docs docs/platform/human-work-request.md,
     # read each turn and injected as the HUMAN WORK REQUEST block
     # (src/spirrow_mindwire/question_etiquette.py, loop_runner.build_canonical_blocks). Scope is the
