@@ -88,6 +88,23 @@ class EvalItem:
     ask: str
 
 
+def validate_eval_items(items: Sequence[EvalItem]) -> None:
+    """Refuse any eval set but D-3f's shape: exact ``GROUP_SIZES`` counts and unique item ids.
+
+    Checked by ``run_calibration`` before it revokes the previous record, so a short or repeated
+    set never reaches inference or a pass record. Pinned by
+    ``tests/test_etiquette_eval.py::test_wrong_shape_items_refused_before_revocation``.
+    """
+    ids = [item.item_id for item in items]
+    if len(set(ids)) != len(ids):
+        raise EvalSetError("eval set has a repeated item id")
+    counts = dict.fromkeys(EvalGroup, 0)
+    for item in items:
+        counts[item.group] += 1
+    if counts != GROUP_SIZES:
+        raise EvalSetError(f"eval set group counts {counts} are not {GROUP_SIZES}")
+
+
 @dataclass
 class EvalScore:
     """Counts per group of the verdict left after the D-3d checks."""
@@ -152,7 +169,12 @@ async def run_calibration(
     private_sha256: str,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> CalibrationResult:
-    """D-3l steps 1-6. Raises ``CalibrationNotStartedError`` for steps 1-2 (no inference sent)."""
+    """D-3l steps 1-6. Raises ``CalibrationNotStartedError`` for steps 1-2 (no inference sent).
+
+    Raises ``EvalSetError`` from ``validate_eval_items`` before the lock and the revocation when
+    ``items`` is not D-3f's shape.
+    """
+    validate_eval_items(items)
     score = EvalScore()
     sent = 0
     with calibration_lock(data_dir):

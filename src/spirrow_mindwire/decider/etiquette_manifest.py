@@ -38,6 +38,17 @@ from spirrow_mindwire.magickit.readonly_redact import redact_result
 from .etiquette_eval import GROUP_SIZES, EvalGroup, EvalItem, EvalSetError
 
 _PLACEHOLDER = re.compile(r"<([A-Z][A-Z0-9_]*?)_\d+>")
+_ANY_PLACEHOLDER = re.compile(r"<[A-Z][A-Z0-9_]*?_(?:\d+|n)>")
+
+
+def has_placeholder(text: str) -> bool:
+    """True for a numbered (``<IP_9>``) or a normalised (``<IP_n>``) placeholder token.
+
+    One predicate for the conforms excerpt and the derived ask. Pinned by
+    ``tests/test_etiquette_manifest.py::test_derived_ask_with_placeholder_is_refused``.
+    """
+    return bool(_ANY_PLACEHOLDER.search(text)) or "_n>" in text
+
 
 FetchThread = Callable[[str, str], Sequence[Mapping[str, Any]]]
 """``(project, thread_id) -> messages``; each message carries ``id`` and ``content``."""
@@ -216,16 +227,23 @@ def parse_private(raw: str) -> dict[str, PrivateEntry]:
         keys = set(obj)
         try:
             if keys == _CONFORMS_KEYS:
-                start, end = obj["span"]
+                span = obj["span"]
+                if (
+                    not isinstance(span, list)
+                    or len(span) != 2
+                    or not all(type(v) is int for v in span)
+                ):
+                    raise ManifestError(f"private line {n}: span must be two JSON integers")
+                start, end = span
+                if not 0 <= start < end:
+                    raise ManifestError(f"private line {n}: bad span {(start, end)}")
                 entry: PrivateEntry = PrivateConforms(
                     sha256=str(obj["sha256"]),
                     project=str(obj["project"]),
                     thread=str(obj["thread"]),
-                    span=(int(start), int(end)),
+                    span=(start, end),
                     ask_sha256=str(obj["ask_sha256"]),
                 )
-                if not 0 <= start < end:
-                    raise ManifestError(f"private line {n}: bad span {(start, end)}")
             elif keys == _DERIVED_KEYS:
                 derived_from = obj["derived_from"]
                 if derived_from is not None and not isinstance(derived_from, str):
@@ -266,7 +284,7 @@ def _resolve_conforms(
     excerpt = body[start:end]
     if sha256_text(excerpt) != priv.ask_sha256:
         raise ManifestError(f"{key}: ask_sha256 mismatch")
-    if _PLACEHOLDER.search(excerpt) or "_n>" in excerpt:
+    if has_placeholder(excerpt):
         raise ManifestError(f"{key}: placeholder inside the judged excerpt")
     return excerpt
 
@@ -281,7 +299,7 @@ def _check_derived(
     key = pub.sha256[:12]
     if sha256_text(priv.ask) != pub.sha256:
         raise ManifestError(f"{key}: derived ask does not match its public sha256")
-    if _PLACEHOLDER.search(priv.ask):
+    if has_placeholder(priv.ask):
         raise ManifestError(f"{key}: placeholder inside the derived ask")
     if pub.msg_id is None or priv.derived_from is None:
         if pub.msg_id is not None or priv.derived_from is not None:

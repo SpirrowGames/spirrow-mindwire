@@ -24,6 +24,7 @@ from spirrow_mindwire.decider.etiquette_eval import (
     EvalGroup,
     EvalItem,
     EvalScore,
+    EvalSetError,
     min_conforms,
     run_calibration,
 )
@@ -164,8 +165,15 @@ def test_unjudgeable_positives_count_against_min_conforms() -> None:
         for _ in range(GROUP_SIZES[g]):
             score.add(g, EtiquetteVerdict.VIOLATES)
     assert not score.passed  # 11 conforms < 12 = min_conforms(14)
-    score.add(EvalGroup.CONFORMS, EtiquetteVerdict.CONFORMS)
-    assert score.passed
+    boundary = EvalScore()
+    for _ in range(12):
+        boundary.add(EvalGroup.CONFORMS, EtiquetteVerdict.CONFORMS)
+    for _ in range(2):
+        boundary.add(EvalGroup.CONFORMS, EtiquetteVerdict.UNJUDGEABLE)
+    for g in (EvalGroup.MEANS_ONLY, EvalGroup.NO_RECOMMENDATION, EvalGroup.BOTH):
+        for _ in range(GROUP_SIZES[g]):
+            boundary.add(g, EtiquetteVerdict.VIOLATES)
+    assert boundary.passed  # 12 of 14, 2 unjudgeable: the shipped boundary
 
 
 @pytest.mark.anyio
@@ -256,3 +264,140 @@ def test_short_positive_run_is_not_rescaled() -> None:
     # n=15 fixed at selection; only 13 positives scored, 11 conforms: ceil(0.8*13)=11 would
     # pass, but the threshold stays min_conforms(15)=12.
     assert not _score(15, 11, 0).passed
+
+
+# --- PR #798 gate round 1 (Obj-1-1) ----------------------------------------------------------
+
+
+def _short_items() -> list[EvalItem]:
+    """12 conforms, 6 means-only, 6 no-recommendation, 3 both: 27, not D-3f's 34."""
+    sizes = {
+        EvalGroup.CONFORMS: 12,
+        EvalGroup.MEANS_ONLY: 6,
+        EvalGroup.NO_RECOMMENDATION: 6,
+        EvalGroup.BOTH: 3,
+    }
+    out: list[EvalItem] = []
+    for group, n in sizes.items():
+        out += [EvalItem(f"{group}-{i}", group, f"ask {group} {i}") for i in range(n)]
+    return out
+
+
+def _repeated_items() -> list[EvalItem]:
+    items = _items()
+    items[1] = items[0]
+    return items
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("make", [_short_items, _repeated_items])
+async def test_wrong_shape_items_refused_before_revocation(
+    tmp_path: Path, make: Callable[[], list[EvalItem]]
+) -> None:
+    _write_record(tmp_path)
+    calls: list[str] = []
+    with pytest.raises(EvalSetError):
+        await run_calibration(
+            data_dir=tmp_path,
+            halt=EtiquetteHalt(tmp_path / "halt.json"),
+            tier="light",
+            canonical=_CANON,
+            infer=lexora_infer(_client(calls), tier="light"),
+            items=make(),
+            eval_set_sha256="e" * 64,
+            private_sha256="p" * 64,
+        )
+    assert calls == []
+    assert (tmp_path / CALIBRATION_RECORD_FILENAME).exists()  # not revoked
+
+
+# --- PR #798 gate round 1 (Obj-1-4): the --etiquette-calibrate CLI wiring --------------------
+
+
+def _load_replay() -> Any:
+    import importlib.util
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "decider_replay.py"
+    spec = importlib.util.spec_from_file_location("decider_replay_etiquette_cli", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _wire_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    calls: list[str],
+    *,
+    tier: str = "light",
+    manifest_error: bool = False,
+) -> Any:
+    """Patch only the outside world (settings, docs clone, chatroom, Lexora transport)."""
+    from types import SimpleNamespace
+
+    import spirrow_mindwire.config as config
+    import spirrow_mindwire.decider.etiquette_factory as factory
+    import spirrow_mindwire.decider.etiquette_manifest as manifest
+    import spirrow_mindwire.magickit.client as mk
+
+    settings = SimpleNamespace(
+        decider=SimpleNamespace(
+            tierc=SimpleNamespace(
+                etiquette_tier=tier, source=SimpleNamespace(fetch_min_interval_s=0)
+            )
+        ),
+        paths=SimpleNamespace(data_dir=data_dir),
+    )
+    monkeypatch.setattr(config, "load_settings", lambda path: settings)
+    monkeypatch.setattr(config, "resolve_tierc_docs_clone", lambda s: data_dir / "docs")
+    monkeypatch.setattr(factory, "canonical_fetch", lambda source: lambda: _CANON)
+    monkeypatch.setattr(manifest, "chatroom_thread_fetcher", lambda call: None)
+    monkeypatch.setattr(manifest, "section4_sha256", lambda text: "s" * 64)
+
+    def load(*args: Any, **kwargs: Any) -> Any:
+        if manifest_error:
+            raise manifest.ManifestError("bad manifest")
+        return SimpleNamespace(items=_items(), eval_set_sha256="e" * 64, private_sha256="p" * 64)
+
+    monkeypatch.setattr(manifest, "load_eval_manifest", load)
+    monkeypatch.setattr(mk, "StreamableHttpChatroomMcp", lambda: SimpleNamespace(call_tool=None))
+    mod = _load_replay()
+    monkeypatch.setattr(mod, "LexoraClient", lambda: _client(calls))
+    return mod
+
+
+def test_cli_pass_writes_record_under_production_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    mod = _wire_cli(monkeypatch, tmp_path, calls)
+    assert mod.main(["--etiquette-calibrate"]) == 0
+    assert len(calls) == sum(GROUP_SIZES.values()) == 34
+    record = json.loads((tmp_path / CALIBRATION_RECORD_FILENAME).read_text(encoding="utf-8"))
+    assert record["tier"] == "light"
+    assert record["eval_set_sha256"] == "e" * 64
+
+
+def test_cli_reads_the_production_halt_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spirrow_mindwire.decider.etiquette_guard import ETIQUETTE_HALT_FILENAME
+
+    (tmp_path / ETIQUETTE_HALT_FILENAME).write_text("{}", encoding="utf-8")
+    calls: list[str] = []
+    mod = _wire_cli(monkeypatch, tmp_path, calls)
+    assert mod.main(["--etiquette-calibrate"]) == 1
+    assert calls == []
+    assert not (tmp_path / CALIBRATION_RECORD_FILENAME).exists()
+
+
+@pytest.mark.parametrize(("tier", "manifest_error"), [("", False), ("light", True)])
+def test_cli_preflight_refusal_sends_no_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str, manifest_error: bool
+) -> None:
+    calls: list[str] = []
+    mod = _wire_cli(monkeypatch, tmp_path, calls, tier=tier, manifest_error=manifest_error)
+    assert mod.main(["--etiquette-calibrate"]) == 2
+    assert calls == []
+    assert not (tmp_path / CALIBRATION_RECORD_FILENAME).exists()

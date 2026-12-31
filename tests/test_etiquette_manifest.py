@@ -454,3 +454,34 @@ def test_chatroom_thread_fetcher_redacts_by_default() -> None:
     (got,) = chatroom_thread_fetcher(call_tool)("proj", "T-a")
     assert "100.79.1.2" not in got["content"]
     assert normalise_placeholders(got["content"]) == "at <IP_n> now"
+
+
+# --- PR #798 gate round 1 (Obj-1-2, Obj-1-3) ------------------------------------------------
+
+
+@pytest.mark.parametrize("ask", ["see <IP_n> now", "see <IP_7> now"])
+def test_derived_ask_with_placeholder_is_refused(ask: str) -> None:
+    pairs, threads = _base()
+    pairs += [_derived(ask, M, pairs[0][0])]
+    with pytest.raises(ManifestError, match="placeholder inside the derived ask"):
+        _resolve(pairs, threads, {C: 2, M: 1})
+
+
+def _conforms_line(span: object) -> str:
+    return json.dumps(
+        {"sha256": "a", "project": "p", "thread": "T-x", "span": span, "ask_sha256": "b"}
+    )
+
+
+@pytest.mark.parametrize(
+    "span", [[0.1, 0.9], [1.9, 5.9], [True, 5], [0, False], [1, 2, 3], [1], "1,2", {"a": 1}]
+)
+def test_non_integer_span_is_refused(span: object) -> None:
+    with pytest.raises(ManifestError, match="span must be two JSON integers"):
+        parse_private(_conforms_line(span))
+
+
+def test_integer_span_is_kept_exactly() -> None:
+    entry = parse_private(_conforms_line([1, 5]))["a"]
+    assert isinstance(entry, PrivateConforms)
+    assert entry.span == (1, 5)

@@ -523,7 +523,7 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
     or a canonical text whose §4 bad example cannot be found exactly once.
     It calls the real Lexora (34 calls per run). Do not run it until condition 1 and the
     production deployment of Lexora ``6a9af5d`` are confirmed and the Article 1 cost check is
-    done: a person decides if the extra calls, including this calibration's 40, are estimated at
+    done: a person decides if the extra calls, including this calibration's 34, are estimated at
     500 yen a month or more, or cannot be estimated (msg-12789, Einstein msg-14526 advisory 3).
     """
     from spirrow_mindwire.config import load_settings, resolve_tierc_docs_clone
@@ -592,6 +592,9 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
                 private_sha256=loaded.private_sha256,
             )
         )
+    except EvalSetError as exc:
+        print(f"decider_replay: eval set refused: {exc}", file=sys.stderr)
+        return 2
     except CalibrationNotStartedError as exc:
         print(f"decider_replay: calibration not started: {exc.refusal}", file=sys.stderr)
         return 3
