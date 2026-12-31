@@ -215,7 +215,16 @@ from .preflight import (
     preflight_develop_flow,
     preflight_gate,
 )
-from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
+from .question_etiquette import (
+    ETIQUETTE_DOCS_PATH,
+    HUMAN_WORK_REQUEST_DOC_ID,
+    HUMAN_WORK_REQUEST_DOCS_PATH,
+    HUMAN_WORK_REQUEST_HEADING,
+    CanonicalBlocks,
+    CanonicalDocSource,
+    PromptBlock,
+    QuestionEtiquette,
+)
 from .repo_projects import load_repo_project_map
 from .secretary_shadow.stop_ledger import STOP_LEDGER_FILENAME, StopLedger
 from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
@@ -463,7 +472,7 @@ def build_proposer(
     readonly_mcp: McpToolCaller | None = None,
     deploy_facts: DeployFactsSources | None = None,
     obligations: ObligationsManifest | None = None,
-    etiquette: QuestionEtiquette | None = None,
+    etiquette: PromptBlock | None = None,
     relay: TurnRelayConfig | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
@@ -540,7 +549,7 @@ def build_implementer(
     ledger_journal_dir: Path | None = None,
     turn_launch_factory: TurnLaunchFactory | None = None,
     readonly_mcp: McpToolCaller | None = None,
-    etiquette: QuestionEtiquette | None = None,
+    etiquette: PromptBlock | None = None,
 ) -> ImplementerSdkAdapter:
     """The implementer adapter; inference base URL from env/defaults.
 
@@ -605,7 +614,7 @@ def build_naysayer(
     repo_dir: Path,
     *,
     obligations: ObligationsManifest,
-    etiquette: QuestionEtiquette | None = None,
+    etiquette: PromptBlock | None = None,
 ) -> NaysayerSdkAdapter:
     """The single registry naysayer = the design-time agent (ADR-19 D-1 / driver-化 unify).
 
@@ -638,6 +647,32 @@ def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
             fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
         )
     )
+
+
+def build_human_work_request(question_etiquette: QuestionEtiquette) -> QuestionEtiquette:
+    """The HUMAN WORK REQUEST block provider (T-distribute-human-work-request-to-roles).
+
+    Bohr msg-15525 DECIDED 2: the same clone and fetch interval as QUESTION ETIQUETTE, path
+    ``docs/platform/human-work-request.md``, heading ``HUMAN WORK REQUEST``, id
+    ``platform:human-work-request``. It takes the question-etiquette provider and reuses its
+    source object, so the two documents share one fetch state instead of each fetching the same
+    clone (Einstein A2). The obligation ``OBL-HUMAN-WORK-REQUEST`` says what to do when the block
+    reads UNAVAILABLE. pin:
+    ``tests/test_question_etiquette.py::test_composition_root_builds_both_blocks_on_one_source``.
+    """
+    return QuestionEtiquette(
+        question_etiquette.source,
+        heading=HUMAN_WORK_REQUEST_HEADING,
+        doc_id=HUMAN_WORK_REQUEST_DOC_ID,
+        docs_path=HUMAN_WORK_REQUEST_DOCS_PATH,
+    )
+
+
+def build_canonical_blocks(settings: MindwireSettings) -> CanonicalBlocks:
+    """The blocks the three roles read every turn, in fixed order: QUESTION ETIQUETTE, then
+    HUMAN WORK REQUEST (Bohr msg-15525 DECIDED 2). Not given to the PR gate."""
+    question_etiquette = build_question_etiquette(settings)
+    return CanonicalBlocks([question_etiquette, build_human_work_request(question_etiquette)])
 
 
 def _resolve_role_cli_path_or_exit(configured: Path | None) -> Path | None:
@@ -901,7 +936,7 @@ def _build_dispatcher(
         # would be exactly the "correct-but-invisible fail-open" that
         # spec/process/README.md warns against.
         obligations = _load_obligations_or_exit()
-        etiquette = build_question_etiquette(settings)
+        etiquette = build_canonical_blocks(settings)
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(

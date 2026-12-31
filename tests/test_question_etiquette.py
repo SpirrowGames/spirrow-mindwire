@@ -37,12 +37,20 @@ from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
 from spirrow_mindwire.adapters.naysayer_sdk import NaysayerSdkAdapter
 from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.decider.rules_source import DEFAULT_DOCS_PATH
-from spirrow_mindwire.loop_runner import build_question_etiquette
+from spirrow_mindwire.loop_runner import (
+    build_canonical_blocks,
+    build_human_work_request,
+    build_question_etiquette,
+)
 from spirrow_mindwire.naysayer.n3_routing import route_tier
 from spirrow_mindwire.obligations import Obligation, ObligationsError, load_manifest
 from spirrow_mindwire.ports import SpawnContext
 from spirrow_mindwire.question_etiquette import (
     ETIQUETTE_DOCS_PATH,
+    HUMAN_WORK_REQUEST_DOC_ID,
+    HUMAN_WORK_REQUEST_DOCS_PATH,
+    HUMAN_WORK_REQUEST_HEADING,
+    CanonicalBlocks,
     CanonicalDocSource,
     DocUnavailable,
     LoadedDoc,
@@ -218,7 +226,7 @@ def test_render_block_unavailable_is_one_line() -> None:
 
 def test_provider_never_raises() -> None:
     class Boom(CanonicalDocSource):
-        def load_text(self) -> LoadedDoc | DocUnavailable:
+        def load_text(self, docs_path: str | None = None) -> LoadedDoc | DocUnavailable:
             raise RuntimeError("unexpected")
 
     block = QuestionEtiquette(Boom(clone=Path("."))).render()
@@ -546,3 +554,204 @@ async def test_proposer_unavailable_prompt_is_self_contained(
     assert "could not read `platform:question-etiquette`" in region
     for named in set(re.findall(r"\bOBL-[A-Z0-9-]+", region)):
         assert f"[{named}]" in prompt, named
+
+
+# --------------------------------------------------------------------------- HUMAN WORK REQUEST
+# T-distribute-human-work-request-to-roles: Bohr msg-15525 DECIDED 1-4, Einstein A1 / A2 / A3.
+
+HWR_A = "# 人に作業を頼む\n\n本文 H。\n"
+
+
+def _hwr(source: CanonicalDocSource) -> QuestionEtiquette:
+    return QuestionEtiquette(
+        source,
+        heading=HUMAN_WORK_REQUEST_HEADING,
+        doc_id=HUMAN_WORK_REQUEST_DOC_ID,
+        docs_path=HUMAN_WORK_REQUEST_DOCS_PATH,
+    )
+
+
+@pytest.fixture
+def both_docs(tmp_path: Path) -> Docs:
+    d = Docs(tmp_path)
+    d.publish(DOC_A)
+    d.publish(HWR_A, HUMAN_WORK_REQUEST_DOCS_PATH)
+    d.make_clone()
+    return d
+
+
+def test_render_block_for_another_document() -> None:
+    commit = "0123456789ab" + "c" * 28
+    loaded = LoadedDoc(commit=commit, sha256="d" * 64, via="clone", text=HWR_A)
+    block = render_etiquette_block(
+        loaded, heading=HUMAN_WORK_REQUEST_HEADING, doc_id=HUMAN_WORK_REQUEST_DOC_ID
+    )
+    first, rest = block.split("\n", 1)
+    assert first == (
+        "HUMAN WORK REQUEST (canonical: platform:human-work-request @ 0123456789ab, via=clone)"
+    )
+    assert rest == HWR_A.rstrip()
+    gone = render_etiquette_block(
+        DocUnavailable("x\ny"), heading=HUMAN_WORK_REQUEST_HEADING, doc_id=HUMAN_WORK_REQUEST_DOC_ID
+    )
+    assert gone == "HUMAN WORK REQUEST — UNAVAILABLE (x y)"
+
+
+def test_canonical_blocks_keep_order(both_docs: Docs) -> None:
+    source = _source(both_docs)
+    text = CanonicalBlocks([QuestionEtiquette(source), _hwr(source)]).render()
+    qe, hwr = text.split("\n\nHUMAN WORK REQUEST (canonical: platform:human-work-request @ ")
+    assert qe.startswith("QUESTION ETIQUETTE (canonical: platform:question-etiquette @ ")
+    assert qe.endswith(DOC_A.rstrip()) and hwr.endswith(HWR_A.rstrip())
+
+
+def test_canonical_blocks_isolate_a_raising_provider(both_docs: Docs) -> None:
+    class Raising(QuestionEtiquette):
+        def render(self) -> str:
+            raise RuntimeError("boom")
+
+    source = _source(both_docs)
+    raising = Raising(
+        source,
+        heading=HUMAN_WORK_REQUEST_HEADING,
+        doc_id=HUMAN_WORK_REQUEST_DOC_ID,
+        docs_path=HUMAN_WORK_REQUEST_DOCS_PATH,
+    )
+    text = CanonicalBlocks([QuestionEtiquette(source), raising]).render()
+    assert text.endswith("\n\nHUMAN WORK REQUEST — UNAVAILABLE (RuntimeError: boom)")
+    assert text.startswith("QUESTION ETIQUETTE (canonical: platform:question-etiquette @ ")
+    assert DOC_A.rstrip() in text
+
+
+def test_missing_second_document_leaves_the_first_block(docs: Docs) -> None:
+    """The canonical text not yet on main: QUESTION ETIQUETTE loads, HUMAN WORK REQUEST is one
+    UNAVAILABLE line naming the git failure (msg-15464 item 1)."""
+    source = _source(docs)
+    text = CanonicalBlocks([QuestionEtiquette(source), _hwr(source)]).render()
+    first, second = text.split("\n\nHUMAN WORK REQUEST — UNAVAILABLE (")
+    assert first.startswith("QUESTION ETIQUETTE (canonical:") and first.endswith(DOC_A.rstrip())
+    assert "\n" not in second and HUMAN_WORK_REQUEST_DOCS_PATH in second
+
+
+def test_two_documents_share_one_fetch(both_docs: Docs, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Einstein A2: two documents on one source fetch the clone once per interval, not twice."""
+    clock = [1000.0]
+    source = _source(both_docs, fetch_min_interval_s=60.0, monotonic=lambda: clock[0])
+    fetches: list[tuple[str, ...]] = []
+    real_git = source._git
+
+    def counting(*args: str) -> bytes:
+        if args and args[0] == "fetch":
+            fetches.append(args)
+        return real_git(*args)
+
+    monkeypatch.setattr(source, "_git", counting)
+    blocks = CanonicalBlocks([QuestionEtiquette(source), _hwr(source)])
+    blocks.render()
+    clock[0] += 1.0
+    blocks.render()
+    assert len(fetches) == 1
+    clock[0] += 60.0
+    blocks.render()
+    assert len(fetches) == 2
+
+
+def test_composition_root_builds_both_blocks_on_one_source(tmp_path: Path) -> None:
+    settings = MindwireSettings(paths={"data_dir": tmp_path})  # type: ignore[arg-type]
+    blocks = build_canonical_blocks(settings)
+    qe, hwr = blocks.providers
+    assert qe.heading == "QUESTION ETIQUETTE" and qe.docs_path == ETIQUETTE_DOCS_PATH
+    assert hwr.source is qe.source
+    assert (hwr.heading, hwr.doc_id, hwr.docs_path) == (
+        "HUMAN WORK REQUEST",
+        "platform:human-work-request",
+        "docs/platform/human-work-request.md",
+    )
+    assert hwr.source.clone == tmp_path / "spirrow-docs-ro"
+    lines = blocks.render().split("\n\n")
+    assert lines[0].startswith("QUESTION ETIQUETTE — UNAVAILABLE (")
+    assert lines[1].startswith("HUMAN WORK REQUEST — UNAVAILABLE (")
+    single = build_human_work_request(build_question_etiquette(settings))
+    assert single.render().startswith("HUMAN WORK REQUEST — UNAVAILABLE (")
+
+
+def test_human_work_request_obligation_filed_under_three_roles() -> None:
+    (entry,) = [o for o in _OBLIGATIONS.obligations if o.id == "OBL-HUMAN-WORK-REQUEST"]
+    assert entry.roles == (Role.PROPOSER, Role.IMPLEMENTER, Role.NAYSAYER)
+    assert entry.origin is None and entry.body_sha256 is not None
+    assert "HUMAN WORK REQUEST block" in entry.body
+    # Scope is the body, not the final control line (msg-15464 item 2).
+    assert "whatever its addressee or final control line" in entry.body
+    assert "`HUMAN-TASK:` is one case, not the definition" in entry.body
+    assert "could not read `platform:human-work-request`" in entry.body
+    named = set(re.findall(r"\bOBL-[A-Z0-9-]+", entry.body)) - {entry.id}
+    assert named == set()
+
+
+@pytest.mark.anyio
+async def test_implementer_prompt_carries_both_blocks_and_obligations(
+    both_docs: Docs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _capturing(monkeypatch, implementer_module)
+    source = _source(both_docs)
+    adapter = ImplementerSdkAdapter(
+        cwd=tmp_path,
+        obligations=_OBLIGATIONS,
+        inference_base_url="http://lx",
+        etiquette=CanonicalBlocks([QuestionEtiquette(source), _hwr(source)]),
+    )
+    await _spawn_until_captured(adapter, Role.IMPLEMENTER)
+    (prompt,) = seen
+    region = _obligation_region(prompt, Role.IMPLEMENTER)
+    assert "[OBL-HUMAN-WORK-REQUEST]" in region
+    qe_at = prompt.index("\n\nQUESTION ETIQUETTE (canonical: platform:question-etiquette @ ")
+    hwr_at = prompt.index("\n\nHUMAN WORK REQUEST (canonical: platform:human-work-request @ ")
+    assert qe_at < hwr_at and "本文 H。" in prompt[hwr_at:]
+
+
+@pytest.mark.anyio
+async def test_proposer_prompt_carries_both_blocks_and_obligations(
+    both_docs: Docs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _capturing(monkeypatch, proposer_module)
+    source = _source(both_docs)
+    adapter = ClaudeCodeSdkAdapter(
+        cwd=tmp_path,
+        obligations=_OBLIGATIONS,
+        etiquette=CanonicalBlocks([QuestionEtiquette(source), _hwr(source)]),
+    )
+    await _spawn_until_captured(adapter, Role.PROPOSER)
+    (prompt,) = seen
+    assert "[OBL-HUMAN-WORK-REQUEST]" in _obligation_region(prompt, Role.PROPOSER)
+    assert "HUMAN WORK REQUEST (canonical: platform:human-work-request @ " in prompt
+    assert "QUESTION ETIQUETTE (canonical: platform:question-etiquette @ " in prompt
+
+
+@pytest.mark.anyio
+async def test_naysayer_turn_prompt_carries_both_blocks_and_obligations(
+    both_docs: Docs, tmp_path: Path
+) -> None:
+    options: list[Any] = []
+    source = _source(both_docs)
+    adapter = NaysayerSdkAdapter(
+        cwd=tmp_path,
+        obligations=_OBLIGATIONS,
+        inference_base_url=_BASE_URL,
+        client_factory=_fresh_clients(options),
+        preflight=_preflight_ok(),
+        turn_rows=_turn_rows_ok(),
+        etiquette=CanonicalBlocks([QuestionEtiquette(source), _hwr(source)]),
+    )
+    handle = await adapter.spawn(_thread_ref(), Role.NAYSAYER, _naysayer_ctx([]))
+    await adapter.deliver_event(handle, _event(msg_id="m1"))
+    prompt = Path(options[-1].system_prompt["path"]).read_text(encoding="utf-8")
+    assert "[OBL-HUMAN-WORK-REQUEST]" in _obligation_region(prompt, Role.NAYSAYER)
+    assert "HUMAN WORK REQUEST (canonical: platform:human-work-request @ " in prompt
+
+
+def test_human_work_request_obligation_not_for_the_pr_gate() -> None:
+    """The PR gate asks no person for work: neither etiquette obligation is filed under a role
+    other than the three (Bohr msg-15525 DECIDED 3)."""
+    for oid in ("OBL-QUESTION-ETIQUETTE", "OBL-HUMAN-WORK-REQUEST"):
+        (entry,) = [o for o in _OBLIGATIONS.obligations if o.id == oid]
+        assert set(entry.roles) == {Role.PROPOSER, Role.IMPLEMENTER, Role.NAYSAYER}
