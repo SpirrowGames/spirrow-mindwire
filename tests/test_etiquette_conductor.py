@@ -6,6 +6,8 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from spirrow_mindwire.conductor.core import Conductor
 
 
@@ -74,3 +76,94 @@ def test_conductor_releases_delivery_signal() -> None:
     third = Conductor._etiquette_hook_kwargs(fake)["etiquette_delivered"]
     fake._release_etiquette_delivery(aborted=True)
     assert third.is_set() and third.aborted
+
+
+# --- #799 Obj-2-3: through a real ``Conductor.run()`` --------------------------------------------
+
+_RUN_CASES = ["in_time", "late"]
+
+
+def _run_with_mismatch(tmp_path: Any, timing: str, *, raise_exc: BaseException | None) -> Any:
+    """Drive ``Conductor.run()``; the round takes the signal from ``_etiquette_hook_kwargs`` (the
+    real call site's helper) and runs a real :class:`EtiquetteRunner` on a mismatching reply."""
+    from test_conductor_held_claim_kinds import _setup
+    from test_conductor_held_claim_notice_wiring import _Fakes, _msg
+    from test_etiquette_runner import ASK, CANON, WRONG, _response
+
+    from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt
+    from spirrow_mindwire.decider.etiquette_runner import EtiquetteRunner
+
+    events: list[str] = []
+
+    async def notify(text: str) -> None:
+        events.append("recovery" if text.startswith("The run ended before") else "notify")
+
+    conductor, handles = _setup()
+    _Fakes([_msg("msg-10", "done\nNEXT: Bohr")]).install(conductor)
+    conductor._etiquette_mode = "shadow"
+    conductor._etiquette_deps = None
+    runner = EtiquetteRunner(
+        halt=EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json"),
+        notify=notify,
+        deadline_s=0.1 if timing == "late" else 0.5,
+        notify_timeout_s=0.5,
+    )
+
+    async def infer() -> dict[str, Any]:
+        if timing == "late":  # a backend that finishes despite the deadline's cancel request
+            try:
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.1)
+        return _response(lexora=WRONG)
+
+    async def rounds(sessions: dict[str, Any]) -> Any:
+        sessions.update(handles)
+        conductor._last_role_post_id = "msg-10"
+        sig = Conductor._etiquette_hook_kwargs(conductor)["etiquette_delivered"]
+        out = await runner.run(infer, tier="light", canonical_text=CANON, ask=ASK, delivered=sig)
+        if out.mismatch:  # in time: what etiquette_stage.py does with the outcome
+            runner.schedule_notification(out, after=sig)
+        await asyncio.sleep(0.3)  # the late mismatch lands while the run is still going
+        events.append("round_end")
+        if raise_exc is not None:
+            raise raise_exc
+        return "outcome"
+
+    async def finalize() -> None:
+        events.append("stop_row")
+
+    conductor._run_rounds = rounds  # type: ignore[method-assign]
+    conductor._finalize_stop_row = finalize  # type: ignore[method-assign]
+
+    async def main() -> Any:
+        try:
+            return await conductor.run()
+        finally:
+            await asyncio.sleep(0.1)  # let the notification task run before the loop closes
+
+    if raise_exc is None:
+        assert asyncio.run(main()) == "outcome"
+    else:
+        try:
+            asyncio.run(main())
+        except type(raise_exc) as exc:
+            assert exc is raise_exc
+        else:
+            raise AssertionError("run() did not re-raise")
+    assert runner.pending_tasks == 0
+    return events
+
+
+@pytest.mark.parametrize("timing", _RUN_CASES)
+def test_run_final_turn_notifies_after_stop_row(tmp_path: Any, timing: str) -> None:
+    """Final turn, normal end: the mismatch notification is sent only after the stop row."""
+    events = _run_with_mismatch(tmp_path, timing, raise_exc=None)
+    assert events == ["round_end", "stop_row", "notify"]
+
+
+@pytest.mark.parametrize("timing", _RUN_CASES)
+def test_run_raised_end_sends_only_recovery_notice(tmp_path: Any, timing: str) -> None:
+    """Raised end: no stop row, and only the recovery notice is sent (the abort boundary)."""
+    events = _run_with_mismatch(tmp_path, timing, raise_exc=RuntimeError("rounds failed"))
+    assert events == ["round_end", "recovery"]

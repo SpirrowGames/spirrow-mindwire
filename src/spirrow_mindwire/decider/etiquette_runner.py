@@ -65,11 +65,6 @@ class DeliverySignal(asyncio.Event):
         self.set()
 
 
-"""How long a notification waits for its request's delivery signal before sending anyway.
-
-The bound keeps a missed signal from losing the notification (#799 Obj-1-3); the halt is already
-latched, so sending late is the fail-loud side."""
-
 RECOVERY_STEPS = (
     "1. Find the cause: in the production Lexora config, check where light / heavy point.\n"
     "2. Remove the etiquette halt flag file.\n"
