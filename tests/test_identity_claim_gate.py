@@ -52,7 +52,10 @@ class _Magickit:
 
     async def __call__(self, name: str, args: dict[str, Any]) -> Any:
         self.calls.append((name, dict(args)))
-        answer = self.answers.pop(0) if self.answers else _hb_ok()
+        # No fallback answer: an unscripted call is a test failure, not a free heartbeat
+        # success (PR #797 gate round 1 advisory 4).
+        assert self.answers, f"unscripted Magickit call: {name}"
+        answer = self.answers.pop(0)
         if isinstance(answer, BaseException):
             raise answer
         return answer

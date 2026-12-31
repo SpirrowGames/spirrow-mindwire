@@ -224,7 +224,12 @@ def render_claim_time_notice(
     ``refused`` notice also has a separate 「持ち主」 line from Magickit's ``holder.thread_id`` /
     ``holder.executor`` (T48-OPEN-1, msg-15613 §2); with no holder it says 「持ち主: 不明」, and
     names the replay as the reason only when ``replayed`` is set (Einstein msg-15612 advisory 6).
-    Every field passes :func:`_one_line`, so no value can start a line of its own. No
+    Every field and ``list_command`` passes :func:`_one_line`, so none can start a line of its
+    own. The quoted handoff ``original`` is a single ``^NEXT:.*$`` match from
+    :func:`_last_next_line`, so it holds no ``\n``; ``.`` still matches ``\r`` and ``\u2028``,
+    which :meth:`str.splitlines` treats as breaks, so it passes :func:`_one_line` too. Pinned by
+    ``tests/test_conductor_claim_time_notice.py::test_list_command_with_line_break_cannot_add_a_control_line``
+    and ``::test_holder_value_with_line_break_cannot_add_a_control_line``. No
     ``request_id`` / ``claim_id`` is a parameter, so none can reach the text. Pinned by
     ``tests/test_conductor_claim_time_notice.py::test_refused_notice_shows_holder_fields``,
     ``::test_refused_notice_without_holder_says_unknown`` and
@@ -233,7 +238,7 @@ def render_claim_time_notice(
     ``tests/test_conductor_claim_time_notice.py::test_refused_notice_shows_requesting_side_and_no_ids``
     and ``::test_unknown_notice_heading_asserts_no_outcome``.
     """
-    original = _last_next_line(last_role_post) or ""
+    original = _one_line(_last_next_line(last_role_post) or "")
     who = (
         f"取得を試みた側: project={_one_line(project)} identity={_one_line(identity)} "
         f"thread={_one_line(thread_id)} executor={_one_line(executor)}"
@@ -253,7 +258,7 @@ def render_claim_time_notice(
         f"Conductor notice — {_CLAIM_TIME_TITLE[verdict]}\n\n"
         f"{_CLAIM_TIME_HEAD[verdict]}。{who}\n\n"
         f"{holder}"
-        f"{_CLAIM_TIME_BODY[verdict].format(cmd=list_command)}\n\n"
+        f"{_CLAIM_TIME_BODY[verdict].format(cmd=_one_line(list_command))}\n\n"
         f"この run の最後の handoff は `{original}` でした。"
         "claim の状態を確かめたら、そこから再開してください。\n\n"
         "HUMAN-TASK: identity claim の状態を Magickit ホストで確かめ、"

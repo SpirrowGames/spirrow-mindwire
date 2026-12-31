@@ -178,7 +178,9 @@ def create_owner_only_temp(directory: Path, prefix: str, data: bytes) -> Path:
     (T48 B, advisory 11): ``O_CREAT | O_EXCL`` (never an existing name), ``O_NOFOLLOW`` where the
     platform has it (never through a link), mode ``0o600``, every byte written, then ``fsync``.
     The caller renames it over the final name, verifies and syncs directories, and removes it
-    on failure. Raises ``OSError`` on any failure; a file it created is removed before raising.
+    on failure. Raises ``OSError`` on any failure. Removing a file it created before raising is
+    best effort: an ``unlink`` that fails is suppressed so the original error is the one raised,
+    and the temporary file is then left behind in ``directory``.
     """
     tmp = directory / f"{prefix}{secrets.token_hex(8)}"
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
