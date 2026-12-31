@@ -95,6 +95,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 from .precedents import (
     CitationStatus,
     PrecedentCitation,
@@ -318,11 +319,12 @@ def append_log_entry(
     """Append a single :class:`LogEntry` to the JSONL log at ``log_path``.
 
     The write is a single ``open(..., "a")`` + one ``write`` + one
-    newline. On POSIX a single ``write`` under the pipe-buffer size
-    (4 KiB) is atomic — our rows are far smaller — so an interleaving
-    writer never produces a torn line. On Windows the same guarantee
-    is not formally documented but holds empirically for small writes
-    to a text file opened in append mode.
+    newline, made while holding the side lock ``<log>.lock``
+    (:func:`held_lock`, PR-A0 A0b). Writers in other processes wait for
+    that lock, so two appends never interleave into a torn line on
+    either platform (pinned by
+    ``tests/test_file_lock_appends.py::test_two_processes_appending_keep_every_line_whole``).
+    A lock wait past ``APPEND_LOCK_WAIT_S`` raises an ``OSError``.
 
     Parent directories are created if missing so a fresh install with
     an empty state directory does not fault the first time the gate
@@ -332,7 +334,7 @@ def append_log_entry(
     row = _entry_to_dict(entry, thread=thread, msg_id=msg_id, project=project)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(row, ensure_ascii=False, sort_keys=True)
-    with log_path.open("a", encoding="utf-8") as fh:
+    with held_lock(log_path, APPEND_LOCK_WAIT_S), log_path.open("a", encoding="utf-8") as fh:
         fh.write(line + "\n")
 
 

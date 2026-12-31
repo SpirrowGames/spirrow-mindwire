@@ -30,6 +30,7 @@ from typing import Any, Protocol
 from ..stall_ledger.lock import LedgerLock
 
 __all__ = [
+    "APPEND_LOCK_WAIT_S",
     "LOCK_POLL_S",
     "FileLockTimeoutError",
     "acquire_within",
@@ -39,6 +40,9 @@ __all__ = [
 ]
 
 LOCK_POLL_S = 0.01
+
+#: Bound on waiting for the side lock of a shared append-only log (PR-A0 A0b, v13 msg-15422 §2).
+APPEND_LOCK_WAIT_S = 2.0
 
 
 class FileLockTimeoutError(OSError):

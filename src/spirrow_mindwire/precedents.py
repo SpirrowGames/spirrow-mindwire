@@ -53,6 +53,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
 
+from .filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 from .value_objects import Role
 
 logger = logging.getLogger(__name__)
@@ -929,7 +930,10 @@ class PrecedentsInjector:
             "reason": prepared.reason,
         }
         self._state_dir.mkdir(parents=True, exist_ok=True)
-        with self.fetch_log_path.open("a", encoding="utf-8") as fh:
+        with (
+            held_lock(self.fetch_log_path, APPEND_LOCK_WAIT_S),
+            self.fetch_log_path.open("a", encoding="utf-8") as fh,
+        ):
             fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 

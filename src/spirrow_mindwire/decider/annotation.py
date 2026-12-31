@@ -54,6 +54,7 @@ from typing import Any
 
 from spirrow_mindwire.decider.result import DecisionResult
 from spirrow_mindwire.decider.verdict import TierCV2Verdict
+from spirrow_mindwire.filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +144,9 @@ def append_annotation(path: Path, annotation: TierCAnnotation) -> None:
     """Append one JSON line (UTF-8, LF). Raises on I/O failure; the caller decides fail-open."""
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(asdict(annotation), ensure_ascii=False, sort_keys=True)
-    with path.open("a", encoding="utf-8", newline="\n") as f:
+    # The lock is released before the compaction below, which takes it again and re-reads every
+    # line, so the lock is never re-entered (v14 msg-15424, Obj-13-3).
+    with held_lock(path, APPEND_LOCK_WAIT_S), path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(line + "\n")
     try:
         if path.stat().st_size > COMPACT_AT_BYTES:
@@ -163,7 +166,15 @@ def compact_annotations(path: Path, keep_lines: int = KEEP_LINES) -> None:
     the same directory, created with ``O_EXCL``), never a fixed name: several Conductors share
     this file, and two compactions writing one fixed ``.tmp`` would interleave and swap a
     corrupted file into place (#465 PR-gate on c7a8343). Each compaction swaps in a whole file
-    of its own; a temp file that is not swapped in is removed."""
+    of its own; a temp file that is not swapped in is removed.
+
+    The read and the replace run under the file's side lock, the same one
+    :func:`append_annotation` takes, so no append can land between them (PR-A0 A0b)."""
+    with held_lock(path, APPEND_LOCK_WAIT_S):
+        _compact_locked(path, keep_lines)
+
+
+def _compact_locked(path: Path, keep_lines: int) -> None:
     with path.open(encoding="utf-8", newline="") as f:
         lines = f.readlines()
     if len(lines) <= keep_lines:
