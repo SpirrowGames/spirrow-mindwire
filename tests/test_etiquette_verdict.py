@@ -75,3 +75,24 @@ def test_check_reply_exception_is_unjudgeable(monkeypatch: pytest.MonkeyPatch) -
     got = check_reply(_reply(), canonical_text=CANON, ask=ASK)
     assert got.verdict is EtiquetteVerdict.UNJUDGEABLE
     assert got.reason == "check_error:RuntimeError"
+
+
+def test_canonical_headings_grammar() -> None:
+    """#799 Obj-1-5: ATX headings only, closing marks removed, fenced / indented code ignored."""
+    text = (
+        "## Example ##\n"
+        "   ### Indented three ###   \n"
+        "    # Indented four is code\n"
+        "#hashtag\n"
+        "```md\n# Fenced backtick\n```\n"
+        "~~~~\n# Fenced tilde\n~~~\n# Still fenced\n~~~~\n"
+        "#### C# notes #\n"
+        "# After fences\n"
+        "####### seven is text\n"
+    )
+    assert canonical_headings(text) == {
+        "Example",
+        "Indented three",
+        "C# notes",
+        "After fences",
+    }

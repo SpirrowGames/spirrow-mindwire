@@ -685,7 +685,7 @@ def _log_etiquette_precheck(
             first_stage_confirmed_to_human=routed == "stop" and proceed_vetoed(dr),
             head=head.content,
             etiquette_mode=etiquette_mode,
-            canonical_available=False,  # D-3e (one fetch per tick) is not wired yet
+            canonical_available=False,  # no deps: no canonical snapshot was taken
             halted=halted,
             tier_usable=False,
         )
@@ -729,20 +729,26 @@ async def _log_etiquette_stage(
     if result is None:
         return None
     d = result.disposition
-    fields = "".join(f" {k}={v}" for k, v in result.record.items())
-    logger.info(
+    # One escaped JSON object per stage (#799 Obj-1-1/1-2): free-form values (the ASK span, the
+    # bounce text) cannot forge audit fields, and the fixed fields are written after the record's
+    # own so a record key cannot overwrite them. Pinned by
+    # tests/test_etiquette_hook.py::test_stage_log_is_one_json_object_span_cannot_forge_fields.
+    entry: dict[str, Any] = dict(result.record)
+    if result.bounce_text is not None:
+        entry["bounce_text"] = result.bounce_text
+    entry.update(
+        thread=thread_id,
+        msg=head.msg_id,
+        row=d.row,
+        action=str(d.action),
+        reason=d.reason,
         # ``delivery_suppressed=0``: PR-2b never holds a question back, a row-5 bounce included —
         # every question here is Decider-confirmed (v1.2 §0/§6, Bohr msg-14519 / msg-14522). The
         # field states what this code did, not that the human received it (Einstein msg-14520).
-        "etiquette_stage thread=%s msg=%s row=%d action=%s reason=%s delivery_suppressed=0%s%s",
-        thread_id,
-        head.msg_id,
-        d.row,
-        d.action,
-        d.reason,
-        " etiquette_retry=1" if d.retry else "",
-        fields,
+        delivery_suppressed=0,
+        etiquette_retry=1 if d.retry else 0,
     )
+    logger.info("etiquette_stage %s", json.dumps(entry, ensure_ascii=True, sort_keys=True))
     return result
 
 

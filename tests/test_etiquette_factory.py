@@ -232,3 +232,43 @@ async def test_halt_tripped_with_pass_record_makes_no_call(tmp_path: Path) -> No
     result = await _stage(tmp_path, _client(calls, _ok_body()), pass_record=_PASS, trip=True)
     assert calls == []
     assert result.disposition.action is EtiquetteAction.DELIVER
+
+
+# --- the production builder (#799 Obj-1-6 fix_cut / Obj-1-7) ------------------------------------
+
+
+@pytest.mark.parametrize(("tier", "calibrated"), [("", False), ("light", False), ("light", True)])
+def test_production_builder_never_wires_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str, calibrated: bool
+) -> None:
+    """``build_etiquette_deps_factory(settings)`` gives ``None`` (row 3) for every tier setting.
+
+    Empty tier, a tier without a calibration record, and a tier with one: none reaches Lexora or
+    the canonical source, and the modes come from the same settings object.
+    """
+    from spirrow_mindwire.config import MindwireSettings
+    from spirrow_mindwire.decider.etiquette_calibration import CALIBRATION_RECORD_FILENAME
+    from spirrow_mindwire.lexora.client import LexoraClient
+    from spirrow_mindwire.loop_runner import build_etiquette_deps_factory
+    from spirrow_mindwire.question_etiquette import CanonicalDocSource
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise AssertionError("production builder reached an external surface")
+
+    monkeypatch.setattr(LexoraClient, "chat_completion_raw", boom)
+    monkeypatch.setattr(CanonicalDocSource, "load_text", boom)
+    settings = MindwireSettings.model_validate(
+        {
+            "paths": {"data_dir": str(tmp_path)},
+            "decider": {"tierc": {"mode": "bounce", "etiquette": "bounce", "etiquette_tier": tier}},
+        }
+    )
+    if calibrated:
+        (tmp_path / CALIBRATION_RECORD_FILENAME).write_text(
+            json.dumps({"tier": "light", "backend": "light"}), encoding="utf-8"
+        )
+    f = build_etiquette_deps_factory(settings)
+    assert f._tierc_mode == settings.decider.tierc.mode == "bounce"
+    assert f._tier == tier
+    assert f._infer is None
+    assert f() is None

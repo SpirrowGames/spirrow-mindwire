@@ -79,9 +79,15 @@ class StageOutcome:
 
 @dataclass
 class _Slot:
-    """The request's verdict slot; ``closed`` is set only when the deadline passed."""
+    """The request's verdict slot.
+
+    ``closed`` is set when the caller stops waiting (the deadline passed, or the caller was
+    cancelled); after that the done-callback owns the outcome. ``seen`` records that the
+    done-callback already ran while the slot was open, so the caller owns it (#799 Obj-1-4).
+    """
 
     closed: bool = False
+    seen: bool = False
 
 
 def reply_text(response: Mapping[str, Any]) -> str:
@@ -175,6 +181,8 @@ class EtiquetteRunner:
 
         def on_done(t: asyncio.Task[Any]) -> None:
             exc = self._collect(t)
+            if not slot.closed:
+                slot.seen = True
             if t.cancelled() or exc is not None or not slot.closed:
                 return
             late = t.result()
@@ -185,7 +193,24 @@ class EtiquetteRunner:
                 self.schedule_notification(late)
 
         self._track(task, on_done)
-        done, _ = await asyncio.wait({task}, timeout=self._deadline_s)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._deadline_s)
+        except asyncio.CancelledError:
+            # The caller was cancelled (#799 Obj-1-4). Exactly one path collects the outcome:
+            # if the done-callback already ran with the slot open, the result is handled here;
+            # otherwise the slot closes and the done-callback's late branch handles it. Pinned by
+            # tests/test_etiquette_runner.py::test_caller_cancel_pending_late_mismatch_notifies
+            # and ::test_caller_cancel_after_done_mismatch_notifies.
+            slot.closed = True
+            if (
+                slot.seen
+                and not task.cancelled()
+                and task.exception() is None
+                and task.result().mismatch
+            ):
+                logger.error("etiquette_backend_mismatch caller_cancelled=1")
+                self.schedule_notification(task.result())
+            raise
         if not done:
             task.cancel()  # requested only; not awaited
             slot.closed = True

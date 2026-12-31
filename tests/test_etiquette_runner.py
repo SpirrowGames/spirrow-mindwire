@@ -223,3 +223,61 @@ def test_in_time_exception_is_an_error_outcome(tmp_path: Path) -> None:
         assert r.pending_tasks == 0 and not r.halt.latched
 
     asyncio.run(main())
+
+
+WRONG = {"backend": "deep", "backend_type": "vllm"}
+
+
+def test_caller_cancel_pending_late_mismatch_notifies(tmp_path: Path) -> None:
+    """#799 Obj-1-4: the caller is cancelled while inference is pending; the late mismatch still
+    halts and notifies exactly once, through the done-callback, and the cancellation propagates."""
+
+    async def main() -> None:
+        notes = Notes()
+        r = _runner(tmp_path, notes, deadline=5.0)
+
+        async def slow_wrong() -> dict[str, Any]:
+            await asyncio.sleep(0.1)
+            return _response(lexora=WRONG)
+
+        caller = asyncio.create_task(_run(r, slow_wrong))
+        await asyncio.sleep(0.02)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.sleep(0.4)
+        assert r.halt.latched and r.halt.flag_present()
+        assert len(notes.sent) == 1 and RECOVERY_STEPS in notes.sent[0]
+        assert r.pending_tasks == 0
+
+    asyncio.run(main())
+
+
+def test_caller_cancel_after_done_mismatch_notifies(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#799 Obj-1-4: inference finished (done-callback ran, slot open) and then the caller is
+    cancelled before resuming; the caller's except path notifies exactly once."""
+
+    async def main() -> None:
+        notes = Notes()
+        r = _runner(tmp_path, notes, deadline=5.0)
+        loop = asyncio.get_running_loop()
+        holder: dict[str, asyncio.Task[Any]] = {}
+
+        async def fast_wrong() -> dict[str, Any]:
+            # Queued ahead of the task's done-callbacks; cancels the caller one step after them.
+            loop.call_soon(lambda: loop.call_soon(holder["caller"].cancel))
+            return _response(lexora=WRONG)
+
+        holder["caller"] = asyncio.create_task(_run(r, fast_wrong))
+        with pytest.raises(asyncio.CancelledError):
+            await holder["caller"]
+        await asyncio.sleep(0.3)
+        assert r.halt.latched
+        assert len(notes.sent) == 1 and RECOVERY_STEPS in notes.sent[0]
+        assert r.pending_tasks == 0
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(main())
+    assert any("caller_cancelled=1" in rec.getMessage() for rec in caplog.records)
