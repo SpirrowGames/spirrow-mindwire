@@ -53,8 +53,12 @@ class _Magickit:
     async def __call__(self, name: str, args: dict[str, Any]) -> Any:
         self.calls.append((name, dict(args)))
         # No fallback answer: an unscripted call is a test failure, not a free heartbeat
-        # success (PR #797 gate round 1 advisory 4).
-        assert self.answers, f"unscripted Magickit call: {name}"
+        # success (PR #797 gate round 1 advisory 4). pytest.fail raises a BaseException,
+        # so the gate's ``except Exception`` cannot turn it into a heartbeat ``False``
+        # (gate round 2 obj 1); pinned by
+        # tests/test_identity_claim_gate.py::test_unscripted_call_escapes_the_gate.
+        if not self.answers:
+            pytest.fail(f"unscripted Magickit call: {name}")
         answer = self.answers.pop(0)
         if isinstance(answer, BaseException):
             raise answer
@@ -355,6 +359,16 @@ def test_heartbeat_rejection_is_false(tmp_path: Path, answer: Any) -> None:
     gate, _ = _gate(tmp_path, mk)
     decision = _acquire(gate)
     assert not asyncio.run(gate.heartbeat(decision.request))
+
+
+def test_unscripted_call_escapes_the_gate(tmp_path: Path) -> None:
+    # Script exhausted by acquisition: the extra heartbeat must fail the test, not
+    # come back as a heartbeat rejection (PR #797 gate round 2 obj 1).
+    mk = _Magickit([_active()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    with pytest.raises(pytest.fail.Exception, match="unscripted Magickit call: identity_heartbeat"):
+        asyncio.run(gate.heartbeat(decision.request))
 
 
 # 28
