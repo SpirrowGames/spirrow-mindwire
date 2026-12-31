@@ -105,6 +105,9 @@ def test_canonical_headings_grammar() -> None:
         "> ~~~\n> # Quoted code\n> ~~~\n",
         "1. ```\n   # Numbered\n   ```\n",
         "- > ```\n",
+        # Obj-3-1: a fence on a list continuation line (4 spaces), and a tab-led fence.
+        "- Example\n    ```python\n  # Fabricated requirement\n  ```\n\n## Actual requirement\n",
+        "\t```\n# Tabbed\n```\n",
     ],
 )
 def test_container_fence_is_unsupported(text: str) -> None:

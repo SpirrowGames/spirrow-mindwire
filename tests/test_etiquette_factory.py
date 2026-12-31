@@ -277,11 +277,18 @@ def test_production_builder_never_wires_inference(
 _LIST_FENCE = "- ```python\n  # Example\n  ```\n\n## Actual requirement\n"
 
 
-def test_unsupported_canonical_is_unavailable() -> None:
-    """#799 Obj-2-2: a fence inside a list item makes the canonical unavailable (row 3)."""
+_CONT_FENCE = (
+    "- Example\n    ```python\n  # Fabricated requirement\n  ```\n\n## Actual requirement\n"
+)
+
+
+@pytest.mark.parametrize("text", [_LIST_FENCE, _CONT_FENCE])
+def test_unsupported_canonical_is_unavailable(text: str) -> None:
+    """#799 Obj-2-2 / Obj-3-1: a fence inside a list item, or on a list continuation line, makes
+    the canonical unavailable (row 3), so neither the code line nor the heading is classified."""
 
     class _Src:
         def load_text(self) -> Any:
-            return LoadedDoc(commit="c" * 40, sha256="s" * 64, via="clone", text=_LIST_FENCE)
+            return LoadedDoc(commit="c" * 40, sha256="s" * 64, via="clone", text=text)
 
     assert canonical_fetch(_Src())() is None  # type: ignore[arg-type]

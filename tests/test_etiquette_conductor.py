@@ -84,14 +84,22 @@ _RUN_CASES = ["in_time", "late"]
 
 
 def _run_with_mismatch(tmp_path: Any, timing: str, *, raise_exc: BaseException | None) -> Any:
-    """Drive ``Conductor.run()``; the round takes the signal from ``_etiquette_hook_kwargs`` (the
-    real call site's helper) and runs a real :class:`EtiquetteRunner` on a mismatching reply."""
+    """Drive ``Conductor.run()``; the round calls the real :func:`run_tierc_hook` with the kwargs
+    of ``_etiquette_hook_kwargs`` (the real call site's helper), whose factory yields mismatching
+    :class:`EtiquetteDeps`, so the hook and :func:`run_etiquette` forward the signal
+    (#799 Obj-3-2)."""
     from test_conductor_held_claim_kinds import _setup
     from test_conductor_held_claim_notice_wiring import _Fakes, _msg
+    from test_etiquette_hook import ROSTER, RULES, _Client
     from test_etiquette_runner import ASK, CANON, WRONG, _response
 
-    from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt
+    from spirrow_mindwire.adapters.decider_lexora import DeciderLexoraAdapter
+    from spirrow_mindwire.decider.etiquette_canonical import CanonicalText
+    from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt, PassRecord
     from spirrow_mindwire.decider.etiquette_runner import EtiquetteRunner
+    from spirrow_mindwire.decider.etiquette_stage import EtiquetteDeps
+    from spirrow_mindwire.decider.hook import ThreadMessage, run_tierc_hook
+    from spirrow_mindwire.value_objects import Role
 
     events: list[str] = []
 
@@ -100,8 +108,6 @@ def _run_with_mismatch(tmp_path: Any, timing: str, *, raise_exc: BaseException |
 
     conductor, handles = _setup()
     _Fakes([_msg("msg-10", "done\nNEXT: Bohr")]).install(conductor)
-    conductor._etiquette_mode = "shadow"
-    conductor._etiquette_deps = None
     runner = EtiquetteRunner(
         halt=EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json"),
         notify=notify,
@@ -109,7 +115,7 @@ def _run_with_mismatch(tmp_path: Any, timing: str, *, raise_exc: BaseException |
         notify_timeout_s=0.5,
     )
 
-    async def infer() -> dict[str, Any]:
+    async def infer(messages: list[dict[str, str]]) -> dict[str, Any]:
         if timing == "late":  # a backend that finishes despite the deadline's cancel request
             try:
                 await asyncio.sleep(0.2)
@@ -117,13 +123,37 @@ def _run_with_mismatch(tmp_path: Any, timing: str, *, raise_exc: BaseException |
                 await asyncio.sleep(0.1)
         return _response(lexora=WRONG)
 
+    deps = EtiquetteDeps(
+        tierc_mode="shadow",
+        tier="light",
+        runner=runner,
+        infer=infer,
+        canonical=CanonicalText("d" * 40, "sd", CANON),
+        pass_record=PassRecord(tier="light", backend="light"),
+    )
+    conductor._etiquette_mode = "shadow"
+    conductor._etiquette_deps = lambda: deps
+    adapter = DeciderLexoraAdapter(tierc_mode="shadow", client_factory=_Client, rules=RULES)
+
     async def rounds(sessions: dict[str, Any]) -> Any:
         sessions.update(handles)
         conductor._last_role_post_id = "msg-10"
-        sig = Conductor._etiquette_hook_kwargs(conductor)["etiquette_delivered"]
-        out = await runner.run(infer, tier="light", canonical_text=CANON, ask=ASK, delivered=sig)
-        if out.mismatch:  # in time: what etiquette_stage.py does with the outcome
-            runner.schedule_notification(out, after=sig)
+        await run_tierc_hook(
+            adapter,
+            thread_id="T",
+            round_index=1,
+            roster=ROSTER,
+            messages=[
+                ThreadMessage("m1", "Bohr", f"ASK: {ASK}\nTIER-C: goal\nNEXT: human", "human")
+            ],
+            stop="human",
+            is_forced=False,
+            target_role=None,
+            spawn_blocked=False,
+            naysayer_role=Role.NAYSAYER,
+            author_requested_human=True,
+            **Conductor._etiquette_hook_kwargs(conductor),
+        )
         await asyncio.sleep(0.3)  # the late mismatch lands while the run is still going
         events.append("round_end")
         if raise_exc is not None:

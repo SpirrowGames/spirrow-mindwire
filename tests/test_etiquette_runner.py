@@ -289,7 +289,7 @@ def test_caller_cancel_after_done_mismatch_notifies(
 
 def test_notification_waits_for_delivery_signal(tmp_path: Path) -> None:
     """#799 Obj-1-3: an in-time mismatch is not notified until the delivery signal is set, and
-    a late mismatch waits the same way; an unset signal sends after the bound."""
+    a late mismatch waits the same way (no timeout)."""
 
     async def main() -> None:
         notes = Notes()
