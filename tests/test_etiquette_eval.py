@@ -332,6 +332,7 @@ def _wire_cli(
     *,
     tier: str = "light",
     manifest_error: bool = False,
+    built: list[dict[str, Any]] | None = None,
 ) -> Any:
     """Patch only the outside world (settings, docs clone, chatroom, Lexora transport)."""
     from types import SimpleNamespace
@@ -363,8 +364,28 @@ def _wire_cli(
     monkeypatch.setattr(manifest, "load_eval_manifest", load)
     monkeypatch.setattr(mk, "StreamableHttpChatroomMcp", lambda: SimpleNamespace(call_tool=None))
     mod = _load_replay()
-    monkeypatch.setattr(mod, "LexoraClient", lambda: _client(calls))
+
+    def build(**kwargs: Any) -> LexoraClient:
+        if built is not None:
+            built.append(kwargs)
+        return _client(calls)
+
+    monkeypatch.setattr(mod, "LexoraClient", build)
     return mod
+
+
+def test_cli_builds_the_client_with_the_stage_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """msg-12901 D-3c: the stage client has a 40 s per-call limit, not the 930 s default."""
+    from spirrow_mindwire.decider.etiquette_factory import ETIQUETTE_CLIENT_TIMEOUT_S
+
+    calls: list[str] = []
+    built: list[dict[str, Any]] = []
+    mod = _wire_cli(monkeypatch, tmp_path, calls, built=built)
+    assert mod.main(["--etiquette-calibrate"]) == 0
+    assert ETIQUETTE_CLIENT_TIMEOUT_S == 40.0
+    assert built == [{"timeout_seconds": 40.0}]
 
 
 def test_cli_pass_writes_record_under_production_data_dir(

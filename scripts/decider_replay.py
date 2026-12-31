@@ -532,7 +532,11 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
         EvalSetError,
         run_calibration,
     )
-    from spirrow_mindwire.decider.etiquette_factory import canonical_fetch, lexora_infer
+    from spirrow_mindwire.decider.etiquette_factory import (
+        ETIQUETTE_CLIENT_TIMEOUT_S,
+        canonical_fetch,
+        lexora_infer,
+    )
     from spirrow_mindwire.decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
     from spirrow_mindwire.decider.etiquette_manifest import (
         chatroom_thread_fetcher,
@@ -586,7 +590,9 @@ def etiquette_calibrate_main(argv: list[str]) -> int:
                 halt=EtiquetteHalt(data_dir / ETIQUETTE_HALT_FILENAME),
                 tier=tier,
                 canonical=canonical,
-                infer=lexora_infer(LexoraClient(), tier=tier),
+                infer=lexora_infer(
+                    LexoraClient(timeout_seconds=ETIQUETTE_CLIENT_TIMEOUT_S), tier=tier
+                ),
                 items=loaded.items,
                 eval_set_sha256=loaded.eval_set_sha256,
                 private_sha256=loaded.private_sha256,
