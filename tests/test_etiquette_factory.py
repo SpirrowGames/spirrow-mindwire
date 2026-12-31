@@ -282,9 +282,15 @@ _CONT_FENCE = (
 )
 
 
-@pytest.mark.parametrize("text", [_LIST_FENCE, _CONT_FENCE])
+_CONT2_FENCE = (
+    "- Example\n  ```python\n  example()\n\n## Actual requirement\n\n"
+    "```\n# Fabricated requirement\n```\n"
+)
+
+
+@pytest.mark.parametrize("text", [_LIST_FENCE, _CONT_FENCE, _CONT2_FENCE])
 def test_unsupported_canonical_is_unavailable(text: str) -> None:
-    """#799 Obj-2-2 / Obj-3-1: a fence inside a list item, or on a list continuation line, makes
+    """#799 Obj-2-2 / 3-1 / 4-1: a fence inside a list item, or on a list continuation line, makes
     the canonical unavailable (row 3), so neither the code line nor the heading is classified."""
 
     class _Src:

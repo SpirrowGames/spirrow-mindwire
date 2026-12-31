@@ -93,18 +93,20 @@ _ANY_FENCE = re.compile(r"^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*(`{3,}|~{3,})
 def canonical_supported(canonical_text: str) -> bool:
     """Whether *canonical_text* stays inside the heading grammar :func:`canonical_headings` reads.
 
-    The only fence lines inside it are plain top-level ones (0-3 spaces, no tab, no container
+    The only fence lines inside it start at column zero (no leading space or tab, no container
     marker). Any other line that carries a fence marker after leading whitespace or container
-    markers (``- ```python``, ``> ~~~``, a list continuation line ``    ```python``, a tab) is
-    outside it: the line scanner cannot tell that code from headings. Such a document is treated
-    as unavailable (D-3b row 3, existing delivery kept) rather than half-read (#799 Obj-2-2,
-    Obj-3-1; deliberately conservative, so a literal such line inside a fenced example also
-    makes the document unsupported). Pinned by
+    markers (``- ```python``, ``> ~~~``, a list continuation line ``  ```python`` or
+    ``    ```python``, a tab) is outside it: such a fence can belong to a list item and end
+    implicitly with it, which the line scanner cannot see, so it cannot tell that code from
+    headings. Such a document is treated as unavailable (D-3b row 3, existing delivery kept)
+    rather than half-read (#799 Obj-2-2, Obj-3-1, Obj-4-1; deliberately conservative, so a
+    literal such line inside a fenced example, or an indented closing fence, also makes the
+    document unsupported). Pinned by
     ``tests/test_etiquette_verdict.py::test_container_fence_is_unsupported`` and
     ``tests/test_etiquette_factory.py::test_unsupported_canonical_is_unavailable``.
     """
     return not any(
-        _ANY_FENCE.match(line) and not _FENCE.match(line) for line in canonical_text.splitlines()
+        _ANY_FENCE.match(line) and line[0] not in "`~" for line in canonical_text.splitlines()
     )
 
 

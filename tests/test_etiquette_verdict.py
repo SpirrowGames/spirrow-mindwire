@@ -108,6 +108,11 @@ def test_canonical_headings_grammar() -> None:
         # Obj-3-1: a fence on a list continuation line (4 spaces), and a tab-led fence.
         "- Example\n    ```python\n  # Fabricated requirement\n  ```\n\n## Actual requirement\n",
         "\t```\n# Tabbed\n```\n",
+        # Obj-4-1: a fence on a 2- or 3-space list continuation line, and any indented fence.
+        "- Example\n  ```python\n  example()\n\n## Actual requirement\n\n```\n# Fabricated\n```\n",
+        "- Example\n   ```\n   example()\n   ```\n",
+        " ```\n# One space\n```\n",
+        "```\n# Code\n  ```\n",
     ],
 )
 def test_container_fence_is_unsupported(text: str) -> None:
