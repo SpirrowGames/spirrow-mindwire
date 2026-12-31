@@ -65,6 +65,7 @@ to any chatroom thread, so no chatroom fallback surface is involved.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -74,6 +75,8 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from spirrow_mindwire.decider.etiquette_stage import EtiquetteDeps, EtiquetteResult, run_etiquette
+from spirrow_mindwire.decider.etiquette_table import EtiquetteDisposition, precheck
 from spirrow_mindwire.decider.questions import HoldRef
 from spirrow_mindwire.decider.result import DecisionResult, decision_result_to_dict
 from spirrow_mindwire.decider.state import (
@@ -536,8 +539,24 @@ async def run_tierc_hook(
     now: datetime | None = None,
     retry_lookup: RetryLookup = never_retry,
     security_holds: Sequence[HoldRef] = (),
+    etiquette_mode: str = "off",
+    etiquette_halted: bool = False,
+    etiquette: EtiquetteDeps | None = None,
+    etiquette_delivered: asyncio.Event | None = None,
 ) -> DecisionResult | None:
     """Entry check → admission gate (compute-only) → evaluate + log. Never changes the routing.
+
+    ``etiquette_mode`` is ``[decider.tierc] etiquette`` (msg-12901 D-3b). ``off`` (the default)
+    skips the etiquette table entirely, so the returned result and the written rows are those of
+    develop before the second stage (``tests/test_etiquette_hook.py::test_off_is_unchanged``).
+    Any other mode decides rows 1-3 of :func:`~spirrow_mindwire.decider.etiquette_table.precheck`
+    and logs the row; until the canonical-text fetch (D-3e) is wired the canonical text counts as
+    unavailable, so the turn stops at row 3 and keeps the existing delivery with no inference
+    (``tests/test_etiquette_hook.py::test_shadow_without_canonical_stops_at_row3``).
+    With ``etiquette`` supplied (this tick's canonical text, the runner and the pass record) the
+    turn goes through rows 1-6 via :func:`~spirrow_mindwire.decider.etiquette_stage.run_etiquette`
+    and the row plus its D-3k fields are logged; the returned result is still the Decider's, so
+    delivery is unchanged (``tests/test_etiquette_hook.py::test_stage_wired_logs_bounce_record``).
 
     ``security_holds`` are the head author's open security holds in this thread; they add the
     ``tierc-v5-hold`` questions to the same single call (T-tier-c-six-articles-security-boundary,
@@ -617,6 +636,25 @@ async def run_tierc_hook(
         logged_at=at,
         ask_line=head_summary_for(head.content)[1],
     )
+    if etiquette_mode != "off" and etiquette is not None:
+        await _log_etiquette_stage(
+            thread_id=thread_id,
+            head=head,
+            routed=routed,
+            dr=dr,
+            etiquette_mode=etiquette_mode,
+            deps=etiquette,
+            delivered=etiquette_delivered,
+        )
+    elif etiquette_mode != "off":
+        _log_etiquette_precheck(
+            thread_id=thread_id,
+            head=head,
+            routed=routed,
+            dr=dr,
+            etiquette_mode=etiquette_mode,
+            halted=etiquette_halted,
+        )
 
     # msg-4184 §2: acting code reads ``actionable_verdict`` only. msg-4237 DECIDED 2c-2: only a
     # turn ``_route`` stopped at the human (``routed == "stop"``) may be acted on; a forced
@@ -629,6 +667,94 @@ async def run_tierc_hook(
     # actionable ``LIKELY_NOT``. ``annotate`` (DECIDED 2e-2) is likewise the Conductor's
     # (``_annotate_tierc``): a display line written after the stop is decided, never routing.
     return dr
+
+
+def _log_etiquette_precheck(
+    *,
+    thread_id: str,
+    head: ThreadMessage,
+    routed: str,
+    dr: DecisionResult,
+    etiquette_mode: str,
+    halted: bool,
+) -> EtiquetteDisposition | None:
+    """Decide D-3b rows 1-3 for this turn and log the row. Record-only: delivery is unchanged.
+
+    Never raises: an exception is logged and the turn keeps its existing delivery (fail-closed
+    toward the human, msg-12789 制約).
+    """
+    try:
+        disposition = precheck(
+            first_stage_confirmed_to_human=routed == "stop" and proceed_vetoed(dr),
+            head=head.content,
+            etiquette_mode=etiquette_mode,
+            canonical_available=False,  # no deps: no canonical snapshot was taken
+            halted=halted,
+            tier_usable=False,
+        )
+    except Exception:
+        logger.warning("etiquette precheck failed; existing delivery kept", exc_info=True)
+        return None
+    if disposition is not None:
+        logger.info(
+            "etiquette_precheck thread=%s msg=%s row=%d action=%s reason=%s%s",
+            thread_id,
+            head.msg_id,
+            disposition.row,
+            disposition.action,
+            disposition.reason,
+            " etiquette_retry=1" if disposition.retry else "",
+        )
+    return disposition
+
+
+async def _log_etiquette_stage(
+    *,
+    thread_id: str,
+    head: ThreadMessage,
+    routed: str,
+    dr: DecisionResult,
+    etiquette_mode: str,
+    deps: EtiquetteDeps,
+    delivered: asyncio.Event | None = None,
+) -> EtiquetteResult | None:
+    """Rows 1-6 for this turn, logged with the D-3k fields. Record-only: delivery is unchanged.
+
+    The ASK comes from the existing Tier-C extraction (:func:`extract_ask`). ``run_etiquette``
+    never raises; ``None`` (stage failure) logs nothing and keeps the existing delivery.
+    """
+    result = await run_etiquette(
+        deps,
+        etiquette_mode=etiquette_mode,
+        first_stage_confirmed_to_human=routed == "stop" and proceed_vetoed(dr),
+        head=head.content,
+        ask=extract_ask(head.content),
+        delivered=delivered,
+    )
+    if result is None:
+        return None
+    d = result.disposition
+    # One escaped JSON object per stage (#799 Obj-1-1/1-2): free-form values (the ASK span, the
+    # bounce text) cannot forge audit fields, and the fixed fields are written after the record's
+    # own so a record key cannot overwrite them. Pinned by
+    # tests/test_etiquette_hook.py::test_stage_log_is_one_json_object_span_cannot_forge_fields.
+    entry: dict[str, Any] = dict(result.record)
+    if result.bounce_text is not None:
+        entry["bounce_text"] = result.bounce_text
+    entry.update(
+        thread=thread_id,
+        msg=head.msg_id,
+        row=d.row,
+        action=str(d.action),
+        reason=d.reason,
+        # ``delivery_suppressed=0``: PR-2b never holds a question back, a row-5 bounce included —
+        # every question here is Decider-confirmed (v1.2 §0/§6, Bohr msg-14519 / msg-14522). The
+        # field states what this code did, not that the human received it (Einstein msg-14520).
+        delivery_suppressed=0,
+        etiquette_retry=1 if d.retry else 0,
+    )
+    logger.info("etiquette_stage %s", json.dumps(entry, ensure_ascii=True, sort_keys=True))
+    return result
 
 
 def proceed_vetoed(dr: DecisionResult | None) -> bool:
