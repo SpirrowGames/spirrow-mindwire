@@ -116,6 +116,7 @@ from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.claim_gate import (
+    RECOVER_LIST_COMMAND,
     ClaimDecision,
     HeldClaim,
     IdentityClaimGate,
@@ -258,7 +259,14 @@ from .handoff import (
     scope_fermi_handoff,
 )
 from .head_skip import stage1_skips
-from .held_claim_notice import NoticeRoute, held_claims_log_line, plan_held_claims_notice
+from .held_claim_notice import (
+    NoticeRoute,
+    claim_time_log_line,
+    held_claims_log_line,
+    plan_held_claims_notice,
+    render_claim_time_notice,
+    run_end_route,
+)
 from .human_identity import is_human_identity
 from .retry_notice import RetryOf, retry_notice_for
 from .roster import RoleResolutionError, derive_identity_by_role
@@ -1432,6 +1440,80 @@ class Conductor:
                 "identity_claim.notice_failed thread=%s (%s)", thread_id, type(exc).__name__
             )
 
+    async def _notify_claim_not_taken(self, refused: SpawnClaimRefused, latest: Any) -> None:
+        """Post or log one notice when the identity claim answer is ``refused`` or ``unknown``.
+
+        T48 A3 (msg-15467, msg-15470, msg-15472, and Einstein's go on msg-15472). Called from the
+        two :meth:`_spawn` call sites, as soon as the claim result is known (a lost answer is
+        ``unknown``), before the run stops on ``CLAIM_REFUSED``. Only an identity-claim refusal
+        (``refused.identity_decision`` set) has a notice; a session-board refusal has none.
+
+        Intended reader: the person who checks the claim in Magickit (``--list``). The post hands
+        the thread to ``human`` in place of ``latest``'s handoff, so the next tick does not take
+        the claim again (tests/test_conductor_claim_time_notice.py::
+        test_posted_notice_stops_the_retry). Fallback surface when the thread is gone, the post
+        fails, or ``latest`` is no longer the newest message: the ID-free operator log line of
+        :func:`claim_time_log_line` (surface 1, the tick's own log). Duplicates are stopped by
+        that newest-message check alone (msg-15470 Gap 2): no new de-duplication key.
+
+        - One ``chatroom_get_thread`` read; POST only when its newest message is ``latest`` and
+          :func:`run_end_route` says POST
+          (::test_stale_head_logs_and_posts_nothing).
+        - A post that raises or is refused logs the line once and leaves the head as it was, so
+          the next tick takes the claim again (::test_post_failure_retries_next_tick).
+        - Anything else this raises is logged and swallowed.
+        """
+        decision = refused.identity_decision
+        if decision is None or decision.verdict not in ("refused", "unknown"):
+            return
+        verdict = decision.verdict
+        thread_id = self._thread_ref.thread_id
+        log_line = claim_time_log_line(verdict)
+        try:
+            latest_id = (_msg_id(latest) or None) if latest is not None else None
+            newest_id: str | None = None
+            try:
+                messages, _count, _last = await self._read_thread_for_stop()
+                if messages:
+                    newest_id = _msg_id(messages[-1]) or None
+            except Exception as exc:
+                logger.warning(
+                    "identity_claim.notice_read_failed thread=%s (%s)",
+                    thread_id,
+                    type(exc).__name__,
+                )
+            body = _content(latest) if latest is not None else None
+            route = run_end_route(
+                last_role_post=body,
+                role_post_is_latest=latest_id is not None and newest_id == latest_id,
+            )
+            if route is NoticeRoute.LOG or body is None:
+                logger.warning("%s thread=%s", log_line, thread_id)
+                return
+            request = decision.request
+            text = render_claim_time_notice(
+                verdict,
+                project=request.project if request else self._thread_ref.project_id,
+                identity=request.identity_key if request else "?",
+                thread_id=request.thread_id if request else thread_id,
+                executor=request.executor if request else self._identity_claim_executor,
+                last_role_post=body,
+                list_command=RECOVER_LIST_COMMAND,
+            )
+            try:
+                posted = await self._post_as_conductor_relay(text)
+            except Exception as exc:
+                logger.warning(
+                    "%s thread=%s post_failed=%s", log_line, thread_id, type(exc).__name__
+                )
+                return
+            if not _msg_id(posted):
+                logger.warning("%s thread=%s post_refused", log_line, thread_id)
+        except Exception as exc:
+            logger.error(
+                "identity_claim.notice_failed thread=%s (%s)", thread_id, type(exc).__name__
+            )
+
     async def _end_board_sessions_after_raise(self, sessions: dict[str, SessionHandle]) -> None:
         """The end attempt of a run whose rounds raised (D-1).
 
@@ -2162,6 +2244,7 @@ class Conductor:
                     if handle is None:
                         spawned = await self._spawn(author_role, author_identity)
                         if isinstance(spawned, SpawnClaimRefused):
+                            await self._notify_claim_not_taken(spawned, latest)
                             return self._claim_refused_stop(
                                 round_index,
                                 spawned,
@@ -2339,6 +2422,7 @@ class Conductor:
             if handle is None:
                 spawned = await self._spawn(target_role, target_identity)
                 if isinstance(spawned, SpawnClaimRefused):
+                    await self._notify_claim_not_taken(spawned, latest)
                     return self._claim_refused_stop(
                         round_index,
                         spawned,
@@ -5783,10 +5867,12 @@ class Conductor:
         Session board first (design v6/v8): when a board is wired and ``role``'s adapter reports
         exit evidence, the session is declared and compared before any process exists. A claim
         that does not clear returns :class:`SpawnClaimRefused` and spawns nothing; the caller
-        stops on ``StopReason.CLAIM_REFUSED`` through :meth:`_claim_refused_stop` and posts
-        nothing to the thread (design v2 §2-2, v5 §2-1; the reason was ``NO_PROGRESS`` until
-        T-session-board-recover-without-claim-store D-1). A clear claim's uuid is the one the CLI
-        session starts on.
+        stops on ``StopReason.CLAIM_REFUSED`` through :meth:`_claim_refused_stop` (design v2
+        §2-2, v5 §2-1; the reason was ``NO_PROGRESS`` until
+        T-session-board-recover-without-claim-store D-1). A session-board refusal posts nothing
+        to the thread; an identity-claim ``refused`` / ``unknown`` answer gets the claim-time
+        notice of :meth:`_notify_claim_not_taken` first (T48 A3). A clear claim's uuid is the one
+        the CLI session starts on.
 
         Returns the handle, or :class:`~.spawn_timeout.SpawnGaveUp` when every attempt timed out
         and the notice saying so landed in the thread; the caller then stops on

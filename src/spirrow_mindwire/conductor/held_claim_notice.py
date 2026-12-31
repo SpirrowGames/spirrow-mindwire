@@ -150,3 +150,71 @@ def plan_held_claims_notice(
             NoticeRoute.POST, render_held_claims_notice(ordered, last_role_post=last_role_post)
         )
     return NoticePlan(NoticeRoute.LOG, held_claims_log_line(ordered))
+
+
+#: The two claim-time verdicts that get a notice (T48 A3, msg-15470 / msg-15472).
+ClaimTimeVerdict = str
+
+_CLAIM_TIME_HEAD = {
+    "refused": "identity claim を取れませんでした(拒否)",
+    "unknown": "identity claim の取得結果が分かりません(取得結果不明)",
+}
+
+_CLAIM_TIME_BODY = {
+    "refused": (
+        "claim の持ち主は Magickit ホストで `{cmd}` を実行して確かめてください。"
+        "この conductor 自身が以前に出した、取得結果不明の要求が残っている可能性もあります。"
+    ),
+    "unknown": (
+        "応答が失われたため、こちらがすでに claim を取っている可能性もあります。"
+        "自動では取り直さないので、Magickit ホストで `{cmd}` を実行し、今の状態を確かめてください。"
+        "なお、Magickit が claim を確定した直後に conductor が落ちた場合はこの通知も出ず、"
+        "次の試みが拒否されるまで自動では見つかりません。"
+    ),
+}
+
+
+def render_claim_time_notice(
+    verdict: ClaimTimeVerdict,
+    *,
+    project: str,
+    identity: str,
+    thread_id: str,
+    executor: str,
+    last_role_post: str,
+    list_command: str,
+) -> str:
+    """The claim-time notice for a ``refused`` or ``unknown`` claim answer (T48 A3).
+
+    There is no automatic resend (msg-14204): a resend could have settled a lost answer by
+    itself, and that is now left to a person running ``--list`` (msg-14205 advisory 1). A
+    conductor crash right after Magickit settles the claim leaves no notice, and nothing finds it
+    until the next attempt is refused (msg-14205 advisory 2; stated in the ``unknown`` text).
+
+    The four fields are the requesting side's (msg-15472 Obj-2-4): the holder is not shown
+    (msg-15470 Gap 1, tracked as T48-OPEN-1). No ``request_id`` / ``claim_id`` is a parameter,
+    so none can reach the text. Ends on the same control lines as the run-end notice
+    (msg-15470 Gap 2). Pinned by
+    ``tests/test_claim_time_notice.py::test_notice_shows_requesting_side_and_ends_on_human``.
+    """
+    original = _last_next_line(last_role_post) or ""
+    who = (
+        f"取得を試みた側: project={project} identity={identity} "
+        f"thread={thread_id} executor={executor}"
+    )
+    return (
+        "Conductor notice — identity claim not taken\n\n"
+        f"{_CLAIM_TIME_HEAD[verdict]}。{who}\n\n"
+        f"{_CLAIM_TIME_BODY[verdict].format(cmd=list_command)}\n\n"
+        f"この run の最後の handoff は `{original}` でした。"
+        "claim の状態を確かめたら、そこから再開してください。\n\n"
+        "HUMAN-TASK: identity claim の状態を Magickit ホストで確かめ、"
+        "上に書いた handoff からスレッドを再開する\n"
+        "TIER-C-CHECK: none\n"
+        f"NEXT: {HUMAN_TOKEN}"
+    )
+
+
+def claim_time_log_line(verdict: ClaimTimeVerdict) -> str:
+    """The one log line that stands in for the claim-time notice: the verdict only, no IDs."""
+    return f"identity_claim.not_taken verdict={verdict}"
