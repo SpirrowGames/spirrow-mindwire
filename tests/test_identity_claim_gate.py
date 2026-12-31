@@ -21,6 +21,7 @@ from spirrow_mindwire.identity.claim_gate import (
     NoticeKind,
     NotStartedProof,
     Phase,
+    heartbeat_succeeded,
     held_notice_kind,
     release_notice,
 )
@@ -51,7 +52,7 @@ class _Magickit:
 
     async def __call__(self, name: str, args: dict[str, Any]) -> Any:
         self.calls.append((name, dict(args)))
-        answer = self.answers.pop(0) if self.answers else {"ok": True}
+        answer = self.answers.pop(0) if self.answers else _hb_ok()
         if isinstance(answer, BaseException):
             raise answer
         return answer
@@ -79,6 +80,11 @@ def _acquire(gate: IdentityClaimGate) -> Any:
 
 def _active() -> dict[str, Any]:
     return {"state": "active", "claim_id": CLAIM_ID}
+
+
+def _hb_ok() -> dict[str, Any]:
+    """Magickit's real heartbeat success (spirrow-magickit ``bcc5a185`` ``tools.py:286-288``)."""
+    return {"ok": True, "state": "active", "last_heartbeat_at": "2026-12-31T04:00:00.000000Z"}
 
 
 # 25
@@ -256,7 +262,7 @@ def test_failed_spawned_write_refuses(tmp_path: Path) -> None:
 
 # 6' and the no-release rule
 def test_release_is_never_called(tmp_path: Path) -> None:
-    mk = _Magickit([_active(), {"ok": True}])
+    mk = _Magickit([_active(), _hb_ok()])
     gate, _ = _gate(tmp_path, mk)
     decision = _acquire(gate)
     assert decision.request is not None
@@ -268,7 +274,7 @@ def test_release_is_never_called(tmp_path: Path) -> None:
 
 # 27 (local side: the conductor's heartbeat reaches the stored claim)
 def test_heartbeat_reads_claim_id_from_the_store(tmp_path: Path) -> None:
-    mk = _Magickit([_active(), {"ok": True}])
+    mk = _Magickit([_active(), _hb_ok()])
     gate, _ = _gate(tmp_path, mk)
     decision = _acquire(gate)
     assert decision.request is not None
@@ -333,6 +339,12 @@ def test_notice_once_per_process(tmp_path: Path) -> None:
         {"ok": True, "state": "refused"},
         {"ok": True, "error": {}},
         {"ok": True, "error": None},
+        {"ok": True},
+        {"ok": True, "state": "stale", "last_heartbeat_at": "t"},
+        {"ok": True, "state": "active", "error": "stale"},
+        {"ok": False, "error": "stale", "message": "the claim is not active", "state": "released"},
+        {"ok": False, "error": "not_owner", "message": "x"},
+        {"ok": False, "error": "not_found"},
     ],
 )
 def test_heartbeat_rejection_is_false(tmp_path: Path, answer: Any) -> None:
@@ -406,3 +418,79 @@ def test_held_notice_kind_boundaries(
 @pytest.mark.parametrize("truthy", [1, "true", "yes"])
 def test_held_notice_kind_needs_exact_true(truthy: Any) -> None:
     assert held_notice_kind(not_started=None, exit_confirmed=truthy) is NoticeKind.EXIT_UNCONFIRMED
+
+
+# T48 B §1: the heartbeat check matches Magickit's real answer (B0 msg-15610 item 2)
+def test_heartbeat_real_success_shape_is_true(tmp_path: Path) -> None:
+    assert heartbeat_succeeded(_hb_ok())
+    mk = _Magickit([_active(), _hb_ok()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert asyncio.run(gate.heartbeat(decision.request))
+
+
+@pytest.mark.parametrize("code", ["stale", "owner_unknown", "not_owner", "not_found"])
+def test_heartbeat_known_error_logs_the_code_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, code: str
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    secret = "msg-sentinel-91c2"
+    mk = _Magickit([_active(), {"ok": False, "error": code, "message": secret}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert not asyncio.run(gate.heartbeat(decision.request))
+    assert f"heartbeat refused ({code})" in caplog.text
+    assert secret not in caplog.text and CLAIM_ID not in caplog.text
+
+
+def test_heartbeat_unknown_error_logs_bad_answer_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    sentinel = "err-sentinel-55d0"
+    mk = _Magickit([_active(), {"ok": False, "error": f"weird {sentinel}", "message": sentinel}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert not asyncio.run(gate.heartbeat(decision.request))
+    assert "heartbeat refused (bad_answer)" in caplog.text
+    assert sentinel not in caplog.text
+
+
+# T48-OPEN-1: the refused answer's holder (spirrow-magickit bcc5a185 tools.py:221-236)
+def test_refused_answer_carries_holder(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    refused = {
+        "ok": True,
+        "state": "refused",
+        "outcome": "refused",
+        "request_id": "req1",
+        "holder": {
+            "thread_id": "T-holder-sentinel",
+            "executor": "exec-holder-sentinel",
+            "claimed_at": "t",
+            "liveness": "alive",
+        },
+    }
+    gate, _ = _gate(tmp_path, _Magickit([refused]))
+    decision = _acquire(gate)
+    assert decision.verdict == "refused" and not decision.replayed
+    assert decision.holder_thread_id == "T-holder-sentinel"
+    assert decision.holder_executor == "exec-holder-sentinel"
+    assert "holder-sentinel" not in caplog.text and "holder-sentinel" not in decision.reason
+
+
+@pytest.mark.parametrize(
+    ("answer", "replayed"),
+    [
+        ({"ok": True, "state": "refused", "outcome": "replayed", "request_id": "req1"}, True),
+        ({"ok": True, "state": "refused", "outcome": "refused"}, False),
+        ({"ok": True, "state": "refused", "holder": "x"}, False),
+        ({"ok": True, "state": "refused", "holder": {"thread_id": "", "executor": 3}}, False),
+    ],
+)
+def test_refused_answer_without_holder(tmp_path: Path, answer: Any, replayed: bool) -> None:
+    gate, _ = _gate(tmp_path, _Magickit([answer]))
+    decision = _acquire(gate)
+    assert decision.verdict == "refused"
+    assert decision.holder_thread_id is None and decision.holder_executor is None
+    assert decision.replayed is replayed
