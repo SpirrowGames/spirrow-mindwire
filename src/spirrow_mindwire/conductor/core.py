@@ -260,6 +260,7 @@ from .handoff import (
 )
 from .head_skip import stage1_skips
 from .held_claim_notice import (
+    ClaimTimeVerdict,
     NoticeRoute,
     claim_time_log_line,
     held_claims_log_line,
@@ -1454,19 +1455,25 @@ class Conductor:
         test_posted_notice_stops_the_retry). Fallback surface when the thread is gone, the post
         fails, or ``latest`` is no longer the newest message: the ID-free operator log line of
         :func:`claim_time_log_line` (surface 1, the tick's own log). Duplicates are stopped by
-        that newest-message check alone (msg-15470 Gap 2): no new de-duplication key.
+        that newest-message check alone (msg-15470 Gap 2): no new de-duplication key. The read
+        and the post are two separate calls, not one conditional write: a message that lands
+        between them is not seen by the check (PR #795 gate advisory 5).
 
         - One ``chatroom_get_thread`` read; POST only when its newest message is ``latest`` and
           :func:`run_end_route` says POST
           (::test_stale_head_logs_and_posts_nothing).
-        - A post that raises or is refused logs the line once and leaves the head as it was, so
-          the next tick takes the claim again (::test_post_failure_retries_next_tick).
+        - A post that raises or is refused logs the line once. Whether the next tick takes the
+          claim again follows the head it then observes, not the exception: if the post was
+          never accepted, ``latest``'s handoff is still actionable and the claim is taken again
+          (::test_post_failure_retries_next_tick); if the chatroom accepted the notice and only
+          its answer was lost, the head already hands to ``human`` and no claim is taken
+          (::test_post_accepted_then_answer_lost_does_not_retry).
         - Anything else this raises is logged and swallowed.
         """
         decision = refused.identity_decision
         if decision is None or decision.verdict not in ("refused", "unknown"):
             return
-        verdict = decision.verdict
+        verdict: ClaimTimeVerdict = "refused" if decision.verdict == "refused" else "unknown"
         thread_id = self._thread_ref.thread_id
         log_line = claim_time_log_line(verdict)
         try:
@@ -2244,7 +2251,11 @@ class Conductor:
                     if handle is None:
                         spawned = await self._spawn(author_role, author_identity)
                         if isinstance(spawned, SpawnClaimRefused):
-                            await self._notify_claim_not_taken(spawned, latest)
+                            # Anchored on the bounce: it is the newest message and the
+                            # handoff the author was to act on (tests/
+                            # test_conductor_claim_time_notice.py::
+                            # test_author_role_refusal_notice_anchors_on_the_bounce).
+                            await self._notify_claim_not_taken(spawned, bounce_msg)
                             return self._claim_refused_stop(
                                 round_index,
                                 spawned,

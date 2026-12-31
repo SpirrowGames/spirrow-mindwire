@@ -1308,7 +1308,7 @@ def test_identity_claim_refused_spawns_nothing_and_stops_claim_refused(tmp_path:
     # T48 A3: the one post is the claim-time notice
     # (tests/test_conductor_claim_time_notice.py).
     assert len(chat.posts) == 1
-    assert chat.posts[0]["content"].startswith("Conductor notice — identity claim not taken")
+    assert chat.posts[0]["content"].startswith("Conductor notice — identity claim refused")
     assert mk.calls == ["identity_claim"]
 
 

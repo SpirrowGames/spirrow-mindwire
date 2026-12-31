@@ -32,6 +32,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 from ..identity.claim_gate import NoticeKind
 from .handoff import HUMAN_TOKEN, parse_next_token
@@ -153,7 +154,18 @@ def plan_held_claims_notice(
 
 
 #: The two claim-time verdicts that get a notice (T48 A3, msg-15470 / msg-15472).
-ClaimTimeVerdict = str
+ClaimTimeVerdict = Literal["refused", "unknown"]
+
+#: The English heading and the log event per verdict. ``unknown`` asserts no outcome: Magickit
+#: may have settled the claim for us and only the answer was lost (PR #795 gate Obj-1).
+_CLAIM_TIME_TITLE: dict[str, str] = {
+    "refused": "identity claim refused",
+    "unknown": "identity claim result unknown",
+}
+_CLAIM_TIME_EVENT: dict[str, str] = {
+    "refused": "identity_claim.refused",
+    "unknown": "identity_claim.result_unknown",
+}
 
 _CLAIM_TIME_HEAD = {
     "refused": "identity claim を取れませんでした(拒否)",
@@ -195,7 +207,8 @@ def render_claim_time_notice(
     (msg-15470 Gap 1, tracked as T48-OPEN-1). No ``request_id`` / ``claim_id`` is a parameter,
     so none can reach the text. Ends on the same control lines as the run-end notice
     (msg-15470 Gap 2). Pinned by
-    ``tests/test_claim_time_notice.py::test_notice_shows_requesting_side_and_ends_on_human``.
+    ``tests/test_conductor_claim_time_notice.py::test_refused_notice_shows_requesting_side_and_no_ids``
+    and ``::test_unknown_notice_heading_asserts_no_outcome``.
     """
     original = _last_next_line(last_role_post) or ""
     who = (
@@ -203,7 +216,7 @@ def render_claim_time_notice(
         f"thread={thread_id} executor={executor}"
     )
     return (
-        "Conductor notice — identity claim not taken\n\n"
+        f"Conductor notice — {_CLAIM_TIME_TITLE[verdict]}\n\n"
         f"{_CLAIM_TIME_HEAD[verdict]}。{who}\n\n"
         f"{_CLAIM_TIME_BODY[verdict].format(cmd=list_command)}\n\n"
         f"この run の最後の handoff は `{original}` でした。"
@@ -217,4 +230,4 @@ def render_claim_time_notice(
 
 def claim_time_log_line(verdict: ClaimTimeVerdict) -> str:
     """The one log line that stands in for the claim-time notice: the verdict only, no IDs."""
-    return f"identity_claim.not_taken verdict={verdict}"
+    return f"{_CLAIM_TIME_EVENT[verdict]} verdict={verdict}"
