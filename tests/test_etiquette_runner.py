@@ -15,7 +15,11 @@ from typing import Any
 import pytest
 
 from spirrow_mindwire.decider.etiquette_guard import EtiquetteHalt
-from spirrow_mindwire.decider.etiquette_runner import RECOVERY_STEPS, EtiquetteRunner
+from spirrow_mindwire.decider.etiquette_runner import (
+    RECOVERY_STEPS,
+    DeliverySignal,
+    EtiquetteRunner,
+)
 from spirrow_mindwire.decider.etiquette_verdict import EtiquetteVerdict
 
 CANON = "## 5. トレードオフを聞くとき\n"
@@ -325,20 +329,26 @@ def test_notification_waits_for_delivery_signal(tmp_path: Path) -> None:
     asyncio.run(main())
 
 
-def test_notification_sends_after_bound_without_signal(tmp_path: Path) -> None:
+def test_aborted_delivery_sends_recovery_notice(tmp_path: Path) -> None:
+    """#799 Obj-2-1: no timeout sends early; an aborted boundary sends the recovery notice."""
+
     async def main() -> None:
         notes = Notes()
         halt = EtiquetteHalt(tmp_path / "state" / "etiquette_halt.json")
-        r = EtiquetteRunner(
-            halt=halt, notify=notes, deadline_s=0.2, notify_timeout_s=0.1, delivery_wait_s=0.05
-        )
+        r = EtiquetteRunner(halt=halt, notify=notes, deadline_s=0.2, notify_timeout_s=0.1)
 
         async def wrong() -> dict[str, Any]:
             return _response(lexora=WRONG)
 
         out = await _run(r, wrong)
-        r.schedule_notification(out, after=asyncio.Event())
-        await asyncio.sleep(0.2)
-        assert len(notes.sent) == 1 and r.pending_tasks == 0
+        sig = DeliverySignal()
+        r.schedule_notification(out, after=sig)
+        await asyncio.sleep(0.3)
+        assert notes.sent == [] and r.pending_tasks == 1
+        sig.abort()
+        sig.delivered()  # a later delivered() does not undo the abort
+        await asyncio.sleep(0.05)
+        assert len(notes.sent) == 1 and notes.sent[0].startswith("The run ended before")
+        assert sig.aborted and r.pending_tasks == 0
 
     asyncio.run(main())

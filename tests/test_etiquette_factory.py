@@ -272,3 +272,16 @@ def test_production_builder_never_wires_inference(
     assert f._tier == tier
     assert f._infer is None
     assert f() is None
+
+
+_LIST_FENCE = "- ```python\n  # Example\n  ```\n\n## Actual requirement\n"
+
+
+def test_unsupported_canonical_is_unavailable() -> None:
+    """#799 Obj-2-2: a fence inside a list item makes the canonical unavailable (row 3)."""
+
+    class _Src:
+        def load_text(self) -> Any:
+            return LoadedDoc(commit="c" * 40, sha256="s" * 64, via="clone", text=_LIST_FENCE)
+
+    assert canonical_fetch(_Src())() is None  # type: ignore[arg-type]

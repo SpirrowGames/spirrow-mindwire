@@ -96,3 +96,22 @@ def test_canonical_headings_grammar() -> None:
         "C# notes",
         "After fences",
     }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- ```python\n  # Example\n  ```\n\n## Actual requirement\n",
+        "> ~~~\n> # Quoted code\n> ~~~\n",
+        "1. ```\n   # Numbered\n   ```\n",
+        "- > ```\n",
+    ],
+)
+def test_container_fence_is_unsupported(text: str) -> None:
+    """#799 Obj-2-2: a fence opened inside a list item or block quote is outside the grammar."""
+    assert etiquette_verdict.canonical_supported(text) is False
+
+
+def test_plain_canonical_is_supported() -> None:
+    text = "## Example ##\n- item\n> quote\n```md\n# Fenced\n```\n# After\n"
+    assert etiquette_verdict.canonical_supported(text) is True

@@ -11,9 +11,11 @@ from spirrow_mindwire.conductor.core import Conductor
 
 def _fake(mode: str, factory: Any = None) -> Any:
     fake: Any = SimpleNamespace(
-        _etiquette_mode=mode, _etiquette_deps=factory, _etiquette_delivered=[]
+        _etiquette_mode=mode, _etiquette_deps=factory, _etiquette_delivered=None
     )
-    fake._release_etiquette_delivery = lambda: Conductor._release_etiquette_delivery(fake)
+    fake._release_etiquette_delivery = lambda **kw: Conductor._release_etiquette_delivery(
+        fake, **kw
+    )
     return fake
 
 
@@ -66,5 +68,9 @@ def test_conductor_releases_delivery_signal() -> None:
     assert not first.is_set()
     second = Conductor._etiquette_hook_kwargs(fake)["etiquette_delivered"]
     assert first.is_set() and not second.is_set() and second is not first
+    assert not first.aborted
     fake._release_etiquette_delivery()
-    assert second.is_set() and fake._etiquette_delivered == []
+    assert second.is_set() and not second.aborted and fake._etiquette_delivered is None
+    third = Conductor._etiquette_hook_kwargs(fake)["etiquette_delivered"]
+    fake._release_etiquette_delivery(aborted=True)
+    assert third.is_set() and third.aborted

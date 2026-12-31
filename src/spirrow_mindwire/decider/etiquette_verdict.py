@@ -87,6 +87,21 @@ def canonical_headings(canonical_text: str) -> frozenset[str]:
     return frozenset(headings)
 
 
+_CONTAINER_FENCE = re.compile(r"^ {0,3}(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)+(`{3,}|~{3,})")
+
+
+def canonical_supported(canonical_text: str) -> bool:
+    """Whether *canonical_text* stays inside the heading grammar :func:`canonical_headings` reads.
+
+    A fence opened inside a container (a list item or a block quote, e.g. ``- ```python``) is
+    outside it: the line scanner cannot tell its code from headings. Such a document is treated
+    as unavailable (D-3b row 3, existing delivery kept) rather than half-read (#799 Obj-2-2).
+    Pinned by ``tests/test_etiquette_verdict.py::test_container_fence_is_unsupported`` and
+    ``tests/test_etiquette_factory.py::test_unsupported_canonical_is_unavailable``.
+    """
+    return not any(_CONTAINER_FENCE.match(line) for line in canonical_text.splitlines())
+
+
 @dataclass(frozen=True)
 class CheckedReply:
     """The outcome of :func:`check_reply`; ``reason`` names the first failed check."""

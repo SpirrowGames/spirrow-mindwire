@@ -91,6 +91,7 @@ from ..decider.annotation import (
     annotation_from_result,
     append_annotation,
 )
+from ..decider.etiquette_runner import DeliverySignal
 from ..decider.etiquette_stage import EtiquetteDeps
 from ..decider.hook import (
     Decider,
@@ -1077,7 +1078,7 @@ class Conductor:
         self._etiquette_deps = etiquette_deps
         # #799 Obj-1-3: one delivery signal per hook call, set once the Conductor has acted on
         # that call's decision (the next hook call, or the end of the run).
-        self._etiquette_delivered: list[asyncio.Event] = []
+        self._etiquette_delivered: DeliverySignal | None = None
         # Jev annotation (DECIDED 2e-2). ``None`` = nothing written (a bare Conductor, or a Decider
         # that is off / shadow). Written by ``_annotate_tierc`` only for a head that stops at the
         # human; display only — nothing reads it back into a stop, notice or route (D20).
@@ -1310,7 +1311,7 @@ class Conductor:
                     y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
-            self._release_etiquette_delivery()
+            self._release_etiquette_delivery(aborted=True)
             self._flush_stop_row_unread()
             try:
                 await self._end_board_sessions_after_raise(sessions)
@@ -2604,8 +2605,8 @@ class Conductor:
             return {}
         # The previous call's decision has been acted on by now: release its notifications.
         self._release_etiquette_delivery()
-        delivered = asyncio.Event()
-        self._etiquette_delivered.append(delivered)
+        delivered = DeliverySignal()
+        self._etiquette_delivered = delivered
         deps: EtiquetteDeps | None = None
         if self._etiquette_deps is not None:
             try:
@@ -2619,13 +2620,17 @@ class Conductor:
             "etiquette_delivered": delivered,
         }
 
-    def _release_etiquette_delivery(self) -> None:
-        """Set every pending delivery signal (#799 Obj-1-3); called before the next hook call and
-        when the run ends, raised or not. Pinned by
+    def _release_etiquette_delivery(self, *, aborted: bool = False) -> None:
+        """End the pending delivery signal (#799 Obj-1-3, Obj-2-1): delivered at the next hook
+        call and after the normal end's stop row, aborted when the run raises. Pinned by
         tests/test_etiquette_conductor.py::test_conductor_releases_delivery_signal."""
-        for ev in self._etiquette_delivered:
-            ev.set()
-        self._etiquette_delivered.clear()
+        sig, self._etiquette_delivered = self._etiquette_delivered, None
+        if sig is None:
+            return
+        if aborted:
+            sig.abort()
+        else:
+            sig.delivered()
 
     async def _enforce_tierc_gate(
         self,

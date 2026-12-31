@@ -6,8 +6,10 @@ test_failed_fetch_shared_within_tick and ::test_runner_and_halt_survive_calls):
 
 * the canonical text is fetched at most once per tick key through :class:`CanonicalPerTick`,
   and a failed fetch is shared by the whole tick too (no re-fetch per hook call);
-* the runner and its :class:`EtiquetteHalt` are built once per process and reused, so a latch
-  set earlier is not reset by a later call; the halt's flag file carries a stop across ticks.
+* the runner and its :class:`EtiquetteHalt` are built once per factory and reused for its
+  lifetime, so a latch set earlier is not reset by a later call; the halt's flag file carries a
+  stop across factories. Production builds one factory per :func:`build_conductor` call (read at
+  50fc2a1e on 2026-12-31; see :func:`~spirrow_mindwire.loop_runner.build_etiquette_deps_factory`).
 
 Any missing input (no canonical text, no inference function, an unreadable pass record raises)
 gives ``None`` or a deps whose canonical is ``None`` — D-3b row 3, existing delivery kept
@@ -29,6 +31,7 @@ from .etiquette_canonical import CanonicalPerTick, CanonicalText
 from .etiquette_guard import PassRecord
 from .etiquette_runner import EtiquetteRunner
 from .etiquette_stage import EtiquetteDeps, Infer
+from .etiquette_verdict import canonical_supported
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,9 @@ def canonical_fetch(source: CanonicalDocSource) -> Callable[[], CanonicalText | 
         loaded = source.load_text()
         if not isinstance(loaded, LoadedDoc):
             logger.warning("etiquette canonical unavailable: %s", getattr(loaded, "reason", ""))
+            return None
+        if not canonical_supported(loaded.text):
+            logger.warning("etiquette canonical unavailable: unsupported block structure")
             return None
         return CanonicalText(commit=loaded.commit, sha256=loaded.sha256, text=loaded.text)
 

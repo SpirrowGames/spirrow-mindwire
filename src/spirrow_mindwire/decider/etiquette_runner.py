@@ -41,7 +41,30 @@ STAGE_DEADLINE_S = 45.0
 NOTIFY_TIMEOUT_S = 30.0
 """The notification task's own limit (msg-12903)."""
 
-DELIVERY_WAIT_S = 300.0
+
+class DeliverySignal(asyncio.Event):
+    """One hook call's delivery boundary, set once by the Conductor (#799 Obj-2-1).
+
+    :meth:`delivered` marks the question as acted on; :meth:`abort` marks a run that ended
+    (raised or cancelled) before it was. A waiting notification reads :attr:`aborted` once the
+    signal is set; there is no timeout, so it is never sent before the boundary. Pinned by
+    tests/test_etiquette_runner.py::test_notification_waits_for_delivery_signal and
+    tests/test_etiquette_runner.py::test_aborted_delivery_sends_recovery_notice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.aborted = False
+
+    def delivered(self) -> None:
+        self.set()
+
+    def abort(self) -> None:
+        if not self.is_set():
+            self.aborted = True
+        self.set()
+
+
 """How long a notification waits for its request's delivery signal before sending anyway.
 
 The bound keeps a missed signal from losing the notification (#799 Obj-1-3); the halt is already
@@ -114,13 +137,11 @@ class EtiquetteRunner:
         notify: Callable[[str], Awaitable[None]],
         deadline_s: float = STAGE_DEADLINE_S,
         notify_timeout_s: float = NOTIFY_TIMEOUT_S,
-        delivery_wait_s: float = DELIVERY_WAIT_S,
     ) -> None:
         self.halt = halt
         self._notify = notify
         self._deadline_s = deadline_s
         self._notify_timeout_s = notify_timeout_s
-        self._delivery_wait_s = delivery_wait_s
         self._etiquette_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -237,7 +258,8 @@ class EtiquetteRunner:
         """Send the mismatch notification as its own task, bounded by its own limit.
 
         With *after* (the request's delivery signal, set by the Conductor), the task first waits
-        for it, at most ``delivery_wait_s``, so the notification follows delivery (#799 Obj-1-3).
+        for it with no timeout, so the notification follows delivery (#799 Obj-1-3, Obj-2-1); an
+        aborted boundary sends the recovery notice instead.
         Pinned by tests/test_etiquette_runner.py::test_notification_waits_for_delivery_signal and
         tests/test_etiquette_conductor.py::test_conductor_releases_delivery_signal.
         """
@@ -250,12 +272,15 @@ class EtiquetteRunner:
         )
 
         async def send() -> None:
+            body = text
             if after is not None:
-                try:
-                    await asyncio.wait_for(after.wait(), timeout=self._delivery_wait_s)
-                except TimeoutError:
-                    logger.warning("etiquette notification: no delivery signal; sending anyway")
-            await asyncio.wait_for(self._notify(text), timeout=self._notify_timeout_s)
+                await after.wait()
+                if getattr(after, "aborted", False):
+                    body = (
+                        "The run ended before the question was delivered; the halt below is "
+                        "latched regardless.\n" + text
+                    )
+            await asyncio.wait_for(self._notify(body), timeout=self._notify_timeout_s)
 
         task = asyncio.create_task(send(), name=f"{_NOTIFY_PREFIX}-{id(outcome)}")
         self._track(task, self._collect_notification)
@@ -265,6 +290,7 @@ __all__ = [
     "NOTIFY_TIMEOUT_S",
     "RECOVERY_STEPS",
     "STAGE_DEADLINE_S",
+    "DeliverySignal",
     "EtiquetteRunner",
     "EtiquetteVerdict",
     "StageOutcome",
