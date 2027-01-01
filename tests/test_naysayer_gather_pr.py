@@ -1,0 +1,100 @@
+"""PR 1b wiring: the gatherer reads the full PR diff and the verified head from the bare copy."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from spirrow_mindwire.naysayer import bare_repository as br
+from spirrow_mindwire.naysayer.gather_pr import GatherInput, make_pr_gatherer
+
+SLUG = "acme/widget#7"
+#: Longer than the prompt's 150k diff cut-off, and sorted before ``z.py`` in the diff.
+PAD_LINES = 6000
+
+
+def _git(cwd: Path, *args: str) -> str:
+    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return out.stdout
+
+
+@pytest.fixture()
+def upstream(tmp_path: Path) -> tuple[Path, str, str]:
+    """A local "GitHub" with ``refs/pull/7/head``, and the full base..head diff."""
+    work = tmp_path / "work"
+    work.mkdir()
+    _git(work, "init", "-q", "-b", "main")
+    _git(work, "config", "user.email", "t@example.invalid")
+    _git(work, "config", "user.name", "t")
+    (work / "z.py").write_text("def late():\n    return 1\n", encoding="utf-8")
+    (work / "caller.py").write_text("from z import late\nlate()\n", encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-q", "-m", "base")
+    pad = "".join(f"padding line {i:05d} " + "x" * 20 + "\n" for i in range(PAD_LINES))
+    (work / "a_pad.txt").write_text(pad, encoding="utf-8")
+    (work / "z.py").write_text("def late():\n    return 2\n", encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-q", "-m", "head")
+    head = _git(work, "rev-parse", "HEAD").strip()
+    diff = _git(work, "diff", "HEAD~1", "HEAD")
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(work), str(remote))
+    _git(remote, "update-ref", "refs/pull/7/head", head)
+    return remote, head, diff
+
+
+def _redirecting_git(remote: Path) -> br.Git:
+    env = {
+        **os.environ,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{remote.as_posix()}.insteadOf",
+        "GIT_CONFIG_VALUE_0": br.remote_url(br.parse_pr_slug(SLUG)),
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    def run(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", *args], capture_output=True, env=env, check=False)
+
+    return run
+
+
+def test_change_after_the_prompt_cut_off_is_attached(
+    tmp_path: Path, upstream: tuple[Path, str, str]
+) -> None:
+    remote, head, diff = upstream
+    assert len(diff) > 150_000 and diff.index("z.py") > 150_000
+    gather = make_pr_gatherer(tmp_path / "data", git=_redirecting_git(remote))
+    got = gather(SLUG, head, GatherInput(diff, lambda _p: True))
+    assert got is not None
+    paths = {(a.path, a.start, a.end) for a in got.attachments}
+    assert ("z.py", 1, 2) in paths  # the whole changed function, beyond the cut-off
+    assert any(a.path == "caller.py" for a in got.attachments)  # its caller, by name
+
+
+def test_ignored_paths_are_not_attached(tmp_path: Path, upstream: tuple[Path, str, str]) -> None:
+    remote, head, diff = upstream
+    gather = make_pr_gatherer(tmp_path / "data", git=_redirecting_git(remote))
+    got = gather(SLUG, head, GatherInput(diff, lambda p: p != "caller.py"))
+    assert got is not None
+    assert not any(a.path == "caller.py" for a in got.attachments)
+
+
+def test_head_mismatch_is_gather_failed(
+    tmp_path: Path, upstream: tuple[Path, str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    remote, _head, diff = upstream
+    gather = make_pr_gatherer(tmp_path / "data", git=_redirecting_git(remote))
+    assert gather(SLUG, "0" * 40, GatherInput(diff, lambda _p: True)) is None
+    assert "reason=head_mismatch" in caplog.text
+
+
+def test_unreachable_origin_is_gather_failed(
+    tmp_path: Path, upstream: tuple[Path, str, str]
+) -> None:
+    _remote, head, diff = upstream
+    gather = make_pr_gatherer(tmp_path / "data", git=_redirecting_git(tmp_path / "missing.git"))
+    assert gather(SLUG, head, GatherInput(diff, lambda _p: True)) is None

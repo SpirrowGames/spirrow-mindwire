@@ -5626,9 +5626,11 @@ async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
     from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
 
     asked: list[tuple[str, str]] = []
+    diffs: list[str] = []
 
-    def gather(pr_slug: str, head: str) -> Any:
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
         asked.append((pr_slug, head))
+        diffs.append(inp.diff)
         return _one_span()
 
     path = tmp_path / "state" / "attach-reviews.jsonl"
@@ -5643,6 +5645,7 @@ async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
     )
     outcome = await driver.review(_pr(), post_critique=post)
     assert asked == [(_pr().slug, outcome.head_sha)]
+    assert diffs and diffs[0].startswith("diff --git")  # the raw PR diff, not the prompt view
     rules, _v = load_repo_read_rules()
     # Each request is told apart by its own pass-specific budget, never by the attachment:
     # the ADR-pointer pass is the one sent with _ADR_POINTER_MAX_TOKENS (PR #805 round 2).
@@ -5696,7 +5699,7 @@ async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) 
     pr_a = PrRef("spirrowgames", "spirrow-mindwire", 42)
     pr_b = PrRef("spirrowgames", "spirrow-mindwire", 43)
 
-    def gather(pr_slug: str, _head: str) -> Any:
+    def gather(pr_slug: str, _head: str, _inp: Any) -> Any:
         # Review A (PR 42) gathers and succeeds; review B (PR 43) fails and lets both proceed.
         if pr_slug == pr_a.slug:
             return _one_span()
