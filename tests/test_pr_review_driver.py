@@ -5528,3 +5528,71 @@ async def test_pr_gate_timeout_degrade_skips_the_backend_read_back(
     assert "VERDICT: COMMENT" in posted[0]
     assert reads == []
     assert _attest_lines(caplog) == []
+
+
+# ---------- attach footer + counting record (T-naysayer-reads-the-repo-read-only) ---------- #
+
+
+@pytest.mark.anyio
+async def test_driver_footer_only_when_enabled(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    _off_posted, off_post = _capture()
+    off = NaysayerPrReviewDriver(lexora=_FakeLexora(), github=_routed_github())
+    await off.review(_pr(), post_critique=off_post)
+    assert all("<!-- attach:" not in body for body in _off_posted)
+
+    posted, post = _capture()
+    on = NaysayerPrReviewDriver(
+        lexora=_FakeLexora(),
+        github=_routed_github(),
+        attach=AttachSettings(enabled=True, reviews_path=tmp_path / "attach-reviews.jsonl"),
+    )
+    await on.review(_pr(), post_critique=post)
+    (body,) = posted
+    assert "<!-- attach: enabled=yes · attached=no · reason=gather_failed" in body
+
+
+@pytest.mark.anyio
+async def test_driver_writes_counting_line_after_post(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=_FakeLexora(),
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(enabled=True, reviews_path=path),
+    )
+    outcome = await driver.review(_pr(), post_critique=post)
+    (row,) = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    assert row["repo"] == "spirrowgames/spirrow-mindwire"
+    assert row["pr"] == 42
+    assert row["head"] == outcome.head_sha
+    assert row["verdict"] == outcome.verdict.value
+    assert row["comment_id"] == "msg-1"
+    assert row["backend"] == "codex"
+    assert row["attach_enabled"] is True
+    assert row["reason"] == "gather_failed"
+
+
+@pytest.mark.anyio
+async def test_driver_attempt_failing_before_post_writes_no_line(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    path = tmp_path / "attach-reviews.jsonl"
+
+    async def refuse(_body: str) -> str:
+        raise RuntimeError("chatroom down")
+
+    driver = NaysayerPrReviewDriver(
+        lexora=_FakeLexora(),
+        github=_routed_github(),
+        attach=AttachSettings(enabled=True, reviews_path=path),
+    )
+    with pytest.raises(RuntimeError):
+        await driver.review(_pr(), post_critique=refuse)
+    assert driver.last_attach_record is not None  # the attempt reached the attach stage
+    assert not path.exists()

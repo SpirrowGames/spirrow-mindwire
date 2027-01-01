@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
 
 from spirrow_mindwire.lexora.client import ChatMessage
 from spirrow_mindwire.naysayer import attach as at
-from spirrow_mindwire.naysayer.attach_gate import AttachSettings, attach_stage, driver_stage
+from spirrow_mindwire.naysayer.attach_gate import (
+    AttachRecord,
+    AttachSettings,
+    append_review_record,
+    attach_stage,
+    driver_stage,
+)
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
 from spirrow_mindwire.naysayer.principles import build_preamble
 from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
@@ -105,3 +116,66 @@ def test_driver_stage_gatherer_raises() -> None:
     assert out.record.reason == "gather_failed"
     ok = driver_stage(AttachSettings(True, lambda _p, _h: _gathered()), base, pr="p", head="h")
     assert ok.record.reason == "attached"
+
+
+def _rec(enabled: bool = True) -> AttachRecord:
+    return AttachRecord("o/r#1", "abc", enabled, False, "gather_failed", 0, 10)
+
+
+def _append(path: Path, *, head: str, verdict: str, comment_id: str) -> bool:
+    return append_review_record(
+        path,
+        repo="o/r",
+        pr=1,
+        head=head,
+        verdict=verdict,
+        comment_id=comment_id,
+        trace_id="t-1",
+        record=_rec(),
+        backend="codex",
+        now=datetime(2027, 1, 1, tzinfo=UTC),
+    )
+
+
+def _last_for(path: Path, repo: str, pr: int, head: str) -> dict[str, object]:
+    rows: list[dict[str, object]] = [
+        json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()
+    ]
+    keyed = [r for r in rows if (r["repo"], r["pr"], r["head"]) == (repo, pr, head)]
+    return keyed[-1]
+
+
+def test_attempt_without_verdict_writes_no_line(tmp_path: Path) -> None:
+    # An attempt that ends without a verdict only goes through driver_stage (the diagnostic
+    # log); the counting file is never touched.
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    settings = AttachSettings(enabled=True, gatherer=None, reviews_path=path)
+    driver_stage(settings, _base(), pr="o/r#1", head="abc")
+    assert not path.exists()
+
+
+def test_failed_rerun_keeps_earlier_line_last(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    assert _append(path, head="abc", verdict="APPROVE", comment_id="msg-1")
+    # The rerun on the same head fails before posting: no append happens, so the earlier
+    # verdict stays the last line for the key. Another head's line does not disturb it.
+    assert _append(path, head="def", verdict="REQUEST_CHANGES", comment_id="msg-2")
+    last = _last_for(path, "o/r", 1, "abc")
+    assert last["verdict"] == "APPROVE"
+    assert last["comment_id"] == "msg-1"
+    assert last["backend"] == "codex"
+    assert last["attach_enabled"] is True
+    assert last["at"] == "2027-01-01T00:00:00+00:00"
+
+
+def test_append_failure_is_logged_not_raised(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    blocker = tmp_path / "state"
+    blocker.write_text("not a directory", encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        ok = _append(
+            blocker / "attach-reviews.jsonl", head="abc", verdict="APPROVE", comment_id="msg-9"
+        )
+    assert ok is False
+    assert "repo=o/r pr=1 head=abc comment_id=msg-9" in caplog.text

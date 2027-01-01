@@ -10,6 +10,9 @@ from types import ModuleType
 
 import pytest
 
+from spirrow_mindwire.naysayer.principles import build_preamble
+from spirrow_mindwire.naysayer.repo_read_verify import build_repo_read_preamble
+
 
 def _load() -> ModuleType:
     path = Path(__file__).resolve().parents[1] / "scripts" / "attach_trial.py"
@@ -47,7 +50,7 @@ def case(tmp_path: Path) -> Path:
         "git_dir": str(r / ".git"),
         "sha": _git(r, "rev-parse", "HEAD"),
         "messages": [
-            {"role": "system", "content": f"{trial.build_preamble()}\n\ntask"},
+            {"role": "system", "content": f"{build_preamble()}\n\ntask"},
             {"role": "user", "content": "diff"},
         ],
         "spans": [{"path": "a.py", "start": 1, "end": 2, "priority": "CHANGED_UNIT"}],
@@ -375,9 +378,7 @@ def test_attached_carries_the_rules_and_today_does_not(case: Path, tmp_path: Pat
     today = json.loads((res / "c1" / "today.prompt.json").read_text(encoding="utf-8"))
     attached = json.loads((res / "c1" / "attached.prompt.json").read_text(encoding="utf-8"))
     assert rules in attached[0]["content"] and rules not in today[0]["content"]
-    assert attached[0]["content"].index(trial.build_preamble()) < attached[0]["content"].index(
-        rules
-    )
+    assert attached[0]["content"].index(build_preamble()) < attached[0]["content"].index(rules)
     measure = json.loads((res / "c1" / "measure.json").read_text(encoding="utf-8"))
     assert measure["rules"]["in_attached"] is True and measure["rules"]["in_today"] is False
     assert measure["callers"]["symbols"] == ["f()"]
@@ -390,7 +391,7 @@ def test_attached_carries_the_rules_and_today_does_not(case: Path, tmp_path: Pat
 def test_an_already_ruled_baseline_is_refused(case: Path, tmp_path: Path) -> None:
     # PR #779 gate objection 1: the repo-read preamble contains the plain one, so a baseline
     # that already carries the rules must be refused rather than ruled twice.
-    ruled = f"{trial.build_repo_read_preamble()}\n\ntask"
+    ruled = f"{build_repo_read_preamble()}\n\ntask"
     with pytest.raises(ValueError):
         trial.with_repo_read_rules([trial.ChatMessage("system", ruled)])
     data = json.loads(case.read_text(encoding="utf-8"))

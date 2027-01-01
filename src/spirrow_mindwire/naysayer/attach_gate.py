@@ -13,8 +13,11 @@ later slice of PR 1.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 from spirrow_mindwire.lexora.client import ChatMessage
@@ -22,6 +25,11 @@ from spirrow_mindwire.naysayer import attach as at
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
 from spirrow_mindwire.naysayer.principles import CODEX_TIER_PROMPT_CHAR_LIMIT, build_preamble
 from spirrow_mindwire.naysayer.repo_read import ReceivedRanges
+
+logger = logging.getLogger(__name__)
+
+#: File name of the counting record under ``<data_dir>/state/`` (msg-15853 Obj-28-2).
+ATTACH_REVIEWS_FILENAME = "attach-reviews.jsonl"
 
 AttachReason = Literal["disabled", "attached", "over_limit", "no_preamble", "gather_failed"]
 
@@ -150,6 +158,9 @@ class AttachSettings:
 
     enabled: bool = False
     gatherer: Gatherer | None = None
+    #: Where the counting record goes (``<data_dir>/state/attach-reviews.jsonl``); ``None``
+    #: writes no counting record.
+    reviews_path: Path | None = None
 
 
 def driver_stage(
@@ -166,3 +177,63 @@ def driver_stage(
         except Exception:  # fail-open to today's prompt: gathering never gates the review
             gathered = None
     return attach_stage(base, enabled=settings.enabled, pr=pr, head=head, gathered=gathered)
+
+
+def append_review_record(
+    path: Path,
+    *,
+    repo: str,
+    pr: int,
+    head: str,
+    verdict: str,
+    comment_id: str,
+    trace_id: str,
+    record: AttachRecord,
+    backend: str,
+    now: datetime | None = None,
+) -> bool:
+    """Append one counting line for a verdict that has been posted; return whether it landed.
+
+    Called only after the post returned its comment id (msg-15853 Obj-28-2): an attempt that
+    ends without a verdict writes nothing here
+    (``tests/test_pr_review_driver.py::test_driver_attempt_failing_before_post_writes_no_line``).
+    The last line for a repository + PR + head is the verdict that counts
+    (``tests/test_naysayer_attach_gate.py::test_failed_rerun_keeps_earlier_line_last``).
+    A failed write is logged with the repository, PR, head and comment id and returns
+    ``False``; the verdict is never posted again (msg-15854 advisory 2,
+    ``tests/test_naysayer_attach_gate.py::test_append_failure_is_logged_not_raised``).
+    """
+    at_time = (now or datetime.now(UTC)).isoformat()
+    line = json.dumps(
+        {
+            "at": at_time,
+            "repo": repo,
+            "pr": pr,
+            "head": head,
+            "verdict": verdict,
+            "comment_id": comment_id,
+            "trace_id": trace_id,
+            "attach_enabled": record.attach_enabled,
+            "attached": record.attached,
+            "reason": record.reason,
+            "backend": backend,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError as exc:
+        logger.error(
+            "naysayer-attach counting record NOT written: repo=%s pr=%s head=%s comment_id=%s "
+            "error=%s",
+            repo,
+            pr,
+            head,
+            comment_id,
+            exc,
+        )
+        return False
+    return True

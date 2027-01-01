@@ -95,7 +95,7 @@ from ..lexora.hold import NaysayerBackendHeld, classify_lexora_failure, is_trans
 from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
-from .attach_gate import AttachRecord, AttachSettings, driver_stage
+from .attach_gate import AttachRecord, AttachSettings, append_review_record, driver_stage
 from .conditions_check import ConditionsOutcome, ConditionsResolver, DesignConditionsCheck
 from .final_check import OUTCOME_APPROVE as FC_OUTCOME_APPROVE
 from .final_check import R_CHANGED_AFTER_APPROVE as FC_R_CHANGED_AFTER_APPROVE
@@ -3218,6 +3218,7 @@ class NaysayerPrReviewDriver:
             if routing is not None and routing.in_codex_limit_band
             else new_ulid()
         )
+        self.last_attach_record = None
         pass1_result, pass2_selection, pass2_raw = await self._run_two_passes(
             view,
             pr.slug,
@@ -3353,8 +3354,17 @@ class NaysayerPrReviewDriver:
         # The diff fingerprint goes BELOW the critique (so the last-match parse can never pick a
         # marker the model quoted) and above the verdict footer / ADR marker, which keep their
         # fixed tail positions. The driver never truncates the body, so nothing cuts it off.
+        attach_record = self.last_attach_record
+        # The attach footer is added only when the switch is on, so a gate with the switch off
+        # posts the same body as before (tests/test_pr_review_driver.py::
+        # test_driver_footer_only_when_enabled).
+        attach_footer = (
+            f"{attach_record.footer()}\n\n"
+            if attach_record is not None and attach_record.attach_enabled
+            else ""
+        )
         body = (
-            f"{body.rstrip()}\n\n{round_context.meta_line()}\n\n"
+            f"{body.rstrip()}\n\n{round_context.meta_line()}\n\n{attach_footer}"
             f"{render_reviewed_diff_sha256_marker(this_diff_sha256)}"
         )
         # Stamp the ADR-pointer section + marker onto the body BEFORE posting / submitting, so
@@ -3375,7 +3385,21 @@ class NaysayerPrReviewDriver:
         # pass-1 failure (timeout degrade / fail-loud raise) returns above without it — no
         # request reached a backend, so there would be no ledger row to read back, and
         # polling for one would only stall the degrade path.
-        await self._log_backend_attest(pr.slug, diff_head, tier=tier, trace_id=trace_id)
+        backend = await self._log_backend_attest(pr.slug, diff_head, tier=tier, trace_id=trace_id)
+        # The counting record: written only here, after the verdict was posted and submitted
+        # (msg-15853 Obj-28-2), so an attempt without a verdict leaves no counting line.
+        if attach_record is not None and self._attach.reviews_path is not None:
+            append_review_record(
+                self._attach.reviews_path,
+                repo=f"{pr.owner}/{pr.repo}",
+                pr=pr.number,
+                head=ci.head_sha or "",
+                verdict=str(getattr(verdict, "value", verdict)),
+                comment_id=str(receipt.chatroom_msg_id),
+                trace_id=trace_id,
+                record=attach_record,
+                backend=backend,
+            )
         return PrReviewOutcome(
             verdict=verdict,
             body=receipt.body,
@@ -3786,8 +3810,11 @@ class NaysayerPrReviewDriver:
 
     async def _log_backend_attest(
         self, pr_slug: str, head_sha: str, *, tier: str, trace_id: str
-    ) -> None:
+    ) -> str:
         """Log which backend actually served this review, read back from the ledger.
+
+        Returns the backend it logged (``unknown`` when the read-back failed), which the
+        attach counting record carries as the attested backend.
 
         ``n3 routing: ... -> tier=`` is the tier chosen BEFORE the request; it does not say
         whether Lexora answered it with codex or fell back to Gemini. This reads the rows the
@@ -3832,13 +3859,14 @@ class NaysayerPrReviewDriver:
                     record.expected,
                     record.probe,
                 )
-                return
+                return str(record.backend)
         except TimeoutError:
             reason = f"read-back exceeded {_ATTEST_DEADLINE_SECONDS:g}s"
         except Exception as exc:  # fail-open by design (msg-7830): telemetry never gates
             reason = f"{type(exc).__name__}: {exc}"
         reason = " ".join(reason.split())
         logger.info("%s backend=unknown expected=%s reason=%s", prefix, expected, reason)
+        return "unknown"
 
     async def _run_two_passes(
         self,
