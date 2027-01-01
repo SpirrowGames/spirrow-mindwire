@@ -120,6 +120,13 @@ review_login = "spirrowgames-ops"
 # (The conductor's forced-consult saving is always logged as forced_naysayer_saveable — no flag.)
 shadow = false
 
+# PR-gate code attachment (T-naysayer-reads-the-repo-read-only, Takahito msg-15778 B). Off unless
+# this says true. This host file is the switch: turning it on or off is one edit here, with no
+# promotion to main. To stop, change the existing line to false; do not add the table a second time.
+# MINDWIRE_NAYSAYER_GATING__ATTACH__ENABLED overrides this line.
+[naysayer_gating.attach]
+enabled = false
+
 # Per-turn --model choice for the `claude --bg` spawn (T-spawn-via-claude-bg). Opus is the default;
 # Sonnet is used only when every allow-list condition passes (conductor/model_policy.py). These
 # lists only ever narrow Sonnet's use. Globs are repo-relative with `/`; `**` spans directories.

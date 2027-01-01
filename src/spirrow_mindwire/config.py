@@ -762,6 +762,22 @@ class TierCGateConfig(_StrictModel):
     Send records go to :func:`resolve_tier_c_send_log_path`."""
 
 
+class NaysayerAttachConfig(_StrictModel):
+    """``[naysayer_gating.attach]`` — attach the relevant code to the PR-gate prompt.
+
+    Thread T-naysayer-reads-the-repo-read-only, Takahito's ruling msg-15778 (B: PR gate only;
+    design review untouched) and Bohr's plan msg-15797. Off by default in the code; the switch
+    lives in the host ``mindwire.toml``, and ``MINDWIRE_NAYSAYER_GATING__ATTACH__ENABLED``
+    overrides it, so turning it on or off is one host edit with no promotion to ``main`` on the
+    stopping path (msg-15796 Obj-26-3). Pinned by ``tests/test_naysayer_attach_config.py``:
+    ``test_attach_is_off_by_default``, ``test_attach_read_from_toml`` and
+    ``test_env_overrides_toml``.
+    """
+
+    enabled: bool = False
+    """Attach code to PR-gate prompts. Env: ``MINDWIRE_NAYSAYER_GATING__ATTACH__ENABLED=true``."""
+
+
 class NaysayerGatingConfig(_StrictModel):
     """PR-review debounce knobs (cost lever) for the Tier B naysayer gate.
 
@@ -834,6 +850,9 @@ class NaysayerGatingConfig(_StrictModel):
     would silently drop the check on conditions already issued. This is an operating contract,
     not a mechanical guarantee. An unreadable config does not start the process at all.
     """
+
+    attach: NaysayerAttachConfig = Field(default_factory=NaysayerAttachConfig)
+    """``[naysayer_gating.attach]`` — the PR gate's code attachment (Takahito msg-15778, B)."""
 
 
 class TurnGitConfig(_StrictModel):
