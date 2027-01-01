@@ -15,8 +15,12 @@ What this module does:
   ``last_msg_id`` (msg-13575 Obj-1-4); only a skipped thread (no payload is read) is keyed by the
   listing. A payload whose tail id cannot be read yields no record and makes the scan incomplete
   (msg-13578 advisory 2 cut).
-* **A full scan** (:func:`scan`) of the projects of ``sweep.json`` only
-  (:func:`~spirrow_mindwire.settled_close.config.sweep_projects`, msg-13581 B3-1'). A listing
+* **A full scan** (:func:`scan`) of the projects magickit's ``GET /v1/ownership/projects``
+  returns (:func:`fetch_projects`, B7: Bohr msg-15198 / msg-15200 / msg-15205, Einstein go
+  msg-15201 / msg-15858). That route returns the list C1's ``enumerate_open_threads`` starts
+  from, so the scan covers every project C1 counts, not only a loop's ``sweep.json``. A failed,
+  non-200 or malformed answer (any bad element included) scans and sends nothing; a 200 with
+  ``[]`` is "no projects", a complete empty snapshot. A listing
   counts as read in full only when ``len(items) < 1000`` and ``len(items) == total``
   (msg-13578 B3-2); ``total`` is counted in a separate statement, so that check does not prove
   completeness at one instant — C2's independent check does (msg-13581 advisory 4).
@@ -73,6 +77,13 @@ class State(StrEnum):
 def iso_z(value: datetime) -> str:
     """``YYYY-MM-DDTHH:MM:SS.ffffffZ`` in UTC — the shape C1's ``_ISO_Z_RE`` accepts."""
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+#: The time shape of msg-13504 (C1 ``_ISO_Z_RE``): UTC, 1 to 6 fractional digits, ``Z``.
+_READ_AT_RE: Final = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
+#: The route B7 reads its project list from (spirrow-magickit/T-ownership-projects-route).
+PROJECTS_PATH: Final = "/v1/ownership/projects"
+PROJECTS_SOURCE: Final = "magickit:" + PROJECTS_PATH
 
 
 def _is_id(value: Any) -> bool:
@@ -206,8 +217,14 @@ async def scan(
     load_roster: Callable[[], Mapping[str, Role]],
     *,
     clock: Clock = _now,
+    empty_is_authoritative: bool = False,
 ) -> ScanResult:
     """Judge every open thread of ``projects``.
+
+    An empty ``projects`` makes the scan incomplete (``no_projects``) unless
+    ``empty_is_authoritative``: the B7 project route's 200 with ``[]`` means "no projects", so the
+    scan is then complete with no records (tests/test_ownership_push.py::
+    test_authoritative_empty_project_list_is_a_complete_empty_scan).
 
     ``scan_started_at`` is taken **before** the roster is loaded, and every ``read_at`` is clamped
     to be no earlier than it, so C1 never refuses the snapshot as ``record_read_before_scan``.
@@ -217,7 +234,8 @@ async def scan(
     started = clock()
     result = ScanResult(scan_started_at=iso_z(started), projects=sorted(set(projects)))
     if not result.projects:
-        result.incomplete.append("no_projects")
+        if not empty_is_authoritative:
+            result.incomplete.append("no_projects")
         return result
     roster = load_roster()
 
@@ -456,8 +474,99 @@ class RoutingPusher:
 DASHBOARD_URL_ENV: Final = "MINDWIRE_DECISION_DASHBOARD_URL"
 
 
+class ProjectsUnavailableError(Exception):
+    """The B7 project list could not be read whole; the pass scans and sends nothing."""
+
+
+@dataclass(frozen=True)
+class GetResult:
+    """``status``: the HTTP status (``None``: no response). ``body``: parsed JSON or ``None``."""
+
+    status: int | None
+    body: Any = None
+    detail: str = ""
+    nbytes: int = 0
+
+
+Getter = Callable[[str], GetResult]
+
+
+def projects_url(base_url: str) -> str:
+    return base_url.rstrip("/") + PROJECTS_PATH
+
+
+def parse_projects_response(response: GetResult) -> list[str]:
+    """The project ids of one ``GET /v1/ownership/projects`` answer.
+
+    Raises :class:`ProjectsUnavailableError` unless the answer is a whole list.
+
+    Only a 200 whose body is ``{"projects": [<id>...], "read_at": <msg-13504 UTC>}`` is a list.
+    Every element must be a C1 id (``_ID_RE``) and appear once; one bad element fails the whole
+    list, nothing is dropped (msg-15205 advisory 2). ``[]`` is a valid, empty list. Pinned by
+    tests/test_ownership_push.py::test_projects_response_rejects_any_bad_element and
+    tests/test_ownership_push.py::test_projects_response_failures.
+    """
+    if response.status != 200:
+        raise ProjectsUnavailableError(f"status={response.status} {response.detail}".strip())
+    body = response.body
+    if not isinstance(body, dict):
+        raise ProjectsUnavailableError("body_not_object")
+    projects = body.get("projects")
+    read_at = body.get("read_at")
+    if not isinstance(projects, list):
+        raise ProjectsUnavailableError("projects_not_list")
+    if not isinstance(read_at, str) or not _READ_AT_RE.fullmatch(read_at):
+        raise ProjectsUnavailableError("read_at_malformed")
+    seen: set[str] = set()
+    for item in projects:
+        if not _is_id(item):
+            raise ProjectsUnavailableError("project_malformed")
+        assert isinstance(item, str)
+        if item in seen:
+            raise ProjectsUnavailableError(f"project_duplicate:{item}")
+        seen.add(item)
+    return list(projects)
+
+
+def http_getter(*, timeout: float = 10.0, transport: Any = None) -> Getter:
+    """GET JSON with httpx, never through a proxy (``trust_env=False``, as :func:`http_putter`)."""
+    import httpx
+
+    def get(url: str) -> GetResult:
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False, transport=transport) as client:
+                response = client.get(url, headers={"Accept": "application/json"})
+        except httpx.HTTPError as exc:
+            return GetResult(None, None, type(exc).__name__)
+        try:
+            body = response.json()
+        except ValueError:
+            return GetResult(response.status_code, None, "body_not_json", len(response.content))
+        return GetResult(response.status_code, body, "", len(response.content))
+
+    return get
+
+
+def fetch_projects(
+    base_url: str, getter: Getter, counts: dict[str, RequestCount] | None = None
+) -> tuple[list[str], str]:
+    """``(projects, PROJECTS_SOURCE)`` from magickit's project route.
+
+    Raises :class:`ProjectsUnavailableError` as :func:`parse_projects_response` does.
+
+    The one GET is counted into ``counts`` under ``ownership_projects`` (M3 covers every input).
+    """
+    response = getter(projects_url(base_url))
+    if counts is not None:
+        count = counts.setdefault("ownership_projects", RequestCount())
+        count.calls += 1
+        count.bytes += response.nbytes
+    return parse_projects_response(response), PROJECTS_SOURCE
+
+
 def load_projects(sweep_config: Path) -> tuple[list[str], str]:
-    """The one project list B3 and B5 use: ``sweep_projects`` of ``sweep.json`` (msg-13581).
+    """B5's project list: ``sweep_projects`` of ``sweep.json`` (msg-13581). B3's full scan reads
+    :func:`fetch_projects` instead since B7.
 
     Returns ``(projects, source)``; ``source`` names the file the list was read from, so the
     dry-run shows the effective list and where it came from.
@@ -505,7 +614,7 @@ def measurement(result: ScanResult, seconds: float) -> dict[str, Any]:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--sweep-config", type=Path, required=True, help="sweep.json")
+
     parser.add_argument("--dry-run", action="store_true", help="scan and measure; PUT nothing")
     parser.add_argument("--url", default=None, help="magickit MCP URL (default: in-code/env)")
 
@@ -521,21 +630,42 @@ def run(args: argparse.Namespace) -> int:
     from .pr_ownership import READ_TOOLS
 
     base_url = os.environ.get(DASHBOARD_URL_ENV, "").strip()
-    if not args.dry_run and not base_url:
+    if not base_url:
+        # The dry run needs it too since B7: the project list is read from magickit.
         print(f"ownership-push: {DASHBOARD_URL_ENV} is not set", file=sys.stderr)
         return 2
     try:
-        projects, source = load_projects(args.sweep_config)
-    except (OSError, ValueError) as exc:
-        print(f"ownership-push: bad --sweep-config: {exc}", file=sys.stderr)
-        return 2
-    if not projects:
-        print(f"ownership-push: {source} names no project", file=sys.stderr)
-        return 2
-    try:
-        mcp = ReadOnlyMcp(StreamableHttpChatroomMcp(args.url), READ_TOOLS, label="ownership-push")
         started = time.monotonic()
-        result = asyncio.run(scan(mcp, projects, lambda: dict(load_settings().conductor.roster)))
+        project_requests: dict[str, RequestCount] = {}
+        try:
+            projects, source = fetch_projects(base_url, http_getter(), project_requests)
+        except ProjectsUnavailableError as exc:
+            # No scan, no snapshot, nothing complete (msg-15200 advisory 4; msg-15205 adv. 2).
+            print(
+                json.dumps(
+                    {
+                        "projects": [],
+                        "projects_source": PROJECTS_SOURCE,
+                        "complete": False,
+                        "incomplete": [f"projects_unavailable:{exc}"],
+                        "records": 0,
+                        "dry_run": bool(args.dry_run),
+                    },
+                    ensure_ascii=True,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        mcp = ReadOnlyMcp(StreamableHttpChatroomMcp(args.url), READ_TOOLS, label="ownership-push")
+        result = asyncio.run(
+            scan(
+                mcp,
+                projects,
+                lambda: dict(load_settings().conductor.roster),
+                empty_is_authoritative=True,
+            )
+        )
+        result.requests.update(project_requests)
         seconds = time.monotonic() - started
         out: dict[str, Any] = {
             "projects": result.projects,
@@ -566,19 +696,27 @@ def run(args: argparse.Namespace) -> int:
 __all__ = [
     "LIST_LIMIT",
     "OPEN_STATUSES",
+    "PROJECTS_PATH",
+    "PROJECTS_SOURCE",
     "SNAPSHOT_MAX_RECORDS",
+    "GetResult",
     "Judged",
     "OwnershipRecord",
+    "ProjectsUnavailableError",
     "PutResult",
     "RoutingPusher",
     "ScanResult",
     "SendReport",
     "State",
     "add_arguments",
+    "fetch_projects",
+    "http_getter",
     "http_putter",
     "iso_z",
     "load_projects",
     "measurement",
+    "parse_projects_response",
+    "projects_url",
     "put_records",
     "record_from_payload",
     "record_url",
