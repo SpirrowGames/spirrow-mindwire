@@ -8,7 +8,6 @@ holding the primary hypothesis; the ``following_n < 3`` table).
 
 from __future__ import annotations
 
-import dataclasses
 import importlib.util
 import json
 import sys
@@ -80,41 +79,10 @@ def _render(recs: list[dict[str, Any]], fx: list[dict[str, Any]], truth: dict[An
 # --------------------------------------------------------------------------- v1 regression
 
 
-def test_v1_report_md_is_unchanged_byte_for_byte() -> None:
-    """2d-5: the committed replay report is regenerated from its own inputs, identically."""
-    fixture = report.read_jsonl(EVAL / "fixture.jsonl")
-    sha = report.file_sha256(EVAL / "fixture.jsonl")
-    corr = report.load_corrections(
-        EVAL / "corrections" / "2026-09-28-roster-selection.json", fixture, sha
-    )
-    # report.md was produced on Windows; the path string it embeds is that spelling.
-    corr = dataclasses.replace(
-        corr, path="eval\\tierc\\corrections\\2026-09-28-roster-selection.json"
-    )
-    labellers = {
-        who: report.load_labels(report.read_jsonl(EVAL / f"labels.{who}.jsonl"))
-        for who in ("naysayer-tier", "frontier-tier")
-    }
-    rows = report.join(report.read_jsonl(EVAL / "replay.jsonl"), fixture)
-    replayed = len(rows)
-    rows, labellers = report.apply_corrections(rows, labellers, corr)
-    assert {r.questions_version for r in rows} == {"tierc-v1"}
-    text = report.render(
-        rows,
-        labellers,
-        report.TierCThresholds(),
-        report.read_jsonl(EVAL / "population.jsonl"),
-        corr,
-        replayed,
-        th_v2=TierCV2Thresholds(),
-    )
-    committed = (EVAL / "report.md").read_bytes().decode("utf-8")
-    generated = text + "\n"
-    # Line by line first, so a failure names the first differing line.
-    gen_lines = generated.splitlines()
-    assert committed.splitlines()[: len(gen_lines)] == gen_lines
-    assert committed.startswith(generated)
-    assert committed[len(generated) :].startswith("\n---\n")
+# The byte-for-byte regeneration of the committed v1 ``report.md`` was retired with its inputs:
+# ``fixture.jsonl`` / ``replay.jsonl`` carried chat bodies and left the public tree
+# (T-public-eval-data-drops-chat-bodies msg-15041). ``report.md`` itself stays as the record; the
+# synthetic-input tests above and below keep pinning the v1 rendering.
 
 
 # --------------------------------------------------------------------------- v2 verdicts

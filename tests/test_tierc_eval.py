@@ -1229,20 +1229,26 @@ def test_resume_retries_failed_rows_and_report_reads_the_retry(tmp_path: Path) -
 FULLTEXT_DIR = ROOT / "eval" / "tierc" / "fulltext-2026-09-28"
 
 
+# The four jsonl inputs carried chat bodies and left the public tree (msg-15041); manifest.json
+# keeps their sha256 as the record, and the files still committed are checked against it.
+FULLTEXT_REMOVED = {
+    "fixture.fulltext.m8000.jsonl",
+    "replay.full.jsonl",
+    "replay.base.jsonl",
+    "contract.full.out.jsonl",
+}
+FULLTEXT_KEPT = {"plan.json", "corrections-2026-09-28-roster-selection.json", "report.fulltext.md"}
+
+
 def test_fulltext_manifest_sha256_matches_every_committed_file() -> None:
     """sha only (msg-4334): the report is not regenerated here, so the script may evolve."""
     manifest = json.loads((FULLTEXT_DIR / "manifest.json").read_text(encoding="utf-8"))
     files = manifest["files"]
-    assert set(files) == {
-        "fixture.fulltext.m8000.jsonl",
-        "replay.full.jsonl",
-        "replay.base.jsonl",
-        "plan.json",
-        "contract.full.out.jsonl",
-        "corrections-2026-09-28-roster-selection.json",
-        "report.fulltext.md",
-    }
-    for name, entry in files.items():
+    assert set(files) == FULLTEXT_REMOVED | FULLTEXT_KEPT
+    for name in FULLTEXT_REMOVED:
+        assert not (FULLTEXT_DIR / name).exists(), f"{name}: back in the public tree"
+    for name in FULLTEXT_KEPT:
+        entry = files[name]
         data = (FULLTEXT_DIR / name).read_bytes()
         assert b"\r" not in data, f"{name}: committed with CR"
         assert hashlib.sha256(data).hexdigest() == entry["sha256"], name
