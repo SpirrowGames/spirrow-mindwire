@@ -62,11 +62,10 @@ from typing import Any
 
 from spirrow_mindwire.lexora.client import ChatMessage, LexoraClient
 from spirrow_mindwire.naysayer import attach as at
+from spirrow_mindwire.naysayer import attach_gate
 from spirrow_mindwire.naysayer.adr_index import load_adr_entries
-from spirrow_mindwire.naysayer.principles import build_preamble
 from spirrow_mindwire.naysayer.repo_read import RepoReader, RepoSource
 from spirrow_mindwire.naysayer.repo_read_verify import (
-    build_repo_read_preamble,
     load_repo_read_rules,
 )
 
@@ -111,26 +110,12 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def with_repo_read_rules(base: Sequence[ChatMessage]) -> list[ChatMessage]:
-    """The attached mode's messages: the system message's SOT preamble becomes the repo-read one.
-
-    msg-13974 §1A / msg-14746 §3: the attached mode carries rules 1-14 after the principles, as
-    :func:`build_repo_read_preamble` renders them; today's mode keeps the plain preamble. A system
-    message without the plain preamble cannot take the rules in the agreed place, so it raises
-    (``tests/test_attach_trial_script.py::test_rules_need_the_plain_preamble``). A baseline that
-    already carries the rules would give today the rules and attached a second copy, so it raises
-    too (``tests/test_attach_trial_script.py::test_an_already_ruled_baseline_is_refused``).
-    """
-    plain = build_preamble()
-    rules_text, _version = load_repo_read_rules()
-    msgs = list(base)
-    first = msgs[0]
-    if first.role != "system" or plain not in first.content:
-        raise ValueError("system message does not carry the principles preamble")
-    if any(rules_text in m.content for m in msgs):
-        raise ValueError("baseline already carries the repo-read rules")
-    msgs[0] = ChatMessage("system", first.content.replace(plain, build_repo_read_preamble(), 1))
-    return msgs
+# One copy, shared with the PR gate (msg-15851 item 3): the attached mode's messages put the
+# repo-read rules after the principles; a system message without the plain preamble raises
+# (tests/test_attach_trial_script.py::test_rules_need_the_plain_preamble), and so does a baseline
+# that already carries the rules
+# (tests/test_attach_trial_script.py::test_an_already_ruled_baseline_is_refused).
+with_repo_read_rules = attach_gate.with_repo_read_rules
 
 
 # Variables that make git pick a repository other than the one found from the working

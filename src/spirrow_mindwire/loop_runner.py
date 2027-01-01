@@ -75,7 +75,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import precedent_usages
@@ -200,6 +200,7 @@ from .magickit.client import McpToolCaller, StreamableHttpChatroomMcp
 from .magickit.gateway import MagickitChatroomGateway
 from .magickit.ledger_notes import JOURNAL_DIR_NAME, LedgerJournal
 from .magickit.watcher import ChatroomWatcher, WatchSpec
+from .naysayer.attach_gate import AttachSettings, attach_settings_from
 from .naysayer.pr_review import NaysayerPrReviewDriver
 from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
@@ -824,6 +825,7 @@ def build_pr_review_driver(
     gating: NaysayerGatingConfig | None = None,
     *,
     outbox_path: Path | None = None,
+    attach: AttachSettings | None = None,
 ) -> NaysayerPrReviewDriver:
     """The Tier B develop→main PR-review driver (Lexora one-shot + GitHub T22, env-resolved).
 
@@ -832,8 +834,14 @@ def build_pr_review_driver(
     ``outbox_path`` wires the review outbox; ``None`` records nothing. The outbox's durable root
     is the grandparent of ``outbox_path`` — the data dir in :func:`review_outbox_path`'s layout,
     which must already exist; the ``pr-gate`` directory below it is created and synced.
+    ``attach`` supplies the code-attachment counting file and gatherer
+    (:func:`~.naysayer.attach_gate.attach_settings_from`). The switch itself is always
+    ``gating.attach.enabled``: a value in ``attach`` is overridden, so the loaded setting is the
+    one source (``tests/test_naysayer_attach_config.py::
+    test_composition_root_threads_attach_settings``). ``None`` counts nothing and gathers nothing.
     """
     g = gating or NaysayerGatingConfig()
+    attach = replace(attach or AttachSettings(), enabled=g.attach.enabled)
     outbox = (
         ReviewOutbox(outbox_path, durable_root=outbox_path.parent.parent)
         if outbox_path is not None
@@ -847,6 +855,7 @@ def build_pr_review_driver(
         review_login=g.review_login,
         shadow=g.shadow,
         final_check=g.final_check,
+        attach=attach,
     )
     # The driver owns its default output budget; pass one only when the deployment sets it.
     if g.review_max_tokens is None:
@@ -1243,7 +1252,9 @@ def build_loop(
     )
     if pr_review_driver is None:
         pr_review_driver = build_pr_review_driver(
-            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+            settings.naysayer_gating,
+            outbox_path=review_outbox_path(settings),
+            attach=attach_settings_from(settings),
         )
 
     watches = build_watches(cfg)
@@ -1523,7 +1534,9 @@ def build_conductor(
     )
     if pr_review_driver is None:
         pr_review_driver = build_pr_review_driver(
-            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+            settings.naysayer_gating,
+            outbox_path=review_outbox_path(settings),
+            attach=attach_settings_from(settings),
         )
     # PR-gate (PR-2b-2): the conductor fires the Tier B independent naysayer review synchronously on
     # a ``NEXT: pr-review <ref>`` via this orchestrator (the same one build_loop wires for the

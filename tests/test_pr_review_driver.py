@@ -40,6 +40,7 @@ from spirrow_mindwire.lexora.client import (
     LexoraTimeoutError,
 )
 from spirrow_mindwire.naysayer.pr_review import (
+    _ADR_POINTER_MAX_TOKENS,
     _DEFAULT_TIMEOUT_SECONDS,
     _DIFF_WARN_THRESHOLD,
     _GATE_NOTICE_SENTINEL,
@@ -5528,3 +5529,201 @@ async def test_pr_gate_timeout_degrade_skips_the_backend_read_back(
     assert "VERDICT: COMMENT" in posted[0]
     assert reads == []
     assert _attest_lines(caplog) == []
+
+
+# ---------- attach footer + counting record (T-naysayer-reads-the-repo-read-only) ---------- #
+
+
+@pytest.mark.anyio
+async def test_driver_footer_only_when_enabled(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    _off_posted, off_post = _capture()
+    off = NaysayerPrReviewDriver(lexora=_FakeLexora(), github=_routed_github())
+    await off.review(_pr(), post_critique=off_post)
+    assert all("<!-- attach:" not in body for body in _off_posted)
+
+    posted, post = _capture()
+    on = NaysayerPrReviewDriver(
+        lexora=_FakeLexora(),
+        github=_routed_github(),
+        attach=AttachSettings(enabled=True, reviews_path=tmp_path / "attach-reviews.jsonl"),
+    )
+    await on.review(_pr(), post_critique=post)
+    (body,) = posted
+    assert "<!-- attach: enabled=yes · attached=no · reason=gather_failed" in body
+
+
+@pytest.mark.anyio
+async def test_driver_writes_counting_line_after_post(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=_FakeLexora(),
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(enabled=True, reviews_path=path),
+    )
+    outcome = await driver.review(_pr(), post_critique=post)
+    (row,) = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    assert row["repo"] == "spirrowgames/spirrow-mindwire"
+    assert row["pr"] == 42
+    assert row["head"] == outcome.head_sha
+    assert row["verdict"] == outcome.verdict.value
+    assert row["comment_id"] == "msg-1"
+    assert row["backend"] == "codex"
+    assert row["attach_enabled"] is True
+    assert row["reason"] == "gather_failed"
+
+
+@pytest.mark.anyio
+async def test_driver_attempt_failing_before_post_writes_no_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    path = tmp_path / "attach-reviews.jsonl"
+
+    async def refuse(_body: str) -> str:
+        raise RuntimeError("chatroom down")
+
+    driver = NaysayerPrReviewDriver(
+        lexora=_FakeLexora(),
+        github=_routed_github(),
+        attach=AttachSettings(enabled=True, reviews_path=path),
+    )
+    with (
+        caplog.at_level(logging.INFO, logger="spirrow_mindwire.naysayer.pr_review"),
+        pytest.raises(RuntimeError),
+    ):
+        await driver.review(_pr(), post_critique=refuse)
+    assert "naysayer-attach trace=" in caplog.text  # the attempt reached the attach stage
+    assert not path.exists()
+
+
+def _one_span() -> Any:
+    from spirrow_mindwire.naysayer import attach as at
+
+    att = at.Attachment(
+        "head",
+        "head",
+        "src/a.py",
+        1,
+        2,
+        "def f():\n    pass",
+        at.Priority.CHANGED_UNIT,
+        "review_state",
+    )
+    return at.Gathered(attachments=[att])
+
+
+@pytest.mark.anyio
+async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+    from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
+
+    asked: list[tuple[str, str]] = []
+
+    def gather(pr_slug: str, head: str) -> Any:
+        asked.append((pr_slug, head))
+        return _one_span()
+
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    lexora = _FakeLexora()
+    posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(enabled=True, gatherer=gather, reviews_path=path),
+    )
+    outcome = await driver.review(_pr(), post_critique=post)
+    assert asked == [(_pr().slug, outcome.head_sha)]
+    rules, _v = load_repo_read_rules()
+    # Each request is told apart by its own pass-specific budget, never by the attachment:
+    # the ADR-pointer pass is the one sent with _ADR_POINTER_MAX_TOKENS (PR #805 round 2).
+    assert len(lexora.calls) == 2
+    (critique,) = [c for c in lexora.calls if c[2] != _ADR_POINTER_MAX_TOKENS]
+    (pointer,) = [c for c in lexora.calls if c[2] == _ADR_POINTER_MAX_TOKENS]
+    critique_text = "\n".join(m.content for m in critique[1])
+    pointer_text = "\n".join(m.content for m in pointer[1])
+    assert "src/a.py L1-L2" in critique_text  # the critique pass carries the span ...
+    assert rules in critique_text
+    assert "src/a.py L1-L2" not in pointer_text  # ... the ADR-pointer pass carries neither
+    assert rules not in pointer_text
+    # ... and the ADR-pointer request is byte-for-byte the one an attach-off review sends.
+    baseline = _FakeLexora()
+    _bp, bpost = _capture()
+    await NaysayerPrReviewDriver(
+        lexora=baseline,
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+    ).review(_pr(), post_critique=bpost)
+    (base_pointer,) = [c for c in baseline.calls if c[2] == _ADR_POINTER_MAX_TOKENS]
+    assert [m.content for m in pointer[1]] == [m.content for m in base_pointer[1]]
+    (body,) = posted
+    assert "<!-- attach: enabled=yes · attached=yes · reason=attached" in body
+    (row,) = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    assert row["attached"] is True
+    assert row["reason"] == "attached"
+    assert row["head"] == outcome.head_sha
+
+
+class _HoldingLexora(_FakeLexora):
+    """Every call waits until ``release`` is set, so two reviews overlap across the await."""
+
+    def __init__(self, release: Any) -> None:
+        super().__init__()
+        self._release = release
+
+    async def chat_completion(self, **kwargs: Any) -> ChatCompletion:
+        await self._release.wait()
+        return await super().chat_completion(**kwargs)
+
+
+@pytest.mark.anyio
+async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) -> None:
+    import anyio
+
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    release = anyio.Event()
+    pr_a = PrRef("spirrowgames", "spirrow-mindwire", 42)
+    pr_b = PrRef("spirrowgames", "spirrow-mindwire", 43)
+
+    def gather(pr_slug: str, _head: str) -> Any:
+        # Review A (PR 42) gathers and succeeds; review B (PR 43) fails and lets both proceed.
+        if pr_slug == pr_a.slug:
+            return _one_span()
+        release.set()
+        raise RuntimeError("no copy")
+
+    path = tmp_path / "attach-reviews.jsonl"
+    posted_a, post_a = _capture()
+    posted_b, post_b = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=_HoldingLexora(release),
+        github=_routed_github(),
+        attach=AttachSettings(enabled=True, gatherer=gather, reviews_path=path),
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(lambda: driver.review(pr_a, post_critique=post_a))
+        tg.start_soon(lambda: driver.review(pr_b, post_critique=post_b))
+    # Each review's own post carries its own record (separate captures, no sorting).
+    (body_a,) = posted_a
+    (body_b,) = posted_b
+    assert "reason=attached" in body_a
+    assert "reason=gather_failed" in body_b
+    # ... and so does each persisted counting line, keyed by its own PR.
+    rows = {
+        r["pr"]: r for r in (json.loads(x) for x in path.read_text(encoding="utf-8").splitlines())
+    }
+    assert rows[pr_a.number]["reason"] == "attached"
+    assert rows[pr_a.number]["attached"] is True
+    assert rows[pr_b.number]["reason"] == "gather_failed"
+    assert rows[pr_b.number]["attached"] is False
