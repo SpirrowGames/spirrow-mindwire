@@ -22,14 +22,19 @@ gate's bare repository. Everything is read from that commit's objects, never a w
   :class:`GatherError` (``test_unreferenced_deleted_function_is_not_a_failure``). A hit whose
   path is not eligible (ignore rules) is dropped before anything is read
   (``test_ignored_caller_is_not_attached``).
-- Ranges are merged per file and blobs are read once per path. No cap on names or hits: the
-  1a fitting bounds the prompt.
+- Ranges are merged per file, and during selection each blob is read once per path (the
+  later ``gather_spans`` materialisation reads through its own reader). There is no cap on the
+  number of names or hits; the search stage is bounded only by :data:`MAX_SEARCH_SECONDS` and
+  :data:`MAX_SEARCH_OUTPUT_BYTES`, whose exhaustion is ``gather_failed``, never a cut review.
+- A deleted file (``+++ /dev/null``) keeps its old path for eligibility and contributes its
+  removed names only (``test_deleted_file_callers_are_searched``).
 """
 
 from __future__ import annotations
 
 import ast
 import re
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
@@ -37,6 +42,12 @@ from spirrow_mindwire.naysayer import attach as at
 from spirrow_mindwire.naysayer.repo_read import GitRunner
 
 CONTEXT_LINES = 20
+#: Resource guards on the search stage (PR author controls the names). Exhausting either is a
+#: :class:`GatherError`, i.e. ``gather_failed``: the review goes on with today's prompt, so this
+#: bounds host work, not the review (tests/test_naysayer_gather_select.py::
+#: test_search_budget_exhaustion_is_a_gather_error).
+MAX_SEARCH_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_SEARCH_SECONDS = 1200.0
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _REMOVED_DEF_RE = re.compile(r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
 
@@ -52,13 +63,53 @@ class FileChange:
     #: ``b`` means "between head lines b and b+1" (0 = before line 1).
     boundaries: set[int] = field(default_factory=set)
     removed_names: set[str] = field(default_factory=set)
+    #: The file is gone at the head: only its removed names are used, no head spans.
+    deleted: bool = False
 
 
-def _head_path(line: str) -> str | None:
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote(body: str) -> str:
+    """Decode git's C-style quoted path body (octal bytes as UTF-8); raise on a bad escape."""
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out += ch.encode("utf-8")
+            i += 1
+            continue
+        nxt = body[i + 1 : i + 2]
+        if nxt in _C_ESCAPES:
+            out.append(_C_ESCAPES[nxt])
+            i += 2
+        elif len(body) >= i + 4 and all(c in "01234567" for c in body[i + 1 : i + 4]):
+            out.append(int(body[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            raise GatherError("bad quoted path in diff header")
+    return out.decode("utf-8", "surrogateescape")
+
+
+def _header_path(line: str, prefix: str) -> str | None:
+    """The repository path on a ``--- `` / ``+++ `` header, or ``None`` for ``/dev/null``.
+
+    Handles git's C-quoted form (non-ASCII, under ``core.quotePath``) and the tab git appends
+    after an unquoted name containing a space
+    (tests/test_naysayer_gather_select.py::test_quoted_and_spaced_paths_are_decoded).
+    """
     rest = line[4:].rstrip("\n")
-    if rest == "/dev/null":
-        return None
-    return rest[2:] if rest.startswith("b/") else rest
+    if rest.startswith('"'):
+        end = rest.rfind('"')
+        if end <= 0:
+            raise GatherError("bad quoted path in diff header")
+        rest = _unquote(rest[1:end])
+    else:
+        rest = rest.split("\t", 1)[0]
+        if rest == "/dev/null":
+            return None
+    return rest[len(prefix) :] if rest.startswith(prefix) else rest
 
 
 def parse_changes(diff_text: str) -> list[FileChange]:
@@ -66,6 +117,7 @@ def parse_changes(diff_text: str) -> list[FileChange]:
     files: list[FileChange] = []
     cur: FileChange | None = None
     removed_names: set[str] = set()
+    old_path: str | None = None
     old_left = new_left = 0
     new_no = 0
     pending: int | None = None  # boundary of the current ``-`` run, kept unless ``+`` follows
@@ -81,12 +133,22 @@ def parse_changes(diff_text: str) -> list[FileChange]:
             settle(False)
             cur = None
             removed_names = set()
+            old_path = None
             old_left = new_left = 0
             continue
         if old_left == 0 and new_left == 0:
+            if line.startswith("--- "):
+                old_path = _header_path(line, "a/")
+                continue
             if line.startswith("+++ "):
-                path = _head_path(line)
-                cur = FileChange(path) if path is not None else None
+                path = _header_path(line, "b/")
+                if path is not None:
+                    cur = FileChange(path)
+                elif old_path is not None:
+                    # A deleted file: keep its old path (for eligibility) and removed names.
+                    cur = FileChange(old_path, deleted=True)
+                else:
+                    cur = None
                 if cur is not None:
                     cur.removed_names = removed_names
                     files.append(cur)
@@ -110,6 +172,8 @@ def parse_changes(diff_text: str) -> list[FileChange]:
                 removed_names.add(m2.group(1))
             if pending is None:
                 pending = new_no - 1
+            if old_left == 0 and new_left == 0:
+                settle(False)  # the hunk ends on a deletion: never carried into the next hunk
             continue
         settle(tag == "+")
         if tag == "+":
@@ -123,6 +187,7 @@ def parse_changes(diff_text: str) -> list[FileChange]:
             new_no += 1
         if old_left == 0 and new_left == 0:
             settle(False)
+    settle(False)  # EOF
     return files
 
 
@@ -184,9 +249,13 @@ def _select_file(fc: FileChange, lines: list[str] | None, names: set[str]) -> li
 
 def grep_name(run: GitRunner, sha: str, name: str) -> list[tuple[str, int]]:
     """``(path, line)`` hits for ``name`` at ``sha``; exit 1 is no hits, other failures raise."""
+    return _grep(run, sha, name)[0]
+
+
+def _grep(run: GitRunner, sha: str, name: str) -> tuple[list[tuple[str, int]], int]:
     out = run(["grep", "-n", "-z", "-w", "-F", "-e", name, sha])
     if out.returncode == 1:
-        return []
+        return [], 0
     if out.returncode != 0:
         raise GatherError(f"git grep exit={out.returncode}")
     hits: list[tuple[str, int]] = []
@@ -196,7 +265,7 @@ def grep_name(run: GitRunner, sha: str, name: str) -> list[tuple[str, int]]:
         if len(parts) < 3 or not parts[0].startswith(prefix) or not parts[1].isdigit():
             continue
         hits.append((parts[0][len(prefix) :].decode("utf-8", "surrogateescape"), int(parts[1])))
-    return hits
+    return hits, len(out.stdout)
 
 
 def select_spans(
@@ -207,6 +276,9 @@ def select_spans(
     run: GitRunner,
     eligible: Callable[[str], bool],
     source_id: str = "head",
+    max_output_bytes: int = MAX_SEARCH_OUTPUT_BYTES,
+    max_seconds: float = MAX_SEARCH_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> list[at.SpanRequest]:
     """The span requests for the PR, changed units first, then search hits."""
     cache: dict[str, list[str] | None] = {}
@@ -222,11 +294,21 @@ def select_spans(
         if not eligible(fc.path):
             continue
         names |= fc.removed_names
+        if fc.deleted:
+            continue
         per_file.setdefault(fc.path, []).extend(_select_file(fc, lines_of(fc.path), names))
     changed = {p: _merge(r) for p, r in per_file.items()}
     hits: dict[str, list[tuple[int, int]]] = {}
+    started = clock()
+    spent = 0
     for name in sorted(names):
-        for path, ln in grep_name(run, sha, name):
+        if clock() - started > max_seconds:
+            raise GatherError("search time budget exhausted")
+        found, size = _grep(run, sha, name)
+        spent += size
+        if spent > max_output_bytes:
+            raise GatherError("search output budget exhausted")
+        for path, ln in found:
             if not eligible(path):
                 continue
             if any(s <= ln <= e for s, e in changed.get(path, ())):

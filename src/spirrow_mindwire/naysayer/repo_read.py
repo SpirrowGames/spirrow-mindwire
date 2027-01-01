@@ -37,8 +37,12 @@ Contract (each clause pinned by a test in ``tests/test_naysayer_repo_read.py``):
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import signal
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -187,13 +191,44 @@ def _parse_grep_z(out: bytes) -> list[tuple[str, int, str]]:
     return hits
 
 
+#: Deadline for one git process. A stalled process (transport, credential helper) is killed
+#: together with its process group and reported as exit :data:`GIT_TIMEOUT_EXIT`
+#: (tests/test_naysayer_gather_pr.py::test_stalled_git_is_killed_and_reported).
+GIT_TIMEOUT_S = 600.0
+GIT_TIMEOUT_EXIT = 124
+
+
+def run_bounded(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float = GIT_TIMEOUT_S
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv`` capturing output; on expiry kill its process group and return exit 124."""
+    posix = sys.platform != "win32"
+    proc = subprocess.Popen(
+        list(argv),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(env),
+        start_new_session=posix,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.kill()
+        proc.communicate()
+        return subprocess.CompletedProcess(list(argv), GIT_TIMEOUT_EXIT, b"", b"timeout")
+    return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+
+
 def git_runner(git_dir: Path) -> GitRunner:
     import os
 
     env = {**os.environ, **_GIT_ENV}
 
     def run(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
+        return run_bounded(
             [
                 "git",
                 "--no-replace-objects",
@@ -202,9 +237,7 @@ def git_runner(git_dir: Path) -> GitRunner:
                 "core.quotepath=off",
                 *args,
             ],
-            capture_output=True,
-            env=env,
-            check=False,
+            env,
         )
 
     return run

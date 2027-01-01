@@ -5730,3 +5730,81 @@ async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) 
     assert rows[pr_a.number]["attached"] is True
     assert rows[pr_b.number]["reason"] == "gather_failed"
     assert rows[pr_b.number]["attached"] is False
+
+
+@pytest.mark.anyio
+async def test_gatherer_receives_the_exact_full_pr_diff(tmp_path: Path) -> None:
+    # PR round 1 Obj-7: the gatherer gets the fetched PR diff itself, byte for byte, even when
+    # the prompt view is cut down, together with the ignore-rule predicate.
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    got: list[Any] = []
+
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
+        got.append(inp)
+        return _one_span()
+
+    github = _routed_github()
+    body = "".join(f"+line {i} {'x' * 60}\n" for i in range(6000))
+    full = (
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        f"@@ -0,0 +1,6000 @@\n{body}"
+    )
+    github._diff = full
+    lexora = _FakeLexora()
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=github,
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(
+            enabled=True, gatherer=gather, reviews_path=tmp_path / "attach.jsonl"
+        ),
+    )
+    await driver.review(_pr(), post_critique=post)
+    (inp,) = got
+    assert inp.diff == full
+    prompt = "\n".join(m.content for c in lexora.calls for m in c[1])
+    assert full not in prompt  # the prompt carried a shortened view, the gatherer did not
+    assert inp.eligible("src/app.py") is True
+
+
+@pytest.mark.anyio
+async def test_slow_gatherer_does_not_block_the_event_loop(tmp_path: Path) -> None:
+    # PR round 1 Obj-4: a slow (blocking) gatherer runs off the event loop.
+    import time
+
+    import anyio
+
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
+        time.sleep(0.6)
+        return _one_span()
+
+    ticks = 0
+    done = False
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done:
+            ticks += 1
+            await anyio.sleep(0.02)
+
+    lexora = _FakeLexora()
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(
+            enabled=True, gatherer=gather, reviews_path=tmp_path / "attach.jsonl"
+        ),
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(ticker)
+        await driver.review(_pr(), post_critique=post)
+        done = True
+    assert ticks >= 10  # the loop kept running while the gatherer slept

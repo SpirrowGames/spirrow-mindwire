@@ -28,8 +28,11 @@ class Repo:
         _git(root, "config", "user.name", "t")
         _git(root, "config", "core.autocrlf", "false")
 
-    def commit(self, files: dict[str, str]) -> str:
+    def commit(self, files: dict[str, str | None]) -> str:
         for name, text in files.items():
+            if text is None:
+                _git(self.root, "rm", "-q", "--", name)
+                continue
             p = self.root / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8", newline="\n")
@@ -40,8 +43,8 @@ class Repo:
 
 def _select(
     tmp_path: Path,
-    before: dict[str, str],
-    after: dict[str, str],
+    before: dict[str, str | None],
+    after: dict[str, str | None],
     eligible: Callable[[str], bool] | None = None,
 ) -> list[at.SpanRequest]:
     repo = Repo(tmp_path / "r")
@@ -188,3 +191,88 @@ def test_real_grep_failure_raises() -> None:
 
     with pytest.raises(gs.GatherError):
         gs.grep_name(run, "a" * 40, "x")
+
+
+def test_deleted_file_callers_are_searched(tmp_path: Path) -> None:
+    # Obj-1 (PR round 1): a whole deleted file still contributes its removed names.
+    lib = "def helper():\n    return 1\n"
+    use = "from lib import helper\n\n\nx = helper()\n"
+    reqs = _select(tmp_path, {"lib.py": lib, "use.py": use}, {"lib.py": None})
+    assert _spans(reqs, at.Priority.CHANGED_UNIT) == set()
+    assert {r.path for r in reqs if r.priority is at.Priority.CALLER} == {"use.py"}
+
+
+def test_deleted_file_respects_ignore_rules(tmp_path: Path) -> None:
+    lib = "def helper():\n    return 1\n"
+    use = "x = helper()\n"
+    reqs = _select(
+        tmp_path,
+        {"gen/lib.py": lib, "use.py": use},
+        {"gen/lib.py": None},
+        eligible=lambda p: not p.startswith("gen/"),
+    )
+    assert reqs == []
+
+
+def test_final_deletion_at_eof_is_kept() -> None:
+    # Obj-2: the last row of the last hunk is a deletion.
+    diff = "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1,3 +1,2 @@\n a\n b\n-c\n"
+    (fc,) = gs.parse_changes(diff)
+    assert fc.added == set()
+    assert fc.boundaries == {2}
+
+
+def test_deletion_is_not_consumed_by_next_zero_context_hunk() -> None:
+    # Obj-2: with -U0, a deletion-only hunk is followed by an insertion-only hunk.
+    diff = (
+        "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n"
+        "@@ -2 +1,0 @@\n-old\n@@ -9,0 +9 @@\n+new\n"
+    )
+    (fc,) = gs.parse_changes(diff)
+    assert fc.boundaries == {1}
+    assert fc.added == {9}
+
+
+def test_quoted_and_spaced_paths_are_decoded(tmp_path: Path) -> None:
+    # Obj-3: real git output under the default core.quotePath, and a name with a space.
+    reqs = _select(
+        tmp_path,
+        {"\u65e5.py": "def f():\n    return 1\n", "a b.py": "def g():\n    return 1\n"},
+        {"\u65e5.py": "def f():\n    return 2\n", "a b.py": "def g():\n    return 2\n"},
+    )
+    assert _spans(reqs, at.Priority.CHANGED_UNIT) == {("\u65e5.py", 1, 2), ("a b.py", 1, 2)}
+
+
+def test_header_path_forms() -> None:
+    assert gs._header_path('+++ "b/\\346\\227\\245.py"', "b/") == "\u65e5.py"
+    assert gs._header_path("+++ b/a b.py\t", "b/") == "a b.py"
+    assert gs._header_path("+++ /dev/null", "b/") is None
+    with pytest.raises(gs.GatherError):
+        gs._header_path('+++ "b/\\9x"', "b/")
+
+
+def test_search_budget_exhaustion_is_a_gather_error(tmp_path: Path) -> None:
+    # Obj-5: search work is bounded before prompt fitting; exhaustion is a GatherError.
+    repo = Repo(tmp_path / "r")
+    base = repo.commit({"m.py": "def f():\n    return 1\n", "u.py": "f()\n" * 50})
+    head = repo.commit({"m.py": "def f():\n    return 2\n"})
+    diff = _git(repo.root, "diff", base, head)
+    git_dir = repo.root / ".git"
+    reader = RepoReader([RepoSource("head", git_dir, head)])
+
+    def run_select(**kw: object) -> list[at.SpanRequest]:
+        return gs.select_spans(
+            diff,
+            sha=head,
+            read_lines=lambda p: reader.pinned_lines("head", p),
+            run=git_runner(git_dir),
+            eligible=lambda _p: True,
+            **kw,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(gs.GatherError, match="output budget"):
+        run_select(max_output_bytes=10)
+    ticks = iter([0.0, 10.0])
+    with pytest.raises(gs.GatherError, match="time budget"):
+        run_select(max_seconds=5.0, clock=lambda: next(ticks))
+    assert run_select()  # the defaults do not trip on an ordinary PR

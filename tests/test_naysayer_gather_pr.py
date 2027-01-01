@@ -98,3 +98,29 @@ def test_unreachable_origin_is_gather_failed(
     _remote, head, diff = upstream
     gather = make_pr_gatherer(tmp_path / "data", git=_redirecting_git(tmp_path / "missing.git"))
     assert gather(SLUG, head, GatherInput(diff, lambda _p: True)) is None
+
+
+def test_stalled_git_is_killed_and_reported() -> None:
+    # PR round 1 Obj-6: a process that never finishes is killed at the deadline, exit 124.
+    import os
+    import sys
+    import time
+
+    from spirrow_mindwire.naysayer.repo_read import GIT_TIMEOUT_EXIT, run_bounded
+
+    t0 = time.monotonic()
+    out = run_bounded([sys.executable, "-c", "import time; time.sleep(60)"], os.environ, 0.5)
+    assert out.returncode == GIT_TIMEOUT_EXIT
+    assert time.monotonic() - t0 < 20
+
+
+def test_timed_out_fetch_is_gather_failed(tmp_path: Path, upstream: tuple[Path, str, str]) -> None:
+    from spirrow_mindwire.naysayer.repo_read import GIT_TIMEOUT_EXIT
+
+    _remote, head, diff = upstream
+
+    def stalled(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(list(args), GIT_TIMEOUT_EXIT, b"", b"timeout")
+
+    gather = make_pr_gatherer(tmp_path / "data", git=stalled)
+    assert gather("o/r#1", head, GatherInput(diff, lambda _p: True)) is None

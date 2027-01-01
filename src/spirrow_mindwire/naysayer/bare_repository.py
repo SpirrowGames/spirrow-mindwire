@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from spirrow_mindwire.naysayer.repo_read import run_bounded
 
 #: Directory under ``<data_dir>`` that holds the bare repositories.
 REPO_READ_DIRNAME = "repo-read"
@@ -81,7 +84,8 @@ def default_git() -> Git:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "LC_ALL": "C"}
 
     def run(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(["git", *args], capture_output=True, env=env, check=False)
+        # Bounded: a stalled transport is killed and surfaces as clone_failed / fetch_failed.
+        return run_bounded(["git", *args], env)
 
     return run
 
@@ -121,19 +125,24 @@ def ensure_bare_repository(data_dir: Path, ref: PrRef, git: Git) -> Path:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".{ref.repo}.git.tmp-{uuid.uuid4().hex}"
-    out = git(["clone", "--bare", "--quiet", "--", url, str(tmp)])
-    if out.returncode != 0:
-        raise BareRepositoryError("clone_failed", ref.name, out.returncode)
-    if not is_bare_repository(tmp, git):
-        raise BareRepositoryError("not_bare", ref.name)
     try:
-        tmp.rename(dest)
-    except OSError as exc:
-        # Another review published it first: reuse theirs after the same checks.
-        if dest.exists():
-            return ensure_bare_repository(data_dir, ref, git)
-        raise BareRepositoryError("publish_failed", ref.name) from exc
-    return dest
+        out = git(["clone", "--bare", "--quiet", "--", url, str(tmp)])
+        if out.returncode != 0:
+            raise BareRepositoryError("clone_failed", ref.name, out.returncode)
+        if not is_bare_repository(tmp, git):
+            raise BareRepositoryError("not_bare", ref.name)
+        try:
+            tmp.rename(dest)
+        except OSError as exc:
+            # Another review published it first: reuse theirs after the same checks.
+            if dest.exists():
+                return ensure_bare_repository(data_dir, ref, git)
+            raise BareRepositoryError("publish_failed", ref.name) from exc
+        return dest
+    finally:
+        # This invocation's own unpublished temporary copy never outlives it.
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def fetch_pr_head(git_dir: Path, ref: PrRef, head: str, git: Git) -> None:

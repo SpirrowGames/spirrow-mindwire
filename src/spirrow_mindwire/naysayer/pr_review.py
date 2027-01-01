@@ -3932,8 +3932,15 @@ class NaysayerPrReviewDriver:
             conditions=conditions,
             ignore_report=view.ignore_report,
         )
-        attach_out = driver_stage(
-            self._attach, pass1_messages, pr=pr_slug, head=head_sha, inp=attach_input
+        # Gathering clones, fetches and greps: off the event loop so other reviews keep going
+        # (tests/test_pr_review_driver.py::test_slow_gatherer_does_not_block_the_event_loop).
+        attach_out = await asyncio.to_thread(
+            driver_stage,
+            self._attach,
+            pass1_messages,
+            pr=pr_slug,
+            head=head_sha,
+            inp=attach_input,
         )
         pass1_messages = attach_out.messages
         if attach_sink is not None:
