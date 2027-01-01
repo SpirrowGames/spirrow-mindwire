@@ -13,13 +13,18 @@ test_record_survives_restart``). :meth:`UsedRequestStore.check_and_record` answe
 - ``None`` — the id was not in the file and has now been appended (flushed and fsynced).
 - ``request-already-used`` — the id is in the file; nothing is written
   (``tests/test_executor_request_executor.py::test_recorded_id_is_refused_again``).
-- ``used-store-unavailable`` — the file could not be opened, read or written, or holds a line
-  that is not a request id. This is never read as "not used yet"
-  (``tests/test_executor_request_executor.py::test_unavailable_store_refuses``).
+- ``used-store-unavailable`` — the file is missing or could not be opened, read or written, or
+  holds a record that is not a request id followed by a newline (a blank record, a non-id
+  record, or an unterminated last record such as a torn append). This is never read as "not
+  used yet" (``tests/test_executor_request_executor.py::test_unavailable_store_refuses``).
 
-The store does not create a missing parent directory (``tests/test_executor_request_executor.py::
-test_unavailable_store_refuses[missing-parent]``), and it takes no lock: one executor tick
-at a time is the caller's job (the in-flight lock, 4c-3d-3).
+The store never creates its file (``tests/test_executor_request_executor.py::
+test_unavailable_store_refuses[missing-file]``): the file must be provisioned, and made
+durable, before the executor takes its first request, so that a crash cannot lose the newly
+created directory entry and let a restarted executor start from an empty store. Who provisions
+it is 4c-3d-3's wiring. The store takes no lock: one executor tick at a time is the caller's
+job (the in-flight lock, 4c-3d-3). Records are streamed, so a check holds one record in memory
+rather than the whole unpruned history.
 
 :class:`RequestTurnExecutor` takes a ``take`` verdict from
 :func:`~.request_classify.classify_request_row` and, in this order, the first refusal deciding:
@@ -66,18 +71,20 @@ class UsedRequestStore:
         if not REQUEST_ID.fullmatch(request_id):
             raise ValueError(f"not a request id: {request_id!r}")
         try:
-            with open(self.path, "a+", encoding="utf-8", newline="\n") as fh:
-                fh.seek(0)
-                used: set[str] = set()
-                for line in fh.read().split("\n"):
-                    if not line:
-                        continue
-                    if not REQUEST_ID.fullmatch(line):
-                        return REFUSE_STORE_UNAVAILABLE
-                    used.add(line)
-                if request_id in used:
+            # "r+b" never creates the file: a missing store is refused, not started empty.
+            with open(self.path, "r+b") as fh:
+                found = False
+                for raw in fh:  # streamed: one record in memory at a time
+                    if not raw.endswith(b"\n"):
+                        return REFUSE_STORE_UNAVAILABLE  # unterminated (torn) last record
+                    record = raw[:-1].decode("utf-8")
+                    if not REQUEST_ID.fullmatch(record):
+                        return REFUSE_STORE_UNAVAILABLE  # blank or non-id record
+                    found = found or record == request_id
+                if found:
                     return REFUSE_ALREADY_USED
-                fh.write(request_id + "\n")
+                fh.seek(0, os.SEEK_END)
+                fh.write(request_id.encode("utf-8") + b"\n")
                 fh.flush()
                 os.fsync(fh.fileno())
         except (OSError, UnicodeDecodeError):

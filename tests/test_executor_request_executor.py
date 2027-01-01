@@ -87,8 +87,15 @@ def _take(row: dict[str, Any]) -> RowVerdict:
 # --- UsedRequestStore ---------------------------------------------------------------------
 
 
+def _provisioned(tmp_path: Path) -> Path:
+    """An empty store file, as the wiring provisions it before the first request."""
+    path = tmp_path / "used.txt"
+    path.write_bytes(b"")
+    return path
+
+
 def test_recorded_id_is_refused_again(tmp_path: Path) -> None:
-    store = UsedRequestStore(tmp_path / "used.txt")
+    store = UsedRequestStore(_provisioned(tmp_path))
     assert store.check_and_record("r1") is None
     assert store.check_and_record("r1") == REFUSE_ALREADY_USED
     assert store.check_and_record("r2") is None
@@ -96,7 +103,7 @@ def test_recorded_id_is_refused_again(tmp_path: Path) -> None:
 
 
 def test_record_survives_restart(tmp_path: Path) -> None:
-    path = tmp_path / "used.txt"
+    path = _provisioned(tmp_path)
     assert UsedRequestStore(path).check_and_record("r1") is None
     # a new instance is what a restarted executor builds; only the file carries the record
     assert UsedRequestStore(path).check_and_record("r1") == REFUSE_ALREADY_USED
@@ -124,15 +131,65 @@ def _undecodable(tmp_path: Path) -> Path:
     return path
 
 
+def _missing_file(tmp_path: Path) -> Path:
+    return tmp_path / "used.txt"
+
+
+def _bytes(content: bytes) -> Any:
+    def make(tmp_path: Path) -> Path:
+        path = tmp_path / "used.txt"
+        path.write_bytes(content)
+        return path
+
+    return make
+
+
 @pytest.mark.parametrize(
     "make",
-    [_dir_in_place, _missing_parent, _garbage_line, _undecodable],
-    ids=["path-is-dir", "missing-parent", "garbage-line", "undecodable"],
+    [
+        _dir_in_place,
+        _missing_parent,
+        _missing_file,
+        _garbage_line,
+        _undecodable,
+        _bytes(b"r1"),
+        _bytes(b"r1\nr2"),
+        _bytes(b"r1\n\nr2\n"),
+        _bytes(b"\nr1\n"),
+        _bytes(b"\n"),
+        _bytes(b"r1\r\n"),
+    ],
+    ids=[
+        "path-is-dir",
+        "missing-parent",
+        "missing-file",
+        "garbage-line",
+        "undecodable",
+        "unterminated-only",
+        "unterminated-last",
+        "interior-blank",
+        "leading-blank",
+        "blank-only",
+        "crlf",
+    ],
 )
 def test_unavailable_store_refuses(tmp_path: Path, make: Any) -> None:
     path = make(tmp_path)
+    before = path.read_bytes() if path.is_file() else None
     assert UsedRequestStore(path).check_and_record("r9") == REFUSE_STORE_UNAVAILABLE
+    # refused stores are left exactly as found: nothing appended, nothing created
+    assert (path.read_bytes() if path.is_file() else None) == before
     assert not (tmp_path / "no-such-dir").exists()
+
+
+def test_torn_record_is_not_glued_to_the_next(tmp_path: Path) -> None:
+    # b"r1" + "r2\n" would read back as the single id "r1r2", un-using both r1 and r2
+    path = tmp_path / "used.txt"
+    path.write_bytes(b"r1")
+    store = UsedRequestStore(path)
+    assert store.check_and_record("r2") == REFUSE_STORE_UNAVAILABLE
+    assert store.check_and_record("r1") == REFUSE_STORE_UNAVAILABLE
+    assert path.read_bytes() == b"r1"
 
 
 def test_write_failure_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -140,14 +197,14 @@ def test_write_failure_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         raise OSError("disk gone")
 
     monkeypatch.setattr("spirrow_mindwire.executor_pool.request_executor.os.fsync", _boom)
-    assert UsedRequestStore(tmp_path / "used.txt").check_and_record("r1") == (
+    assert UsedRequestStore(_provisioned(tmp_path)).check_and_record("r1") == (
         REFUSE_STORE_UNAVAILABLE
     )
 
 
 def test_non_request_id_is_a_caller_error(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
-        UsedRequestStore(tmp_path / "used.txt").check_and_record("a\nb")
+        UsedRequestStore(_provisioned(tmp_path)).check_and_record("a\nb")
 
 
 # --- RequestTurnExecutor ------------------------------------------------------------------
@@ -156,7 +213,7 @@ def test_non_request_id_is_a_caller_error(tmp_path: Path) -> None:
 def test_fresh_bound_request_runs_once(tmp_path: Path) -> None:
     runner = _Runner()
     row = _row()
-    outcome = _executor(UsedRequestStore(tmp_path / "used.txt"), runner).execute(row, _take(row))
+    outcome = _executor(UsedRequestStore(_provisioned(tmp_path)), runner).execute(row, _take(row))
     assert outcome.status == "ran"
     assert outcome.result is not None and outcome.result.body == "done"
     assert runner.calls == ["r1"]
@@ -180,18 +237,18 @@ def test_fresh_bound_request_runs_once(tmp_path: Path) -> None:
 )
 def test_binding_refusal_runs_nothing(tmp_path: Path, row: dict[str, Any], code: str) -> None:
     runner = _Runner()
-    path = tmp_path / "used.txt"
+    path = _provisioned(tmp_path)
     outcome = _executor(UsedRequestStore(path), runner).execute(row, _take(row))
     assert (outcome.status, outcome.reason) == ("refused", code)
     assert runner.calls == []
     # a misrouted request is not consumed: the store holds nothing for it
-    assert not path.exists() or path.read_text(encoding="utf-8") == ""
+    assert path.read_bytes() == b""
 
 
 def test_store_refusal_runs_nothing(tmp_path: Path) -> None:
     """Einstein's go advisory: duplicate id and unavailable store both keep the runner idle."""
     runner = _Runner()
-    store = UsedRequestStore(tmp_path / "used.txt")
+    store = UsedRequestStore(_provisioned(tmp_path))
     assert store.check_and_record("r1") is None
     row = _row()
     dup = _executor(store, runner).execute(row, _take(row))
@@ -205,7 +262,7 @@ def test_store_refusal_runs_nothing(tmp_path: Path) -> None:
 
 
 def test_crashed_turn_is_not_rerun(tmp_path: Path) -> None:
-    store = UsedRequestStore(tmp_path / "used.txt")
+    store = UsedRequestStore(_provisioned(tmp_path))
     row = _row()
     crashing = _Runner(raises=True)
     with pytest.raises(RuntimeError):
@@ -224,5 +281,5 @@ def test_crashed_turn_is_not_rerun(tmp_path: Path) -> None:
 def test_non_take_verdict_is_a_caller_error(tmp_path: Path, verdict: RowVerdict) -> None:
     runner = _Runner()
     with pytest.raises(ValueError):
-        _executor(UsedRequestStore(tmp_path / "used.txt"), runner).execute(_row(), verdict)
+        _executor(UsedRequestStore(_provisioned(tmp_path)), runner).execute(_row(), verdict)
     assert runner.calls == []
