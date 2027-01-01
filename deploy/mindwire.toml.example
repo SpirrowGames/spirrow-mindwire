@@ -124,6 +124,9 @@ shadow = false
 # this says true. This host file is the switch: turning it on or off is one edit here, with no
 # promotion to main. To stop, change the existing line to false; do not add the table a second time.
 # MINDWIRE_NAYSAYER_GATING__ATTACH__ENABLED overrides this line.
+# Until the bare-repository gatherer ships (PR 1b), no code can be gathered: turned on, every
+# review falls back to today's prompt with reason=gather_failed, and only the footer and the
+# counting record are exercised.
 [naysayer_gating.attach]
 enabled = false
 

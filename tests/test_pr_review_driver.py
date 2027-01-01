@@ -5579,7 +5579,9 @@ async def test_driver_writes_counting_line_after_post(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_driver_attempt_failing_before_post_writes_no_line(tmp_path: Path) -> None:
+async def test_driver_attempt_failing_before_post_writes_no_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     from spirrow_mindwire.naysayer.attach_gate import AttachSettings
 
     path = tmp_path / "attach-reviews.jsonl"
@@ -5592,7 +5594,115 @@ async def test_driver_attempt_failing_before_post_writes_no_line(tmp_path: Path)
         github=_routed_github(),
         attach=AttachSettings(enabled=True, reviews_path=path),
     )
-    with pytest.raises(RuntimeError):
+    with (
+        caplog.at_level(logging.INFO, logger="spirrow_mindwire.naysayer.pr_review"),
+        pytest.raises(RuntimeError),
+    ):
         await driver.review(_pr(), post_critique=refuse)
-    assert driver.last_attach_record is not None  # the attempt reached the attach stage
+    assert "naysayer-attach trace=" in caplog.text  # the attempt reached the attach stage
     assert not path.exists()
+
+
+def _one_span() -> Any:
+    from spirrow_mindwire.naysayer import attach as at
+
+    att = at.Attachment(
+        "head",
+        "head",
+        "src/a.py",
+        1,
+        2,
+        "def f():\n    pass",
+        at.Priority.CHANGED_UNIT,
+        "review_state",
+    )
+    return at.Gathered(attachments=[att])
+
+
+@pytest.mark.anyio
+async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+    from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
+
+    asked: list[tuple[str, str]] = []
+
+    def gather(pr_slug: str, head: str) -> Any:
+        asked.append((pr_slug, head))
+        return _one_span()
+
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    lexora = _FakeLexora()
+    posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(enabled=True, gatherer=gather, reviews_path=path),
+    )
+    outcome = await driver.review(_pr(), post_critique=post)
+    assert asked == [(_pr().slug, outcome.head_sha)]
+    rules, _v = load_repo_read_rules()
+    flat = ["\n".join(m.content for m in msgs) for _model, msgs, _mt in lexora.calls]
+    with_span = [f for f in flat if "src/a.py L1-L2" in f]
+    assert len(with_span) == 1  # pass 1 carries the span ...
+    assert rules in with_span[0]
+    assert len(flat) == 2
+    (pass2,) = [f for f in flat if "src/a.py L1-L2" not in f]
+    assert rules not in pass2  # ... and pass 2 is unchanged
+    (body,) = posted
+    assert "<!-- attach: enabled=yes · attached=yes · reason=attached" in body
+    (row,) = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    assert row["attached"] is True
+    assert row["reason"] == "attached"
+    assert row["head"] == outcome.head_sha
+
+
+class _HoldingLexora(_FakeLexora):
+    """Every call waits until ``release`` is set, so two reviews overlap across the await."""
+
+    def __init__(self, release: Any) -> None:
+        super().__init__()
+        self._release = release
+
+    async def chat_completion(self, **kwargs: Any) -> ChatCompletion:
+        await self._release.wait()
+        return await super().chat_completion(**kwargs)
+
+
+@pytest.mark.anyio
+async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) -> None:
+    import anyio
+
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    release = anyio.Event()
+    calls = 0
+
+    def gather(_pr_slug: str, _head: str) -> Any:
+        # Review A gathers first and succeeds; review B gathers while A waits, and fails.
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _one_span()
+        release.set()
+        raise RuntimeError("no copy")
+
+    posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=_HoldingLexora(release),
+        github=_routed_github(),
+        attach=AttachSettings(enabled=True, gatherer=gather),
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(lambda: driver.review(_pr(), post_critique=post))
+        tg.start_soon(lambda: driver.review(_pr(), post_critique=post))
+    reasons = sorted(
+        "attached"
+        if "reason=attached" in b
+        else "gather_failed"
+        if "reason=gather_failed" in b
+        else "?"
+        for b in posted
+    )
+    assert reasons == ["attached", "gather_failed"]

@@ -16,6 +16,7 @@ from spirrow_mindwire.naysayer.attach_gate import (
     AttachSettings,
     append_review_record,
     attach_stage,
+    current_verdicts,
     driver_stage,
 )
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
@@ -118,6 +119,54 @@ def test_driver_stage_gatherer_raises() -> None:
     assert ok.record.reason == "attached"
 
 
+def test_driver_stage_gatherer_raises_logs_the_type(caplog: pytest.LogCaptureFixture) -> None:
+    def boom(_pr: str, _head: str) -> at.Gathered | None:
+        raise FileNotFoundError("secret/path")
+
+    with caplog.at_level(logging.WARNING):
+        driver_stage(AttachSettings(True, boom), _base(), pr="o/r#1", head="abc")
+    assert "gatherer raised: pr=o/r#1 head=abc error=FileNotFoundError" in caplog.text
+    assert "secret/path" not in caplog.text
+
+
+def test_empty_gathering_is_not_attached() -> None:
+    base = _base()
+    out = attach_stage(base, enabled=True, pr="o/r#1", head="abc", gathered=at.Gathered())
+    assert out.messages == base
+    assert out.record.attached is False
+    assert out.record.reason == "no_spans"
+    assert out.record.attachments == 0
+
+
+def test_full_eviction_is_not_attached() -> None:
+    att = at.Attachment(
+        "head",
+        "head",
+        "src/a.py",
+        1,
+        300,
+        "x = 1\n" * 300,
+        at.Priority.CHANGED_UNIT,
+        "review_state",
+    )
+    gathered = at.Gathered(attachments=[att])
+    base = _base()
+    full = attach_stage(base, enabled=True, pr="o/r#1", head="abc", gathered=gathered)
+    assert full.record.reason == "attached"
+    # A limit the empty block fits but the span does not: fitting evicts the only span.
+    out = attach_stage(
+        base,
+        enabled=True,
+        pr="o/r#1",
+        head="abc",
+        gathered=gathered,
+        limit=full.record.prompt_chars - 100,
+    )
+    assert out.messages == base
+    assert out.record.attached is False
+    assert out.record.reason == "no_spans"
+
+
 def _rec(enabled: bool = True) -> AttachRecord:
     return AttachRecord("o/r#1", "abc", enabled, False, "gather_failed", 0, 10)
 
@@ -179,3 +228,24 @@ def test_append_failure_is_logged_not_raised(
         )
     assert ok is False
     assert "repo=o/r pr=1 head=abc comment_id=msg-9" in caplog.text
+
+
+def test_current_verdict_follows_posting_order_not_append_order(tmp_path: Path) -> None:
+    # Review A posted first (msg-10) but its attestation was slow, so B (msg-11) appended first.
+    path = tmp_path / "state" / "attach-reviews.jsonl"
+    assert _append(path, head="abc", verdict="REQUEST_CHANGES", comment_id="msg-11")
+    assert _append(path, head="abc", verdict="APPROVE", comment_id="msg-10")
+    assert _append(path, head="def", verdict="APPROVE", comment_id="msg-9")
+    rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    current = current_verdicts(rows)
+    assert current[("o/r", 1, "abc")]["comment_id"] == "msg-11"
+    assert current[("o/r", 1, "abc")]["verdict"] == "REQUEST_CHANGES"
+    assert current[("o/r", 1, "def")]["comment_id"] == "msg-9"
+
+
+def test_current_verdict_ranks_unnumbered_ids_below_numbered() -> None:
+    base = {"repo": "o/r", "pr": 1, "head": "abc"}
+    rows = [{**base, "comment_id": "msg-3"}, {**base, "comment_id": "x"}]
+    assert current_verdicts(rows)[("o/r", 1, "abc")]["comment_id"] == "msg-3"
+    only = [{**base, "comment_id": "x"}, {**base, "comment_id": "y"}]
+    assert current_verdicts(only)[("o/r", 1, "abc")]["comment_id"] == "y"

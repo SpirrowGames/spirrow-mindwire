@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.lexora.client import ChatMessage
@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 #: File name of the counting record under ``<data_dir>/state/`` (msg-15853 Obj-28-2).
 ATTACH_REVIEWS_FILENAME = "attach-reviews.jsonl"
 
-AttachReason = Literal["disabled", "attached", "over_limit", "no_preamble", "gather_failed"]
+AttachReason = Literal[
+    "disabled", "attached", "over_limit", "no_preamble", "gather_failed", "no_spans"
+]
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,10 @@ def attach_stage(
     Over the limit even with no attachments: ``base`` unchanged, ``attached=no``,
     ``reason=over_limit`` (``tests/test_naysayer_attach_gate.py::test_over_limit_falls_back``).
     ``gathered is None`` (gathering failed): ``base`` unchanged, ``reason=gather_failed``.
+    No span survives (nothing gathered, or fitting evicted every span): ``base`` unchanged,
+    ``attached=no``, ``reason=no_spans``
+    (``tests/test_naysayer_attach_gate.py::test_empty_gathering_is_not_attached``,
+    ``tests/test_naysayer_attach_gate.py::test_full_eviction_is_not_attached``).
     """
     today = list(base)
     today_chars = len(flatten_for_lexora(today))
@@ -139,6 +145,8 @@ def attach_stage(
     )
     if not res.comparable:
         return fallback("over_limit", True)
+    if not res.attachments:
+        return fallback("no_spans", True)
     return AttachOutcome(
         res.messages,
         AttachRecord(pr, head, True, True, "attached", len(res.attachments), res.chars),
@@ -193,7 +201,13 @@ def driver_stage(
     if settings.enabled and settings.gatherer is not None:
         try:
             gathered = settings.gatherer(pr, head)
-        except Exception:  # fail-open to today's prompt: gathering never gates the review
+        except Exception as exc:  # fail-open to today's prompt: gathering never gates the review
+            logger.warning(
+                "naysayer-attach gatherer raised: pr=%s head=%s error=%s",
+                pr,
+                head,
+                type(exc).__name__,
+            )
             gathered = None
     return attach_stage(base, enabled=settings.enabled, pr=pr, head=head, gathered=gathered)
 
@@ -216,8 +230,12 @@ def append_review_record(
     Called only after the post returned its comment id (msg-15853 Obj-28-2): an attempt that
     ends without a verdict writes nothing here
     (``tests/test_pr_review_driver.py::test_driver_attempt_failing_before_post_writes_no_line``).
-    The last line for a repository + PR + head is the verdict that counts
-    (``tests/test_naysayer_attach_gate.py::test_failed_rerun_keeps_earlier_line_last``).
+    The verdict that counts for a repository + PR + head is the one with the highest
+    ``comment_id`` — the chatroom msg number, assigned by the server in posting order — not the
+    last line, since two reviews can post in one order and append in the other
+    (:func:`current_verdicts`, ``tests/test_naysayer_attach_gate.py::
+    test_current_verdict_follows_posting_order_not_append_order``). A failed rerun appends
+    nothing (``tests/test_naysayer_attach_gate.py::test_failed_rerun_keeps_earlier_line_last``).
     A failed write is logged with the repository, PR, head and comment id and returns
     ``False``; the verdict is never posted again (msg-15854 advisory 2,
     ``tests/test_naysayer_attach_gate.py::test_append_failure_is_logged_not_raised``).
@@ -256,3 +274,33 @@ def append_review_record(
         )
         return False
     return True
+
+
+def _posting_order(comment_id: str) -> int | None:
+    """The msg number of ``msg-<n>``, or ``None`` when ``comment_id`` has another shape."""
+    prefix, _, num = comment_id.partition("-")
+    if prefix != "msg" or not num.isdigit():
+        return None
+    return int(num)
+
+
+def current_verdicts(
+    lines: Iterable[Mapping[str, Any]],
+) -> dict[tuple[str, int, str], dict[str, Any]]:
+    """The counting line that counts for each repository + PR + head.
+
+    The line with the highest chatroom msg number wins: that number is assigned by the chatroom
+    server when the verdict is posted, so it is the posting order even when the appends landed
+    in the other order. A line whose ``comment_id`` is not ``msg-<n>`` ranks below every line
+    that has one; among such lines the later line wins. Pinned by
+    ``tests/test_naysayer_attach_gate.py::test_current_verdict_follows_posting_order_not_append_order``.
+    """
+    best: dict[tuple[str, int, str], tuple[int, int, dict[str, Any]]] = {}
+    for idx, line in enumerate(lines):
+        key = (str(line["repo"]), int(line["pr"]), str(line["head"]))
+        order = _posting_order(str(line.get("comment_id", "")))
+        rank = (1, order) if order is not None else (0, idx)
+        prev = best.get(key)
+        if prev is None or rank >= (prev[0], prev[1]):
+            best[key] = (rank[0], rank[1], dict(line))
+    return {k: v[2] for k, v in best.items()}

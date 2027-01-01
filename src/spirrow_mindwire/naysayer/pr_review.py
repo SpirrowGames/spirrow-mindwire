@@ -2909,7 +2909,6 @@ class NaysayerPrReviewDriver:
         # T-naysayer-reads-the-repo-read-only PR 1: the pass-1 attachment stage. ``None`` is
         # the switch off, which sends today's prompt unchanged.
         self._attach = attach if attach is not None else AttachSettings()
-        self.last_attach_record: AttachRecord | None = None
         # T-pr-gate-cap-final-closure-check v2 §8: the post-cap final check. It acts only when
         # ``max_review_rounds > 0``, ``shadow`` is off and the outbox is wired
         # (:meth:`_final_check_active`); otherwise the cap escalation is exactly as before.
@@ -3218,7 +3217,10 @@ class NaysayerPrReviewDriver:
             if routing is not None and routing.in_codex_limit_band
             else new_ulid()
         )
-        self.last_attach_record = None
+        # The attach record travels with THIS review in a local holder, never on the shared
+        # driver, so overlapping reviews cannot swap records (tests/test_pr_review_driver.py::
+        # test_overlapping_reviews_keep_their_own_attach_record).
+        attach_sink: list[AttachRecord] = []
         pass1_result, pass2_selection, pass2_raw = await self._run_two_passes(
             view,
             pr.slug,
@@ -3230,6 +3232,7 @@ class NaysayerPrReviewDriver:
             conditions=conditions,
             widened_text=widened_text,
             head_sha=diff_head,
+            attach_sink=attach_sink,
         )
 
         if isinstance(pass1_result, BaseException):
@@ -3354,7 +3357,7 @@ class NaysayerPrReviewDriver:
         # The diff fingerprint goes BELOW the critique (so the last-match parse can never pick a
         # marker the model quoted) and above the verdict footer / ADR marker, which keep their
         # fixed tail positions. The driver never truncates the body, so nothing cuts it off.
-        attach_record = self.last_attach_record
+        attach_record = attach_sink[-1] if attach_sink else None
         # The attach footer is added only when the switch is on, so a gate with the switch off
         # posts the same body as before (tests/test_pr_review_driver.py::
         # test_driver_footer_only_when_enabled).
@@ -3881,6 +3884,7 @@ class NaysayerPrReviewDriver:
         conditions: DesignConditionsCheck | None = None,
         widened_text: str | None = None,
         head_sha: str = "",
+        attach_sink: list[AttachRecord] | None = None,
     ) -> tuple[Any, AdrPointerSelection, str]:
         """Execute pass 1 + pass 2 concurrently, return their (typed) outcomes.
 
@@ -3926,7 +3930,8 @@ class NaysayerPrReviewDriver:
         )
         attach_out = driver_stage(self._attach, pass1_messages, pr=pr_slug, head=head_sha)
         pass1_messages = attach_out.messages
-        self.last_attach_record = attach_out.record
+        if attach_sink is not None:
+            attach_sink.append(attach_out.record)
         logger.info("naysayer-attach trace=%s %s", trace_id, attach_out.record.to_json())
         pass2_messages = _build_pass2_messages(text, pr_slug)
         selected = self._widened.select_k() if widened_text is not None else None

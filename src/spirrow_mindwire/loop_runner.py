@@ -75,7 +75,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import precedent_usages
@@ -834,10 +834,14 @@ def build_pr_review_driver(
     ``outbox_path`` wires the review outbox; ``None`` records nothing. The outbox's durable root
     is the grandparent of ``outbox_path`` — the data dir in :func:`review_outbox_path`'s layout,
     which must already exist; the ``pr-gate`` directory below it is created and synced.
-    ``attach`` is the code-attachment switch and counting file
-    (:func:`~.naysayer.attach_gate.attach_settings_from`); ``None`` leaves it off.
+    ``attach`` supplies the code-attachment counting file and gatherer
+    (:func:`~.naysayer.attach_gate.attach_settings_from`). The switch itself is always
+    ``gating.attach.enabled``: a value in ``attach`` is overridden, so the loaded setting is the
+    one source (``tests/test_naysayer_attach_config.py::
+    test_composition_root_threads_attach_settings``). ``None`` counts nothing and gathers nothing.
     """
     g = gating or NaysayerGatingConfig()
+    attach = replace(attach or AttachSettings(), enabled=g.attach.enabled)
     outbox = (
         ReviewOutbox(outbox_path, durable_root=outbox_path.parent.parent)
         if outbox_path is not None

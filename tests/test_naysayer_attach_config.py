@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from spirrow_mindwire.config import NaysayerGatingConfig, load_settings
+from spirrow_mindwire.config import NaysayerAttachConfig, NaysayerGatingConfig, load_settings
 
 
 @pytest.fixture(autouse=True)
@@ -81,5 +81,15 @@ def test_composition_root_threads_attach_settings(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr("spirrow_mindwire.loop_runner.NaysayerPrReviewDriver", fake_driver)
     wanted = AttachSettings(enabled=True, reviews_path=Path("x.jsonl"))
+    # The loaded switch is the one source: an ``enabled`` passed in ``attach`` is overridden.
     build_pr_review_driver(NaysayerGatingConfig(), attach=wanted)
-    assert seen["attach"] is wanted
+    off = seen["attach"]
+    assert isinstance(off, AttachSettings)
+    assert off.enabled is False
+    assert off.reviews_path == Path("x.jsonl")
+    on_cfg = NaysayerGatingConfig(attach=NaysayerAttachConfig(enabled=True))
+    build_pr_review_driver(on_cfg, attach=AttachSettings(reviews_path=Path("y.jsonl")))
+    on = seen["attach"]
+    assert isinstance(on, AttachSettings)
+    assert on.enabled is True
+    assert on.reviews_path == Path("y.jsonl")
