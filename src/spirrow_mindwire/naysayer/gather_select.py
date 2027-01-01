@@ -26,6 +26,12 @@ gate's bare repository. Everything is read from that commit's objects, never a w
   later ``gather_spans`` materialisation reads through its own reader). There is no cap on the
   number of names or hits; the search stage is bounded only by :data:`MAX_SEARCH_SECONDS` and
   :data:`MAX_SEARCH_OUTPUT_BYTES`, whose exhaustion is ``gather_failed``, never a cut review.
+  Both are enforced inside each grep: it gets the remaining time as its deadline and the
+  remaining bytes as a stdout cap read in chunks
+  (tests/test_naysayer_gather_pr.py::test_output_over_the_cap_is_cut_while_reading), and the
+  clock is checked again while hits are processed and before returning
+  (tests/test_naysayer_gather_select.py::
+  test_final_search_crossing_the_deadline_is_a_gather_error).
 - A deleted file (``+++ /dev/null``) keeps its old path for eligibility and contributes its
   removed names only (``test_deleted_file_callers_are_searched``).
 """
@@ -34,12 +40,19 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from spirrow_mindwire.naysayer import attach as at
-from spirrow_mindwire.naysayer.repo_read import GitRunner
+from spirrow_mindwire.naysayer.repo_read import (
+    GIT_OUTPUT_LIMIT_EXIT,
+    GIT_TIMEOUT_EXIT,
+    GIT_TIMEOUT_S,
+    BoundedGitRunner,
+    GitRunner,
+)
 
 CONTEXT_LINES = 20
 #: Resource guards on the search stage (PR author controls the names). Exhausting either is a
@@ -249,23 +262,36 @@ def _select_file(fc: FileChange, lines: list[str] | None, names: set[str]) -> li
 
 def grep_name(run: GitRunner, sha: str, name: str) -> list[tuple[str, int]]:
     """``(path, line)`` hits for ``name`` at ``sha``; exit 1 is no hits, other failures raise."""
-    return _grep(run, sha, name)[0]
+    return _parse_grep(run(_grep_args(sha, name)), sha)
 
 
-def _grep(run: GitRunner, sha: str, name: str) -> tuple[list[tuple[str, int]], int]:
-    out = run(["grep", "-n", "-z", "-w", "-F", "-e", name, sha])
+def _grep_args(sha: str, name: str) -> list[str]:
+    return ["grep", "-n", "-z", "-w", "-F", "-e", name, sha]
+
+
+def _parse_grep(
+    out: subprocess.CompletedProcess[bytes],
+    sha: str,
+    still_in_time: Callable[[], None] = lambda: None,
+) -> list[tuple[str, int]]:
     if out.returncode == 1:
-        return [], 0
+        return []
+    if out.returncode == GIT_OUTPUT_LIMIT_EXIT:
+        raise GatherError("search output budget exhausted")
+    if out.returncode == GIT_TIMEOUT_EXIT:
+        raise GatherError("search time budget exhausted")
     if out.returncode != 0:
         raise GatherError(f"git grep exit={out.returncode}")
     hits: list[tuple[str, int]] = []
     prefix = f"{sha}:".encode()
-    for rec in out.stdout.split(b"\n"):
+    for i, rec in enumerate(out.stdout.split(b"\n")):
+        if i % 4096 == 0:
+            still_in_time()
         parts = rec.split(b"\x00")
         if len(parts) < 3 or not parts[0].startswith(prefix) or not parts[1].isdigit():
             continue
         hits.append((parts[0][len(prefix) :].decode("utf-8", "surrogateescape"), int(parts[1])))
-    return hits, len(out.stdout)
+    return hits
 
 
 def select_spans(
@@ -273,7 +299,7 @@ def select_spans(
     *,
     sha: str,
     read_lines: Callable[[str], list[str] | None],
-    run: GitRunner,
+    run: BoundedGitRunner,
     eligible: Callable[[str], bool],
     source_id: str = "head",
     max_output_bytes: int = MAX_SEARCH_OUTPUT_BYTES,
@@ -301,19 +327,35 @@ def select_spans(
     hits: dict[str, list[tuple[int, int]]] = {}
     started = clock()
     spent = 0
-    for name in sorted(names):
-        if clock() - started > max_seconds:
+
+    def left() -> float:
+        rest = max_seconds - (clock() - started)
+        if rest <= 0:
             raise GatherError("search time budget exhausted")
-        found, size = _grep(run, sha, name)
-        spent += size
-        if spent > max_output_bytes:
-            raise GatherError("search output budget exhausted")
-        for path, ln in found:
+        return rest
+
+    def still_in_time() -> None:
+        left()
+
+    for name in sorted(names):
+        # Each grep gets the remaining time and the remaining byte allowance, enforced while
+        # its output is read (run_bounded), so neither budget is checked only after the fact.
+        out = run(
+            _grep_args(sha, name),
+            timeout=min(GIT_TIMEOUT_S, left()),
+            max_output=max_output_bytes - spent,
+        )
+        found = _parse_grep(out, sha, still_in_time)
+        spent += len(out.stdout)
+        for i, (path, ln) in enumerate(found):
+            if i % 4096 == 0:
+                still_in_time()
             if not eligible(path):
                 continue
             if any(s <= ln <= e for s, e in changed.get(path, ())):
                 continue
             hits.setdefault(path, []).append(_window(ln))
+    still_in_time()
     reqs = [
         at.SpanRequest(source_id, p, s, e, at.Priority.CHANGED_UNIT)
         for p, rs in changed.items()

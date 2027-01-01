@@ -114,13 +114,58 @@ def test_stalled_git_is_killed_and_reported() -> None:
     assert time.monotonic() - t0 < 20
 
 
-def test_timed_out_fetch_is_gather_failed(tmp_path: Path, upstream: tuple[Path, str, str]) -> None:
+def test_timed_out_fetch_is_gather_failed(
+    tmp_path: Path, upstream: tuple[Path, str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    # PR round 2 Obj-4: the clone succeeds against the real remote; only fetch times out.
     from spirrow_mindwire.naysayer.repo_read import GIT_TIMEOUT_EXIT
 
-    _remote, head, diff = upstream
+    remote, head, diff = upstream
+    real = _redirecting_git(remote)
+    seen: list[str] = []
 
-    def stalled(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.CompletedProcess(list(args), GIT_TIMEOUT_EXIT, b"", b"timeout")
+    def stalled_fetch(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+        seen.append(" ".join(args))
+        if "fetch" in args:
+            return subprocess.CompletedProcess(list(args), GIT_TIMEOUT_EXIT, b"", b"timeout")
+        return real(args)
 
-    gather = make_pr_gatherer(tmp_path / "data", git=stalled)
-    assert gather("o/r#1", head, GatherInput(diff, lambda _p: True)) is None
+    gather = make_pr_gatherer(tmp_path / "data", git=stalled_fetch)
+    assert gather(SLUG, head, GatherInput(diff, lambda _p: True)) is None
+    assert any("fetch" in a for a in seen)
+    assert "reason=fetch_failed" in caplog.text
+
+
+def test_output_over_the_cap_is_cut_while_reading() -> None:
+    # PR round 2 Obj-1: stdout past the cap is never held; the producer is killed, exit 125.
+    import sys
+    import time
+
+    from spirrow_mindwire.naysayer.repo_read import GIT_OUTPUT_LIMIT_EXIT, run_bounded
+
+    prog = "import sys\nwhile True:\n    sys.stdout.buffer.write(b'x' * 65536)\n"
+    t0 = time.monotonic()
+    out = run_bounded([sys.executable, "-c", prog], os.environ, 60.0, max_output=1_000_000)
+    assert out.returncode == GIT_OUTPUT_LIMIT_EXIT
+    assert out.stdout == b""
+    assert time.monotonic() - t0 < 30
+
+
+def test_descendant_holding_the_pipe_does_not_hang_cleanup() -> None:
+    # PR round 2 Obj-3: a grandchild that keeps the inherited pipe open (and escapes the kill
+    # on Windows, or by its own session on POSIX) cannot hold the call past the cleanup bound.
+    import sys
+    import time
+
+    from spirrow_mindwire.naysayer.repo_read import CLEANUP_S, GIT_TIMEOUT_EXIT, run_bounded
+
+    child = "import time; time.sleep(30)"
+    prog = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+        "time.sleep(30)\n"
+    )
+    t0 = time.monotonic()
+    out = run_bounded([sys.executable, "-c", prog], os.environ, 1.0)
+    assert out.returncode == GIT_TIMEOUT_EXIT
+    assert time.monotonic() - t0 < 1.0 + 3 * CLEANUP_S + 5

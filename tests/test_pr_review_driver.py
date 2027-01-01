@@ -5771,6 +5771,66 @@ async def test_gatherer_receives_the_exact_full_pr_diff(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_later_round_gatherer_gets_the_full_diff_and_the_ignore_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR round 2 Obj-5: on a delta round the gatherer still gets the whole PR diff (not the
+    # interdiff the prompt reviews), and its predicate is the head's .naysayer-ignore.
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+    from spirrow_mindwire.naysayer.pr_review import PrRoundContext
+
+    got: list[Any] = []
+
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
+        got.append(inp)
+        return _one_span()
+
+    github = _routed_github(paths=("src/app.py", "data/big.csv"))
+
+    async def fetch_file_bytes_at(owner: str, repo: str, *, path: str, ref: str) -> bytes | None:
+        return b"data/**  # unchecked\n" if path == ".naysayer-ignore" else None
+
+    github.fetch_file_bytes_at = fetch_file_bytes_at  # type: ignore[attr-defined]
+    full = (
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        "@@ -0,0 +1,2 @@\n+FULL_ONLY_LINE\n+second\n"
+        "diff --git a/data/big.csv b/data/big.csv\n--- a/data/big.csv\n+++ b/data/big.csv\n"
+        "@@ -0,0 +1 @@\n+a,b\n"
+    )
+    delta = (
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        "@@ -1,1 +1,1 @@\n-old\n+DELTA_ONLY_LINE\n"
+    )
+    github._diff = full
+
+    async def delta_round(self: Any, *a: Any, **kw: Any) -> PrRoundContext:
+        return PrRoundContext(
+            2, "delta", prev_sha="8" * 40, delta=delta, prior_review="c\n\nVERDICT: APPROVE"
+        )
+
+    monkeypatch.setattr(NaysayerPrReviewDriver, "_round_context", delta_round)
+    lexora = _FakeLexora()
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=github,
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(
+            enabled=True, gatherer=gather, reviews_path=tmp_path / "attach.jsonl"
+        ),
+    )
+    await driver.review(_pr(), post_critique=post)
+    (inp,) = got
+    prompt = "\n".join(m.content for c in lexora.calls for m in c[1])
+    assert "DELTA_ONLY_LINE" in prompt  # the round really was a delta round
+    assert inp.diff == full  # ... and the gatherer still got the whole PR diff
+    assert "DELTA_ONLY_LINE" not in inp.diff
+    assert inp.eligible("src/app.py") is True
+    assert inp.eligible("data/big.csv") is False
+
+
+@pytest.mark.anyio
 async def test_slow_gatherer_does_not_block_the_event_loop(tmp_path: Path) -> None:
     # PR round 1 Obj-4: a slow (blocking) gatherer runs off the event loop.
     import time

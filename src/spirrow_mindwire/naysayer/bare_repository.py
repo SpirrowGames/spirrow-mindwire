@@ -140,7 +140,8 @@ def ensure_bare_repository(data_dir: Path, ref: PrRef, git: Git) -> Path:
             raise BareRepositoryError("publish_failed", ref.name) from exc
         return dest
     finally:
-        # This invocation's own unpublished temporary copy never outlives it.
+        # Best-effort: remove this invocation's own unpublished temporary copy. A removal that
+        # fails (ignore_errors) leaves it behind; it never affects the published copy.
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
 

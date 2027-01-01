@@ -276,3 +276,35 @@ def test_search_budget_exhaustion_is_a_gather_error(tmp_path: Path) -> None:
     with pytest.raises(gs.GatherError, match="time budget"):
         run_select(max_seconds=5.0, clock=lambda: next(ticks))
     assert run_select()  # the defaults do not trip on an ordinary PR
+
+
+def test_final_search_crossing_the_deadline_is_a_gather_error(tmp_path: Path) -> None:
+    # PR round 2 Obj-2: the budget is checked during and after the last grep, not only before.
+    import itertools
+
+    repo = Repo(tmp_path / "r")
+    base = repo.commit({"m.py": "def f():\n    return 1\n", "u.py": "f()\n"})
+    head = repo.commit({"m.py": "def f():\n    return 2\n"})
+    diff = _git(repo.root, "diff", base, head)
+    git_dir = repo.root / ".git"
+    reader = RepoReader([RepoSource("head", git_dir, head)])
+    # started, the pre-grep check: in time; every later reading: past the budget.
+    clock = itertools.chain([0.0, 0.0], itertools.repeat(10.0)).__next__
+    timeouts: list[float] = []
+    real = git_runner(git_dir)
+
+    def run(args: Sequence[str], **kw: object) -> subprocess.CompletedProcess[bytes]:
+        timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
+        return real(args, **kw)  # type: ignore[arg-type]
+
+    with pytest.raises(gs.GatherError, match="time budget"):
+        gs.select_spans(
+            diff,
+            sha=head,
+            read_lines=lambda p: reader.pinned_lines("head", p),
+            run=run,
+            eligible=lambda _p: True,
+            max_seconds=5.0,
+            clock=clock,
+        )
+    assert timeouts == [5.0]  # the grep itself got only the remaining time

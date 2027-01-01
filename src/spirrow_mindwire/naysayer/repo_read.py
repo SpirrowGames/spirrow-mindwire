@@ -43,10 +43,11 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 READ_MAX_LINES = 400
 GREP_MAX_HITS = 200
@@ -196,12 +197,33 @@ def _parse_grep_z(out: bytes) -> list[tuple[str, int, str]]:
 #: (tests/test_naysayer_gather_pr.py::test_stalled_git_is_killed_and_reported).
 GIT_TIMEOUT_S = 600.0
 GIT_TIMEOUT_EXIT = 124
+#: Exit reported when stdout passed ``max_output``; the process is killed as on timeout
+#: (tests/test_naysayer_gather_pr.py::test_output_over_the_cap_is_cut_while_reading).
+GIT_OUTPUT_LIMIT_EXIT = 125
+#: How long cleanup waits for the reader threads and the child after a kill. A descendant
+#: that still holds an inherited pipe cannot hold the call past this bound
+#: (tests/test_naysayer_gather_pr.py::test_descendant_holding_the_pipe_does_not_hang_cleanup).
+CLEANUP_S = 5.0
+_STDERR_KEEP = 64 * 1024
 
 
 def run_bounded(
-    argv: Sequence[str], env: Mapping[str, str], timeout: float = GIT_TIMEOUT_S
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float = GIT_TIMEOUT_S,
+    *,
+    max_output: int | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run ``argv`` capturing output; on expiry kill its process group and return exit 124."""
+    """Run ``argv`` capturing output, bounded in time and (optionally) in stdout bytes.
+
+    Output is read in chunks by reader threads, so stdout past ``max_output`` is never held:
+    the process is killed and exit :data:`GIT_OUTPUT_LIMIT_EXIT` returned. On expiry the
+    process group is killed and exit :data:`GIT_TIMEOUT_EXIT` returned. Cleanup itself is
+    bounded by :data:`CLEANUP_S`: the pipes are closed and the call returns even when a
+    descendant keeps one open.
+    """
+    import threading
+
     posix = sys.platform != "win32"
     proc = subprocess.Popen(
         list(argv),
@@ -210,24 +232,100 @@ def run_bounded(
         env=dict(env),
         start_new_session=posix,
     )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if sys.platform != "win32":
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+    assert proc.stdout is not None and proc.stderr is not None
+    out = bytearray()
+    err = bytearray()
+    over = threading.Event()
+    done_out = threading.Event()
+    done_err = threading.Event()
+
+    def read_out() -> None:
+        try:
+            while chunk := proc.stdout.read1(65536):  # type: ignore[union-attr]
+                if max_output is not None and len(out) + len(chunk) > max_output:
+                    over.set()
+                    return
+                out.extend(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdout.close()  # type: ignore[union-attr]
+            done_out.set()
+
+    def read_err() -> None:
+        try:
+            while chunk := proc.stderr.read1(65536):  # type: ignore[union-attr]
+                err.extend(chunk)
+                del err[:-_STDERR_KEEP]
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                proc.stderr.close()  # type: ignore[union-attr]
+            done_err.set()
+
+    for fn in (read_out, read_err):
+        threading.Thread(target=fn, daemon=True).start()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        left = deadline - time.monotonic()
+        if over.is_set() or left <= 0:
+            break
+        if done_out.wait(min(left, 0.05)) and done_err.wait(max(0.0, min(left, CLEANUP_S))):
+            if over.is_set():
+                break
+            try:
+                rc = proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                break
+            return subprocess.CompletedProcess(list(argv), rc, bytes(out), bytes(err))
+    _kill_bounded(proc, posix, (done_out, done_err))
+    code = GIT_OUTPUT_LIMIT_EXIT if over.is_set() else GIT_TIMEOUT_EXIT
+    return subprocess.CompletedProcess(
+        list(argv), code, b"", b"output limit" if over.is_set() else b"timeout"
+    )
+
+
+def _kill_bounded(proc: subprocess.Popen[bytes], posix: bool, readers: Sequence[Any]) -> None:
+    if posix and sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
         proc.kill()
-        proc.communicate()
-        return subprocess.CompletedProcess(list(argv), GIT_TIMEOUT_EXIT, b"", b"timeout")
-    return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(CLEANUP_S)
+    end = time.monotonic() + CLEANUP_S
+    for ev in readers:
+        ev.wait(max(0.0, end - time.monotonic()))
+    # A reader still blocked here is held by a descendant's copy of the pipe. Closing the pipe
+    # from this thread would wait for that reader's buffer lock, so it is left to the daemon
+    # reader, which closes its own pipe when the descendant lets go.
 
 
-def git_runner(git_dir: Path) -> GitRunner:
+class BoundedGitRunner(Protocol):
+    """A :data:`GitRunner` that also takes a per-call deadline and stdout cap."""
+
+    def __call__(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float = GIT_TIMEOUT_S,
+        max_output: int | None = None,
+    ) -> subprocess.CompletedProcess[bytes]: ...
+
+
+def git_runner(git_dir: Path) -> BoundedGitRunner:
     import os
 
     env = {**os.environ, **_GIT_ENV}
 
-    def run(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        args: Sequence[str],
+        *,
+        timeout: float = GIT_TIMEOUT_S,
+        max_output: int | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
         return run_bounded(
             [
                 "git",
@@ -238,6 +336,8 @@ def git_runner(git_dir: Path) -> GitRunner:
                 *args,
             ],
             env,
+            timeout,
+            max_output=max_output,
         )
 
     return run
