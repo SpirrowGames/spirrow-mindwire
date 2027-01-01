@@ -678,6 +678,14 @@ class DeciderTierCConfig(_StrictModel):
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
     source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
+    etiquette: Literal["off", "shadow", "bounce"] = "off"
+    """The question-etiquette second stage's mode (T-question-etiquette-obligations-and-jev,
+    msg-12901 D-3b). ``off`` (the default) stops production use of the second stage; a bounce
+    needs both this and :attr:`mode` to be ``bounce``
+    (``tests/test_etiquette_table.py::test_row5_bounce_needs_both_modes``). A bounce is
+    record-only for now: it writes the bounce text and record to the conductor log, posts nothing
+    and sends nothing to the author, and the question still reaches the human
+    (``tests/test_etiquette_hook.py::test_stage_wired_logs_bounce_record``; Bohr msg-14522)."""
     etiquette_tier: Literal["", "light", "heavy"] = ""
     """The Lexora tier the question-etiquette second stage runs on (T-question-etiquette-
     obligations-and-jev, Bohr msg-12903 D-3a', msg-12907 D-3a''). Empty (the default) means the

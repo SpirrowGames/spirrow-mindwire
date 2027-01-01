@@ -760,5 +760,7 @@ def test_pr_gate_messages_carry_neither_obligation_nor_block() -> None:
     for oid in ("OBL-QUESTION-ETIQUETTE", "OBL-HUMAN-WORK-REQUEST"):
         (entry,) = [o for o in _OBLIGATIONS.obligations if o.id == oid]
         assert entry.body not in rendered and f"[{oid}]" not in rendered
-    assert "HUMAN WORK REQUEST (canonical:" not in rendered
-    assert "QUESTION ETIQUETTE (canonical:" not in rendered
+    # Both headings in both forms: loaded and UNAVAILABLE (PR #794 round 2 advisory).
+    for heading in ("HUMAN WORK REQUEST", "QUESTION ETIQUETTE"):
+        assert f"{heading} (canonical:" not in rendered
+        assert f"{heading} — UNAVAILABLE (" not in rendered

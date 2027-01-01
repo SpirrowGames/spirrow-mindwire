@@ -91,6 +91,8 @@ from ..decider.annotation import (
     annotation_from_result,
     append_annotation,
 )
+from ..decider.etiquette_runner import DeliverySignal
+from ..decider.etiquette_stage import EtiquetteDeps
 from ..decider.hook import (
     Decider,
     ThreadMessage,
@@ -116,6 +118,7 @@ from ..git_sync import GitSyncDeferredError, GitSyncParkError
 from ..git_sync.notice import git_sync_park_event, render_git_sync_park_notice
 from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.claim_gate import (
+    RECOVER_LIST_COMMAND,
     ClaimDecision,
     HeldClaim,
     IdentityClaimGate,
@@ -258,7 +261,15 @@ from .handoff import (
     scope_fermi_handoff,
 )
 from .head_skip import stage1_skips
-from .held_claim_notice import NoticeRoute, held_claims_log_line, plan_held_claims_notice
+from .held_claim_notice import (
+    ClaimTimeVerdict,
+    NoticeRoute,
+    claim_time_log_line,
+    held_claims_log_line,
+    plan_held_claims_notice,
+    render_claim_time_notice,
+    run_end_route,
+)
 from .human_identity import is_human_identity
 from .retry_notice import RetryOf, retry_notice_for
 from .roster import RoleResolutionError, derive_identity_by_role
@@ -872,6 +883,8 @@ class Conductor:
         launches_same_head: int = 0,
         launch_head_msg_id: str | None = None,
         tierc_gate: TierCGate | None = None,
+        etiquette_mode: str = "off",
+        etiquette_deps: Callable[[], EtiquetteDeps | None] | None = None,
         tierc_annotations_path: Path | None = None,
         retry_of: RetryOf | None = None,
         decisions_log_path: Path | None = None,
@@ -1057,6 +1070,15 @@ class Conductor:
         # gate bounces goes back to its author (``_enforce_tierc_gate``) — the one sanctioned
         # exception to D20 monotonicity, bounded by RETRY / fail-open (see :mod:`.tierc_gate`).
         self._tierc_gate = tierc_gate
+        # T-question-etiquette-obligations-and-jev step 2: ``[decider.tierc] etiquette`` and, when
+        # supplied, a per-turn factory for this tick's EtiquetteDeps (canonical text, runner, pass
+        # record). ``off`` passes nothing new to the hook, so the hook call is develop's
+        # (tests/test_etiquette_conductor.py::test_conductor_off_passes_develop_call).
+        self._etiquette_mode = etiquette_mode
+        self._etiquette_deps = etiquette_deps
+        # #799 Obj-1-3: one delivery signal per hook call, set once the Conductor has acted on
+        # that call's decision (the next hook call, or the end of the run).
+        self._etiquette_delivered: DeliverySignal | None = None
         # Jev annotation (DECIDED 2e-2). ``None`` = nothing written (a bare Conductor, or a Decider
         # that is off / shadow). Written by ``_annotate_tierc`` only for a head that stops at the
         # human; display only — nothing reads it back into a stop, notice or route (D20).
@@ -1289,6 +1311,7 @@ class Conductor:
                     y.rounds, StopReason.LEDGER_YIELD, y.last_msg_id, y.forced, y.forced_saveable
                 )
         except BaseException as orig:
+            self._release_etiquette_delivery(aborted=True)
             self._flush_stop_row_unread()
             try:
                 await self._end_board_sessions_after_raise(sessions)
@@ -1329,6 +1352,7 @@ class Conductor:
             # tests/test_conductor_stop_row.py::test_board_end_failure_still_writes_the_stop_row.
             self._flush_stop_row_unread()
             self._report_unresolved_claims()
+            self._release_etiquette_delivery()
         return outcome
 
     def _record_held_claim_kinds(self) -> None:
@@ -1420,6 +1444,89 @@ class Conductor:
             log_line = held_claims_log_line([self._held_claim_kinds[r] for r in held])
             try:
                 posted = await self._post_as_conductor_relay(plan.text)
+            except Exception as exc:
+                logger.warning(
+                    "%s thread=%s post_failed=%s", log_line, thread_id, type(exc).__name__
+                )
+                return
+            if not _msg_id(posted):
+                logger.warning("%s thread=%s post_refused", log_line, thread_id)
+        except Exception as exc:
+            logger.error(
+                "identity_claim.notice_failed thread=%s (%s)", thread_id, type(exc).__name__
+            )
+
+    async def _notify_claim_not_taken(self, refused: SpawnClaimRefused, latest: Any) -> None:
+        """Post or log one notice when the identity claim answer is ``refused`` or ``unknown``.
+
+        T48 A3 (msg-15467, msg-15470, msg-15472, and Einstein's go on msg-15472). Called from the
+        two :meth:`_spawn` call sites, as soon as the claim result is known (a lost answer is
+        ``unknown``), before the run stops on ``CLAIM_REFUSED``. Only an identity-claim refusal
+        (``refused.identity_decision`` set) has a notice; a session-board refusal has none.
+
+        Intended reader: the person who checks the claim in Magickit (``--list``). The post hands
+        the thread to ``human`` in place of ``latest``'s handoff, so the next tick does not take
+        the claim again (tests/test_conductor_claim_time_notice.py::
+        test_posted_notice_stops_the_retry). Fallback surface when the thread is gone, the post
+        fails, or ``latest`` is no longer the newest message: the ID-free operator log line of
+        :func:`claim_time_log_line` (surface 1, the tick's own log). Duplicates are stopped by
+        that newest-message check alone (msg-15470 Gap 2): no new de-duplication key. The read
+        and the post are two separate calls, not one conditional write: a message that lands
+        between them is not seen by the check (PR #795 gate advisory 5).
+
+        - One ``chatroom_get_thread`` read; POST only when its newest message is ``latest`` and
+          :func:`run_end_route` says POST
+          (::test_stale_head_logs_and_posts_nothing).
+        - A post that raises or is refused logs the line once. Whether the next tick takes the
+          claim again follows the head it then observes, not the exception: if the post was
+          never accepted, ``latest``'s handoff is still actionable and the claim is taken again
+          (::test_post_failure_retries_next_tick); if the chatroom accepted the notice and only
+          its answer was lost, the head already hands to ``human`` and no claim is taken
+          (::test_post_accepted_then_answer_lost_does_not_retry).
+        - Anything else this raises is logged and swallowed.
+        """
+        decision = refused.identity_decision
+        if decision is None or decision.verdict not in ("refused", "unknown"):
+            return
+        verdict: ClaimTimeVerdict = "refused" if decision.verdict == "refused" else "unknown"
+        thread_id = self._thread_ref.thread_id
+        log_line = claim_time_log_line(verdict)
+        try:
+            latest_id = (_msg_id(latest) or None) if latest is not None else None
+            newest_id: str | None = None
+            try:
+                messages, _count, _last = await self._read_thread_for_stop()
+                if messages:
+                    newest_id = _msg_id(messages[-1]) or None
+            except Exception as exc:
+                logger.warning(
+                    "identity_claim.notice_read_failed thread=%s (%s)",
+                    thread_id,
+                    type(exc).__name__,
+                )
+            body = _content(latest) if latest is not None else None
+            route = run_end_route(
+                last_role_post=body,
+                role_post_is_latest=latest_id is not None and newest_id == latest_id,
+            )
+            if route is NoticeRoute.LOG or body is None:
+                logger.warning("%s thread=%s", log_line, thread_id)
+                return
+            request = decision.request
+            text = render_claim_time_notice(
+                verdict,
+                project=request.project if request else self._thread_ref.project_id,
+                identity=request.identity_key if request else "?",
+                thread_id=request.thread_id if request else thread_id,
+                executor=request.executor if request else self._identity_claim_executor,
+                last_role_post=body,
+                list_command=RECOVER_LIST_COMMAND,
+                holder_thread_id=decision.holder_thread_id,
+                holder_executor=decision.holder_executor,
+                replayed=decision.replayed,
+            )
+            try:
+                posted = await self._post_as_conductor_relay(text)
             except Exception as exc:
                 logger.warning(
                     "%s thread=%s post_failed=%s", log_line, thread_id, type(exc).__name__
@@ -2162,6 +2269,11 @@ class Conductor:
                     if handle is None:
                         spawned = await self._spawn(author_role, author_identity)
                         if isinstance(spawned, SpawnClaimRefused):
+                            # Anchored on the bounce: it is the newest message and the
+                            # handoff the author was to act on (tests/
+                            # test_conductor_claim_time_notice.py::
+                            # test_author_role_refusal_notice_anchors_on_the_bounce).
+                            await self._notify_claim_not_taken(spawned, bounce_msg)
                             return self._claim_refused_stop(
                                 round_index,
                                 spawned,
@@ -2339,6 +2451,7 @@ class Conductor:
             if handle is None:
                 spawned = await self._spawn(target_role, target_identity)
                 if isinstance(spawned, SpawnClaimRefused):
+                    await self._notify_claim_not_taken(spawned, latest)
                     return self._claim_refused_stop(
                         round_index,
                         spawned,
@@ -2483,7 +2596,41 @@ class Conductor:
                 HoldRef(hold_id=h.hold_id, held_msg_id=h.held_msg_id, held_basis=h.held_basis)
                 for h in self._open_security_holds(messages)
             ],
+            **self._etiquette_hook_kwargs(),
         )
+
+    def _etiquette_hook_kwargs(self) -> dict[str, Any]:
+        """The etiquette arguments for :func:`run_tierc_hook`; empty under ``off``."""
+        if self._etiquette_mode == "off":
+            return {}
+        # The previous call's decision has been acted on by now: release its notifications.
+        self._release_etiquette_delivery()
+        delivered = DeliverySignal()
+        self._etiquette_delivered = delivered
+        deps: EtiquetteDeps | None = None
+        if self._etiquette_deps is not None:
+            try:
+                deps = self._etiquette_deps()
+            except Exception:
+                # Fail-closed toward the human: no deps → row 3, existing delivery kept.
+                logger.warning("etiquette deps unavailable; row 3", exc_info=True)
+        return {
+            "etiquette_mode": self._etiquette_mode,
+            "etiquette": deps,
+            "etiquette_delivered": delivered,
+        }
+
+    def _release_etiquette_delivery(self, *, aborted: bool = False) -> None:
+        """End the pending delivery signal (#799 Obj-1-3, Obj-2-1): delivered at the next hook
+        call and after the normal end's stop row, aborted when the run raises. Pinned by
+        tests/test_etiquette_conductor.py::test_conductor_releases_delivery_signal."""
+        sig, self._etiquette_delivered = self._etiquette_delivered, None
+        if sig is None:
+            return
+        if aborted:
+            sig.abort()
+        else:
+            sig.delivered()
 
     async def _enforce_tierc_gate(
         self,
@@ -5783,10 +5930,12 @@ class Conductor:
         Session board first (design v6/v8): when a board is wired and ``role``'s adapter reports
         exit evidence, the session is declared and compared before any process exists. A claim
         that does not clear returns :class:`SpawnClaimRefused` and spawns nothing; the caller
-        stops on ``StopReason.CLAIM_REFUSED`` through :meth:`_claim_refused_stop` and posts
-        nothing to the thread (design v2 §2-2, v5 §2-1; the reason was ``NO_PROGRESS`` until
-        T-session-board-recover-without-claim-store D-1). A clear claim's uuid is the one the CLI
-        session starts on.
+        stops on ``StopReason.CLAIM_REFUSED`` through :meth:`_claim_refused_stop` (design v2
+        §2-2, v5 §2-1; the reason was ``NO_PROGRESS`` until
+        T-session-board-recover-without-claim-store D-1). A session-board refusal posts nothing
+        to the thread; an identity-claim ``refused`` / ``unknown`` answer gets the claim-time
+        notice of :meth:`_notify_claim_not_taken` first (T48 A3). A clear claim's uuid is the one
+        the CLI session starts on.
 
         Returns the handle, or :class:`~.spawn_timeout.SpawnGaveUp` when every attempt timed out
         and the notice saying so landed in the thread; the caller then stops on
