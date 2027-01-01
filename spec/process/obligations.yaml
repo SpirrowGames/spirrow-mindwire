@@ -794,3 +794,19 @@ obligations:
     body_sha256: 7419ac81c21f101b3bff017cc3989899871424994862cbd0ddeee0e37c41666f
     body: |
       QUESTION ETIQUETTE: this applies to every reply that asks a person for a decision — a reply ending `NEXT: human` that carries a `TIER-C:` line (including `unsure:`) or an `ASK:` line, or both. Before you write such a reply, follow the QUESTION ETIQUETTE block in this prompt. That block is the canonical text (`platform:question-etiquette`): it is read again for every turn, from the latest revision of spirrow-docs main that the loop's docs clone has fetched; this entry does not restate its rules, and where they differ the block governs. Out of scope: a request for work by hand (`HUMAN-TASK:` with `TIER-C-CHECK: none`). The handoff syntax rules still apply unchanged (for example `ASK:` directly above `TIER-C:`), and a naysayer's `dispute` still states the two positions, one line each. If the block's heading says the canonical text could not be read, say plainly in your reply "I could not read `platform:question-etiquette`, so I have not checked this question against it", do not reconstruct what its rules probably say, and still raise the Tier-C question to the person: never drop it or decide it yourself because the block was unavailable.
+
+  - id: OBL-HUMAN-WORK-REQUEST
+    role: [proposer, implementer, naysayer]
+    # Net-new formulation (no origin). Thread T-distribute-human-work-request-to-roles: request
+    # (C) filed by Fermi msg-15464 (spirrow-docs/T-human-work-request-asks-for-completion-post
+    # msg-321), design Bohr msg-15525 DECIDED 3, endorsed Einstein msg-15526. The rules
+    # are NOT copied here: the canonical text is spirrow-docs docs/platform/human-work-request.md,
+    # read each turn and injected as the HUMAN WORK REQUEST block
+    # (src/spirrow_mindwire/question_etiquette.py, loop_runner.build_canonical_blocks). Scope is the
+    # body that asks a person for work, not the final control line (msg-15464 item 2). Each of this
+    # entry and OBL-QUESTION-ETIQUETTE is judged on its own condition; a reply that meets both (an
+    # ASK: whose body also asks a person to collect a log) follows both (Einstein A3). Not
+    # delivered to the PR gate, for the reason OBL-QUESTION-ETIQUETTE is not.
+    body_sha256: a3838e8ec6844f5b6aa92069517cab07537c2a961c56bf41953095298f8ab5d2
+    body: |
+      HUMAN WORK REQUEST: this applies to every body that asks a person to do work, whatever its addressee or final control line — a reply carrying `HUMAN-TASK:` is one case, not the definition. Before you write such a body, follow the HUMAN WORK REQUEST block in this prompt. That block is the canonical text (`platform:human-work-request`), read again for every turn from the latest revision of spirrow-docs main that the loop's docs clone has fetched; this entry does not restate its rules, and where they differ the block governs. The handoff syntax rules still apply unchanged. If the block's heading says the canonical text could not be read, say plainly "I could not read `platform:human-work-request`, so I have not checked this request against it", do not reconstruct what its rules probably say, and still make the request.

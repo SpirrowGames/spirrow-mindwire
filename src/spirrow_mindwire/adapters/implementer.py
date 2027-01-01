@@ -116,7 +116,7 @@ from ..magickit.ledger_notes import (
 from ..naysayer.adr_index import load_adr_entries
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
-from ..question_etiquette import QuestionEtiquette, join_prompt
+from ..question_etiquette import PromptBlock, join_prompt
 from ..thread_context import build_turn_prompt
 from ..turn_isolation.errors import TURN_LAUNCH_ROUTE_FAILED, TurnIsolationStop
 from ..ulid_util import new_ulid
@@ -848,7 +848,7 @@ class ImplementerSdkAdapter:
         ledger_journal: LedgerJournal | None = None,
         turn_launch_factory: Any = None,
         readonly_mcp: McpToolCaller | None = None,
-        etiquette: QuestionEtiquette | None = None,
+        etiquette: PromptBlock | None = None,
     ) -> None:
         self._cwd = Path(cwd)
         # ADR-2026-12-06-26: when a Magickit client is given, each session also gets the

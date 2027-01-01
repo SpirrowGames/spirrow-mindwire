@@ -83,7 +83,7 @@ from ..gh_write_guard import P1_PROMPT_BLOCK
 from ..magickit.client import McpToolCaller
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
-from ..question_etiquette import QuestionEtiquette, join_prompt
+from ..question_etiquette import PromptBlock, join_prompt
 from ..thread_context import build_turn_prompt
 from ..ulid_util import new_ulid
 from ..value_objects import (
@@ -532,7 +532,7 @@ class ClaudeCodeSdkAdapter:
         readonly_mcp: McpToolCaller | None = None,
         deploy_facts: DeployFactsSources | None = None,
         obligations: ObligationsManifest | None = None,
-        etiquette: QuestionEtiquette | None = None,
+        etiquette: PromptBlock | None = None,
         relay: TurnRelayConfig | None = None,
         relay_mcp: McpToolCaller | None = None,
     ) -> None:

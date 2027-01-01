@@ -133,7 +133,7 @@ from ..naysayer.review_rounds import (
 )
 from ..obligations import ObligationsManifest
 from ..ports import SpawnContext
-from ..question_etiquette import QuestionEtiquette, join_prompt
+from ..question_etiquette import PromptBlock, join_prompt
 from ..thread_context import build_turn_prompt
 from ..ulid_util import new_ulid
 from ..value_objects import (
@@ -542,7 +542,7 @@ class NaysayerSdkAdapter:
         turn_rows: TurnRowReader | None = None,
         shutdown_grace: timedelta = timedelta(seconds=5),
         connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
-        etiquette: QuestionEtiquette | None = None,
+        etiquette: PromptBlock | None = None,
     ) -> None:
         if extra_env and CUSTOM_HEADERS_ENV in extra_env:
             # The per-turn trace header is written into exactly this variable
