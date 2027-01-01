@@ -40,6 +40,7 @@ from spirrow_mindwire.lexora.client import (
     LexoraTimeoutError,
 )
 from spirrow_mindwire.naysayer.pr_review import (
+    _ADR_POINTER_MAX_TOKENS,
     _DEFAULT_TIMEOUT_SECONDS,
     _DIFF_WARN_THRESHOLD,
     _GATE_NOTICE_SENTINEL,
@@ -5643,13 +5644,28 @@ async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
     outcome = await driver.review(_pr(), post_critique=post)
     assert asked == [(_pr().slug, outcome.head_sha)]
     rules, _v = load_repo_read_rules()
-    flat = ["\n".join(m.content for m in msgs) for _model, msgs, _mt in lexora.calls]
-    with_span = [f for f in flat if "src/a.py L1-L2" in f]
-    assert len(with_span) == 1  # pass 1 carries the span ...
-    assert rules in with_span[0]
-    assert len(flat) == 2
-    (pass2,) = [f for f in flat if "src/a.py L1-L2" not in f]
-    assert rules not in pass2  # ... and pass 2 is unchanged
+    # Each request is told apart by its own pass-specific budget, never by the attachment:
+    # the ADR-pointer pass is the one sent with _ADR_POINTER_MAX_TOKENS (PR #805 round 2).
+    assert len(lexora.calls) == 2
+    (critique,) = [c for c in lexora.calls if c[2] != _ADR_POINTER_MAX_TOKENS]
+    (pointer,) = [c for c in lexora.calls if c[2] == _ADR_POINTER_MAX_TOKENS]
+    critique_text = "\n".join(m.content for m in critique[1])
+    pointer_text = "\n".join(m.content for m in pointer[1])
+    assert "src/a.py L1-L2" in critique_text  # the critique pass carries the span ...
+    assert rules in critique_text
+    assert "src/a.py L1-L2" not in pointer_text  # ... the ADR-pointer pass carries neither
+    assert rules not in pointer_text
+    # ... and the ADR-pointer request is byte-for-byte the one an attach-off review sends.
+    baseline = _FakeLexora()
+    _bp, bpost = _capture()
+    await NaysayerPrReviewDriver(
+        lexora=baseline,
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+    ).review(_pr(), post_critique=bpost)
+    (base_pointer,) = [c for c in baseline.calls if c[2] == _ADR_POINTER_MAX_TOKENS]
+    assert [m.content for m in pointer[1]] == [m.content for m in base_pointer[1]]
     (body,) = posted
     assert "<!-- attach: enabled=yes · attached=yes · reason=attached" in body
     (row,) = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
@@ -5677,32 +5693,37 @@ async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) 
     from spirrow_mindwire.naysayer.attach_gate import AttachSettings
 
     release = anyio.Event()
-    calls = 0
+    pr_a = PrRef("spirrowgames", "spirrow-mindwire", 42)
+    pr_b = PrRef("spirrowgames", "spirrow-mindwire", 43)
 
-    def gather(_pr_slug: str, _head: str) -> Any:
-        # Review A gathers first and succeeds; review B gathers while A waits, and fails.
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    def gather(pr_slug: str, _head: str) -> Any:
+        # Review A (PR 42) gathers and succeeds; review B (PR 43) fails and lets both proceed.
+        if pr_slug == pr_a.slug:
             return _one_span()
         release.set()
         raise RuntimeError("no copy")
 
-    posted, post = _capture()
+    path = tmp_path / "attach-reviews.jsonl"
+    posted_a, post_a = _capture()
+    posted_b, post_b = _capture()
     driver = NaysayerPrReviewDriver(
         lexora=_HoldingLexora(release),
         github=_routed_github(),
-        attach=AttachSettings(enabled=True, gatherer=gather),
+        attach=AttachSettings(enabled=True, gatherer=gather, reviews_path=path),
     )
     async with anyio.create_task_group() as tg:
-        tg.start_soon(lambda: driver.review(_pr(), post_critique=post))
-        tg.start_soon(lambda: driver.review(_pr(), post_critique=post))
-    reasons = sorted(
-        "attached"
-        if "reason=attached" in b
-        else "gather_failed"
-        if "reason=gather_failed" in b
-        else "?"
-        for b in posted
-    )
-    assert reasons == ["attached", "gather_failed"]
+        tg.start_soon(lambda: driver.review(pr_a, post_critique=post_a))
+        tg.start_soon(lambda: driver.review(pr_b, post_critique=post_b))
+    # Each review's own post carries its own record (separate captures, no sorting).
+    (body_a,) = posted_a
+    (body_b,) = posted_b
+    assert "reason=attached" in body_a
+    assert "reason=gather_failed" in body_b
+    # ... and so does each persisted counting line, keyed by its own PR.
+    rows = {
+        r["pr"]: r for r in (json.loads(x) for x in path.read_text(encoding="utf-8").splitlines())
+    }
+    assert rows[pr_a.number]["reason"] == "attached"
+    assert rows[pr_a.number]["attached"] is True
+    assert rows[pr_b.number]["reason"] == "gather_failed"
+    assert rows[pr_b.number]["attached"] is False
