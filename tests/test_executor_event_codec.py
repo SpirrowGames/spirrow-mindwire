@@ -121,20 +121,6 @@ def test_undecodable_event_fails_closed(data: Any) -> None:
         decode_event(data)
 
 
-def _paths() -> list[tuple[Any, ...]]:
-    """Every key path of the full wire form, nested objects and the first list item included."""
-    wire = encode_event(
-        _base(thread_context=_CTX, review_round=1, thread_tags=("t",), retry_notice="r")
-    )
-    out: list[tuple[Any, ...]] = [(k,) for k in wire]
-    out += [("thread_ref", k) for k in wire["thread_ref"]]
-    out += [("payload", k) for k in wire["payload"]]
-    out += [("thread_context", k) for k in wire["thread_context"]]
-    out += [("thread_context", "opener", k) for k in wire["thread_context"]["opener"]]
-    out += [("thread_context", "recent", 0, k) for k in wire["thread_context"]["recent"][0]]
-    return out
-
-
 def _full_wire() -> dict[str, Any]:
     wire: dict[str, Any] = json.loads(
         json.dumps(
@@ -144,6 +130,18 @@ def _full_wire() -> dict[str, Any]:
         )
     )
     return wire
+
+
+def _paths() -> list[tuple[Any, ...]]:
+    """Every key path of the full wire form, nested objects and the first list item included."""
+    wire = _full_wire()
+    out: list[tuple[Any, ...]] = [(k,) for k in wire]
+    out += [("thread_ref", k) for k in wire["thread_ref"]]
+    out += [("payload", k) for k in wire["payload"]]
+    out += [("thread_context", k) for k in wire["thread_context"]]
+    out += [("thread_context", "opener", k) for k in wire["thread_context"]["opener"]]
+    out += [("thread_context", "recent", 0, k) for k in wire["thread_context"]["recent"][0]]
+    return out
 
 
 def _at(wire: dict[str, Any], path: tuple[Any, ...]) -> Any:
