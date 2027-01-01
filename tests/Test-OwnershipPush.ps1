@@ -120,6 +120,9 @@ try {
     Check 'Test-OwnershipPushEnabled: enabled true (main) is on' (Test-OwnershipPushEnabled -SweepConfigPath (Write-Sweep 's5.json' '{"projects":["spirrow-mindwire"],"ownership_push":{"enabled":true}}'))
     Check 'Test-OwnershipPushEnabled: a file that does not parse is off' (-not (Test-OwnershipPushEnabled -SweepConfigPath (Write-Sweep 's6.json' '{not json')))
     Check 'Test-OwnershipPushEnabled: a non-object section is off' (-not (Test-OwnershipPushEnabled -SweepConfigPath (Write-Sweep 's7.json' '{"ownership_push":true}')))
+    Check 'Test-OwnershipPushEnabled: OWNERSHIP_PUSH/ENABLED capitals are off' (-not (Test-OwnershipPushEnabled -SweepConfigPath (Write-Sweep 's8.json' '{"OWNERSHIP_PUSH":{"ENABLED":true}}')))
+    Check 'Test-OwnershipPushEnabled: an Enabled key under ownership_push is off' (-not (Test-OwnershipPushEnabled -SweepConfigPath (Write-Sweep 's9.json' '{"ownership_push":{"Enabled":true}}')))
+    Check 'Test-OwnershipPushEnabled: an Ownership_Push section is off' (-not (Test-OwnershipPushEnabled -SweepConfigPath (Write-Sweep 's10.json' '{"Ownership_Push":{"enabled":true}}')))
     Check 'Test-OwnershipPushEnabled: unparseable and non-object warn' ((@($script:logs | Where-Object { $_ -match '^WARN ownership-push: sweep.json' })).Count -eq 2)
     $disPath = Join-Path $tmp 'ownership-push-disabled.json'
     $script:disInvoked = 0

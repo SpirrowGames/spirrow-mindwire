@@ -834,3 +834,34 @@ def test_failed_project_listing_sends_nothing_and_is_not_complete(
     assert out["records"] == 0
     assert "send" not in out
     assert out["incomplete"][0].startswith("projects_unavailable:")
+    assert out["m3_requests"]["ownership_projects"]["calls"] == 1
+
+
+def test_authoritative_empty_listing_sends_a_complete_empty_snapshot_live(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A 200 with ``[]`` through run() in live mode: one complete snapshot, zero records, no
+    MCP reads (PR #804 gate round 1, Obj-3)."""
+    import argparse
+
+    class NoMcp:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError("no MCP read for an empty project list")
+
+    puts: list[tuple[str, dict[str, Any]]] = []
+
+    def putter(url: str, body: dict[str, Any]) -> Any:
+        puts.append((url, body))
+        return ownership_push.PutResult(200, "")
+
+    body = {"projects": [], "read_at": "2027-01-01T00:00:00Z"}
+    _cli_env(monkeypatch, NoMcp(), lambda url: ownership_push.GetResult(200, body))
+    monkeypatch.setattr(ownership_push, "http_putter", lambda **_: putter)
+    assert ownership_push.run(argparse.Namespace(dry_run=False, url=None)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is True
+    assert out["records"] == 0
+    assert len(puts) == 1
+    url, sent = puts[0]
+    assert url.endswith("/v1/ownership/snapshot")
+    assert sent["records"] == []

@@ -517,6 +517,12 @@ def parse_projects_response(response: GetResult) -> list[str]:
         raise ProjectsUnavailableError("projects_not_list")
     if not isinstance(read_at, str) or not _READ_AT_RE.fullmatch(read_at):
         raise ProjectsUnavailableError("read_at_malformed")
+    try:
+        # The shape is right; the calendar and clock values must be too (2027-02-30T25:61:00Z is
+        # not a time). Pinned by tests/test_ownership_push.py::test_projects_response_failures.
+        datetime.fromisoformat(read_at[:-1] + "+00:00")
+    except ValueError:
+        raise ProjectsUnavailableError("read_at_malformed") from None
     seen: set[str] = set()
     for item in projects:
         if not _is_id(item):
@@ -650,6 +656,11 @@ def run(args: argparse.Namespace) -> int:
                         "incomplete": [f"projects_unavailable:{exc}"],
                         "records": 0,
                         "dry_run": bool(args.dry_run),
+                        # M3 of the listing GET itself, so a failed dry run still shows it.
+                        "m3_requests": {
+                            name: {"calls": c.calls, "bytes": c.bytes}
+                            for name, c in sorted(project_requests.items())
+                        },
                     },
                     ensure_ascii=True,
                     sort_keys=True,
