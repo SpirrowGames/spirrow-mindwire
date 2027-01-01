@@ -489,11 +489,11 @@ def test_run_without_dashboard_url_fails_fast(
     import argparse
 
     monkeypatch.delenv(ownership_push.DASHBOARD_URL_ENV, raising=False)
-    cfg = tmp_path / "sweep.json"
-    cfg.write_text(json.dumps({"projects": ["a"]}), encoding="utf-8")
-    args = argparse.Namespace(sweep_config=cfg, dry_run=False, url=None)
-    assert ownership_push.run(args) == 2
-    assert ownership_push.DASHBOARD_URL_ENV in capsys.readouterr().err
+    # the dry run too: since B7 the project list is read from magickit
+    for dry_run in (False, True):
+        args = argparse.Namespace(dry_run=dry_run, url=None)
+        assert ownership_push.run(args) == 2
+        assert ownership_push.DASHBOARD_URL_ENV in capsys.readouterr().err
 
 
 def test_measurement_has_m1_m2_m3() -> None:
@@ -548,9 +548,11 @@ def test_dry_run_cli_measures_and_writes_nothing(
 
     monkeypatch.setattr(ownership_push, "http_putter", no_putter)
     monkeypatch.setattr(ownership_push, "send", no_send)
-    cfg = tmp_path / "sweep.json"
-    cfg.write_text(json.dumps({"projects": ["a"]}), encoding="utf-8")
-    args = argparse.Namespace(sweep_config=cfg, dry_run=True, url=None)
+    body = {"projects": ["a"], "read_at": "2027-01-01T00:00:00Z"}
+    monkeypatch.setattr(
+        ownership_push, "http_getter", lambda **_: lambda url: ownership_push.GetResult(200, body)
+    )
+    args = argparse.Namespace(dry_run=True, url=None)
     assert ownership_push.run(args) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] is True
@@ -558,7 +560,11 @@ def test_dry_run_cli_measures_and_writes_nothing(
     assert out["records"] == 1
     assert out["m3_requests"]["chatroom_get_thread"]["calls"] == 1
     assert out["m2_snapshot_bytes"] > 0
-    assert set(out["m3_requests"]) == {"chatroom_list_threads", "chatroom_get_thread"}
+    assert set(out["m3_requests"]) == {
+        "chatroom_list_threads",
+        "chatroom_get_thread",
+        "ownership_projects",
+    }
 
 
 def test_conductor_push_ownership_sends_routed_head() -> None:
@@ -669,3 +675,193 @@ def test_duplicate_listing_row_is_skipped_and_incomplete() -> None:
     assert result.incomplete == ["list_row_duplicate:p/T-a"]
     assert len(result.records) == 1
     assert mcp.reads == ["T-a"]
+
+
+# --- B7: the project list comes from magickit's GET /v1/ownership/projects ------------------------
+
+PROJECT_EXAMPLES = Path(__file__).parent / "data" / "ownership_records" / "projects_examples.json"
+
+
+def _project_examples() -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(PROJECT_EXAMPLES.read_text(encoding="utf-8"))
+    return data
+
+
+def test_projects_examples_are_canonical_here() -> None:
+    data = _project_examples()
+    assert data["provenance"]["canonical_commit"] is None
+    assert data["valid"] and data["invalid"]
+
+
+@pytest.mark.parametrize("example", _project_examples()["valid"], ids=lambda e: e["name"])
+def test_projects_response_valid_examples(example: dict[str, Any]) -> None:
+    response = ownership_push.GetResult(example["status"], example["body"])
+    assert ownership_push.parse_projects_response(response) == example["projects"]
+
+
+@pytest.mark.parametrize("example", _project_examples()["invalid"], ids=lambda e: e["name"])
+def test_projects_response_failures(example: dict[str, Any]) -> None:
+    response = ownership_push.GetResult(example["status"], example["body"])
+    with pytest.raises(ownership_push.ProjectsUnavailableError):
+        ownership_push.parse_projects_response(response)
+
+
+def test_projects_response_rejects_any_bad_element() -> None:
+    good = ["spirrow-mindwire", "spirrow-playproof"]
+    body = {"projects": [*good, "bad project"], "read_at": "2027-01-01T00:00:00Z"}
+    with pytest.raises(ownership_push.ProjectsUnavailableError, match="project_malformed"):
+        ownership_push.parse_projects_response(ownership_push.GetResult(200, body))
+
+
+def test_fetch_projects_reads_the_route_and_counts_the_request() -> None:
+    import httpx
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            200, json={"projects": ["spirrow-playproof"], "read_at": "2027-01-01T00:00:00Z"}
+        )
+
+    counts: dict[str, Any] = {}
+    getter = ownership_push.http_getter(transport=httpx.MockTransport(handler))
+    projects, source = ownership_push.fetch_projects("http://m/", getter, counts)
+    assert seen == ["http://m/v1/ownership/projects"]
+    assert projects == ["spirrow-playproof"]
+    assert source == "magickit:/v1/ownership/projects"
+    assert counts["ownership_projects"].calls == 1 and counts["ownership_projects"].bytes > 0
+
+
+def test_http_getter_non_json_and_no_response() -> None:
+    import httpx
+
+    text = ownership_push.http_getter(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html>"))
+    )("http://m/v1/ownership/projects")
+    assert text.status == 200 and text.body is None
+    with pytest.raises(ownership_push.ProjectsUnavailableError):
+        ownership_push.parse_projects_response(text)
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    none = ownership_push.http_getter(transport=httpx.MockTransport(boom))("http://m/x")
+    assert none.status is None
+
+
+def test_authoritative_empty_project_list_is_a_complete_empty_scan() -> None:
+    result = asyncio.run(
+        scan(FakeMcp({}), [], lambda: ROSTER, clock=Clock(), empty_is_authoritative=True)
+    )
+    assert result.complete
+    assert result.records == []
+    assert result.snapshot_body()["records"] == []
+
+
+def _cli_env(monkeypatch: pytest.MonkeyPatch, fake: Any, getter: Any) -> None:
+    from types import SimpleNamespace
+
+    from spirrow_mindwire import config as config_mod
+    from spirrow_mindwire.magickit import client as client_mod
+    from spirrow_mindwire.magickit import read_only as read_only_mod
+
+    monkeypatch.setenv(ownership_push.DASHBOARD_URL_ENV, "http://dashboard")
+    monkeypatch.setattr(client_mod, "StreamableHttpChatroomMcp", lambda url: fake)
+    monkeypatch.setattr(read_only_mod, "ReadOnlyMcp", lambda inner, tools, label: inner)
+    monkeypatch.setattr(
+        config_mod,
+        "load_settings",
+        lambda: SimpleNamespace(conductor=SimpleNamespace(roster=ROSTER)),
+    )
+    monkeypatch.setattr(ownership_push, "http_getter", lambda **_: getter)
+
+
+def test_scan_includes_projects_in_no_sweep_config(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """spirrow-playproof and spirrow-codepyxis are in none of the four production sweep.json
+    files (msg-15066); the route lists them, so the scan covers them (msg-15200 Obj-6-2)."""
+    import argparse
+
+    fake = FakeMcp(
+        {
+            "spirrow-playproof/T-a": payload(msg("msg-1", "Bohr", "NEXT: Heisenberg")),
+            "spirrow-codepyxis/T-b": payload(msg("msg-2", "Bohr", "NEXT: Heisenberg")),
+        }
+    )
+    body = {
+        "projects": ["spirrow-playproof", "spirrow-codepyxis"],
+        "read_at": "2027-01-01T00:00:00Z",
+    }
+    _cli_env(monkeypatch, fake, lambda url: ownership_push.GetResult(200, body, "", 10))
+    assert ownership_push.run(argparse.Namespace(dry_run=True, url=None)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["projects"] == ["spirrow-codepyxis", "spirrow-playproof"]
+    assert out["projects_source"] == "magickit:/v1/ownership/projects"
+    assert out["records"] == 2
+    assert out["m3_requests"]["ownership_projects"] == {"calls": 1, "bytes": 10}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        ownership_push.GetResult(503, {"detail": "x"}),
+        ownership_push.GetResult(None),
+        ownership_push.GetResult(
+            200, {"projects": ["a", "bad one"], "read_at": "2027-01-01T00:00:00Z"}
+        ),
+    ],
+    ids=["503", "no-response", "one-bad-element"],
+)
+def test_failed_project_listing_sends_nothing_and_is_not_complete(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], response: Any
+) -> None:
+    import argparse
+
+    class NoMcp:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError("no scan after a failed project listing")
+
+    def no_send(*_: Any, **__: Any) -> Any:
+        raise AssertionError("no snapshot after a failed project listing")
+
+    _cli_env(monkeypatch, NoMcp(), lambda url: response)
+    monkeypatch.setattr(ownership_push, "send", no_send)
+    assert ownership_push.run(argparse.Namespace(dry_run=False, url=None)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is False
+    assert out["records"] == 0
+    assert "send" not in out
+    assert out["incomplete"][0].startswith("projects_unavailable:")
+    assert out["m3_requests"]["ownership_projects"]["calls"] == 1
+
+
+def test_authoritative_empty_listing_sends_a_complete_empty_snapshot_live(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A 200 with ``[]`` through run() in live mode: one complete snapshot, zero records, no
+    MCP reads (PR #804 gate round 1, Obj-3)."""
+    import argparse
+
+    class NoMcp:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError("no MCP read for an empty project list")
+
+    puts: list[tuple[str, dict[str, Any]]] = []
+
+    def putter(url: str, body: dict[str, Any]) -> Any:
+        puts.append((url, body))
+        return ownership_push.PutResult(200, "")
+
+    body = {"projects": [], "read_at": "2027-01-01T00:00:00Z"}
+    _cli_env(monkeypatch, NoMcp(), lambda url: ownership_push.GetResult(200, body))
+    monkeypatch.setattr(ownership_push, "http_putter", lambda **_: putter)
+    assert ownership_push.run(argparse.Namespace(dry_run=False, url=None)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is True
+    assert out["records"] == 0
+    assert len(puts) == 1
+    url, sent = puts[0]
+    assert url.endswith("/v1/ownership/snapshot")
+    assert sent["records"] == []
