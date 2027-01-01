@@ -33,7 +33,10 @@ well; the first check that fails decides:
 3. ``payload.identity`` (the Conductor writes it at create: a queued row has no identity column,
    Magickit stores one only at claim — Einstein advisory 2 on revision 8) is not this executor's
    configured identity → ``identity-mismatch``.
-4. row ``project`` is not in this executor's project list → ``project-not-served``.
+4. row ``project`` is not in this executor's project list → ``project-not-served``. A bare
+   string given as the list raises :class:`TypeError` before any check, so ``"playproof"`` never
+   passes as a substring of ``"spirrow-playproof"``
+   (``tests/test_executor_request_classify.py::test_string_project_list_is_refused``).
 
 Pinned by ``tests/test_executor_request_classify.py::test_binding_mismatch_is_refused`` and
 ``::test_matching_binding_passes``.
@@ -102,6 +105,8 @@ def verify_request_binding(
     projects: Collection[str],
 ) -> str | None:
     """The reject reason for a taken row that is not meant for this executor, or ``None``."""
+    if isinstance(projects, (str, bytes)):
+        raise TypeError("projects must be a collection of project names, not a string")
     if row.get("executor") != executor:
         return REJECT_BINDING_MISMATCH
     if (event.thread_ref.project_id, event.thread_ref.thread_id) != (

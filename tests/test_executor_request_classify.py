@@ -146,6 +146,14 @@ _SELF: dict[str, Any] = {
 }
 
 
+def _without(row: dict[str, Any], key: str, *, in_payload: bool = False) -> dict[str, Any]:
+    if in_payload:
+        row["payload"].pop(key)
+    else:
+        row.pop(key)
+    return row
+
+
 def _bind(row: dict[str, Any], **cfg: Any) -> str | None:
     v = classify_request_row(row)
     assert v.action == "take" and v.request is not None and v.event is not None
@@ -161,6 +169,7 @@ def test_matching_binding_passes() -> None:
     [
         (_row(executor="sg-voxel-dev-01"), {}, REJECT_BINDING_MISMATCH),
         (_row(executor=None), {}, REJECT_BINDING_MISMATCH),
+        (_without(_row(), "executor"), {}, REJECT_BINDING_MISMATCH),
         (_row(payload={"event": encode_event(_event(thread="T-y"))}), {}, REJECT_BINDING_MISMATCH),
         (
             _row(payload={"event": encode_event(_event(project="spirrow-voxelworld"))}),
@@ -169,6 +178,7 @@ def test_matching_binding_passes() -> None:
         ),
         (_row(payload={"identity": "Bohr"}), {}, REJECT_IDENTITY_MISMATCH),
         (_row(payload={"identity": None}), {}, REJECT_IDENTITY_MISMATCH),
+        (_without(_row(), "identity", in_payload=True), {}, REJECT_IDENTITY_MISMATCH),
         (_row(), {"projects": ("spirrow-voxelworld",)}, REJECT_PROJECT_NOT_SERVED),
         (_row(), {"projects": ()}, REJECT_PROJECT_NOT_SERVED),
         # first failing check decides: wrong executor beats wrong identity and project
@@ -181,10 +191,12 @@ def test_matching_binding_passes() -> None:
     ],
     ids=[
         "executor-other",
+        "executor-null",
         "executor-missing",
         "event-thread",
         "event-project",
         "identity-other",
+        "identity-null",
         "identity-missing",
         "project-other",
         "project-none",
@@ -194,3 +206,11 @@ def test_matching_binding_passes() -> None:
 )
 def test_binding_mismatch_is_refused(row: dict[str, Any], cfg: dict[str, Any], reason: str) -> None:
     assert _bind(row, **cfg) == reason
+
+
+@pytest.mark.parametrize("projects", ["spirrow-playproof", b"spirrow-playproof"])
+def test_string_project_list_is_refused(projects: Any) -> None:
+    # "playproof" is a substring of the configured name; a bare string must not pass as a list
+    row = _row(project="playproof", payload={"event": encode_event(_event(project="playproof"))})
+    with pytest.raises(TypeError):
+        _bind(row, projects=projects)

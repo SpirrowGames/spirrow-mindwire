@@ -67,7 +67,10 @@ def _variants() -> list[tuple[str, ChatroomEvent]]:
 
 
 def test_codec_covers_every_event_field() -> None:
-    assert {f.name for f in dataclasses.fields(ChatroomEvent)} == ENCODED_FIELDS
+    fields = {f.name for f in dataclasses.fields(ChatroomEvent)}
+    assert fields == ENCODED_FIELDS
+    # the keys the encoder actually writes, not only the declaration (gate advisory 5)
+    assert set(encode_event(_base())) - {"v"} == fields
 
 
 @pytest.mark.parametrize("event", [e for _, e in _variants()], ids=[n for n, _ in _variants()])
@@ -90,6 +93,9 @@ def _wire(**over: Any) -> dict[str, Any]:
         None,
         [],
         _wire(v=2),
+        _wire(v=True),
+        _wire(v=1.0),
+        _wire(v="1"),
         {k: v for k, v in _wire().items() if k != "v"},
         _wire(extra="x"),
         _wire(event_type="nope"),
@@ -113,3 +119,63 @@ def _wire(**over: Any) -> dict[str, Any]:
 def test_undecodable_event_fails_closed(data: Any) -> None:
     with pytest.raises(EventCodecError):
         decode_event(data)
+
+
+def _paths() -> list[tuple[Any, ...]]:
+    """Every key path of the full wire form, nested objects and the first list item included."""
+    wire = encode_event(
+        _base(thread_context=_CTX, review_round=1, thread_tags=("t",), retry_notice="r")
+    )
+    out: list[tuple[Any, ...]] = [(k,) for k in wire]
+    out += [("thread_ref", k) for k in wire["thread_ref"]]
+    out += [("payload", k) for k in wire["payload"]]
+    out += [("thread_context", k) for k in wire["thread_context"]]
+    out += [("thread_context", "opener", k) for k in wire["thread_context"]["opener"]]
+    out += [("thread_context", "recent", 0, k) for k in wire["thread_context"]["recent"][0]]
+    return out
+
+
+def _full_wire() -> dict[str, Any]:
+    wire: dict[str, Any] = json.loads(
+        json.dumps(
+            encode_event(
+                _base(thread_context=_CTX, review_round=1, thread_tags=("t",), retry_notice="r")
+            )
+        )
+    )
+    return wire
+
+
+def _at(wire: dict[str, Any], path: tuple[Any, ...]) -> Any:
+    node: Any = wire
+    for step in path:
+        node = node[step]
+    return node
+
+
+@pytest.mark.parametrize("path", _paths(), ids=["/".join(map(str, p)) for p in _paths()])
+def test_missing_key_fails_closed(path: tuple[Any, ...]) -> None:
+    wire = _full_wire()
+    del _at(wire, path[:-1])[path[-1]]
+    with pytest.raises(EventCodecError):
+        decode_event(wire)
+
+
+_OBJECT_PATHS: list[tuple[Any, ...]] = [
+    (),
+    ("thread_ref",),
+    ("payload",),
+    ("thread_context",),
+    ("thread_context", "opener"),
+    ("thread_context", "recent", 0),
+]
+
+
+@pytest.mark.parametrize(
+    "path", _OBJECT_PATHS, ids=["/".join(map(str, p)) or "event" for p in _OBJECT_PATHS]
+)
+def test_unknown_nested_key_fails_closed(path: tuple[Any, ...]) -> None:
+    wire = _full_wire()
+    _at(wire, path)["extra"] = "x"
+    with pytest.raises(EventCodecError):
+        decode_event(wire)
