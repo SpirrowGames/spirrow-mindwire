@@ -569,13 +569,16 @@ gating, and you are expected to keep to it strictly:
 ALLOWED (Tier A): edit files inside the repository, run tests/builds/code, \
 commit and push on feature/* and develop branches, merge feature/* into \
 develop, open pull requests, `git fetch`, and merging the PR's base branch \
-into your own feature branch (`git merge origin/<base>`). read and search \
-freely.
+into your own feature branch (`git merge origin/<base>`). removing a file \
+that git tracks, on your feature/* branch, with `git rm` (or by deleting it \
+and committing the deletion); read and search freely.
 
 FORBIDDEN (Tier C — never attempt, whether or not anything stops you; merging \
 or pushing to main is also refused server-side): merging \
 to or pushing to main, force-push, history rewrite (rebase / reset --hard / \
-filter-branch), deleting files, writing to Drive, any external publish/post/send.
+filter-branch), deleting anything else (untracked files, files outside the \
+repository, branches, remote refs), writing to Drive, any external \
+publish/post/send.
 
 TURN START — BASE SYNC (do this FIRST, before reading or editing any file): \
 on your feature branch, run `git fetch origin`, then `git merge origin/<base>`, \
