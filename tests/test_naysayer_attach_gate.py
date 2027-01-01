@@ -6,7 +6,7 @@ import json
 
 from spirrow_mindwire.lexora.client import ChatMessage
 from spirrow_mindwire.naysayer import attach as at
-from spirrow_mindwire.naysayer.attach_gate import attach_stage
+from spirrow_mindwire.naysayer.attach_gate import AttachSettings, attach_stage, driver_stage
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
 from spirrow_mindwire.naysayer.principles import build_preamble
 from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
@@ -83,3 +83,25 @@ def test_footer_line() -> None:
     line = out.record.footer()
     assert line.startswith("<!-- attach: enabled=no · attached=no · reason=disabled")
     assert line.endswith("-->")
+
+
+def test_driver_stage_without_gatherer_falls_back() -> None:
+    base = _base()
+    out = driver_stage(AttachSettings(enabled=True), base, pr="o/r#1", head="abc")
+    assert out.messages == base
+    assert out.record.reason == "gather_failed"
+    off = driver_stage(AttachSettings(), base, pr="o/r#1", head="abc")
+    assert off.messages == base
+    assert off.record.reason == "disabled"
+
+
+def test_driver_stage_gatherer_raises() -> None:
+    def boom(_pr: str, _head: str) -> at.Gathered | None:
+        raise RuntimeError("no copy")
+
+    base = _base()
+    out = driver_stage(AttachSettings(True, boom), base, pr="o/r#1", head="abc")
+    assert out.messages == base
+    assert out.record.reason == "gather_failed"
+    ok = driver_stage(AttachSettings(True, lambda _p, _h: _gathered()), base, pr="p", head="h")
+    assert ok.record.reason == "attached"

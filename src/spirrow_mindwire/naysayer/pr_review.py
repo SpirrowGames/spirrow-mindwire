@@ -95,6 +95,7 @@ from ..lexora.hold import NaysayerBackendHeld, classify_lexora_failure, is_trans
 from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
+from .attach_gate import AttachRecord, AttachSettings, driver_stage
 from .conditions_check import ConditionsOutcome, ConditionsResolver, DesignConditionsCheck
 from .final_check import OUTCOME_APPROVE as FC_OUTCOME_APPROVE
 from .final_check import R_CHANGED_AFTER_APPROVE as FC_R_CHANGED_AFTER_APPROVE
@@ -2903,7 +2904,12 @@ class NaysayerPrReviewDriver:
         syntax_client: SyntaxUnitsClient | None = None,
         review_outbox: ReviewOutbox | None = None,
         final_check: bool = False,
+        attach: AttachSettings | None = None,
     ) -> None:
+        # T-naysayer-reads-the-repo-read-only PR 1: the pass-1 attachment stage. ``None`` is
+        # the switch off, which sends today's prompt unchanged.
+        self._attach = attach if attach is not None else AttachSettings()
+        self.last_attach_record: AttachRecord | None = None
         # T-pr-gate-cap-final-closure-check v2 §8: the post-cap final check. It acts only when
         # ``max_review_rounds > 0``, ``shadow`` is off and the outbox is wired
         # (:meth:`_final_check_active`); otherwise the cap escalation is exactly as before.
@@ -3222,6 +3228,7 @@ class NaysayerPrReviewDriver:
             trace_id=trace_id,
             conditions=conditions,
             widened_text=widened_text,
+            head_sha=diff_head,
         )
 
         if isinstance(pass1_result, BaseException):
@@ -3845,6 +3852,7 @@ class NaysayerPrReviewDriver:
         trace_id: str | None = None,
         conditions: DesignConditionsCheck | None = None,
         widened_text: str | None = None,
+        head_sha: str = "",
     ) -> tuple[Any, AdrPointerSelection, str]:
         """Execute pass 1 + pass 2 concurrently, return their (typed) outcomes.
 
@@ -3888,6 +3896,10 @@ class NaysayerPrReviewDriver:
             conditions=conditions,
             ignore_report=view.ignore_report,
         )
+        attach_out = driver_stage(self._attach, pass1_messages, pr=pr_slug, head=head_sha)
+        pass1_messages = attach_out.messages
+        self.last_attach_record = attach_out.record
+        logger.info("naysayer-attach trace=%s %s", trace_id, attach_out.record.to_json())
         pass2_messages = _build_pass2_messages(text, pr_slug)
         selected = self._widened.select_k() if widened_text is not None else None
         if widened_text is not None:

@@ -13,7 +13,7 @@ later slice of PR 1.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
@@ -22,10 +22,6 @@ from spirrow_mindwire.naysayer import attach as at
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
 from spirrow_mindwire.naysayer.principles import CODEX_TIER_PROMPT_CHAR_LIMIT, build_preamble
 from spirrow_mindwire.naysayer.repo_read import ReceivedRanges
-from spirrow_mindwire.naysayer.repo_read_verify import (
-    build_repo_read_preamble,
-    load_repo_read_rules,
-)
 
 AttachReason = Literal["disabled", "attached", "over_limit", "no_preamble", "gather_failed"]
 
@@ -66,6 +62,12 @@ def with_repo_read_rules(base: Sequence[ChatMessage]) -> list[ChatMessage]:
     Raises ``ValueError`` when the system message lacks the plain preamble or already carries
     the rules. Pinned by ``tests/test_naysayer_attach_gate.py::test_no_preamble_falls_back``.
     """
+    # Imported here: repo_read_verify imports pr_review, which imports this module.
+    from spirrow_mindwire.naysayer.repo_read_verify import (
+        build_repo_read_preamble,
+        load_repo_read_rules,
+    )
+
     plain = build_preamble()
     rules_text, _version = load_repo_read_rules()
     msgs = list(base)
@@ -132,3 +134,35 @@ def attach_stage(
         res.messages,
         AttachRecord(pr, head, True, True, "attached", len(res.attachments), res.chars),
     )
+
+
+Gatherer = Callable[[str, str], "at.Gathered | None"]
+
+
+@dataclass(frozen=True)
+class AttachSettings:
+    """What the PR-gate driver needs: the switch and how to gather spans for ``(pr, head)``.
+
+    ``gatherer`` is ``None`` until the read-only copy of the PR head is wired; with the switch
+    on and no gatherer, every review falls back with ``reason=gather_failed``
+    (``tests/test_naysayer_attach_gate.py::test_driver_stage_without_gatherer_falls_back``).
+    """
+
+    enabled: bool = False
+    gatherer: Gatherer | None = None
+
+
+def driver_stage(
+    settings: AttachSettings, base: Sequence[ChatMessage], *, pr: str, head: str
+) -> AttachOutcome:
+    """:func:`attach_stage` as the driver calls it; a gatherer that raises counts as failed.
+
+    Pinned by ``tests/test_naysayer_attach_gate.py::test_driver_stage_gatherer_raises``.
+    """
+    gathered: at.Gathered | None = None
+    if settings.enabled and settings.gatherer is not None:
+        try:
+            gathered = settings.gatherer(pr, head)
+        except Exception:  # fail-open to today's prompt: gathering never gates the review
+            gathered = None
+    return attach_stage(base, enabled=settings.enabled, pr=pr, head=head, gathered=gathered)
