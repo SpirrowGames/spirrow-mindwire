@@ -1,0 +1,44 @@
+{
+  "provenance": {
+    "source": "spirrow-mindwire/T-conductor-pushes-ownership-evidence B7 (Bohr msg-15205 advisory 3, msg-15208; Einstein go msg-15211 / msg-15858)",
+    "note": "Canonical examples of magickit GET /v1/ownership/projects (spirrow-magickit/T-ownership-projects-route). mindwire owns these; magickit replaces its provisional fixture with a copy and records the mindwire commit it copied. canonical_commit stays null here.",
+    "canonical_commit": null
+  },
+  "valid": [
+    {
+      "name": "the projects C1 counts, including two that are in no loop's sweep.json",
+      "status": 200,
+      "body": {
+        "projects": ["spirrow-mindwire", "spirrow-magickit", "spirrow-playproof", "spirrow-codepyxis", "latchkey"],
+        "read_at": "2027-01-01T14:15:26.123456Z"
+      },
+      "projects": ["spirrow-mindwire", "spirrow-magickit", "spirrow-playproof", "spirrow-codepyxis", "latchkey"]
+    },
+    {
+      "name": "an authoritative empty list: no projects, not a failure",
+      "status": 200,
+      "body": {"projects": [], "read_at": "2027-01-01T14:15:26Z"},
+      "projects": []
+    },
+    {
+      "name": "one fractional digit",
+      "status": 200,
+      "body": {"projects": ["spirrow-mindwire"], "read_at": "2027-01-01T14:15:26.1Z"},
+      "projects": ["spirrow-mindwire"]
+    }
+  ],
+  "invalid": [
+    {"name": "a valid array with one invalid element", "status": 200, "body": {"projects": ["spirrow-mindwire", "bad project"], "read_at": "2027-01-01T14:15:26Z"}},
+    {"name": "a non-string element", "status": 200, "body": {"projects": ["spirrow-mindwire", 7], "read_at": "2027-01-01T14:15:26Z"}},
+    {"name": "a dot-dot element", "status": 200, "body": {"projects": [".."], "read_at": "2027-01-01T14:15:26Z"}},
+    {"name": "a duplicate element", "status": 200, "body": {"projects": ["a", "a"], "read_at": "2027-01-01T14:15:26Z"}},
+    {"name": "projects is not a list", "status": 200, "body": {"projects": "spirrow-mindwire", "read_at": "2027-01-01T14:15:26Z"}},
+    {"name": "projects is missing", "status": 200, "body": {"read_at": "2027-01-01T14:15:26Z"}},
+    {"name": "read_at has seven fractional digits", "status": 200, "body": {"projects": ["a"], "read_at": "2027-01-01T14:15:26.1234567Z"}},
+    {"name": "read_at has an impossible date and time", "status": 200, "body": {"projects": [], "read_at": "2027-02-30T25:61:00Z"}},
+    {"name": "read_at has an offset, not Z", "status": 200, "body": {"projects": ["a"], "read_at": "2027-01-01T14:15:26+00:00"}},
+    {"name": "the 503 the route answers a failed read with", "status": 503, "body": {"detail": "projects_unavailable"}},
+    {"name": "no response", "status": null, "body": null},
+    {"name": "the body is not an object", "status": 200, "body": ["a"]}
+  ]
+}
