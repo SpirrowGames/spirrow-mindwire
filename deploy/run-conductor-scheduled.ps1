@@ -10233,11 +10233,14 @@ try {
     # START, failed attempts included. After the candidate loop, so its bound never counts against
     # the pre-loop launch budget. Does nothing when MINDWIRE_DECISION_DASHBOARD_URL is blank. Never
     # throws; see deploy/lib/OwnershipPush.ps1.
+    # B7: off unless this loop's sweep.json sets ownership_push.enabled (one writer, main's); the
+    # CLI reads its project list from magickit's GET /v1/ownership/projects, not from sweep.json.
     $null = Invoke-OwnershipPushTick -StatePath $ownershipPushStatePath `
         -NowUtc ((Get-Date).ToUniversalTime()) -DashboardUrl "$env:MINDWIRE_DECISION_DASHBOARD_URL" `
+        -Enabled (Test-OwnershipPushEnabled -SweepConfigPath $sweepConfigPath) `
         -TimeoutSeconds $OwnershipPushTimeoutSeconds -Interval $OwnershipPushInterval `
         -Invoke { param($t) Invoke-BoundedUvProbe -Label 'ownership-push' -TimeoutSeconds $t `
-                    -Arguments @('-m', 'spirrow_mindwire.cli', 'ownership-push', '--sweep-config', $sweepConfigPath) }
+                    -Arguments @('-m', 'spirrow_mindwire.cli', 'ownership-push') }
 
     # T-decision-request-composer S4 (D-32). Poll for threads currently parked on a human
     # decision, once per distinct project, and aggregate. Same order as the sweep candidate list
