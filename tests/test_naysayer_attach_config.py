@@ -52,3 +52,34 @@ def test_malformed_switch_is_refused(tmp_path: Path, body: str) -> None:
     cfg.write_text(f"[naysayer_gating.attach]\n{body}\n", encoding="utf-8")
     with pytest.raises(ValidationError):
         load_settings(cfg)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_attach_settings_follow_the_loaded_switch(tmp_path: Path, enabled: bool) -> None:
+    from spirrow_mindwire.naysayer.attach_gate import attach_settings_from
+
+    cfg = tmp_path / "mindwire.toml"
+    cfg.write_text(
+        f"[naysayer_gating.attach]\nenabled = {'true' if enabled else 'false'}\n", encoding="utf-8"
+    )
+    s = load_settings(cfg)
+    a = attach_settings_from(s)
+    assert a.enabled is enabled
+    assert a.reviews_path == s.paths.data_dir / "state" / "attach-reviews.jsonl"
+    assert a.gatherer is None
+
+
+def test_composition_root_threads_attach_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spirrow_mindwire.loop_runner import build_pr_review_driver
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    seen: dict[str, object] = {}
+
+    def fake_driver(**kwargs: object) -> object:
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("spirrow_mindwire.loop_runner.NaysayerPrReviewDriver", fake_driver)
+    wanted = AttachSettings(enabled=True, reviews_path=Path("x.jsonl"))
+    build_pr_review_driver(NaysayerGatingConfig(), attach=wanted)
+    assert seen["attach"] is wanted

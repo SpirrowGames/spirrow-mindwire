@@ -59,6 +59,7 @@ from spirrow_mindwire.conductor.roster import RoleResolutionError, derive_identi
 from spirrow_mindwire.config import load_settings
 from spirrow_mindwire.design_conditions import build_policy as build_design_conditions_policy
 from spirrow_mindwire.magickit.client import StreamableHttpChatroomMcp
+from spirrow_mindwire.naysayer.attach_gate import attach_settings_from
 from spirrow_mindwire.naysayer.pr_review import NaysayerPrReviewDriver
 from spirrow_mindwire.orchestrator import PrReviewOrchestrator
 from spirrow_mindwire.repo_projects import load_repo_project_map
@@ -102,7 +103,8 @@ async def main() -> None:
 
     mcp = StreamableHttpChatroomMcp()  # MINDWIRE_MAGICKIT_MCP_URL or package default
     # The driver resolves Lexora + the spirrowgames-ops GitHub token from env.
-    driver = NaysayerPrReviewDriver()
+    # The hand-run gate loads the attach switch and counting file the same way as the conductor.
+    driver = NaysayerPrReviewDriver(attach=attach_settings_from(settings))
     # Conditional proceed (T-naysayer-conditional-proceed-on-small-fixmin): the hand-run gate
     # checks design conditions exactly as the conductor's does, from the same settings.
     design_conditions = build_design_conditions_policy(

@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.lexora.client import ChatMessage
 from spirrow_mindwire.naysayer import attach as at
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
@@ -161,6 +162,24 @@ class AttachSettings:
     #: Where the counting record goes (``<data_dir>/state/attach-reviews.jsonl``); ``None``
     #: writes no counting record.
     reviews_path: Path | None = None
+
+
+def attach_reviews_path(settings: MindwireSettings) -> Path:
+    """``<data_dir>/state/attach-reviews.jsonl``, the counting record (msg-15851 item 2)."""
+    return settings.paths.data_dir / "state" / ATTACH_REVIEWS_FILENAME
+
+
+def attach_settings_from(settings: MindwireSettings) -> AttachSettings:
+    """What every PR-gate driver is built with: the switch as loaded, and the counting file.
+
+    The gatherer stays ``None`` until the bare-repository gatherer lands (PR 1b), so with the
+    switch on every review falls back with ``reason=gather_failed``. Pinned by
+    ``tests/test_naysayer_attach_config.py::test_attach_settings_follow_the_loaded_switch``.
+    """
+    return AttachSettings(
+        enabled=settings.naysayer_gating.attach.enabled,
+        reviews_path=attach_reviews_path(settings),
+    )
 
 
 def driver_stage(

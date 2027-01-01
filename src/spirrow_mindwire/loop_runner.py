@@ -200,6 +200,7 @@ from .magickit.client import McpToolCaller, StreamableHttpChatroomMcp
 from .magickit.gateway import MagickitChatroomGateway
 from .magickit.ledger_notes import JOURNAL_DIR_NAME, LedgerJournal
 from .magickit.watcher import ChatroomWatcher, WatchSpec
+from .naysayer.attach_gate import AttachSettings, attach_settings_from
 from .naysayer.pr_review import NaysayerPrReviewDriver
 from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
@@ -824,6 +825,7 @@ def build_pr_review_driver(
     gating: NaysayerGatingConfig | None = None,
     *,
     outbox_path: Path | None = None,
+    attach: AttachSettings | None = None,
 ) -> NaysayerPrReviewDriver:
     """The Tier B develop→main PR-review driver (Lexora one-shot + GitHub T22, env-resolved).
 
@@ -832,6 +834,8 @@ def build_pr_review_driver(
     ``outbox_path`` wires the review outbox; ``None`` records nothing. The outbox's durable root
     is the grandparent of ``outbox_path`` — the data dir in :func:`review_outbox_path`'s layout,
     which must already exist; the ``pr-gate`` directory below it is created and synced.
+    ``attach`` is the code-attachment switch and counting file
+    (:func:`~.naysayer.attach_gate.attach_settings_from`); ``None`` leaves it off.
     """
     g = gating or NaysayerGatingConfig()
     outbox = (
@@ -847,6 +851,7 @@ def build_pr_review_driver(
         review_login=g.review_login,
         shadow=g.shadow,
         final_check=g.final_check,
+        attach=attach,
     )
     # The driver owns its default output budget; pass one only when the deployment sets it.
     if g.review_max_tokens is None:
@@ -1243,7 +1248,9 @@ def build_loop(
     )
     if pr_review_driver is None:
         pr_review_driver = build_pr_review_driver(
-            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+            settings.naysayer_gating,
+            outbox_path=review_outbox_path(settings),
+            attach=attach_settings_from(settings),
         )
 
     watches = build_watches(cfg)
@@ -1523,7 +1530,9 @@ def build_conductor(
     )
     if pr_review_driver is None:
         pr_review_driver = build_pr_review_driver(
-            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+            settings.naysayer_gating,
+            outbox_path=review_outbox_path(settings),
+            attach=attach_settings_from(settings),
         )
     # PR-gate (PR-2b-2): the conductor fires the Tier B independent naysayer review synchronously on
     # a ``NEXT: pr-review <ref>`` via this orchestrator (the same one build_loop wires for the
