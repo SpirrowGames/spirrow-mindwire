@@ -48,14 +48,13 @@ def test_forbidden_keeps_the_residual_deletion_ban_and_the_other_items() -> None
     assert _norm(_FORBID_PHRASE) in section
     assert "deleting files," not in section
     for item in (
-        "pushing to main",
-        "force-push",
-        "history rewrite",
-        "rebase",
-        "writing to Drive",
-        "external publish",
+        "merging to or pushing to main,",
+        "force-push,",
+        "history rewrite (rebase / reset --hard / filter-branch),",
+        "writing to Drive,",
+        "any external publish/post/send.",
     ):
-        assert item in section, item
+        assert _norm(item) in section, item
 
 
 def test_rendered_prompt_carries_both_clause_and_phrase() -> None:
