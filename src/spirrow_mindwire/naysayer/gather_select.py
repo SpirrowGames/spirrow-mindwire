@@ -355,7 +355,6 @@ def select_spans(
             if any(s <= ln <= e for s, e in changed.get(path, ())):
                 continue
             hits.setdefault(path, []).append(_window(ln))
-    still_in_time()
     reqs = [
         at.SpanRequest(source_id, p, s, e, at.Priority.CHANGED_UNIT)
         for p, rs in changed.items()
@@ -366,4 +365,8 @@ def select_spans(
         for p, rs in hits.items()
         for s, e in _merge(rs)
     ]
+    # Last reading of the clock, after the caller ranges are merged: nothing that runs after
+    # it can cross the budget (tests/test_naysayer_gather_select.py::
+    # test_deadline_crossed_while_merging_caller_ranges_is_a_gather_error).
+    still_in_time()
     return reqs

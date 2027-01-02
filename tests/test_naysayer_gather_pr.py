@@ -168,4 +168,57 @@ def test_descendant_holding_the_pipe_does_not_hang_cleanup() -> None:
     t0 = time.monotonic()
     out = run_bounded([sys.executable, "-c", prog], os.environ, 1.0)
     assert out.returncode == GIT_TIMEOUT_EXIT
-    assert time.monotonic() - t0 < 1.0 + 3 * CLEANUP_S + 5
+    assert time.monotonic() - t0 < 1.0 + CLEANUP_S + 5
+
+
+def test_surviving_writer_is_not_captured_after_return() -> None:
+    # PR round 3 Obj-1: a descendant that escapes the kill and keeps writing the inherited
+    # stdout is not captured after the timeout, and the reader threads stop within the bound.
+    import sys
+    import threading
+    import time
+
+    from spirrow_mindwire.naysayer.repo_read import CLEANUP_S, GIT_TIMEOUT_EXIT, run_bounded
+
+    child = (
+        "import sys, time\n"
+        "end = time.time() + 20\n"
+        "while time.time() < end:\n"
+        "    sys.stdout.buffer.write(b'y' * 4096); sys.stdout.flush()\n"
+    )
+    prog = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+        "time.sleep(30)\n"
+    )
+    before = threading.active_count()
+    t0 = time.monotonic()
+    out = run_bounded([sys.executable, "-c", prog], os.environ, 1.0)
+    assert out.returncode == GIT_TIMEOUT_EXIT
+    assert out.stdout == b""
+    assert time.monotonic() - t0 < 1.0 + CLEANUP_S + 5
+    # The readers were cancelled, not left draining the writer: none outlives the call.
+    assert threading.active_count() <= before
+
+
+def test_read_failure_after_partial_output_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    # PR round 3 Obj-2: a read error after a partial capture is not EOF; even though the
+    # child exits 0, the call reports GIT_CAPTURE_FAILED_EXIT with no output.
+    import sys
+
+    from spirrow_mindwire.naysayer import repo_read as rr
+
+    def broken(_f: object) -> object:
+        calls = iter([b"partial"])
+
+        def poll() -> bytes | None:
+            for c in calls:
+                return c
+            raise OSError("read failed")
+
+        return poll
+
+    monkeypatch.setattr(rr, "_pipe_poller", broken)
+    out = rr.run_bounded([sys.executable, "-c", "print('x' * 10)"], os.environ, 30.0)
+    assert out.returncode == rr.GIT_CAPTURE_FAILED_EXIT
+    assert out.stdout == b""

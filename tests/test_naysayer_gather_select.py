@@ -308,3 +308,38 @@ def test_final_search_crossing_the_deadline_is_a_gather_error(tmp_path: Path) ->
             clock=clock,
         )
     assert timeouts == [5.0]  # the grep itself got only the remaining time
+
+
+def test_deadline_crossed_while_merging_caller_ranges_is_a_gather_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR round 3 Obj-3: the clock is read again after the caller ranges are merged, so a
+    # budget crossed during that final processing is still a GatherError.
+    repo = Repo(tmp_path / "r")
+    base = repo.commit({"m.py": "def f():\n    return 1\n", "u.py": "f()\n"})
+    head = repo.commit({"m.py": "def f():\n    return 2\n"})
+    diff = _git(repo.root, "diff", base, head)
+    git_dir = repo.root / ".git"
+    reader = RepoReader([RepoSource("head", git_dir, head)])
+    now = [0.0]
+    real_merge = gs._merge
+    merged_callers = []
+
+    def slow_merge(ranges: object) -> list[tuple[int, int]]:
+        out = real_merge(ranges)  # type: ignore[arg-type]
+        now[0] += 10.0  # every merge "takes" 10 s; only the caller merges run after `started`
+        merged_callers.append(out)
+        return out
+
+    monkeypatch.setattr(gs, "_merge", slow_merge)
+    with pytest.raises(gs.GatherError, match="time budget"):
+        gs.select_spans(
+            diff,
+            sha=head,
+            read_lines=lambda p: reader.pinned_lines("head", p),
+            run=git_runner(git_dir),
+            eligible=lambda _p: True,
+            max_seconds=5.0,
+            clock=lambda: now[0],
+        )
+    assert merged_callers  # the failure came from the final caller-range processing
