@@ -245,8 +245,6 @@ def evaluate(
     state = prior if prior is not None and prior.activation == activation else None
     if state is None:
         state = NoticeState(activation=activation)
-    if state.crossed_at is not None:
-        return state
     deadline = activation + DEADLINE
     candidates: list[tuple[datetime, str]] = []
     if now >= deadline:
