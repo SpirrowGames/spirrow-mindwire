@@ -404,11 +404,8 @@ def test_missing_ledger_is_empty_report(tmp_path: Path) -> None:
 
 
 def test_cli_continue_report_reads_the_configured_ledger(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # A host-level MINDWIRE_PATHS__DATA_DIR overrides the config's data_dir; isolate from it so
-    # the test reads the ledger it wrote, not the host's.
-    monkeypatch.delenv("MINDWIRE_PATHS__DATA_DIR", raising=False)
     data = tmp_path / "data"
     config = tmp_path / "mindwire.toml"
     config.write_text(
