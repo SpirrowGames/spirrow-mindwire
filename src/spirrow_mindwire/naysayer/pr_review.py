@@ -128,6 +128,7 @@ from .gate_input.capacity import (
     require_within_capacity,
 )
 from .gate_input.syntax_client import SyntaxUnitsClient
+from .gather_pr import GatherInput
 from .interdiff import Interdiff, build_interdiff, special_changes
 from .n3_routing import (
     N3Request,
@@ -3233,6 +3234,8 @@ class NaysayerPrReviewDriver:
             widened_text=widened_text,
             head_sha=diff_head,
             attach_sink=attach_sink,
+            # The FULL PR diff, before any shortening, with the same ignore rules (msg-15918).
+            attach_input=GatherInput(diff, lambda p: rules.match(p) is None),
         )
 
         if isinstance(pass1_result, BaseException):
@@ -3885,6 +3888,7 @@ class NaysayerPrReviewDriver:
         widened_text: str | None = None,
         head_sha: str = "",
         attach_sink: list[AttachRecord] | None = None,
+        attach_input: GatherInput | None = None,
     ) -> tuple[Any, AdrPointerSelection, str]:
         """Execute pass 1 + pass 2 concurrently, return their (typed) outcomes.
 
@@ -3928,7 +3932,16 @@ class NaysayerPrReviewDriver:
             conditions=conditions,
             ignore_report=view.ignore_report,
         )
-        attach_out = driver_stage(self._attach, pass1_messages, pr=pr_slug, head=head_sha)
+        # Gathering clones, fetches and greps: off the event loop so other reviews keep going
+        # (tests/test_pr_review_driver.py::test_slow_gatherer_does_not_block_the_event_loop).
+        attach_out = await asyncio.to_thread(
+            driver_stage,
+            self._attach,
+            pass1_messages,
+            pr=pr_slug,
+            head=head_sha,
+            inp=attach_input,
+        )
         pass1_messages = attach_out.messages
         if attach_sink is not None:
             attach_sink.append(attach_out.record)

@@ -24,6 +24,7 @@ from spirrow_mindwire.config import MindwireSettings
 from spirrow_mindwire.lexora.client import ChatMessage
 from spirrow_mindwire.naysayer import attach as at
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
+from spirrow_mindwire.naysayer.gather_pr import GatherInput, make_pr_gatherer
 from spirrow_mindwire.naysayer.principles import CODEX_TIER_PROMPT_CHAR_LIMIT, build_preamble
 from spirrow_mindwire.naysayer.repo_read import ReceivedRanges
 
@@ -153,15 +154,15 @@ def attach_stage(
     )
 
 
-Gatherer = Callable[[str, str], "at.Gathered | None"]
+Gatherer = Callable[[str, str, GatherInput], "at.Gathered | None"]
 
 
 @dataclass(frozen=True)
 class AttachSettings:
     """What the PR-gate driver needs: the switch and how to gather spans for ``(pr, head)``.
 
-    ``gatherer`` is ``None`` until the read-only copy of the PR head is wired; with the switch
-    on and no gatherer, every review falls back with ``reason=gather_failed``
+    ``gatherer`` is called as ``(pr, head, GatherInput)``; with the switch on and no gatherer,
+    every review falls back with ``reason=gather_failed``
     (``tests/test_naysayer_attach_gate.py::test_driver_stage_without_gatherer_falls_back``).
     """
 
@@ -178,29 +179,39 @@ def attach_reviews_path(settings: MindwireSettings) -> Path:
 
 
 def attach_settings_from(settings: MindwireSettings) -> AttachSettings:
-    """What every PR-gate driver is built with: the switch as loaded, and the counting file.
+    """What every PR-gate driver is built with: the switch, the bare-repository gatherer, the file.
 
-    The gatherer stays ``None`` until the bare-repository gatherer lands (PR 1b), so with the
-    switch on every review falls back with ``reason=gather_failed``. Pinned by
+    Both entry points (``loop_runner.py`` and ``scripts/naysayer_review.py``) call this, so the
+    gatherer under ``<data_dir>/repo-read/`` is the same for both; it only runs when the switch
+    is on. Pinned by
     ``tests/test_naysayer_attach_config.py::test_attach_settings_follow_the_loaded_switch``.
     """
     return AttachSettings(
         enabled=settings.naysayer_gating.attach.enabled,
+        gatherer=make_pr_gatherer(settings.paths.data_dir),
         reviews_path=attach_reviews_path(settings),
     )
 
 
 def driver_stage(
-    settings: AttachSettings, base: Sequence[ChatMessage], *, pr: str, head: str
+    settings: AttachSettings,
+    base: Sequence[ChatMessage],
+    *,
+    pr: str,
+    head: str,
+    inp: GatherInput | None = None,
 ) -> AttachOutcome:
     """:func:`attach_stage` as the driver calls it; a gatherer that raises counts as failed.
 
-    Pinned by ``tests/test_naysayer_attach_gate.py::test_driver_stage_gatherer_raises``.
+    With no ``inp`` (no diff handed over) the gatherer is not called and the review records
+    ``gather_failed``. Pinned by
+    ``tests/test_naysayer_attach_gate.py::test_driver_stage_gatherer_raises`` and
+    ``tests/test_naysayer_attach_gate.py::test_driver_stage_without_input_falls_back``.
     """
     gathered: at.Gathered | None = None
-    if settings.enabled and settings.gatherer is not None:
+    if settings.enabled and settings.gatherer is not None and inp is not None:
         try:
-            gathered = settings.gatherer(pr, head)
+            gathered = settings.gatherer(pr, head, inp)
         except Exception as exc:  # fail-open to today's prompt: gathering never gates the review
             logger.warning(
                 "naysayer-attach gatherer raised: pr=%s head=%s error=%s",

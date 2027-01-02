@@ -66,7 +66,7 @@ def test_attach_settings_follow_the_loaded_switch(tmp_path: Path, enabled: bool)
     a = attach_settings_from(s)
     assert a.enabled is enabled
     assert a.reviews_path == s.paths.data_dir / "state" / "attach-reviews.jsonl"
-    assert a.gatherer is None
+    assert a.gatherer is not None  # the bare-repository gatherer (PR 1b)
 
 
 def test_composition_root_threads_attach_settings(monkeypatch: pytest.MonkeyPatch) -> None:

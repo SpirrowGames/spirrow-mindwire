@@ -5626,9 +5626,11 @@ async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
     from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
 
     asked: list[tuple[str, str]] = []
+    diffs: list[str] = []
 
-    def gather(pr_slug: str, head: str) -> Any:
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
         asked.append((pr_slug, head))
+        diffs.append(inp.diff)
         return _one_span()
 
     path = tmp_path / "state" / "attach-reviews.jsonl"
@@ -5643,6 +5645,7 @@ async def test_driver_sends_gathered_code_to_pass1_only(tmp_path: Path) -> None:
     )
     outcome = await driver.review(_pr(), post_critique=post)
     assert asked == [(_pr().slug, outcome.head_sha)]
+    assert diffs and diffs[0].startswith("diff --git")  # the raw PR diff, not the prompt view
     rules, _v = load_repo_read_rules()
     # Each request is told apart by its own pass-specific budget, never by the attachment:
     # the ADR-pointer pass is the one sent with _ADR_POINTER_MAX_TOKENS (PR #805 round 2).
@@ -5696,7 +5699,7 @@ async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) 
     pr_a = PrRef("spirrowgames", "spirrow-mindwire", 42)
     pr_b = PrRef("spirrowgames", "spirrow-mindwire", 43)
 
-    def gather(pr_slug: str, _head: str) -> Any:
+    def gather(pr_slug: str, _head: str, _inp: Any) -> Any:
         # Review A (PR 42) gathers and succeeds; review B (PR 43) fails and lets both proceed.
         if pr_slug == pr_a.slug:
             return _one_span()
@@ -5727,3 +5730,141 @@ async def test_overlapping_reviews_keep_their_own_attach_record(tmp_path: Path) 
     assert rows[pr_a.number]["attached"] is True
     assert rows[pr_b.number]["reason"] == "gather_failed"
     assert rows[pr_b.number]["attached"] is False
+
+
+@pytest.mark.anyio
+async def test_gatherer_receives_the_exact_full_pr_diff(tmp_path: Path) -> None:
+    # PR round 1 Obj-7: the gatherer gets the fetched PR diff itself, byte for byte, even when
+    # the prompt view is cut down, together with the ignore-rule predicate.
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    got: list[Any] = []
+
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
+        got.append(inp)
+        return _one_span()
+
+    github = _routed_github()
+    body = "".join(f"+line {i} {'x' * 60}\n" for i in range(6000))
+    full = (
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        f"@@ -0,0 +1,6000 @@\n{body}"
+    )
+    github._diff = full
+    lexora = _FakeLexora()
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=github,
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(
+            enabled=True, gatherer=gather, reviews_path=tmp_path / "attach.jsonl"
+        ),
+    )
+    await driver.review(_pr(), post_critique=post)
+    (inp,) = got
+    assert inp.diff == full
+    prompt = "\n".join(m.content for c in lexora.calls for m in c[1])
+    assert full not in prompt  # the prompt carried a shortened view, the gatherer did not
+    assert inp.eligible("src/app.py") is True
+
+
+@pytest.mark.anyio
+async def test_later_round_gatherer_gets_the_full_diff_and_the_ignore_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR round 2 Obj-5: on a delta round the gatherer still gets the whole PR diff (not the
+    # interdiff the prompt reviews), and its predicate is the head's .naysayer-ignore.
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+    from spirrow_mindwire.naysayer.pr_review import PrRoundContext
+
+    got: list[Any] = []
+
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
+        got.append(inp)
+        return _one_span()
+
+    github = _routed_github(paths=("src/app.py", "data/big.csv"))
+
+    async def fetch_file_bytes_at(owner: str, repo: str, *, path: str, ref: str) -> bytes | None:
+        return b"data/**  # unchecked\n" if path == ".naysayer-ignore" else None
+
+    github.fetch_file_bytes_at = fetch_file_bytes_at  # type: ignore[attr-defined]
+    full = (
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        "@@ -0,0 +1,2 @@\n+FULL_ONLY_LINE\n+second\n"
+        "diff --git a/data/big.csv b/data/big.csv\n--- a/data/big.csv\n+++ b/data/big.csv\n"
+        "@@ -0,0 +1 @@\n+a,b\n"
+    )
+    delta = (
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        "@@ -1,1 +1,1 @@\n-old\n+DELTA_ONLY_LINE\n"
+    )
+    github._diff = full
+
+    async def delta_round(self: Any, *a: Any, **kw: Any) -> PrRoundContext:
+        return PrRoundContext(
+            2, "delta", prev_sha="8" * 40, delta=delta, prior_review="c\n\nVERDICT: APPROVE"
+        )
+
+    monkeypatch.setattr(NaysayerPrReviewDriver, "_round_context", delta_round)
+    lexora = _FakeLexora()
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=github,
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(
+            enabled=True, gatherer=gather, reviews_path=tmp_path / "attach.jsonl"
+        ),
+    )
+    await driver.review(_pr(), post_critique=post)
+    (inp,) = got
+    prompt = "\n".join(m.content for c in lexora.calls for m in c[1])
+    assert "DELTA_ONLY_LINE" in prompt  # the round really was a delta round
+    assert inp.diff == full  # ... and the gatherer still got the whole PR diff
+    assert "DELTA_ONLY_LINE" not in inp.diff
+    assert inp.eligible("src/app.py") is True
+    assert inp.eligible("data/big.csv") is False
+
+
+@pytest.mark.anyio
+async def test_slow_gatherer_does_not_block_the_event_loop(tmp_path: Path) -> None:
+    # PR round 1 Obj-4: a slow (blocking) gatherer runs off the event loop.
+    import time
+
+    import anyio
+
+    from spirrow_mindwire.naysayer.attach_gate import AttachSettings
+
+    def gather(pr_slug: str, head: str, inp: Any) -> Any:
+        time.sleep(0.6)
+        return _one_span()
+
+    ticks = 0
+    done = False
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done:
+            ticks += 1
+            await anyio.sleep(0.02)
+
+    lexora = _FakeLexora()
+    _posted, post = _capture()
+    driver = NaysayerPrReviewDriver(
+        lexora=lexora,
+        github=_routed_github(),
+        turn_rows=_rows_for(["codex", "codex"]),
+        sleep=_no_sleep,
+        attach=AttachSettings(
+            enabled=True, gatherer=gather, reviews_path=tmp_path / "attach.jsonl"
+        ),
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(ticker)
+        await driver.review(_pr(), post_critique=post)
+        done = True
+    assert ticks >= 10  # the loop kept running while the gatherer slept

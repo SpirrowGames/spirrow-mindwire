@@ -20,6 +20,7 @@ from spirrow_mindwire.naysayer.attach_gate import (
     driver_stage,
 )
 from spirrow_mindwire.naysayer.gate_input.capacity import flatten_for_lexora
+from spirrow_mindwire.naysayer.gather_pr import GatherInput
 from spirrow_mindwire.naysayer.principles import build_preamble
 from spirrow_mindwire.naysayer.repo_read_verify import load_repo_read_rules
 
@@ -107,24 +108,41 @@ def test_driver_stage_without_gatherer_falls_back() -> None:
     assert off.record.reason == "disabled"
 
 
+_INP = GatherInput("", lambda _p: True)
+
+
+def test_driver_stage_without_input_falls_back() -> None:
+    called: list[str] = []
+
+    def gather(pr: str, _head: str, _inp: GatherInput) -> at.Gathered | None:
+        called.append(pr)
+        return _gathered()
+
+    out = driver_stage(AttachSettings(True, gather), _base(), pr="o/r#1", head="abc")
+    assert out.record.reason == "gather_failed"
+    assert called == []
+
+
 def test_driver_stage_gatherer_raises() -> None:
-    def boom(_pr: str, _head: str) -> at.Gathered | None:
+    def boom(_pr: str, _head: str, _inp: GatherInput) -> at.Gathered | None:
         raise RuntimeError("no copy")
 
     base = _base()
-    out = driver_stage(AttachSettings(True, boom), base, pr="o/r#1", head="abc")
+    out = driver_stage(AttachSettings(True, boom), base, pr="o/r#1", head="abc", inp=_INP)
     assert out.messages == base
     assert out.record.reason == "gather_failed"
-    ok = driver_stage(AttachSettings(True, lambda _p, _h: _gathered()), base, pr="p", head="h")
+    ok = driver_stage(
+        AttachSettings(True, lambda _p, _h, _i: _gathered()), base, pr="p", head="h", inp=_INP
+    )
     assert ok.record.reason == "attached"
 
 
 def test_driver_stage_gatherer_raises_logs_the_type(caplog: pytest.LogCaptureFixture) -> None:
-    def boom(_pr: str, _head: str) -> at.Gathered | None:
+    def boom(_pr: str, _head: str, _inp: GatherInput) -> at.Gathered | None:
         raise FileNotFoundError("secret/path")
 
     with caplog.at_level(logging.WARNING):
-        driver_stage(AttachSettings(True, boom), _base(), pr="o/r#1", head="abc")
+        driver_stage(AttachSettings(True, boom), _base(), pr="o/r#1", head="abc", inp=_INP)
     assert "gatherer raised: pr=o/r#1 head=abc error=FileNotFoundError" in caplog.text
     assert "secret/path" not in caplog.text
 
