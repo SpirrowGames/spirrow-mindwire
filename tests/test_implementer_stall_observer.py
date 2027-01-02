@@ -19,6 +19,7 @@ import asyncio
 import logging
 import sys
 import time
+import types
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -539,6 +540,27 @@ def test_stall_due_after_silence_with_nothing_pending() -> None:
     assert obs.last_event == "block"
 
 
+def test_last_event_keeps_tool_use() -> None:
+    """PR #810 Obj-1-2: a new tool_use block is reported as ``tool_use``, not ``block``."""
+    obs, clock = _observer()
+    _feed(obs, clock, [(1.0, AssistantMessage(content=[_tool("t1")], model="m", message_id="a"))])
+    assert obs.last_event == "tool_use"
+    # The last new block decides: text after the tool_use in the same message is a ``block``.
+    obs, clock = _observer()
+    msg = AssistantMessage(content=[_tool("t1"), TextBlock(text="x")], model="m", message_id="b")
+    _feed(obs, clock, [(1.0, msg)])
+    assert obs.last_event == "block"
+
+
+def test_last_event_tool_use_keeps_pre_pending_gap() -> None:
+    """The gap before a tool_use is still measured as a no-tool-pending gap."""
+    obs, clock = _observer()
+    _feed(obs, clock, [(SILENCE + 5, AssistantMessage(content=[_tool("t1")], model="m"))])
+    assert obs.max_silence_s == SILENCE + 5
+    assert obs.would_stop is True
+    assert obs.last_event == "tool_use"
+
+
 def test_stall_due_never_while_tool_pending() -> None:
     obs, clock = _observer()
     _feed(obs, clock, [(1.0, AssistantMessage(content=[_tool("t1")], model="m", message_id="a"))])
@@ -618,6 +640,7 @@ def _never_unconfirmed() -> NoReturn:
 @pytest.mark.anyio
 async def test_watchdog_stops_silent_turn() -> None:
     expired: list[int] = []
+    stalls: list[float] = []
 
     async def _hang() -> str:
         await asyncio.sleep(60)
@@ -635,10 +658,12 @@ async def test_watchdog_stops_silent_turn() -> None:
             on_expired=lambda: expired.append(1),
             stall_due=lambda: 601.0,
             poll_s=0.01,
+            on_stall=stalls.append,
         )
     assert time.monotonic() - started < 5
     assert info.value.silence_s == 601.0
     assert expired == [1]
+    assert stalls == [601.0]
 
 
 @pytest.mark.anyio
@@ -665,25 +690,43 @@ async def test_watchdog_prefers_finished_task() -> None:
 
 
 @pytest.mark.anyio
-async def test_watchdog_ceiling_wins_over_stall_at_deadline() -> None:
-    """Obj-10-1 (c): at the ceiling the stop is the timeout, decided once."""
+async def test_watchdog_ceiling_wins_over_stall_at_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Obj-10-1 (c) / PR #810 Obj-1-3: with a stall due at the ceiling, the stop is the timeout.
+
+    The adapter's clock is controlled: the task moves it to the deadline, so when the wait wakes
+    the deadline has passed whatever the real timer's precision, and a stall is due throughout.
+    """
     expired: list[int] = []
+    due_calls: list[int] = []
+    stalls: list[float] = []
+    clock = _Clock()
+    monkeypatch.setattr(impl, "time", types.SimpleNamespace(monotonic=clock))
 
     async def _hang() -> str:
+        clock.now = 1.0
         await asyncio.sleep(60)
         return "never"
+
+    def _due() -> float:
+        due_calls.append(1)
+        return 601.0
 
     with pytest.raises(SdkTurnTimeoutError) as info:
         await impl._run_bounded(
             _hang,
-            deadline=time.monotonic() + 0.05,
+            deadline=0.05,
             on_unconfirmed=_never_unconfirmed,
             on_expired=lambda: expired.append(1),
-            stall_due=lambda: None,
-            poll_s=1.0,
+            stall_due=_due,
+            poll_s=10.0,
+            on_stall=stalls.append,
         )
     assert not isinstance(info.value, impl.SdkTurnStalledError)
     assert expired == [1]
+    assert due_calls == []
+    assert stalls == []
 
 
 @pytest.mark.anyio
@@ -701,7 +744,7 @@ async def test_stall_stop_is_handled_as_turn_timeout(
     with caplog.at_level(logging.INFO), pytest.raises(impl.ImplementerSdkTurnTimeoutError):
         await _run(adapter)
     assert time.monotonic() - started < 5
-    assert "implementer.stall_stop silence_s=" in caplog.text
+    assert caplog.text.count("implementer.stall_stop silence_s=") == 1
     assert "last_event=start" in caplog.text
     assert "implementer.stall_watch_summary completed=false" in caplog.text
     session = next(iter(adapter._sessions.values()))
@@ -710,16 +753,20 @@ async def test_stall_stop_is_handled_as_turn_timeout(
 
 @pytest.mark.anyio
 async def test_stall_stop_unconfirmed_cancel_takes_exit_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A stall stop whose cancel is ignored goes to the same shutdown-unconfirmed hook (exit 7)."""
+    """A stall stop whose cancel is ignored goes to the same shutdown-unconfirmed hook (exit 7),
+    and the ``implementer.stall_stop`` line is written before that hook runs."""
     hooked: list[str] = []
+    stall_lines_at_hook: list[bool] = []
 
     class _ExitError(Exception):
         pass
 
     def _hook(what: str, _state: Any) -> Any:
         hooked.append(what)
+        # PR #810 Obj-1-1: the stall diagnostic is already written when the exit path runs.
+        stall_lines_at_hook.append("implementer.stall_stop silence_s=" in caplog.text)
         raise _ExitError
 
     real = StallObserver
@@ -743,8 +790,10 @@ async def test_stall_stop_unconfirmed_cancel_takes_exit_path(
         turn_timeout_seconds=20.0,
         on_shutdown_unconfirmed=_hook,
     )
-    with pytest.raises(impl.ImplementerSdkDeliveryError):
+    with caplog.at_level(logging.INFO), pytest.raises(impl.ImplementerSdkDeliveryError):
         await _run(adapter)
     assert hooked == ["drain"]
+    assert stall_lines_at_hook == [True]
+    assert caplog.text.count("implementer.stall_stop silence_s=") == 1
     gate.set()
     await asyncio.sleep(0)

@@ -170,8 +170,10 @@ from .claude_code_sdk import (
 # D-4), and defining this one from it is what keeps the two from drifting.
 _DEFAULT_SPAWN_TIMEOUT_SECONDS = DEFAULT_CONNECT_TIMEOUT_SECONDS
 #: 63 minutes (T-implementer-long-job-outlives-turn-budget PR-2, ruling msg-15786 A, Bohr
-#: msg-15834 §1.1): a full gate plus a fix fits one turn. A wedged turn is now ended by the
-#: 600 s silence stop (:data:`_STALL_POLL_S`), not by this ceiling. The conductor's reserve is
+#: msg-15834 §1.1): a full gate plus a fix fits one turn. A turn gone silent with no tool pending
+#: is ended earlier by the silence stop (``StallObserver.silence_s``, 600 s, checked every
+#: :data:`_STALL_POLL_S`); a turn waiting on a pending tool, or on the query before the drain
+#: starts, is still bounded by this ceiling only. The conductor's reserve is
 #: this + ``YIELD_MARGIN_S`` and must fit the soft run budget, pinned by
 #: tests/test_implementer_stall_observer.py::test_default_turn_reserve_fits_soft_run_budget.
 _DEFAULT_TURN_TIMEOUT_SECONDS = 3780.0
@@ -273,8 +275,10 @@ class SdkTurnStalledError(SdkTurnTimeoutError):
 
     A subclass of :class:`SdkTurnTimeoutError` so everything after the stop is the timeout's
     handling (same cancel, same exit 7 when unconfirmed, same ``adapter.turn_timeout`` code);
-    only the ``implementer.stall_stop`` log line tells the two apart. Pinned by
-    tests/test_implementer_stall_observer.py::test_stall_stop_is_handled_as_turn_timeout.
+    only the ``implementer.stall_stop`` log line tells the two apart. That line is written when
+    the stop is decided, before the cancel is confirmed, so an exit 7 carries it too. Pinned by
+    tests/test_implementer_stall_observer.py::test_stall_stop_is_handled_as_turn_timeout and
+    ::test_stall_stop_unconfirmed_cancel_takes_exit_path.
     """
 
     def __init__(self, message: str, *, silence_s: float) -> None:
@@ -301,6 +305,7 @@ async def _run_bounded(
     what: str = "SDK turn",
     stall_due: Callable[[], float | None] | None = None,
     poll_s: float | None = None,
+    on_stall: Callable[[float], None] = lambda _silence_s: None,
 ) -> Any:
     """Run ``make()`` as its own task, bounded by the absolute ``deadline`` (v6 §2, v12 B-1).
 
@@ -326,10 +331,13 @@ async def _run_bounded(
     confirmation before it propagates. Pinned by tests/test_implementer_shutdown_unconfirmed.py.
     With ``stall_due`` (PR-2), the wait wakes every ``poll_s`` and asks it for a due silence;
     a due silence runs the same ``on_expired`` + cancel + confirm and raises
-    :class:`SdkTurnStalledError`. The task's own completion is checked first on every wake, so a
-    turn that finished is never also stopped. Pinned by
-    tests/test_implementer_stall_observer.py::test_watchdog_stops_silent_turn and
-    ::test_watchdog_prefers_finished_task.
+    :class:`SdkTurnStalledError`. ``on_stall`` runs once with the silence as soon as the stop is
+    decided, before ``on_expired`` and the cancel, so its diagnostic survives an unconfirmed
+    cancel; its failure is isolated. On every wake the task's own completion is checked first,
+    then the deadline, then ``stall_due``: a turn that finished is never also stopped, and at the
+    deadline the stop is the ordinary timeout. Pinned by
+    tests/test_implementer_stall_observer.py::test_watchdog_stops_silent_turn,
+    ::test_watchdog_prefers_finished_task and ::test_watchdog_ceiling_wins_over_stall_at_deadline.
     """
     if time.monotonic() >= deadline:
         _call_expired(on_expired)
@@ -370,6 +378,8 @@ async def _run_bounded(
             await _confirm_cancelled(task, on_unconfirmed)
         raise
     if stalled is not None:
+        with contextlib.suppress(Exception):
+            on_stall(stalled)
         try:
             _call_expired(on_expired)
         finally:
@@ -404,10 +414,12 @@ async def _drain_reply_bounded(
     on_expired: Callable[[], None] = lambda: None,
     on_rate_limit: Callable[[Any], None] | None = None,
     stall_due: Callable[[], float | None] | None = None,
+    on_stall: Callable[[float], None] = lambda _silence_s: None,
 ) -> str:
     """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``.
 
-    ``stall_due`` is the PR-2 silence watchdog's check (see :func:`_run_bounded`).
+    ``stall_due`` / ``on_stall`` are the PR-2 silence watchdog's check and its stop hook (see
+    :func:`_run_bounded`).
 
     ``on_rate_limit`` is passed through to :func:`_drain_reply` (C1, T-quota-aware-backend-swap-
     claude-codex W3); ``None`` leaves the drain as before."""
@@ -417,6 +429,7 @@ async def _drain_reply_bounded(
         on_unconfirmed=on_unconfirmed,
         on_expired=on_expired,
         stall_due=stall_due,
+        on_stall=on_stall,
     )
     return result
 
@@ -1436,19 +1449,8 @@ class ImplementerSdkAdapter:
                     on_expired=lambda: _finalize(False),
                     on_rate_limit=None if session.quota is None else session.quota.on_rate_limit,
                     stall_due=observer.stall_due,
+                    on_stall=observer.record_stall_stop,
                 )
-            except SdkTurnStalledError as exc:
-                _finalize(False)
-                with contextlib.suppress(Exception):
-                    logger.warning(
-                        "implementer.stall_stop silence_s=%.1f threshold_s=%.1f last_event=%s "
-                        "session=%s",
-                        exc.silence_s,
-                        observer.silence_s,
-                        observer.last_event or "none",
-                        handle.session_id,
-                    )
-                raise
             except BaseException:
                 _finalize(False)
                 raise

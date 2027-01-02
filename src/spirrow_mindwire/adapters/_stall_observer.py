@@ -34,6 +34,7 @@ never resets a silence.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Callable, Mapping
@@ -48,9 +49,6 @@ logger = logging.getLogger(__name__)
 #: Silence threshold for ``would_stop`` and for the PR-2 stop. msg-14466 DECIDED set it to 600 s:
 #: the measured uncensored maximum was 12.5 s (msg-14297 §2), 2x that is under the 10 min floor.
 DEFAULT_OBSERVE_SILENCE_S = 600.0
-
-#: The PR-2 stop threshold (the same value; named for the stop rule's readers).
-DEFAULT_STOP_SILENCE_S = DEFAULT_OBSERVE_SILENCE_S
 
 #: Stream events that count as generation activity (the same block growing counts — Obj-4-2).
 _ACTIVITY_STREAM_EVENTS = frozenset({"content_block_delta", "content_block_start"})
@@ -105,6 +103,23 @@ class StallObserver:
             return None
         gap = self.clock() - self._last_activity
         return gap if gap >= self.silence_s else None
+
+    def record_stall_stop(self, silence_s: float) -> None:
+        """Log the ``implementer.stall_stop`` line. Never raises.
+
+        The turn watchdog calls it at the moment it commits to the stall stop, before the cancel
+        is confirmed, so the line is written even when an ignored cancel ends the process on the
+        shutdown-unconfirmed (exit 7) path (PR #810 Obj-1-1). Pinned by
+        tests/test_implementer_stall_observer.py::test_stall_stop_unconfirmed_cancel_takes_exit_path.
+        """
+        with contextlib.suppress(Exception):
+            self.log.warning(
+                "implementer.stall_stop silence_s=%.1f threshold_s=%.1f last_event=%s session=%s",
+                silence_s,
+                self.silence_s,
+                self.last_event or "none",
+                self.session,
+            )
 
     def _gap(self, now: float) -> None:
         if self._last_activity is None or self._pending:
@@ -162,12 +177,17 @@ class StallObserver:
         if isinstance(msg, AssistantMessage):
             key_root = str(msg.message_id or msg.uuid or id(msg))
             new = False
+            # The classification of the last new block, carried through the post-loop update so
+            # that update does not overwrite ``tool_use`` with ``block`` (PR #810 Obj-1-2), pinned
+            # by tests/test_implementer_stall_observer.py::test_last_event_keeps_tool_use.
+            last_kind = "block"
             for index, block in enumerate(msg.content):
                 key = (key_root, index, repr(block))
                 if key in self._seen_blocks:
                     continue
                 self._seen_blocks.add(key)
                 new = True
+                last_kind = "block"
                 if isinstance(block, ToolUseBlock):
                     # Activity first: the gap before this tool_use is a no-tool-pending gap.
                     self._activity(now, "tool_use")
@@ -176,9 +196,10 @@ class StallObserver:
                         declared_timeout_ms=_declared_timeout_ms(block),
                         started=now,
                     )
+                    last_kind = "tool_use"
                     continue
             if new:
-                self._activity(now, "block")
+                self._activity(now, last_kind)
             return
         if isinstance(msg, UserMessage) and isinstance(msg.content, list):
             for block in msg.content:
