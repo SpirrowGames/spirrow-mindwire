@@ -106,7 +106,18 @@ def test_every_call_site_was_found() -> None:
     # T-decision-composer-prompt-v4-question-etiquette PR-C (PR #770 gate round 1, objection 3)
     # adds Invoke-ReferBackTickCli -> -m spirrow_mindwire.decision_request.refer_back_tick:
     # thirty-three.
-    assert len(_SITES) == 33, _SITES
+    # T-naysayer-reads-the-repo-read-only PR 1c adds Invoke-AttachTickCli and
+    # Invoke-AttachMarkNotifiedCli -> -m spirrow_mindwire.naysayer.attach_tick: thirty-five.
+    assert len(_SITES) == 35, _SITES
+
+
+def test_attach_tick_call_sites_resolve_to_its_module() -> None:
+    sites = {label: (target, flags) for label, target, flags in _SITES}
+    assert sites.get("'attach-tick'") == ("-m spirrow_mindwire.naysayer.attach_tick tick", [])
+    assert sites.get("'attach-mark-notified'") == (
+        "-m spirrow_mindwire.naysayer.attach_tick mark-notified",
+        ["--activation"],
+    )
 
 
 def test_refer_back_tick_call_site_resolves_to_its_module() -> None:
