@@ -622,3 +622,46 @@ def test_supervisor_stop_waits_for_in_flight_heartbeat(tmp_path: Path) -> None:
 
     assert asyncio.run(run()) is None
     assert order == ["heartbeat-sent", "heartbeat-ended", "release-may-start"]
+
+
+def test_supervisor_stop_propagates_caller_cancel(tmp_path: Path) -> None:
+    # PR #812 gate round 1 Obj 3: a cancel of the caller while stop() waits on the loop's
+    # cancellation cleanup is raised, and the loop's task is still drained to its end first.
+    entered = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+    order: list[str] = []
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        if name == TOOL_CLAIM:
+            return _active()
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await cleanup_gate.wait()
+            order.append("heartbeat-ended")
+            raise
+        return _hb_ok()
+
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    decision = _acquire(gate)
+
+    async def run() -> None:
+        sup = HeartbeatSupervisor(gate, decision.request, sleep=_Sleeps())
+        task = sup.start()
+        await entered.wait()
+        waiter = asyncio.ensure_future(sup.stop())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        cleanup_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert task.done()
+        order.append("waiter-cancelled")
+
+    asyncio.run(run())
+    assert order == ["heartbeat-ended", "waiter-cancelled"]

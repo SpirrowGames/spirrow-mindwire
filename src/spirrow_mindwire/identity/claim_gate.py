@@ -30,15 +30,14 @@ What this module does and does not do (design v6):
   in a notice, a log line or a ``repr``. Pinned by ``::test_notice_carries_no_identifiers`` and
   ``::test_claim_id_absent_from_repr_and_logs``.
 
-**Not wired yet (gate #759 round 2 obj 5).** The heartbeat and the notice helpers
-(:meth:`IdentityClaimGate.heartbeat`, :meth:`IdentityClaimGate.heartbeat_check`,
-:func:`run_heartbeat_loop`, :class:`HeartbeatSupervisor`, :meth:`IdentityClaimGate.notice_once`,
-:func:`release_notice`) are standalone capabilities with no conductor caller: the conductor does
-not keep the successful request, sends no heartbeat, and posts no notice, and there is no
-resolved-thread fallback yet. Their tests exercise the helpers directly, not conductor delivery.
-The production builder (``loop_runner.build_identity_claim_gate``) returns ``None`` whatever the
-switch says, so none of this runs in production. Delivery, its reader surface and its fallback
-are designed with the lifecycle integration.
+**Heartbeat wiring (T48 C1).** With an enabled gate the conductor starts one
+:class:`HeartbeatSupervisor` per held claim after a successful spawn, cancels the rounds on a
+confirmed loss (``Conductor._on_heartbeat_done``), and stops and awaits every supervisor at
+both run ends (``tests/test_conductor_heartbeat_wiring.py``). **Not wired yet:** the notice
+helpers (:meth:`IdentityClaimGate.notice_once`, :func:`release_notice`) have no resolved-thread
+fallback, and nothing calls ``identity_release`` (C2). The production builder
+(``loop_runner.build_identity_claim_gate``) returns ``None`` whatever the switch says, so none of
+this runs in production.
 """
 
 from __future__ import annotations
@@ -568,8 +567,9 @@ async def run_heartbeat_loop(
 
     Each call starts ``interval`` seconds after the previous one ended. ``TRANSIENT`` keeps the
     loop going (the turn continues; the warning is logged by :meth:`IdentityClaimGate.
-    heartbeat_check`). The loop never cancels the turn itself: it returns ``LOST`` to its
-    supervisor, which cancels (design v2 §2, kept in v3), so it never waits on itself. Pinned by
+    heartbeat_check`). The loop never cancels the turn itself: it returns ``LOST``, and the
+    conductor's done callback (``Conductor._on_heartbeat_done``) cancels the rounds (design v2
+    §2, kept in v3), so it never waits on itself. Pinned by
     ``tests/test_identity_claim_gate.py::test_heartbeat_loop_continues_on_transient_and_returns_lost``
     and ``::test_heartbeat_loop_waits_interval_between_calls``."""
     while True:
@@ -617,15 +617,25 @@ class HeartbeatSupervisor:
 
     async def stop(self) -> HeartbeatOutcome | None:
         """Cancel the loop and wait for it to end. Returns the loop's own outcome when it had
-        already ended by itself, else ``None``."""
+        already ended by itself, else ``None``.
+
+        A cancel of the caller while it waits is not forwarded into the loop's task and is not
+        swallowed: the task is still drained to its end, then ``CancelledError`` is raised.
+        Pinned by
+        ``tests/test_identity_claim_gate.py::test_supervisor_stop_propagates_caller_cancel``."""
         task = self._task
         if task is None:
             return None
         if not task.done():
             task.cancel()
-        try:
-            return await task
-        except asyncio.CancelledError:
-            if task.cancelled():
-                return None
-            raise
+        caller_cancelled = False
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                caller_cancelled = True
+        if caller_cancelled:
+            raise asyncio.CancelledError
+        if task.cancelled():
+            return None
+        return task.result()
