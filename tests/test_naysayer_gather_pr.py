@@ -206,8 +206,9 @@ def test_surviving_writer_is_not_captured_after_return() -> None:
     assert out.returncode == GIT_TIMEOUT_EXIT
     assert out.stdout == b""
     assert time.monotonic() - t0 < 1.0 + CLEANUP_S + 5
-    # The readers were cancelled, not left draining the writer: this call's own reader
-    # threads terminate within a bound (joined directly, not a process-wide thread count).
+    # The readers were cancelled, not left draining the writer: every run_bounded reader
+    # thread alive after the call (only this call's, as no other run_bounded runs in this
+    # test process concurrently) terminates within a bound, joined directly.
     for t in readers():
         t.join(CLEANUP_S)
         assert not t.is_alive()
@@ -265,22 +266,27 @@ def test_posix_poller_reads_a_descriptor_above_fd_setsize() -> None:
 
     if sys.platform == "win32":
         pytest.skip("POSIX descriptor limits")
+    import fcntl
     import resource
 
     from spirrow_mindwire.naysayer.repo_read import _pipe_poller
 
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+
     target = 1500
-    if soft <= target:
-        if hard != resource.RLIM_INFINITY and hard <= target:
+    room = target + 256
+    if soft < room:
+        if hard != resource.RLIM_INFINITY and hard < room:
             pytest.skip("hard descriptor limit too low")
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target + 1, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (room, hard))
     r, w = os.pipe()
+    high = -1
     try:
-        os.dup2(r, target)
-        os.close(r)
-        r = target
-        with os.fdopen(r, "rb", buffering=0, closefd=False) as f:
+        # F_DUPFD takes the lowest *unused* descriptor >= target, so no descriptor the
+        # process already owns is touched; only r, w and high (all ours) are closed below.
+        high = fcntl.fcntl(r, fcntl.F_DUPFD, target)
+        assert high >= target
+        with os.fdopen(high, "rb", buffering=0, closefd=False) as f:
             poll = _pipe_poller(f)
             assert poll() is None
             os.write(w, b"hello")
@@ -289,7 +295,7 @@ def test_posix_poller_reads_a_descriptor_above_fd_setsize() -> None:
             w = -1
             assert poll() == b""
     finally:
-        os.close(r)
-        if w >= 0:
-            os.close(w)
+        for fd in (high, r, w):
+            if fd >= 0:
+                os.close(fd)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
