@@ -259,7 +259,7 @@ def test_reserve_follows_the_implementer_turn_timeout_override(
     monkeypatch.setenv("MINDWIRE_IMPLEMENTER_TURN_TIMEOUT_SECONDS", "900")
     assert loop_runner._implementer_reserve_s() == 900 + YIELD_MARGIN_S
     monkeypatch.delenv("MINDWIRE_IMPLEMENTER_TURN_TIMEOUT_SECONDS")
-    assert loop_runner._implementer_reserve_s() == 1800 + YIELD_MARGIN_S
+    assert loop_runner._implementer_reserve_s() == 3780 + YIELD_MARGIN_S
 
 
 def test_validate_budgets_refuses_a_budget_below_the_other_role_reserve() -> None:
