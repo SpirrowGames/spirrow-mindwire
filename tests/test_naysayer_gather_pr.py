@@ -178,7 +178,12 @@ def test_surviving_writer_is_not_captured_after_return() -> None:
     import threading
     import time
 
-    from spirrow_mindwire.naysayer.repo_read import CLEANUP_S, GIT_TIMEOUT_EXIT, run_bounded
+    from spirrow_mindwire.naysayer.repo_read import (
+        CLEANUP_S,
+        GIT_TIMEOUT_EXIT,
+        READER_THREAD_NAME,
+        run_bounded,
+    )
 
     child = (
         "import sys, time\n"
@@ -191,14 +196,21 @@ def test_surviving_writer_is_not_captured_after_return() -> None:
         f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
         "time.sleep(30)\n"
     )
-    before = threading.active_count()
+
+    def readers() -> list[threading.Thread]:
+        return [t for t in threading.enumerate() if t.name == READER_THREAD_NAME]
+
+    assert readers() == []
     t0 = time.monotonic()
     out = run_bounded([sys.executable, "-c", prog], os.environ, 1.0)
     assert out.returncode == GIT_TIMEOUT_EXIT
     assert out.stdout == b""
     assert time.monotonic() - t0 < 1.0 + CLEANUP_S + 5
-    # The readers were cancelled, not left draining the writer: none outlives the call.
-    assert threading.active_count() <= before
+    # The readers were cancelled, not left draining the writer: this call's own reader
+    # threads terminate within a bound (joined directly, not a process-wide thread count).
+    for t in readers():
+        t.join(CLEANUP_S)
+        assert not t.is_alive()
 
 
 def test_read_failure_after_partial_output_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,3 +234,62 @@ def test_read_failure_after_partial_output_is_not_success(monkeypatch: pytest.Mo
     out = rr.run_bounded([sys.executable, "-c", "print('x' * 10)"], os.environ, 30.0)
     assert out.returncode == rr.GIT_CAPTURE_FAILED_EXIT
     assert out.stdout == b""
+
+
+def test_unexpected_reader_exception_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    # PR round 4 Obj-2: an exception outside OSError/ValueError (a MemoryError growing the
+    # buffer, a bug) after a partial capture is a capture failure, even when the child exits 0.
+    import sys
+
+    from spirrow_mindwire.naysayer import repo_read as rr
+
+    def broken(_f: object) -> object:
+        calls = iter([b"partial"])
+
+        def poll() -> bytes | None:
+            for c in calls:
+                return c
+            raise RuntimeError("reader bug")
+
+        return poll
+
+    monkeypatch.setattr(rr, "_pipe_poller", broken)
+    out = rr.run_bounded([sys.executable, "-c", "print('x' * 10)"], os.environ, 30.0)
+    assert out.returncode == rr.GIT_CAPTURE_FAILED_EXIT
+    assert out.stdout == b""
+
+
+def test_posix_poller_reads_a_descriptor_above_fd_setsize() -> None:
+    # PR round 4 Obj-1: select() refuses fd >= FD_SETSIZE (1024); the poller must not.
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX descriptor limits")
+    import resource
+
+    from spirrow_mindwire.naysayer.repo_read import _pipe_poller
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 1500
+    if soft <= target:
+        if hard != resource.RLIM_INFINITY and hard <= target:
+            pytest.skip("hard descriptor limit too low")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target + 1, hard))
+    r, w = os.pipe()
+    try:
+        os.dup2(r, target)
+        os.close(r)
+        r = target
+        with os.fdopen(r, "rb", buffering=0, closefd=False) as f:
+            poll = _pipe_poller(f)
+            assert poll() is None
+            os.write(w, b"hello")
+            assert poll() == b"hello"
+            os.close(w)
+            w = -1
+            assert poll() == b""
+    finally:
+        os.close(r)
+        if w >= 0:
+            os.close(w)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

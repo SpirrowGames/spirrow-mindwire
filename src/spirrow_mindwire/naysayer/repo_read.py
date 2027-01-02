@@ -211,6 +211,8 @@ GIT_CAPTURE_FAILED_EXIT = 126
 #: (tests/test_naysayer_gather_pr.py::test_descendant_holding_the_pipe_does_not_hang_cleanup,
 #: tests/test_naysayer_gather_pr.py::test_surviving_writer_is_not_captured_after_return).
 CLEANUP_S = 5.0
+#: Name of :func:`run_bounded`'s reader threads, so a caller can find them.
+READER_THREAD_NAME = "run_bounded-reader"
 _POLL_S = 0.02
 _CHUNK = 65536
 _STDERR_KEEP = 64 * 1024
@@ -240,11 +242,16 @@ def _pipe_poller(f: Any) -> Callable[[], bytes | None]:
         return poll_win
     import select
 
+    # poll(), not select(): select() refuses a descriptor at or above FD_SETSIZE (1024),
+    # which a busy host legitimately hands out
+    # (tests/test_naysayer_gather_pr.py::test_posix_poller_reads_a_descriptor_above_fd_setsize).
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLPRI)
+
     def poll_posix() -> bytes | None:
-        ready, _w, _x = select.select([fd], [], [], 0)
-        if not ready:
+        if not poller.poll(0):
             return None
-        return os.read(fd, _CHUNK)
+        return os.read(fd, _CHUNK)  # b"" at EOF (POLLHUP with nothing left)
 
     return poll_posix
 
@@ -284,7 +291,15 @@ def run_bounded(
     done_out = threading.Event()
     done_err = threading.Event()
 
-    def pump(f: Any, done: threading.Event, sink: Callable[[bytes], bool]) -> None:
+    eof_out = threading.Event()
+    eof_err = threading.Event()
+
+    def pump(
+        f: Any, done: threading.Event, eof: threading.Event, sink: Callable[[bytes], bool]
+    ) -> None:
+        # Success is explicit: only a clean EOF sets ``eof``. Any exception at all (not just
+        # OSError: a MemoryError growing the buffer, a bug) is a capture failure
+        # (tests/test_naysayer_gather_pr.py::test_unexpected_reader_exception_is_not_success).
         try:
             poll = _pipe_poller(f)
             while not cancel.is_set():
@@ -292,9 +307,12 @@ def run_bounded(
                 if chunk is None:
                     cancel.wait(_POLL_S)
                     continue
-                if not chunk or not sink(chunk):
+                if not chunk:
+                    eof.set()
                     return
-        except (OSError, ValueError):
+                if not sink(chunk):
+                    return
+        except Exception:
             failed.set()
         finally:
             with contextlib.suppress(OSError, ValueError):
@@ -317,8 +335,13 @@ def run_bounded(
         del err[:-_STDERR_KEEP]
         return True
 
-    threading.Thread(target=pump, args=(proc.stdout, done_out, sink_out), daemon=True).start()
-    threading.Thread(target=pump, args=(proc.stderr, done_err, sink_err), daemon=True).start()
+    for f, done, eof, sink in (
+        (proc.stdout, done_out, eof_out, sink_out),
+        (proc.stderr, done_err, eof_err, sink_err),
+    ):
+        threading.Thread(
+            target=pump, args=(f, done, eof, sink), name=READER_THREAD_NAME, daemon=True
+        ).start()
     deadline = time.monotonic() + max(0.0, timeout)
     while not (over.is_set() or failed.is_set()):
         left = deadline - time.monotonic()
@@ -326,6 +349,9 @@ def run_bounded(
             break
         if done_out.wait(min(left, 0.05)) and done_err.wait(max(0.0, min(left, CLEANUP_S))):
             if over.is_set() or failed.is_set():
+                break
+            if not (eof_out.is_set() and eof_err.is_set()):
+                failed.set()  # a reader ended without a clean EOF: never a success
                 break
             try:
                 rc = proc.wait(max(0.0, deadline - time.monotonic()))
