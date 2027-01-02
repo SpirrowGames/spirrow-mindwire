@@ -471,7 +471,8 @@ exit 3
     # -m spirrow_mindwire.cli ownership-push; no -UvOptions.
     # +1 for Invoke-ReferBackTickCli (T-decision-composer-prompt-v4-question-etiquette, PR #770 gate
     # round 1 objection 3): -m spirrow_mindwire.decision_request.refer_back_tick once per sweep after
-    # the saves; its Launcher carries `uv run --no-sync python`; no -UvOptions.
+    # the saves; reached only with an explicit -Launcher (the adapter tests' seam) -- by default the
+    # tick runs through Invoke-DaemonPythonBounded (PR-b2); no -UvOptions.
     # +1 for the executor-recover gate (ADR-2026-10-09-23 4c-3b): the -Invoke scriptblock handed to
     # Invoke-ExecutorRecoverGate once per tick before the candidate loop, run only when
     # [executor_pool].executor_recover is on; -m spirrow_mindwire.cli executor-recover; no -UvOptions.

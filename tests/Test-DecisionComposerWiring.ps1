@@ -1258,20 +1258,24 @@ Write-Host ''
 Write-Host "--- T-composer-entrypoint-missing-drops-decision-cards ---"
 
 Write-Host ''
-Write-Host "D-1' Get-ComposerCliArguments — venv python -m, never the entry-point exe, never a mid-tick sync"
+Write-Host "D-1' Get-ComposerCliArguments — python -m on the daemon's checked interpreter (r14), never the entry-point exe, never uv"
 $cliArgs = Get-ComposerCliArguments -Backend 'claude-code' -Identity 'Composer' -TailCount 5
-Check 'composer launch is run --no-sync python -m spirrow_mindwire.decision_request.cli' `
-    'run --no-sync python -m spirrow_mindwire.decision_request.cli --backend claude-code --identity "Composer" --tail 5' $cliArgs
+Check 'composer argv is -m spirrow_mindwire.decision_request.cli ...' `
+    '-m|spirrow_mindwire.decision_request.cli|--backend|claude-code|--identity|Composer|--tail|5' ($cliArgs -join '|')
 CheckTrue 'composer launch does not name the mindwire-compose-decision entry point' `
-    (-not $cliArgs.Contains('mindwire-compose-decision')) $cliArgs
+    (-not (($cliArgs -join ' ').Contains('mindwire-compose-decision'))) ($cliArgs -join ' ')
 Check 'no --tail when TailCount=0' `
-    'run --no-sync python -m spirrow_mindwire.decision_request.cli --backend stub --identity "Composer"' `
-    (Get-ComposerCliArguments -Backend 'stub' -Identity 'Composer' -TailCount 0)
+    '-m|spirrow_mindwire.decision_request.cli|--backend|stub|--identity|Composer' `
+    ((Get-ComposerCliArguments -Backend 'stub' -Identity 'Composer' -TailCount 0) -join '|')
+$composerFn = $functions | Where-Object { $_.Name -eq 'Invoke-ComposerCli' } | Select-Object -First 1
+CheckTrue 'the composer is started through Invoke-DaemonPythonBounded (Start-DaemonPython), not uv' `
+    ($composerFn.Extent.Text.Contains('Invoke-DaemonPythonBounded -Layout $daemonLayout') -and -not ($composerFn.Extent.Text -match "FileName\s*=\s*'uv'"))
 # The loop launch lives in deploy/run-conductor.ps1, which runs the daemon when executed, so its
 # argument list is pinned textually rather than by running it.
 $runConductor = Get-Content -LiteralPath (Join-Path $repoRoot 'deploy/run-conductor.ps1') -Raw -Encoding utf8
-CheckTrue 'loop launch is uv run --no-sync python -m spirrow_mindwire.loop_runner' `
-    ($runConductor.Contains("@('run', '--no-sync', 'python', '-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor')"))
+CheckTrue 'loop launch is python -m spirrow_mindwire.loop_runner through the daemon layout' `
+    ($runConductor.Contains("-DaemonLayout `$daemonLayout") -and
+     $runConductor.Contains("@('-m', 'spirrow_mindwire.loop_runner', '--mode', 'conductor')"))
 CheckTrue 'loop launch no longer goes through the mindwire-loop entry point' `
     (-not ($runConductor -match "'run',\s*'mindwire-loop'"))
 
@@ -2336,6 +2340,38 @@ try {
 finally {
     Remove-Item -LiteralPath $tickScratch -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Gate PR-b2 r1 #6: the default branch (no -Launcher) with a stubbed Invoke-DaemonPythonBounded:
+# the forwarded arguments, timeout and label, and the mapping of a summary, malformed output, a
+# timeout and a refused start.
+$daemonLayout = @{ Root = 'C:\fake-daemon' }
+$repoRoot = 'C:\fake-repo'
+$script:dpCalls = New-Object System.Collections.Generic.List[object]
+$script:dpReturn = $null
+function Invoke-DaemonPythonBounded {
+    param($Layout, [string[]]$Arguments, [int]$TimeoutSeconds, [string]$Label, [string]$WorkingDirectory, [scriptblock]$Log)
+    $script:dpCalls.Add(@{ Layout = $Layout; Arguments = $Arguments; TimeoutSeconds = $TimeoutSeconds; Label = $Label; WorkingDirectory = $WorkingDirectory })
+    return $script:dpReturn
+}
+$okSummary = '{"enabled": false, "result": "ok", "error_class": null, "counts": {}, "entries": []}'
+$script:dpReturn = @{ ok = $true; timedOut = $false; code = 0; stdout = "noise`n$okSummary"; stderr = ''; error = $null }
+$r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 42
+$c0 = $script:dpCalls[0]
+Check 'refer-back tick default: one daemon call' 1 $script:dpCalls.Count
+Check 'refer-back tick default: arguments forwarded' '-m|spirrow_mindwire.decision_request.refer_back_tick|--state-dir|C:\d\state|--prompt-version|3' ($c0.Arguments -join '|')
+Check 'refer-back tick default: timeout, label, layout, cwd forwarded' "42|refer-back-tick|C:\fake-daemon|C:\fake-repo" "$($c0.TimeoutSeconds)|$($c0.Label)|$($c0.Layout.Root)|$($c0.WorkingDirectory)"
+Check 'refer-back tick default: summary -> ok' $true $r.ok
+Check 'refer-back tick default: summary parsed' 'ok' "$($r.summary.result)"
+$script:dpReturn = @{ ok = $true; timedOut = $false; code = 1; stdout = 'Traceback: not json'; stderr = ''; error = $null }
+$r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 42
+Check 'refer-back tick default: malformed output -> not ok, no summary line, exit kept' 'False|no summary line|1' "$($r.ok)|$($r.error)|$($r.exitCode)"
+$script:dpReturn = @{ ok = $false; timedOut = $true; code = $null; stdout = ''; stderr = ''; error = 'bounded run timed out' }
+$r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 42
+Check 'refer-back tick default: timeout -> not ok, timeout reported' 'False|timed out after 42s' "$($r.ok)|$($r.error)"
+$script:dpReturn = @{ ok = $false; timedOut = $false; code = $null; stdout = ''; stderr = ''; error = 'daemon python not started [update-marker-present]: an earlier update did not finish' }
+$r = Invoke-ReferBackTickCli -StateDir 'C:\d\state' -PromptVersion '3' -TimeoutSeconds 42
+Check 'refer-back tick default: refused start -> not ok, refusal reason kept' 'False|daemon python not started [update-marker-present]: an earlier update did not finish' "$($r.ok)|$($r.error)"
+Remove-Item Function:\Invoke-DaemonPythonBounded -ErrorAction SilentlyContinue
 function Write-Log { param([string]$Message) }
 
 Write-Host ''

@@ -382,6 +382,17 @@ $preLoopBudgetStatePath = Join-Path $dataDir "state\preloop-budget.json"
 $tailCacheDir = Join-Path $dataDir "state\tail-cache"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
+# --- the daemon's Python (T-daemon-venv-editable-install-points-at-slot r14) --------------------
+# The composer and the tick (through run-conductor.ps1) start the daemon Python through
+# Start-DaemonPython; the probes (Invoke-BoundedUvProbe's default launcher) follow in PR-c. And the
+# venv-selecting variables are removed from THIS process first, so nothing started from here (the
+# conductor, and through it every agent turn in a clone slot) inherits the daemon venv: that
+# inheritance is how a slot's `uv run --active` re-installed the slot into the daemon venv on
+# 2026-12-14. See deploy/DaemonPython.ps1 for the rules.
+. (Join-Path $PSScriptRoot 'DaemonPython.ps1')
+$daemonLayout = Get-DaemonLayout -CheckoutRoot $repoRoot -DataDir $dataDir
+Remove-DaemonVenvEnv -VenvRoot $daemonLayout.Venv
+
 # --- library dot-sources -------------------------------------------------------------------------
 # Small, PURE helpers that both this runner and its tests need. Kept out of this file because this
 # file cannot be dot-sourced by a test — reading it launches the sweep (see the try/catch/finally
@@ -6342,23 +6353,22 @@ function Push-DecisionMaterial {
     return @{ outcome = 'missing'; reason = $why; put = $result }
 }
 
-# The composer's uv argument string (T-composer-entrypoint-missing-drops-decision-cards D-1').
+# The composer's argv after the interpreter (T-composer-entrypoint-missing-drops-decision-cards D-1';
+# T-daemon-venv-editable-install-points-at-slot r14).
 #
-# `run --no-sync python -m spirrow_mindwire.decision_request.cli`, NOT `run mindwire-compose-decision`:
-#   * By entry-point name, uv resolved `mindwire-compose-decision` from PATH when the venv's
-#     `.venv\Scripts\mindwire-compose-decision.exe` was missing (a partial `uv sync`). In production
-#     that fell through to a global Python's stale editable install pointing at the implementer's
-#     working clone, and every material push from 2026-10-04 02:23 JST was skipped. `python -m`
-#     runs the project venv's python.exe and imports from it; there is no PATH fallback.
-#   * `--no-sync` keeps uv from syncing the venv in the middle of a tick (while the conductor runs).
-#     The venv is synced in one place only: deploy/sync-repo.ps1, with `uv sync --locked`.
-# Its own function so Test-DecisionComposerWiring.ps1 can pin the shape without spawning uv.
+# `-m spirrow_mindwire.decision_request.cli`, NOT the `mindwire-compose-decision` entry point: by
+# entry-point name, uv once resolved the exe from PATH when the venv's copy was missing, fell through
+# to a global Python's stale editable install pointing at the implementer's working clone, and every
+# material push from 2026-10-04 02:23 JST was skipped. The interpreter is the daemon's checked
+# python.exe (Start-DaemonPython), never `uv run`: uv would choose, and may sync, an environment.
+# Its own function so Test-DecisionComposerWiring.ps1 can pin the shape without spawning anything.
 function Get-ComposerCliArguments {
     param([string]$Backend, [string]$Identity, [int]$TailCount = 0)
     # S3 spec D-38: pass --tail N when the caller asks for it (currently: only the claude-code
     # backend does).
-    $tailArg = if ($TailCount -gt 0) { " --tail $TailCount" } else { '' }
-    return "run --no-sync python -m spirrow_mindwire.decision_request.cli --backend $Backend --identity `"$Identity`"$tailArg"
+    $argv = @('-m', 'spirrow_mindwire.decision_request.cli', '--backend', $Backend, '--identity', $Identity)
+    if ($TailCount -gt 0) { $argv += @('--tail', "$TailCount") }
+    return , [string[]]$argv
 }
 
 # --- refer-back tick (T-decision-composer-prompt-v4-question-etiquette, PR-C rev.5 msg-14333) ----
@@ -6381,22 +6391,35 @@ $ReferBackTickTimeoutSeconds = 60
 
 # The seam tests override. Returns @{ ok; exitCode; summary; error }: summary is the parsed JSON line
 # (the tick prints ids, states, result classes, exception class names and counts only).
-# Runs through Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3): one bound covers the
-# process exit and both stream drains, and a timeout kills the whole tree (uv -> python), so a stuck
-# tick or a grandchild holding the pipe never holds the sweep. Pinned by
-# tests/Test-DecisionComposerWiring.ps1 ('refer-back tick adapter: ...'), which runs this function
-# with a fake launcher for a hung child, malformed output and a valid summary.
+# By default the tick runs the daemon's checked python.exe through Invoke-DaemonPythonBounded (PR-b2),
+# one bound over the run and its streams. With an explicit -Launcher it runs through
+# Invoke-BoundedUvProbe (PR #770 gate round 1, objection 3); tests/Test-DecisionComposerWiring.ps1
+# ('refer-back tick adapter: ...') runs that path with a fake launcher for a hung child, malformed
+# output and a valid summary; ('refer-back tick default: ...') stubs Invoke-DaemonPythonBounded.
 function Invoke-ReferBackTickCli {
     param(
         [string]$StateDir,
         [string]$PromptVersion = $DecisionComposerPromptVersion,
         [int]$TimeoutSeconds = $ReferBackTickTimeoutSeconds,
-        [string[]]$Launcher = @('uv', 'run', '--no-sync', 'python')
+        # Empty (the default): the daemon's checked python.exe through Invoke-DaemonPythonBounded
+        # (T-daemon-venv-editable-install-points-at-slot PR-b2, Einstein msg-14657), like the composer.
+        # Non-empty: that launcher through Invoke-BoundedUvProbe -- the seam the adapter tests in
+        # tests/Test-DecisionComposerWiring.ps1 use with a fake child.
+        [string[]]$Launcher = @()
     )
-    $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
-        -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
+    $tickArgs = @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
+    if ($Launcher.Count -gt 0) {
+        # Inline: tests/test_bounded_probe_cli_contract.py reads the literal -Arguments.
+        $p = Invoke-BoundedUvProbe -Label 'refer-back-tick' -TimeoutSeconds $TimeoutSeconds -Launcher $Launcher `
+            -Arguments @('-m', 'spirrow_mindwire.decision_request.refer_back_tick', '--state-dir', $StateDir, '--prompt-version', $PromptVersion)
+    }
+    else {
+        $d = Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments $tickArgs -TimeoutSeconds $TimeoutSeconds `
+            -Label 'refer-back-tick' -WorkingDirectory $repoRoot -Log { param($m) Write-Log $m }
+        $p = @{ ok = $d.ok; timedOut = $d.timedOut; code = $d.code; stdout = $d.stdout; stderr = $d.stderr; error = $d.error }
+    }
     if (-not $p.ok) {
-        $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } else { 'not run to completion' }
+        $why = if ($p.timedOut) { "timed out after ${TimeoutSeconds}s" } elseif ($p.error) { "$($p.error)" } else { 'not run to completion' }
         return @{ ok = $false; exitCode = $p.code; summary = $null; error = $why }
     }
     $line = Get-ProbeJsonLine -Result $p
@@ -6449,79 +6472,34 @@ function Invoke-ComposerCli {
         return @{ ok = $false; envelope = $null; error = "repo root not found: $repoRoot" }
     }
 
-    # System.Diagnostics.Process for real stdio streams. `& uv run ... < $tmp` in PowerShell buffers
-    # stdout across the venv sync and prints occasional progress lines to stderr, which turn the
-    # parse below into guesswork. A raw Process gives clean separated streams and a hard kill on
-    # timeout — the composer runs unattended, so a stuck process must not hold the sweep back.
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'uv'
-    # S3 spec D-38: pass --tail N when the caller asks for it (currently: only the claude-code
-    # backend does). The stub backend explicitly leaves TailCount=0 so its existing behaviour
-    # (payload tail is what the CLI sees) is untouched. Kept as a caller-supplied parameter rather
-    # than an in-function branch on $Backend so the seam stays testable without threading the
-    # backend through Format-DecisionMessage etc.
-    $psi.Arguments = Get-ComposerCliArguments -Backend $Backend -Identity $Identity -TailCount $TailCount
-    $psi.WorkingDirectory = $repoRoot
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    # UTF-8 both ways — the input carries Japanese and the CLI output is also UTF-8.
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    # Started by Start-DaemonPython like every daemon Python (T-daemon-venv-editable-install-points-
+    # at-slot r14): the checked python.exe, both output streams read from the first moment, the
+    # input written to stdin only after that, a hard kill of the whole tree on timeout.
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $r = Invoke-DaemonPythonBounded -Layout $daemonLayout -Arguments (Get-ComposerCliArguments -Backend $Backend -Identity $Identity -TailCount $TailCount) `
+        -TimeoutSeconds $TimeoutSeconds -Label 'composer' -WorkingDirectory $repoRoot -StdinBytes $utf8.GetBytes($InputJson) `
+        -Log { param($m) Write-Log $m }
+    if ($r.timedOut) { return @{ ok = $false; envelope = $null; error = "composer CLI timed out after ${TimeoutSeconds}s" } }
+    if (-not $r.ok) { return @{ ok = $false; envelope = $null; error = "composer CLI not run: $($r.error)" } }
+    $stdout = $r.stdout
+    $stderr = $r.stderr
+    if ($r.code -ne 0) {
+        $tail = if ($stderr) { ($stderr -split "`r?`n" | Select-Object -Last 5) -join ' | ' } else { '<no stderr>' }
+        return @{ ok = $false; envelope = $null;
+            error = "composer CLI exit=$($r.code) stderr=$tail" }
+    }
 
-    $proc = $null
+    # The CLI writes exactly one JSON object on stdout on the ok path; only stdout is parsed.
+    $line = ($stdout -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+    if (-not $line) {
+        return @{ ok = $false; envelope = $null; error = "composer CLI produced no JSON on stdout" }
+    }
     try {
-        $proc = [System.Diagnostics.Process]::Start($psi)
+        $envelope = $line | ConvertFrom-Json
+        return @{ ok = $true; envelope = $envelope; error = $null }
     }
     catch {
-        return @{ ok = $false; envelope = $null; error = "cannot start uv: $($_.Exception.Message)" }
-    }
-    try {
-        # StandardInput needs an explicit UTF-8 write; the default writer would honour the console's
-        # code page, which is usually not UTF-8 on Windows.
-        $utf8 = New-Object System.Text.UTF8Encoding($false)
-        $bytes = $utf8.GetBytes($InputJson)
-        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.Close()
-
-        # Read the streams in tasks so the process cannot deadlock on a full stderr pipe.
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-        if (-not $proc.WaitForExit([int]([TimeSpan]::FromSeconds($TimeoutSeconds).TotalMilliseconds))) {
-            try { $proc.Kill() } catch { }
-            return @{ ok = $false; envelope = $null; error = "composer CLI timed out after ${TimeoutSeconds}s" }
-        }
-
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-
-        if ($proc.ExitCode -ne 0) {
-            $tail = if ($stderr) { ($stderr -split "`r?`n" | Select-Object -Last 5) -join ' | ' } else { '<no stderr>' }
-            return @{ ok = $false; envelope = $null;
-                error = "composer CLI exit=$($proc.ExitCode) stderr=$tail" }
-        }
-
-        # The CLI writes exactly one JSON object on stdout on the ok path. uv may print progress on
-        # stderr while syncing the environment — that noise stays out of the parse because we only
-        # look at stdout.
-        $line = ($stdout -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
-        if (-not $line) {
-            return @{ ok = $false; envelope = $null; error = "composer CLI produced no JSON on stdout" }
-        }
-        try {
-            $envelope = $line | ConvertFrom-Json
-            return @{ ok = $true; envelope = $envelope; error = $null }
-        }
-        catch {
-            return @{ ok = $false; envelope = $null; error = "composer CLI output not JSON: $($_.Exception.Message)" }
-        }
-    }
-    finally {
-        if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
-        if ($proc) { $proc.Dispose() }
+        return @{ ok = $false; envelope = $null; error = "composer CLI output not JSON: $($_.Exception.Message)" }
     }
 }
 
