@@ -84,6 +84,21 @@ facts`` (VERIFIED exactly when D4 answers MERGE on the same facts with the histo
 ``test_contradicted`` (each refusal, advisory included), ``test_unavailable``,
 ``test_stale_when_the_pr_or_ci_head_moved`` and ``test_already_merged_at_the_reviewed_head``.
 
+The advisory-triage relay (T-advisory-approve-relay-not-resumable PR-1)
+-----------------------------------------------------------------------
+
+Design: Bohr msg-15130 as revised by msg-15132; Einstein's go on the next post. An advisory
+APPROVE sent to the implementer for triage (U3', no ``MERGE-SELF:`` / ``MERGE-WAIT:`` line) left
+at the head used to fall to guard (i). :attr:`ResumeKind.ADVISORY_TRIAGE` verifies it on GitHub
+(open PR at the relay's head, the gate login's latest review on it ``APPROVED`` with its own
+footer and an advisory) and grants a triage turn only: CI, the base and the prior advisory count
+are not read, and no merge permission is handed over. After the triage the implementer hands to
+``NEXT: pr-review`` and R6 decides the merge, as before.
+
+On VERIFIED the implementer is never handed the chatroom post's text (msg-15132 Obj-1-1): for
+REQUEST_CHANGES and ADVISORY_TRIAGE, :func:`resume_trigger_body` rebuilds the instruction from
+the verified PR and head, the GitHub review the check read, and the relay writer's fixed tail.
+
 The resume never calls :func:`~spirrow_mindwire.gate_admission.gate_admission`. It only reads the
 rollup (R4) or the head and reviews (RC), so resuming after R4 is not counted as a second red on
 the head (R5); R5 is still judged on the next ``NEXT: pr-review`` after the implementer's turn.
@@ -94,23 +109,34 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..gate_admission import rollup_is_red
 from ..github.client import CiState, ReviewEvent, parse_pr_ref
 from ..github.reviews import parse_verdict_footer
+from ..identity.normalize import normalize_identity_key
 from ..naysayer.pr_review import parse_objections
 from .gate_records import (
+    ADVISORY_PROMOTED_MERGE,
+    ADVISORY_SELF_TRIAGE_INSTRUCTION,
     AUTO_MERGE_BASES,
     CI_ROUTE_CONFLICT,
+    MERGE_SELF_INSTRUCTION,
     RELAY_AUTHOR,
     admission_heading_pr_ref,
+    advisory_promoted_route,
+    awaits_advisory_triage,
     carries_advisory,
     ci_route_entries,
     merge_self_fields,
     normalize_sha,
     relay_heading_pr_ref,
+    render_merge_self_line,
+    render_relay_heading,
+    verdict_base,
+    verdict_heads,
 )
+from .handoff import parse_next_token, pr_review_target
 
 if TYPE_CHECKING:
     from ..github.client import CheckRollup, CiStatus, PrMergeFacts, PrRef, ReviewInfo
@@ -130,6 +156,12 @@ class ResumeKind(StrEnum):
     CI_ROUTE = "ci_route"  # (ii) the R4 ci-route post (carries the ci-route marker)
     CONFLICT_ROUTE = "conflict_route"  # (iii) the R1c post (ci-route marker, cause=conflict)
     MERGE = "merge"  # (iv) a MERGE-route verdict relay (APPROVE footer + one MERGE-SELF line)
+    #: (v) an advisory APPROVE relay sent to the implementer for triage (U3'), no merge lines.
+    #: T-advisory-approve-relay-not-resumable PR-1 (Bohr msg-15130 / msg-15132).
+    ADVISORY_TRIAGE = "advisory_triage"
+    #: (vi) an R6 advisory promotion note with ``route=merge`` (admission heading, promoted marker,
+    #: one MERGE-SELF line). T-advisory-approve-relay-not-resumable PR-2 (msg-15283 item 2).
+    PROMOTED_MERGE = "promoted_merge"
 
 
 class ResumeOutcome(StrEnum):
@@ -163,6 +195,10 @@ class ResumeCheck:
     pr_head: str | None = None
     #: The merge commit GitHub reports; set only on ``ALREADY_MERGED`` (``None`` if it gave none).
     merge_commit: str | None = None
+    #: The gate login's latest GitHub review body on the head, as read by the check; set only on
+    #: a VERIFIED REQUEST_CHANGES / ADVISORY_TRIAGE check. :func:`resume_trigger_body` builds the
+    #: implementer's instruction from it instead of from the chatroom post (msg-15132 Obj-1-1).
+    review_body: str | None = None
 
 
 class ReviewSource(Protocol):
@@ -228,8 +264,12 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
     (iii) :attr:`ResumeKind.MERGE` (T-guard-i-blocks-post-merge-readonly-checks): a relay heading,
     exactly one verdict footer with ``event=APPROVE``, and exactly one column-zero
     ``MERGE-SELF: pr= head=`` line whose PR is the heading's and whose head is the footer's. An
-    APPROVE relay without that line (a merge wait, or the U3' advisory triage route) is not a
-    candidate.
+    APPROVE relay without that line that is not (iv) below (a merge wait) is not a candidate.
+
+    (iv) :attr:`ResumeKind.ADVISORY_TRIAGE` (T-advisory-approve-relay-not-resumable PR-1): a relay
+    heading, exactly one verdict footer with ``event=APPROVE``, no ``MERGE-SELF:`` line, and
+    :func:`~.gate_records.awaits_advisory_triage` true (an advisory, no ``MERGE-WAIT:`` /
+    ``MERGE-SELF:`` line). Its resume hands a triage turn only, never a merge permission.
     """
     if author != RELAY_AUTHOR or not names_implementer:
         return None
@@ -245,10 +285,15 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
         if footer[1] is ReviewEvent.REQUEST_CHANGES:
             return ResumeCandidate(kind=ResumeKind.REQUEST_CHANGES, pr=pr, head_sha=sha)
         if footer[1] is ReviewEvent.APPROVE:
+            if awaits_advisory_triage(body):
+                return ResumeCandidate(kind=ResumeKind.ADVISORY_TRIAGE, pr=pr, head_sha=sha)
             return _merge_candidate(body, pr, sha)
         return None
     raw_ref = admission_heading_pr_ref(body)
     if raw_ref is not None:
+        promoted = _promoted_merge_candidate(body, raw_ref)
+        if promoted is not None:
+            return promoted
         entries = ci_route_entries([body])
         pr = parse_pr_ref(raw_ref)
         if pr is None or len(entries) != 1:
@@ -257,6 +302,103 @@ def resume_candidate(*, author: str, body: str, names_implementer: bool) -> Resu
         kind = ResumeKind.CONFLICT_ROUTE if cause == CI_ROUTE_CONFLICT else ResumeKind.CI_ROUTE
         return ResumeCandidate(kind=kind, pr=pr, head_sha=head)
     return None
+
+
+def find_triaged_relay(
+    messages: list[dict[str, Any]],
+    *,
+    pr_ref: str,
+    head: str,
+    base: str | None,
+    nomination: dict[str, Any],
+    implementer: str | None,
+) -> dict[str, Any] | None:
+    """The advisory-triage relay ``nomination`` handed back, or ``None`` (msg-15132, PR-2 item 1).
+
+    The one definition of "triaged" that the R6 promotion
+    (``Conductor._post_already_reviewed_note``) and the PROMOTED_MERGE resume share.
+    ``messages`` are oldest first; they are read newest first, and the first of these for
+    ``head`` decides:
+
+    * an advisory promotion note for ``head`` whose admission heading names ``pr_ref``, or that
+      has no readable heading (fail-closed) → ``None`` (a PR's head is promoted at most once);
+      a note naming another PR is skipped;
+    * a ``pr-gate-relay`` verdict relay on ``head`` (and on ``base`` when ``base`` is read) whose
+      relay heading names ``pr_ref`` on its full ``owner/repo#number`` → that relay, if it came
+      before ``nomination``, awaits advisory triage
+      (:func:`~.gate_records.awaits_advisory_triage`), and its ``NEXT:`` names the nomination's
+      author, who is also ``implementer`` (ADR-11 keys); else ``None``.
+
+    A relay on the same head and base for another PR is skipped, and the nomination's own
+    ``NEXT: pr-review <ref>`` must name ``pr_ref`` too, so a triage of PR A never promotes or
+    resumes PR B (tests/test_gate_resume_promoted.py::
+    test_a_triage_of_another_pr_on_the_same_head_is_not_found).
+    """
+    target = parse_pr_ref(pr_ref)
+    if target is None or not implementer:
+        return None
+    nominated = pr_review_target(str(nomination.get("content", "")))
+    if nominated is None or nominated != target.slug:
+        return None
+    author = normalize_identity_key(str(nomination.get("author", "")))
+    if not author or normalize_identity_key(implementer) != author:
+        return None
+    sha = normalize_sha(head)
+    nomination_id = str(nomination.get("msg_id", ""))
+    seen_nomination = False
+    for msg in reversed(messages):
+        if nomination_id and str(msg.get("msg_id", "")) == nomination_id:
+            seen_nomination = True
+        if str(msg.get("author", "")) != RELAY_AUTHOR:
+            continue
+        body = str(msg.get("content", ""))
+        if advisory_promoted_route(body, sha) is not None:
+            # A promotion note is matched on its admission heading too, so B's promotion on a
+            # shared head never suppresses A's triage. A note with no readable heading (legacy,
+            # or forged) cannot be ruled out as the target's own, so it fails closed and still
+            # suppresses (tests/test_gate_resume_promoted.py::
+            # test_another_prs_promotion_on_the_same_head_does_not_suppress and
+            # test_a_head_already_promoted_is_not_found_again).
+            note_ref = admission_heading_pr_ref(body)
+            note_pr = parse_pr_ref(note_ref) if note_ref is not None else None
+            if note_pr is None or note_pr.slug == target.slug:
+                return None
+            continue
+        if sha not in verdict_heads([body]):
+            continue
+        if base is not None and verdict_base(body) != base:
+            continue
+        heading = relay_heading_pr_ref(body)
+        relay_pr = parse_pr_ref(heading) if heading is not None else None
+        if relay_pr is None or relay_pr.slug != target.slug:
+            continue
+        if not seen_nomination or not awaits_advisory_triage(body):
+            return None
+        named = parse_next_token(body)
+        if named is None or normalize_identity_key(named) != author:
+            return None
+        return msg
+    return None
+
+
+def _promoted_merge_candidate(body: str, raw_ref: str) -> ResumeCandidate | None:
+    """The PROMOTED_MERGE candidate of an admission post, or ``None`` (msg-15283 item 2).
+
+    Exactly one column-zero ``MERGE-SELF:`` line naming the heading's PR, and the R6 promotion
+    marker for that head with ``route=merge``. The text only selects; :func:`verify_resume`
+    decides.
+    """
+    pr = parse_pr_ref(raw_ref)
+    fields = merge_self_fields(body)
+    if pr is None or len(fields) != 1:
+        return None
+    line_ref, head = fields[0]
+    line_pr = parse_pr_ref(line_ref)
+    if line_pr is None or line_pr.slug != pr.slug or not head:
+        return None
+    if advisory_promoted_route(body, head) != ADVISORY_PROMOTED_MERGE:
+        return None
+    return ResumeCandidate(kind=ResumeKind.PROMOTED_MERGE, pr=pr, head_sha=head)
 
 
 def _merge_candidate(body: str, pr: PrRef, footer_sha: str) -> ResumeCandidate | None:
@@ -290,11 +432,20 @@ async def verify_resume(
     review_login: str,
     head_source: PrHeadSource | None = None,
     merge_source: MergeFactsSource | None = None,
+    history: list[dict[str, Any]] | None = None,
+    implementer: str | None = None,
 ) -> ResumeCheck:
     """Read GitHub and sort ``candidate`` into one of the four outcomes. Never raises.
 
-    A :attr:`ResumeKind.MERGE` candidate reads ``merge_source`` and ``review_source`` only (see
-    :func:`_verify_merge`) and is the only kind that can come back ``ALREADY_MERGED``.
+    A :attr:`ResumeKind.PROMOTED_MERGE` candidate also needs ``history`` (the thread's messages
+    before the promotion note, oldest first, its last one the implementer's hand-back) and
+    ``implementer``; see :func:`_verify_merge`.
+
+    The two merge kinds, :attr:`ResumeKind.MERGE` and :attr:`ResumeKind.PROMOTED_MERGE`, read
+    ``merge_source`` and ``review_source`` only (see :func:`_verify_merge`, whose merged check
+    comes first), and they are the only kinds that can come back ``ALREADY_MERGED``
+    (tests/test_gate_resume_merge.py::test_already_merged_at_the_reviewed_head,
+    tests/test_gate_resume_promoted.py::test_promoted_already_merged_at_the_reviewed_head).
 
     The two kinds read the PR head from different places (T-gate-resume-private-repo-pat-
     forbidden-stalls, Bohr msg-7563 修正 1 / 修正 2):
@@ -313,12 +464,21 @@ async def verify_resume(
     """
     if candidate.kind in (ResumeKind.CI_ROUTE, ResumeKind.CONFLICT_ROUTE):
         return await _verify_ci_route(candidate, rollup_source)
-    if candidate.kind is ResumeKind.MERGE:
+    if candidate.kind is ResumeKind.ADVISORY_TRIAGE:
+        return await _verify_advisory_triage(
+            candidate,
+            merge_source=merge_source,
+            review_source=review_source,
+            review_login=review_login,
+        )
+    if candidate.kind in (ResumeKind.MERGE, ResumeKind.PROMOTED_MERGE):
         return await _verify_merge(
             candidate,
             merge_source=merge_source,
             review_source=review_source,
             review_login=review_login,
+            history=history,
+            implementer=implementer,
         )
     return await _verify_request_changes(
         candidate,
@@ -398,7 +558,155 @@ async def _verify_request_changes(
             detail=f"latest_gate_review_is_{latest.state.lower() or 'unknown'}",
             pr_head=pr_head,
         )
-    return ResumeCheck(outcome=ResumeOutcome.VERIFIED, detail="changes requested", pr_head=pr_head)
+    return ResumeCheck(
+        outcome=ResumeOutcome.VERIFIED,
+        detail="changes requested",
+        pr_head=pr_head,
+        review_body=latest.body or "",
+    )
+
+
+async def _verify_advisory_triage(
+    candidate: ResumeCandidate,
+    *,
+    merge_source: MergeFactsSource | None,
+    review_source: ReviewSource | None,
+    review_login: str,
+) -> ResumeCheck:
+    """The ADVISORY_TRIAGE resume (Bohr msg-15130 PR-1, msg-15132). GitHub only, in order:
+
+    1. the PR (REST ``GET /pulls/{n}``): unreadable or empty head → UNAVAILABLE; merged or closed
+       → CONTRADICTED; open with another head → STALE;
+    2. the gate login's latest review on the head: ``APPROVED``, its own body's footer
+       ``event=APPROVE`` on this head, and its own body carrying an advisory — else CONTRADICTED.
+
+    CI, the base and the prior advisory count are not read: the triage route is decided by none
+    of them, and this resume grants a triage turn only — no merge permission
+    (tests/test_gate_resume_triage.py::test_the_trigger_never_carries_a_merge_line).
+    """
+    if merge_source is None:
+        return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="merge_source_not_wired")
+    if review_source is None:
+        return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="review_source_not_wired")
+    try:
+        facts = await merge_source.fetch_pr_merge_facts_strict(candidate.pr)
+    except Exception as exc:  # a source that raises is a failed read, never a verdict
+        return ResumeCheck(outcome=ResumeOutcome.UNAVAILABLE, detail=f"pr: {exc!r}")
+    pr_head = normalize_sha(facts.head_sha)
+    if not pr_head:
+        return ResumeCheck(outcome=ResumeOutcome.UNAVAILABLE, detail="pr: empty head.sha")
+    if facts.merged:
+        return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="merged", pr_head=pr_head)
+    if facts.state != "open":
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED, detail="closed_unmerged", pr_head=pr_head
+        )
+    if pr_head != candidate.head_sha:
+        return ResumeCheck(outcome=ResumeOutcome.STALE, detail="head moved", pr_head=pr_head)
+    try:
+        reviews = await review_source.fetch_pr_reviews_strict(candidate.pr)
+    except Exception as exc:
+        return ResumeCheck(
+            outcome=ResumeOutcome.UNAVAILABLE, detail=f"reviews: {exc!r}", pr_head=pr_head
+        )
+    latest = _latest_gate_review(reviews, login=review_login, sha=candidate.head_sha)
+    if latest is None:
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED, detail="no_gate_review_on_head", pr_head=pr_head
+        )
+    if latest.state != _APPROVED:
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED,
+            detail=f"latest_gate_review_is_{latest.state.lower() or 'unknown'}",
+            pr_head=pr_head,
+        )
+    review_body = latest.body or ""
+    footer = parse_verdict_footer(review_body)
+    if (
+        footer is None
+        or footer[1] is not ReviewEvent.APPROVE
+        or normalize_sha(footer[0]) != candidate.head_sha
+    ):
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED,
+            detail="gate_review_footer_mismatch",
+            pr_head=pr_head,
+        )
+    if not carries_advisory(ReviewEvent.APPROVE, parse_objections(review_body).status):
+        return ResumeCheck(
+            outcome=ResumeOutcome.CONTRADICTED,
+            detail="gate_review_carries_no_advisory",
+            pr_head=pr_head,
+        )
+    return ResumeCheck(
+        outcome=ResumeOutcome.VERIFIED,
+        detail="approved with advisory",
+        pr_head=pr_head,
+        review_body=review_body,
+    )
+
+
+def _quoted(text: str) -> str:
+    """``text`` as a Markdown quote: every line starts ``> ``, so no line is column-zero."""
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+
+#: The fixed line a rebuilt resume trigger carries after its heading (msg-15132 Obj-1-1).
+REBUILT_TRIGGER_NOTE = (
+    "(再開: GitHub の gate review を読み直して組み立てた指示。元の投稿の本文は使っていない)"
+)
+
+
+def resume_trigger_body(
+    candidate: ResumeCandidate, check: ResumeCheck, implementer: str
+) -> str | None:
+    """The instruction a VERIFIED resume hands the implementer, rebuilt from verified facts.
+
+    msg-15132 Obj-1-1: the chatroom post at the head is unauthenticated, so its text never
+    reaches the implementer as the instruction. The body is rebuilt from the candidate's PR and
+    head, the gate review GitHub returned to the check (``check.review_body``, posted by the
+    gate login), a fixed instruction and ``NEXT: <implementer>``. The review body is quoted
+    line by line (Einstein's go, advisory 2), so a ``MERGE-SELF:`` / ``NEXT:`` line it quotes
+    is never column-zero in the trigger (tests/test_gate_resume_triage.py::
+    test_a_control_line_quoted_in_the_review_stays_quoted).
+
+    MERGE and PROMOTED_MERGE (PR-2 item 4) are rebuilt as ``render_merge_self_line``, then
+    :data:`~.gate_records.MERGE_SELF_INSTRUCTION`, then ``NEXT: <implementer>``
+    (tests/test_gate_resume_promoted.py::test_merge_triggers_are_rebuilt).
+
+    ``None`` for the kinds this does not cover (CI_ROUTE, CONFLICT_ROUTE: their instruction
+    is written by admission), or a REQUEST_CHANGES / ADVISORY_TRIAGE check with no review
+    body — the caller then keeps the post as the trigger, as before.
+    """
+    if check.outcome is not ResumeOutcome.VERIFIED:
+        return None
+    if candidate.kind in (ResumeKind.MERGE, ResumeKind.PROMOTED_MERGE):
+        # msg-15283 item 4: the verified PR and head, the fixed merge instruction, the handoff.
+        return "\n\n".join(
+            [
+                render_merge_self_line(candidate.pr.slug, candidate.head_sha),
+                MERGE_SELF_INSTRUCTION,
+                f"NEXT: {implementer}",
+            ]
+        )
+    if check.review_body is None:
+        return None
+    # The fixed tails are the relay writer's own (``orchestrator`` U3'): the triage instruction
+    # for an advisory APPROVE, nothing but the handoff for a REQUEST_CHANGES.
+    if candidate.kind is ResumeKind.ADVISORY_TRIAGE:
+        tail = [ADVISORY_SELF_TRIAGE_INSTRUCTION]
+    elif candidate.kind is ResumeKind.REQUEST_CHANGES:
+        tail = []
+    else:
+        return None
+    parts = [
+        render_relay_heading(candidate.pr.slug, candidate.head_sha),
+        REBUILT_TRIGGER_NOTE,
+        _quoted(check.review_body),
+        *tail,
+        f"NEXT: {implementer}",
+    ]
+    return "\n\n".join(parts)
 
 
 async def _verify_merge(
@@ -407,6 +715,8 @@ async def _verify_merge(
     merge_source: MergeFactsSource | None,
     review_source: ReviewSource | None,
     review_login: str,
+    history: list[dict[str, Any]] | None = None,
+    implementer: str | None = None,
 ) -> ResumeCheck:
     """The MERGE resume (Bohr msg-11390 案 A, msg-11392). Order matters, and is:
 
@@ -420,7 +730,16 @@ async def _verify_merge(
 
     The merged check comes first so a PR the implementer already merged is never judged by the
     open-PR rules (its base, reviews and CI no longer decide anything).
+
+    PROMOTED_MERGE (T-advisory-approve-relay-not-resumable PR-2, msg-15283 items 2-3) takes the
+    same steps, except step 2's "no advisory": the advisory was triaged, and that is read again
+    instead of trusted — :func:`find_triaged_relay` must still find, in ``history`` on this
+    head and base, the relay the implementer handed back for this PR, and the objections of
+    that relay and of the GitHub review must both parse to a non-empty advisory and be equal.
+    Anything else is CONTRADICTED, which goes to the human as before
+    (tests/test_gate_resume_promoted.py::test_promoted_contradicted).
     """
+    promoted = candidate.kind is ResumeKind.PROMOTED_MERGE
     if merge_source is None:
         return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail="merge_source_not_wired")
     if review_source is None:
@@ -482,7 +801,13 @@ async def _verify_merge(
             detail="gate_review_footer_mismatch",
             pr_head=pr_head,
         )
-    if carries_advisory(ReviewEvent.APPROVE, parse_objections(review_body).status):
+    if promoted:
+        refused = _promoted_refusal(
+            candidate, review_body, facts.base_ref, history or [], implementer
+        )
+        if refused is not None:
+            return ResumeCheck(outcome=ResumeOutcome.CONTRADICTED, detail=refused, pr_head=pr_head)
+    elif carries_advisory(ReviewEvent.APPROVE, parse_objections(review_body).status):
         return ResumeCheck(
             outcome=ResumeOutcome.CONTRADICTED,
             detail="gate_review_carries_advisory",
@@ -508,6 +833,37 @@ async def _verify_merge(
         detail=f"ci {ci.state.value.lower()}",
         pr_head=pr_head,
     )
+
+
+def _promoted_refusal(
+    candidate: ResumeCandidate,
+    review_body: str,
+    base: str,
+    history: list[dict[str, Any]],
+    implementer: str | None,
+) -> str | None:
+    """Why a PROMOTED_MERGE is refused, or ``None`` when the triage reads again (items 2-3)."""
+    if not history:
+        return "no_history"
+    relay = find_triaged_relay(
+        history,
+        pr_ref=candidate.pr.slug,
+        head=candidate.head_sha,
+        base=base,
+        nomination=history[-1],
+        implementer=implementer,
+    )
+    if relay is None:
+        return "triaged_relay_not_found"
+    on_github = parse_objections(review_body)
+    in_relay = parse_objections(str(relay.get("content", "")))
+    if not carries_advisory(ReviewEvent.APPROVE, on_github.status) or not carries_advisory(
+        ReviewEvent.APPROVE, in_relay.status
+    ):
+        return "objections_unparsed_or_empty"
+    if not on_github.objections or on_github.objections != in_relay.objections:
+        return "objections_differ"
+    return None
 
 
 def log_resume_check(candidate: ResumeCandidate, check: ResumeCheck) -> None:
@@ -554,7 +910,9 @@ __all__ = [
     "ResumeOutcome",
     "ReviewSource",
     "RollupSource",
+    "find_triaged_relay",
     "log_resume_check",
     "resume_candidate",
+    "resume_trigger_body",
     "verify_resume",
 ]

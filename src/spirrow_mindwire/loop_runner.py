@@ -75,7 +75,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import precedent_usages
@@ -91,6 +91,7 @@ from .claude_code.tools.deploy_facts_server import (
     daemon_checkout_dir,
 )
 from .claude_code.tools.readonly_server import READONLY_ALLOWED_TOOLS
+from .claude_code.tools.relay_server import RELAY_ALLOWED_TOOLS
 from .clone_guard import (
     DIRTY_CLONE_EXIT_CODE,
     CloneGuard,
@@ -133,6 +134,7 @@ from .config import (
     MindwireSettings,
     NaysayerGatingConfig,
     Stage3LoopConfig,
+    TurnRelayConfig,
     load_settings,
     resolve_clone_retreat_log_path,
     resolve_continuation_ledger_path,
@@ -145,6 +147,14 @@ from .config import (
     resolve_turn_ref_snapshot_dir,
 )
 from .decider.annotation import ANNOTATING_TIERC_MODES
+from .decider.etiquette_canonical import CanonicalPerTick
+from .decider.etiquette_factory import (
+    EtiquetteDepsFactory,
+    canonical_fetch,
+    load_pass_record,
+)
+from .decider.etiquette_guard import ETIQUETTE_HALT_FILENAME, EtiquetteHalt
+from .decider.etiquette_runner import EtiquetteRunner
 from .decider.rules_source import TierCRulesSource, magickit_mcp_fetcher
 from .decider.verdict import TierCThresholds, TierCV2Thresholds
 from .design_conditions import DesignConditionsPolicy
@@ -178,6 +188,7 @@ from .github.client import (
     ReviewInfo,
     naysayer_github_token,
 )
+from .identity.claim_gate import IdentityClaimGate
 from .lexora.hold import (
     NAYSAYER_BACKEND_HELD_EXIT_CODE,
     NaysayerBackendHeld,
@@ -189,10 +200,12 @@ from .magickit.client import McpToolCaller, StreamableHttpChatroomMcp
 from .magickit.gateway import MagickitChatroomGateway
 from .magickit.ledger_notes import JOURNAL_DIR_NAME, LedgerJournal
 from .magickit.watcher import ChatroomWatcher, WatchSpec
+from .naysayer.attach_gate import AttachSettings, attach_settings_from
 from .naysayer.pr_review import NaysayerPrReviewDriver
 from .naysayer.review_outbox import ReviewOutbox
 from .obligations import ObligationsError, ObligationsManifest, load_manifest
 from .orchestrator import PrReviewOrchestrator
+from .ownership_push import routing_pusher_from_env
 from .ports import RoleAdapter
 from .precedents import (
     MagickitPrecedentSource,
@@ -211,7 +224,16 @@ from .preflight import (
     preflight_develop_flow,
     preflight_gate,
 )
-from .question_etiquette import ETIQUETTE_DOCS_PATH, CanonicalDocSource, QuestionEtiquette
+from .question_etiquette import (
+    ETIQUETTE_DOCS_PATH,
+    HUMAN_WORK_REQUEST_DOC_ID,
+    HUMAN_WORK_REQUEST_DOCS_PATH,
+    HUMAN_WORK_REQUEST_HEADING,
+    CanonicalBlocks,
+    CanonicalDocSource,
+    PromptBlock,
+    QuestionEtiquette,
+)
 from .repo_projects import load_repo_project_map
 from .secretary_shadow.stop_ledger import STOP_LEDGER_FILENAME, StopLedger
 from .secretary_shadow.turn_ledger import TURN_LEDGER_FILENAME, TurnLedger
@@ -459,7 +481,8 @@ def build_proposer(
     readonly_mcp: McpToolCaller | None = None,
     deploy_facts: DeployFactsSources | None = None,
     obligations: ObligationsManifest | None = None,
-    etiquette: QuestionEtiquette | None = None,
+    etiquette: PromptBlock | None = None,
+    relay: TurnRelayConfig | None = None,
 ) -> Stage3ProposerAdapter:
     """Proposer with read-only access to ``repo_dir`` (same model family as ``main``).
 
@@ -500,6 +523,11 @@ def build_proposer(
         mcp_tools |= frozenset(READONLY_ALLOWED_TOOLS)
     if deploy_facts is not None:
         mcp_tools |= frozenset(DEPLOY_FACTS_ALLOWED_TOOLS)
+    # Design W (msg-13726 Obj-1): the relay tool name is admitted only when the flag is on and the
+    # Magickit connection is given; the adapter still attaches it per persona at spawn.
+    relay_on = relay is not None and relay.enabled and readonly_mcp is not None
+    if relay_on:
+        mcp_tools |= frozenset(RELAY_ALLOWED_TOOLS)
     return Stage3ProposerAdapter(
         cwd=repo_dir,
         builtin_tools=_BOHR_BUILTIN_TOOLS,
@@ -515,6 +543,8 @@ def build_proposer(
         deploy_facts=deploy_facts,
         obligations=obligations,
         etiquette=etiquette,
+        relay=relay if relay_on else None,
+        relay_mcp=readonly_mcp if relay_on else None,
     )
 
 
@@ -528,7 +558,7 @@ def build_implementer(
     ledger_journal_dir: Path | None = None,
     turn_launch_factory: TurnLaunchFactory | None = None,
     readonly_mcp: McpToolCaller | None = None,
-    etiquette: QuestionEtiquette | None = None,
+    etiquette: PromptBlock | None = None,
 ) -> ImplementerSdkAdapter:
     """The implementer adapter; inference base URL from env/defaults.
 
@@ -593,7 +623,7 @@ def build_naysayer(
     repo_dir: Path,
     *,
     obligations: ObligationsManifest,
-    etiquette: QuestionEtiquette | None = None,
+    etiquette: PromptBlock | None = None,
 ) -> NaysayerSdkAdapter:
     """The single registry naysayer = the design-time agent (ADR-19 D-1 / driver-化 unify).
 
@@ -625,6 +655,70 @@ def build_question_etiquette(settings: MindwireSettings) -> QuestionEtiquette:
             docs_path=ETIQUETTE_DOCS_PATH,
             fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
         )
+    )
+
+
+def build_human_work_request(question_etiquette: QuestionEtiquette) -> QuestionEtiquette:
+    """The HUMAN WORK REQUEST block provider (T-distribute-human-work-request-to-roles).
+
+    Bohr msg-15525 DECIDED 2: the same clone and fetch interval as QUESTION ETIQUETTE, path
+    ``docs/platform/human-work-request.md``, heading ``HUMAN WORK REQUEST``, id
+    ``platform:human-work-request``. It takes the question-etiquette provider and reuses its
+    source object, so the two documents share one fetch state instead of each fetching the same
+    clone (Einstein A2). The obligation ``OBL-HUMAN-WORK-REQUEST`` says what to do when the block
+    reads UNAVAILABLE. pin:
+    ``tests/test_question_etiquette.py::test_composition_root_builds_both_blocks_on_one_source``.
+    """
+    return QuestionEtiquette(
+        question_etiquette.source,
+        heading=HUMAN_WORK_REQUEST_HEADING,
+        doc_id=HUMAN_WORK_REQUEST_DOC_ID,
+        docs_path=HUMAN_WORK_REQUEST_DOCS_PATH,
+    )
+
+
+def build_canonical_blocks(settings: MindwireSettings) -> CanonicalBlocks:
+    """The blocks the three roles read every turn, in fixed order: QUESTION ETIQUETTE, then
+    HUMAN WORK REQUEST (Bohr msg-15525 DECIDED 2). Not given to the PR gate."""
+    question_etiquette = build_question_etiquette(settings)
+    return CanonicalBlocks([question_etiquette, build_human_work_request(question_etiquette)])
+
+
+def build_etiquette_deps_factory(settings: MindwireSettings) -> EtiquetteDepsFactory:
+    """The Conductor's ``etiquette_deps`` factory (T-question-etiquette step 2, msg-14360).
+
+    The factory is built once per conductor run (the only caller is :func:`build_conductor`;
+    read at 99c84143 on 2026-12-31 with ``grep -rn 'build_etiquette_deps_factory('``), so the tick
+    key is constant for that run and the runner and halt live for it. The canonical text comes
+    from the same clone and fetch interval as :func:`build_question_etiquette`.
+
+    Production inference stays off (#799 Obj-1-6, fix_cut): ``infer`` is ``None`` whatever
+    ``[decider.tierc] etiquette_tier`` says, until condition 1 and the Lexora deploy are
+    confirmed, so the factory returns ``None`` and a non-off mode stops at D-3b row 3 with the
+    existing delivery kept. Pinned by
+    ``tests/test_etiquette_factory.py::test_production_builder_never_wires_inference``.
+    """
+    data_dir = settings.paths.data_dir
+    tier = settings.decider.tierc.etiquette_tier
+    halt = EtiquetteHalt(data_dir / ETIQUETTE_HALT_FILENAME)
+
+    async def notify(text: str) -> None:
+        logger.warning("etiquette notification: %s", text)
+
+    source = CanonicalDocSource(
+        clone=resolve_tierc_docs_clone(settings),
+        docs_path=ETIQUETTE_DOCS_PATH,
+        fetch_min_interval_s=settings.decider.tierc.source.fetch_min_interval_s,
+    )
+    return EtiquetteDepsFactory(
+        tierc_mode=settings.decider.tierc.mode,
+        tier=tier,
+        runner=EtiquetteRunner(halt=halt, notify=notify),
+        canonical=CanonicalPerTick(canonical_fetch(source)),
+        # Production inference is not wired (Obj-1-6): no infer → the factory returns None (row 3).
+        infer=None,
+        pass_record=lambda: load_pass_record(data_dir),
+        tick_key=lambda: 0,
     )
 
 
@@ -731,6 +825,7 @@ def build_pr_review_driver(
     gating: NaysayerGatingConfig | None = None,
     *,
     outbox_path: Path | None = None,
+    attach: AttachSettings | None = None,
 ) -> NaysayerPrReviewDriver:
     """The Tier B develop→main PR-review driver (Lexora one-shot + GitHub T22, env-resolved).
 
@@ -739,8 +834,14 @@ def build_pr_review_driver(
     ``outbox_path`` wires the review outbox; ``None`` records nothing. The outbox's durable root
     is the grandparent of ``outbox_path`` — the data dir in :func:`review_outbox_path`'s layout,
     which must already exist; the ``pr-gate`` directory below it is created and synced.
+    ``attach`` supplies the code-attachment counting file and gatherer
+    (:func:`~.naysayer.attach_gate.attach_settings_from`). The switch itself is always
+    ``gating.attach.enabled``: a value in ``attach`` is overridden, so the loaded setting is the
+    one source (``tests/test_naysayer_attach_config.py::
+    test_composition_root_threads_attach_settings``). ``None`` counts nothing and gathers nothing.
     """
     g = gating or NaysayerGatingConfig()
+    attach = replace(attach or AttachSettings(), enabled=g.attach.enabled)
     outbox = (
         ReviewOutbox(outbox_path, durable_root=outbox_path.parent.parent)
         if outbox_path is not None
@@ -754,6 +855,7 @@ def build_pr_review_driver(
         review_login=g.review_login,
         shadow=g.shadow,
         final_check=g.final_check,
+        attach=attach,
     )
     # The driver owns its default output budget; pass one only when the deployment sets it.
     if g.review_max_tokens is None:
@@ -889,7 +991,7 @@ def _build_dispatcher(
         # would be exactly the "correct-but-invisible fail-open" that
         # spec/process/README.md warns against.
         obligations = _load_obligations_or_exit()
-        etiquette = build_question_etiquette(settings)
+        etiquette = build_canonical_blocks(settings)
         role_cli_path = _resolve_role_cli_path_or_exit(cfg.role_cli_path)
         if proposer is None:
             proposer = build_proposer(
@@ -902,6 +1004,7 @@ def _build_dispatcher(
                 ),
                 obligations=obligations,
                 etiquette=etiquette,
+                relay=settings.turn.relay,
             )
         if implementer is None:
             implementer = build_implementer(
@@ -1149,7 +1252,9 @@ def build_loop(
     )
     if pr_review_driver is None:
         pr_review_driver = build_pr_review_driver(
-            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+            settings.naysayer_gating,
+            outbox_path=review_outbox_path(settings),
+            attach=attach_settings_from(settings),
         )
 
     watches = build_watches(cfg)
@@ -1429,7 +1534,9 @@ def build_conductor(
     )
     if pr_review_driver is None:
         pr_review_driver = build_pr_review_driver(
-            settings.naysayer_gating, outbox_path=review_outbox_path(settings)
+            settings.naysayer_gating,
+            outbox_path=review_outbox_path(settings),
+            attach=attach_settings_from(settings),
         )
     # PR-gate (PR-2b-2): the conductor fires the Tier B independent naysayer review synchronously on
     # a ``NEXT: pr-review <ref>`` via this orchestrator (the same one build_loop wires for the
@@ -1544,6 +1651,9 @@ def build_conductor(
             # conditional exit only while this project's setting is ``issuing``; every other state
             # (absent, ``verify_only``, unknown) offers nothing (msg-7960 Obj-5-1).
             conditional_proceed_notice=_conditional_proceed_notice(settings, loop_cfg.project),
+            # T-conductor-pushes-ownership-evidence B5: one pusher per conductor run, so its
+            # stop-after-first-failure state never outlives the run; None when not configured.
+            ownership_pusher=routing_pusher_from_env(settings.paths.config_dir / "sweep.json"),
             thread_ref=thread_ref,
             roster=dict(cond_cfg.roster),
             naysayer_identity=cond_cfg.naysayer_identity,
@@ -1607,6 +1717,13 @@ def build_conductor(
             retry_of=retry_of,
             # Tier-C admission gate, enforced (DECIDED 2e-1b); ``None`` under mode="off".
             tierc_gate=tierc_gate,
+            # T-question-etiquette-obligations-and-jev step 2 (msg-14360): the setting and the deps
+            # factory. Production inference is not wired (see build_etiquette_deps_factory), so the
+            # factory returns ``None`` and a non-off mode stops at D-3b row 3, delivery kept.
+            etiquette_mode=dec_cfg.tierc.etiquette,
+            etiquette_deps=(
+                build_etiquette_deps_factory(settings) if dec_cfg.tierc.etiquette != "off" else None
+            ),
             # §2.6 decision log extraction (T-tier-c-admission-gate U4a): always wired, in every
             # [tierc_gate] mode — it records proposer / implementer choices, not gate decisions.
             decisions_log_path=resolve_tier_c_decisions_log_path(settings),
@@ -1639,10 +1756,32 @@ def build_conductor(
             session_board=build_session_board(
                 settings, mcp, project=thread_ref.project_id, isolation_checked=isolation_checked
             ),
+            # T48 identity exclusive claim (design v6, msg-13874): built only when
+            # ``[conductor] identity_claim_enabled`` is set; ``None`` keeps the pre-T48 spawn.
+            identity_claim_gate=build_identity_claim_gate(settings, mcp),
         )
     except ValueError as exc:
         raise SystemExit(f"conductor misconfigured ([conductor] in mindwire.toml): {exc}") from exc
     return Stage3Conductor(mcp=mcp, registry=registry, dispatcher=dispatcher, conductor=conductor)
+
+
+def build_identity_claim_gate(
+    settings: MindwireSettings, mcp: McpToolCaller
+) -> IdentityClaimGate | None:
+    """The T48 identity claim gate. Always ``None`` for now (design v6, msg-13874).
+
+    Gate #759 objections 1-3 and 5 (fix_cut): lost-answer recovery, heartbeat tracking, the
+    held-claim notices and per-dispatch executor attribution are not wired into the conductor
+    yet, so the switch cannot enable the gate in production: with it on, a warning is logged and
+    no claim tool is ever called. Pinned by
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``.
+    """
+    if settings.conductor.identity_claim_enabled:
+        logger.warning(
+            "identity_claim_enabled is set, but the conductor wiring is incomplete; "
+            "identity claims stay off"
+        )
+    return None
 
 
 #: The stdout prefix of one duplicate holder a person should look at (D-4). The sweep turns each

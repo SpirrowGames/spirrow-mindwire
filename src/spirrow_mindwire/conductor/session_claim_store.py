@@ -159,6 +159,46 @@ def _sync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def write_all(fd: int, data: bytes) -> None:
+    """Write every byte of ``data`` or raise; a zero-progress write is a failure (gate #759
+    obj 6). Pinned by ``tests/test_identity_claim_gate.py::test_short_write_is_completed`` and
+    ``tests/test_session_claim_store.py::test_short_write_is_completed_for_the_board``."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("no progress writing an owner-only record")
+        view = view[n:]
+
+
+def create_owner_only_temp(directory: Path, prefix: str, data: bytes) -> Path:
+    """Create a fresh temporary file in ``directory`` holding ``data``, fsynced and closed.
+
+    The one owner-only durable write both the session board and the identity-claim store use
+    (T48 B, advisory 11): ``O_CREAT | O_EXCL`` (never an existing name), ``O_NOFOLLOW`` where the
+    platform has it (never through a link), mode ``0o600``, every byte written, then ``fsync``.
+    The caller renames it over the final name, verifies and syncs directories, and removes it
+    on failure. Raises ``OSError`` on any failure. Removing a file it created before raising is
+    best effort: an ``unlink`` that fails is suppressed so the original error is the one raised,
+    and the temporary file is then left behind in ``directory``.
+    """
+    tmp = directory / f"{prefix}{secrets.token_hex(8)}"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    return tmp
+
+
 def _replace_durably(src: Path, dst: Path) -> None:
     """Rename ``src`` over ``dst`` and return only once the rename is on disk (Windows); POSIX
     commits it through the caller's fsync of the directory. Raises ``OSError`` on failure."""
@@ -371,17 +411,10 @@ class ClaimStore:
             raise
         except Exception as exc:
             raise ClaimStoreRefused(f"could not prepare {self._dir}") from exc
-        tmp = self._dir / f"{_TMP_PREFIX}{secrets.token_hex(8)}"
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+        tmp: Path | None = None
         data = json.dumps(record.to_json(), ensure_ascii=False, sort_keys=True).encode()
         try:
-            fd = os.open(tmp, flags, 0o600)
-            try:
-                os.write(fd, data)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            tmp = create_owner_only_temp(self._dir, _TMP_PREFIX, data)
             self._replace(tmp, final)
             guard.verify_file(final)
             for directory in to_sync:
@@ -459,7 +492,9 @@ class ClaimStore:
         self._path(cc_uuid).unlink(missing_ok=True)
 
     @staticmethod
-    def _discard(path: Path) -> None:
+    def _discard(path: Path | None) -> None:
+        if path is None:
+            return
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
 

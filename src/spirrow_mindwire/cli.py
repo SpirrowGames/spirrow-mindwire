@@ -144,6 +144,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="report a run of precedent snapshot failures as an operator notice",
     )
     ph.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
+    # T-secretary-guard-carveout PR-5b 2b (Bohr msg-14665 / msg-14667, Einstein round 38).
+    shadow = sub.add_parser(
+        "secretary-shadow", help="stage-S secretary shadow: offline evaluation of R-stop rows"
+    )
+    shadow_sub = shadow.add_subparsers(dest="shadow_command", required=True)
+    shadow_eval = shadow_sub.add_parser(
+        "eval", help="evaluate R-stop rows and append the results to secretary_shadow.jsonl"
+    )
+    shadow_eval.add_argument("--state-dir", required=True, type=Path, help="<data_dir>/state")
     cont = sub.add_parser(
         "continue-report",
         help="weekly view of implementer self-continuations, from the continuation ledger",
@@ -169,6 +178,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .pr_ownership import add_arguments as add_pr_ownership_arguments
 
     add_pr_ownership_arguments(own)
+    push = sub.add_parser(
+        "ownership-push",
+        help="push PR-ownership records to magickit (snapshot or single PUTs; --dry-run measures)",
+    )
+    from .ownership_push import add_arguments as add_ownership_push_arguments
+
+    add_ownership_push_arguments(push)
     drift = sub.add_parser(
         "ledger-drift",
         help="ledger_drift: where the task ledger lags merged PRs / open threads (read only)",
@@ -203,6 +219,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from .executor_pool.executor_tick_cli import add_arguments as add_executor_tick_arguments
 
     add_executor_tick_arguments(xt)
+    xr = sub.add_parser(
+        "executor-recover",
+        help="ADR-23 4c-3b: exit 10 + stop-reason= line if a run may be in flight; no-op if off",
+    )
+    from .executor_pool.executor_recover_cli import add_arguments as add_executor_recover_arguments
+
+    add_executor_recover_arguments(xr)
     return parser
 
 
@@ -251,6 +274,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .pr_ownership import run as run_pr_ownership
 
         raise SystemExit(run_pr_ownership(args))
+    if args.command == "ownership-push":
+        from .ownership_push import run as run_ownership_push
+
+        raise SystemExit(run_ownership_push(args))
     if args.command == "ledger-drift":
         from .ledger_drift.__main__ import run as run_ledger_drift
 
@@ -317,6 +344,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .hooks.install import run as run_hooks
 
         raise SystemExit(run_hooks(args))
+    if args.command == "secretary-shadow":
+        import json as _json
+
+        from .secretary_shadow.aggregate import run_eval
+
+        print(_json.dumps(run_eval(args.state_dir), ensure_ascii=False, sort_keys=True))
+        raise SystemExit(0)
     if args.command == "continue-report":
         from .conductor.continuation_ledger import report_text
         from .config import resolve_continuation_ledger_path
@@ -340,6 +374,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from .executor_pool.executor_tick_cli import run as run_executor_tick
 
         raise SystemExit(run_executor_tick(args))
+    if args.command == "executor-recover":
+        from .executor_pool.executor_recover_cli import run as run_executor_recover
+
+        raise SystemExit(run_executor_recover(args))
     raise SystemExit(2)  # unreachable: argparse rejects anything else
 
 

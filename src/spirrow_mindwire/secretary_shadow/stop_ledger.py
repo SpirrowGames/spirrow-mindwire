@@ -13,8 +13,10 @@ of PR-4.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -24,8 +26,16 @@ from .turn_ledger import LOCK_WAIT_S, LedgerSnapshot, TurnLedger, Writer, file_w
 
 _log = logging.getLogger(__name__)
 
-#: Version of the R-stop row layout.
-STOP_ROW_V = 1
+#: Version of the R-stop row layout. v2 (msg-13890 §1-2): the stop-time observation fields of
+#: :func:`stop_observation`, ``g3.matched_rule`` from the Decider, no ``g3.should_ask_human``
+#: (``ask_score`` is the one source). The producer of this version has no S2 switch, so
+#: ``s2_applied`` is always ``false``; the PR that brings S2 bumps this version and wires
+#: ``s2_applied`` to the switch itself. A row of an older version is not filled in later.
+#: v3 (Bohr msg-14413 §1, msg-14415): each ``posts_after_origin`` entry may carry
+#: ``roster_role`` — the role the post's author had in the conductor's roster when the stop was
+#: observed (``null`` when the roster was read and the author is not on it). The key is left out
+#: when no roster was available or the author is not a string, never filled from an empty roster.
+STOP_ROW_V = 3
 STOP_LEDGER_FILENAME = "stop_ledger.jsonl"
 #: ``origin_missing_reason`` when the stop's ``last_msg_id`` is neither the head saved this round
 #: nor a post the conductor made in this round, or that head cannot be hashed (msg-13483 §2,
@@ -59,7 +69,6 @@ class G3Result:
     ask_score: float | None
     close_reason: str | None = None
     matched_rule: str | None = None
-    should_ask_human: bool | None = None
 
 
 def g3_reference(
@@ -84,7 +93,6 @@ def g3_reference(
         "ask_score": None,
         "close_reason": None,
         "matched_rule": None,
-        "should_ask_human": None,
     }
     if not g3_on_path:
         return {"state": str(G3State.NOT_EVALUATED), **empty}
@@ -109,7 +117,6 @@ def g3_reference(
         "ask_score": result.ask_score,
         "close_reason": result.close_reason,
         "matched_rule": result.matched_rule,
-        "should_ask_human": result.should_ask_human,
     }
 
 
@@ -150,6 +157,7 @@ def build_stop_row(
     (``tests/test_secretary_shadow_stop_ledger.py::test_build_stop_row_fields``.)
     """
     return {
+        **EMPTY_OBSERVATION,
         "kind": "stop",
         "stop_row_v": STOP_ROW_V,
         "project": project,
@@ -225,3 +233,157 @@ class StopLedger:
                 _log.warning("stop ledger: gap report failed: %s", gap_exc)
             return False
         return True
+
+
+# --- PR-5a: stop-time observation from one re-read after the stop (Bohr msg-13890 §1) -------
+
+#: ``*_missing_reason`` values of the stop-time observation (msg-13890 §1, Einstein round 28).
+STOP_READ_FAILED = "stop_read_failed"
+OBSERVATION_FAILED = "observation_failed"
+BOUNDARY_UNKNOWN = "boundary_unknown"
+ORDER_UNVERIFIED = "order_unverified"
+ORIGIN_CHANGED = "origin_changed"
+#: The ``TIER-C:`` labels of the common exclusion (msg-12853 §1); ``unsure:*`` by prefix.
+COMMON_EXCLUSION_LABELS = frozenset({"cost", "irreversible", "security"})
+_SECURITY_BASIS_RE = r"\A\s*SECURITY-BASIS\s*:"
+
+
+#: The observation fields as :func:`build_stop_row` writes them before the re-read.
+EMPTY_OBSERVATION: dict[str, Any] = {
+    "inspected": None,
+    "common_exclusion_hit": None,
+    "exclusion_hit_ids": None,
+    "posts_after_origin": None,
+    "after_stop_count": None,
+    "observation_missing_reason": None,
+}
+
+
+def _msg_number(msg_id: str) -> int | None:
+    import re
+
+    match = re.search(r"\A\D+(\d+)\Z", msg_id)
+    return int(match.group(1)) if match is not None else None
+
+
+def _hits_common_exclusion(body: str) -> bool:
+    import re
+
+    from ..conductor.control_block import body_tier_c_labels
+
+    for label in body_tier_c_labels(body):
+        if label in COMMON_EXCLUSION_LABELS or label.startswith("unsure"):
+            return True
+    return any(re.match(_SECURITY_BASIS_RE, line, re.IGNORECASE) for line in body.splitlines())
+
+
+def _post_entry(message: dict[str, Any], roster: Mapping[str, Any] | None) -> dict[str, Any]:
+    author = message.get("author")
+    entry: dict[str, Any] = {
+        "msg_id": str(message.get("msg_id", "")),
+        "author": author,
+        "role": message.get("role"),
+    }
+    # An empty roster is "no roster" (PR #771 gate obj 1): only a non-empty roster can say an
+    # author is not on it (tests/test_secretary_shadow_evaluate.py::test_empty_roster_is_no_roster).
+    if roster and isinstance(author, str):
+        from ..conductor.core import roster_role
+
+        found = roster_role(roster, author)
+        entry["roster_role"] = None if found is None else str(getattr(found, "value", found))
+    return entry
+
+
+def stop_observation(
+    messages: list[dict[str, Any]] | None,
+    *,
+    msg_count: int | None,
+    last_msg_id: str | None,
+    origin_msg_id: str | None,
+    origin_sha256: str | None,
+    stop_msg_id: str | None,
+    read_at: str | None,
+    roster: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The R-stop v3 fields computed from the one re-read made after the stop (msg-13890 §1).
+
+    Only results and ids are returned, never message text
+    (``tests/test_secretary_shadow_stop_observation.py::test_no_body_fragment_in_row``).
+
+    * ``messages is None`` (the re-read failed or timed out) → every field ``None`` with
+      ``STOP_READ_FAILED``.
+    * The *response* completeness (``inspected.whole_thread``) is kept apart from the *stop
+      boundary* (Obj-28-1 / Obj-28-3): the boundary is the stop post when there is one, else the
+      origin. ``common_exclusion_hit`` and ``posts_after_origin`` are computed over the list up
+      to and including that boundary only; posts after it are counted in ``after_stop_count``
+      and never inspected
+      (``::test_exclusion_after_stop_does_not_count``).
+    * The boundary is unknown — fields ``None``, ``BOUNDARY_UNKNOWN`` — when the origin is
+      ``None`` (``origin_unavailable``) or the origin / stop post is not in the list; it is
+      ``ORIGIN_CHANGED`` when the re-read origin no longer hashes to ``origin_sha256``
+      (Obj-28-2; ``::test_origin_edited_is_origin_changed``), and ``ORDER_UNVERIFIED`` when the
+      trailing numbers (``msg-<n>``) of the list are not strictly increasing: the server's ordering
+      guarantee is not readable from this repository, so the order is checked, not assumed
+      (``::test_unordered_list_is_order_unverified``).
+    * ``roster`` is the conductor's roster at the stop. With one, every post with a string author
+      gets ``roster_role`` (its role there, matched as the conductor routes, or ``None``); with
+      ``None`` or an empty roster (no roster available) the key is left out
+      (``tests/test_secretary_shadow_evaluate.py::test_record_to_verdict_case_folded_implementer``
+      / ``::test_missing_roster_role_key_is_role_unknown`` / ``::test_empty_roster_is_no_roster``).
+    """
+    empty = dict(EMPTY_OBSERVATION)
+    if messages is None:
+        return {**empty, "observation_missing_reason": STOP_READ_FAILED}
+    ids = [str(m.get("msg_id", "")) for m in messages]
+    whole = (
+        msg_count is not None
+        and len(ids) == msg_count
+        and bool(ids)
+        and last_msg_id is not None
+        and ids[-1] == last_msg_id
+    )
+    inspected = {
+        "first_msg_id": ids[0] if ids else None,
+        "last_msg_id": ids[-1] if ids else None,
+        "count": len(ids),
+        "whole_thread": whole,
+        "msg_count": msg_count,
+        "read_at": read_at,
+    }
+    out = {**empty, "inspected": inspected}
+    numbers = [_msg_number(i) for i in ids]
+    known = [n for n in numbers if n is not None]
+    if len(known) != len(numbers) or any(b <= a for a, b in itertools.pairwise(known)):
+        return {**out, "observation_missing_reason": ORDER_UNVERIFIED}
+    if not origin_msg_id or origin_msg_id not in ids:
+        return {**out, "observation_missing_reason": BOUNDARY_UNKNOWN}
+    origin_at = ids.index(origin_msg_id)
+    if origin_sha256 is not None:
+        import hashlib
+
+        body = str(messages[origin_at].get("content", ""))
+        try:
+            again = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            again = None
+        if again != origin_sha256:
+            return {**out, "observation_missing_reason": ORIGIN_CHANGED}
+    if stop_msg_id is not None:
+        if stop_msg_id not in ids or ids.index(stop_msg_id) < origin_at:
+            return {**out, "observation_missing_reason": BOUNDARY_UNKNOWN}
+        boundary_at = ids.index(stop_msg_id)
+    else:
+        boundary_at = origin_at
+    upto = messages[: boundary_at + 1]
+    hit_ids = [
+        str(m.get("msg_id", "")) for m in upto if _hits_common_exclusion(str(m.get("content", "")))
+    ]
+    return {
+        **out,
+        "common_exclusion_hit": bool(hit_ids),
+        "exclusion_hit_ids": hit_ids,
+        "posts_after_origin": [
+            _post_entry(m, roster) for m in messages[origin_at + 1 : boundary_at + 1]
+        ],
+        "after_stop_count": len(messages) - (boundary_at + 1),
+    }

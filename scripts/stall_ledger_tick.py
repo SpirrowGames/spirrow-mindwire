@@ -383,6 +383,8 @@ def _notify(
             stops=stops,
             blind=blind,
             now=now,
+            # PR-B: the board folds a wait under the row it waits on (display only).
+            heads=head_map,
         )
         _print(
             {"at": now.isoformat(), "kind": "board_put", "ok": result.ok, "detail": result.detail}

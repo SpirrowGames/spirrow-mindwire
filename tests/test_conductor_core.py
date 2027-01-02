@@ -1852,7 +1852,7 @@ async def test_g3_stop_inputs_after_prefetch() -> None:
     assert on_path is True
     assert result is not None
     assert (result.head_msg_id, result.vetoed, result.close_reason) == ("m3", False, None)
-    assert result.matched_rule is None and result.should_ask_human is None
+    assert result.matched_rule is None  # no Decider result carries no rule (PR-5a)
     assert g3_reference(g3_on_path=on_path, origin_msg_id="m3", result=result)["state"] == (
         "evaluated"
     )
@@ -1893,6 +1893,37 @@ async def test_g3_stop_inputs_veto_reason_does_not_leak_to_the_next_head() -> No
     on_path, result = vetoing._g3_stop_inputs("m4")
     assert on_path is True and result is not None
     assert (result.head_msg_id, result.vetoed, result.close_reason) == ("m4", False, None)
+
+
+class _RuleDecider(_VerdictDecider):
+    """A :class:`_VerdictDecider` whose result also names a ``matched_rule``."""
+
+    def __init__(self, rule: str | None) -> None:
+        super().__init__(TierCVerdictKind.LIKELY_NOT, ask_score=0.1)
+        self._rule = rule
+
+    async def clear_proceed(self, state: Any) -> Any:
+        dr = await super().clear_proceed(state)
+        return dataclasses.replace(dr, matched_rule=self._rule, matched_rule_source="choice")
+
+
+@pytest.mark.anyio
+async def test_g3_stop_inputs_carry_the_deciders_matched_rule_and_clear_it_next_head() -> None:
+    # PR #758 gate round 1 Obj 4: a non-null matched_rule from the Decider travels through
+    # _prefetch_proceed_veto into the stop inputs for that head, and is not carried to the next.
+    messages, handoff = _proceed_thread()
+    conductor = _run_conductor(decider=_RuleDecider("rule_3"))
+    await conductor._prefetch_proceed_veto(handoff, messages, 0)
+    on_path, result = conductor._g3_stop_inputs("m3")
+    assert on_path is True and result is not None
+    assert (result.head_msg_id, result.matched_rule) == ("m3", "rule_3")
+    conductor._decider = _RuleDecider(None)
+    other = [*messages[:-1], {**messages[-1], "msg_id": "m4"}]
+    await conductor._prefetch_proceed_veto(handoff, other, 1)
+    on_path, result = conductor._g3_stop_inputs("m4")
+    assert on_path is True and result is not None
+    assert (result.head_msg_id, result.matched_rule) == ("m4", None)
+    assert conductor._g3_matched_rule == ("m4", None)  # m3's rule_3 is gone
 
 
 @pytest.mark.anyio
@@ -3603,3 +3634,59 @@ async def test_merge_wait_gate_stop_posts_no_unrouted_notice() -> None:
     outcome = await _conductor(mcp, disp, orchestrator=gate).run()
     assert outcome.stop_reason is StopReason.MERGE_WAIT
     assert _conductor_relay_posts(mcp) == []
+
+
+# --------------------------------------------------------------------------- #
+# B5: the ownership push on the real routing path (T-conductor-pushes-ownership-evidence)
+# --------------------------------------------------------------------------- #
+
+
+async def _round_trip_with_pusher(putter: Any) -> tuple[Any, _ScriptedDispatcher, Any]:
+    from spirrow_mindwire.ownership_push import RoutingPusher
+
+    mcp = _FakeChatroomMcp()
+    mcp.seed(author="Bohr", content="design proposal\n\nNEXT: Einstein")
+    disp = _ScriptedDispatcher(mcp, {Role.NAYSAYER: ["critique\n\nNEXT: human"]})
+    pusher = None if putter is None else RoutingPusher(["spirrow-mindwire"], "http://m", putter)
+    conductor = Conductor(
+        mcp=mcp,
+        dispatcher=disp,
+        thread_ref=_thread_ref(),
+        roster=_ROSTER,
+        naysayer_identity="Einstein",
+        max_rounds=40,
+        ownership_pusher=pusher,
+    )
+    return await conductor.run(), disp, pusher
+
+
+@pytest.mark.anyio
+async def test_conductor_run_pushes_each_routed_head_and_failure_keeps_routing() -> None:
+    from spirrow_mindwire.ownership_push import PutResult
+
+    urls: list[str] = []
+
+    def ok(url: str, body: dict[str, Any]) -> PutResult:
+        urls.append(url)
+        return PutResult(200)
+
+    failed: list[str] = []
+
+    def down(url: str, body: dict[str, Any]) -> PutResult:
+        failed.append(url)
+        return PutResult(None, "down")
+
+    base, base_disp, _ = await _round_trip_with_pusher(None)
+    sent, sent_disp, _ = await _round_trip_with_pusher(ok)
+    lost, lost_disp, lost_pusher = await _round_trip_with_pusher(down)
+
+    # one PUT per routed head, keyed by that head: Bohr's m1, then Einstein's reply m2
+    prefix = "http://m/v1/ownership/spirrow-mindwire/T-cond/"
+    assert urls == [prefix + "m1", prefix + "m2"]
+    # a failed send stops further sends for the run, and changes no routing outcome
+    assert failed == [prefix + "m1"]
+    assert lost_pusher.stopped
+    for outcome, disp in ((sent, sent_disp), (lost, lost_disp)):
+        assert outcome.stop_reason is base.stop_reason is StopReason.HUMAN
+        assert disp.spawns == base_disp.spawns == [(Role.NAYSAYER, "Einstein")]
+        assert [r for r, _ in disp.dispatches] == [r for r, _ in base_disp.dispatches]

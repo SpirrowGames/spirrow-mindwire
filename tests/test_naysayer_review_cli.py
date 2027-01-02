@@ -54,13 +54,16 @@ class _StubNaysayerGating:
     # No project enables conditional proceed: the hand-run lane builds no design-conditions check.
     def __init__(self) -> None:
         self.conditional_proceed: dict[str, str] = {}
+        self.attach = SimpleNamespace(enabled=False)
 
 
 class _StubSettings:
     def __init__(self, roster: dict[str, Role]) -> None:
         self.conductor = _StubConductorConfig(roster)
         self.naysayer_gating = _StubNaysayerGating()
-        self.paths = SimpleNamespace(config_dir=Path("unused-config-dir"))
+        self.paths = SimpleNamespace(
+            config_dir=Path("unused-config-dir"), data_dir=Path("unused-data-dir")
+        )
 
 
 class _FakeDriver:
@@ -191,3 +194,32 @@ def test_manual_lane_fails_loud_with_exit_3_when_no_implementer_in_roster(
     assert "no IMPLEMENTER persona" in err
     # And nothing downstream was constructed — the fail-loud aborted before any billing surface.
     assert orchestrator_calls == []
+
+
+def test_manual_lane_builds_the_driver_with_the_loaded_attach_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hand-run gate builds its driver from the loaded ``[naysayer_gating.attach]``."""
+    seen: dict[str, object] = {}
+
+    def capture_driver(*_a: object, **k: object) -> _FakeDriver:
+        seen.update(k)
+        return _FakeDriver()
+
+    _patch_env(
+        monkeypatch,
+        roster={"Bohr": Role.PROPOSER, "Heisenberg": Role.IMPLEMENTER, "Einstein": Role.NAYSAYER},
+        capture=_CaptureOrchestrator(),
+    )
+    monkeypatch.setattr(_MODULE, "NaysayerPrReviewDriver", capture_driver)
+    monkeypatch.setattr(_MODULE, "attach_settings_from", lambda s: ("attach-of", s))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["naysayer_review.py", "--pr", "o/r#7", "--design-thread", "T-some-design-thread"],
+    )
+    asyncio.run(_MODULE.main())
+    attach = seen["attach"]
+    assert isinstance(attach, tuple)
+    assert attach[0] == "attach-of"
+    assert isinstance(attach[1], _StubSettings)

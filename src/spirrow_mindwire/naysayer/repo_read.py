@@ -37,12 +37,17 @@ Contract (each clause pinned by a test in ``tests/test_naysayer_repo_read.py``):
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import signal
 import subprocess
+import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 READ_MAX_LINES = 400
 GREP_MAX_HITS = 200
@@ -187,13 +192,221 @@ def _parse_grep_z(out: bytes) -> list[tuple[str, int, str]]:
     return hits
 
 
-def git_runner(git_dir: Path) -> GitRunner:
+#: Deadline for one git process. A stalled process (transport, credential helper) is killed
+#: together with its process group and reported as exit :data:`GIT_TIMEOUT_EXIT`
+#: (tests/test_naysayer_gather_pr.py::test_stalled_git_is_killed_and_reported).
+GIT_TIMEOUT_S = 600.0
+GIT_TIMEOUT_EXIT = 124
+#: Exit reported when stdout passed ``max_output``; the process is killed as on timeout
+#: (tests/test_naysayer_gather_pr.py::test_output_over_the_cap_is_cut_while_reading).
+GIT_OUTPUT_LIMIT_EXIT = 125
+#: Exit reported when reading the child's output failed: a partial capture is never returned
+#: as a result, whatever the child's own exit status
+#: (tests/test_naysayer_gather_pr.py::test_read_failure_after_partial_output_is_not_success).
+GIT_CAPTURE_FAILED_EXIT = 126
+#: One shared allowance for everything after a kill: reaping the child and stopping the
+#: reader threads together. The readers never block on the pipe (they poll it), so each stops
+#: within one poll interval of being cancelled and closes its own pipe end, even while a
+#: descendant still holds or writes to the other end
+#: (tests/test_naysayer_gather_pr.py::test_descendant_holding_the_pipe_does_not_hang_cleanup,
+#: tests/test_naysayer_gather_pr.py::test_surviving_writer_is_not_captured_after_return).
+CLEANUP_S = 5.0
+#: Name of :func:`run_bounded`'s reader threads, so a caller can find them.
+READER_THREAD_NAME = "run_bounded-reader"
+_POLL_S = 0.02
+_CHUNK = 65536
+_STDERR_KEEP = 64 * 1024
+
+
+def _pipe_poller(f: Any) -> Callable[[], bytes | None]:
+    """A non-blocking read of pipe ``f``: bytes, ``b""`` at EOF, ``None`` when nothing waits.
+
+    Raises ``OSError`` on a read failure (distinct from EOF).
+    """
+    fd = f.fileno()
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(fd)
+
+        def poll_win() -> bytes | None:
+            try:
+                avail = _winapi.PeekNamedPipe(handle, 0)[0]  # size 0: (avail, left)
+            except BrokenPipeError:
+                return b""  # the write end is closed and the pipe is drained: EOF
+            if not avail:
+                return None
+            return os.read(fd, min(int(avail), _CHUNK))
+
+        return poll_win
+    import select
+
+    # poll(), not select(): select() refuses a descriptor at or above FD_SETSIZE (1024),
+    # which a busy host legitimately hands out
+    # (tests/test_naysayer_gather_pr.py::test_posix_poller_reads_a_descriptor_above_fd_setsize).
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLPRI)
+
+    def poll_posix() -> bytes | None:
+        if not poller.poll(0):
+            return None
+        return os.read(fd, _CHUNK)  # b"" at EOF (POLLHUP with nothing left)
+
+    return poll_posix
+
+
+def run_bounded(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float = GIT_TIMEOUT_S,
+    *,
+    max_output: int | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv`` capturing output, bounded in time and (optionally) in stdout bytes.
+
+    Output is polled in chunks by reader threads, so stdout past ``max_output`` is never held:
+    the process is killed and exit :data:`GIT_OUTPUT_LIMIT_EXIT` returned. On expiry the
+    process group is killed and exit :data:`GIT_TIMEOUT_EXIT` returned. A failed read returns
+    exit :data:`GIT_CAPTURE_FAILED_EXIT` with no output. On every failure path the readers
+    are cancelled (they stop capturing at once) and the call waits at most :data:`CLEANUP_S`
+    in total for the child and the readers; each reader closes its own pipe end when it stops.
+    """
+    import threading
+
+    posix = sys.platform != "win32"
+    proc = subprocess.Popen(
+        list(argv),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(env),
+        start_new_session=posix,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out = bytearray()
+    err = bytearray()
+    over = threading.Event()
+    failed = threading.Event()
+    cancel = threading.Event()
+    done_out = threading.Event()
+    done_err = threading.Event()
+
+    eof_out = threading.Event()
+    eof_err = threading.Event()
+
+    def pump(
+        f: Any, done: threading.Event, eof: threading.Event, sink: Callable[[bytes], bool]
+    ) -> None:
+        # Success is explicit: only a clean EOF sets ``eof``. Any exception at all (not just
+        # OSError: a MemoryError growing the buffer, a bug) is a capture failure
+        # (tests/test_naysayer_gather_pr.py::test_unexpected_reader_exception_is_not_success).
+        try:
+            poll = _pipe_poller(f)
+            while not cancel.is_set():
+                chunk = poll()
+                if chunk is None:
+                    cancel.wait(_POLL_S)
+                    continue
+                if not chunk:
+                    eof.set()
+                    return
+                if not sink(chunk):
+                    return
+        except Exception:
+            failed.set()
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                f.close()
+            done.set()
+
+    def sink_out(chunk: bytes) -> bool:
+        if cancel.is_set():
+            return False
+        if max_output is not None and len(out) + len(chunk) > max_output:
+            over.set()
+            return False
+        out.extend(chunk)
+        return True
+
+    def sink_err(chunk: bytes) -> bool:
+        if cancel.is_set():
+            return False
+        err.extend(chunk)
+        del err[:-_STDERR_KEEP]
+        return True
+
+    for f, done, eof, sink in (
+        (proc.stdout, done_out, eof_out, sink_out),
+        (proc.stderr, done_err, eof_err, sink_err),
+    ):
+        threading.Thread(
+            target=pump, args=(f, done, eof, sink), name=READER_THREAD_NAME, daemon=True
+        ).start()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while not (over.is_set() or failed.is_set()):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        if done_out.wait(min(left, 0.05)) and done_err.wait(max(0.0, min(left, CLEANUP_S))):
+            if over.is_set() or failed.is_set():
+                break
+            if not (eof_out.is_set() and eof_err.is_set()):
+                failed.set()  # a reader ended without a clean EOF: never a success
+                break
+            try:
+                rc = proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                break
+            return subprocess.CompletedProcess(list(argv), rc, bytes(out), bytes(err))
+    cancel.set()
+    out.clear()
+    _kill_bounded(proc, posix, (done_out, done_err))
+    if over.is_set():
+        code, why = GIT_OUTPUT_LIMIT_EXIT, b"output limit"
+    elif failed.is_set():
+        code, why = GIT_CAPTURE_FAILED_EXIT, b"capture failed"
+    else:
+        code, why = GIT_TIMEOUT_EXIT, b"timeout"
+    return subprocess.CompletedProcess(list(argv), code, b"", why)
+
+
+def _kill_bounded(proc: subprocess.Popen[bytes], posix: bool, readers: Sequence[Any]) -> None:
+    end = time.monotonic() + CLEANUP_S
+    if posix and sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(max(0.0, end - time.monotonic()))
+    for ev in readers:
+        ev.wait(max(0.0, end - time.monotonic()))
+
+
+class BoundedGitRunner(Protocol):
+    """A :data:`GitRunner` that also takes a per-call deadline and stdout cap."""
+
+    def __call__(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float = GIT_TIMEOUT_S,
+        max_output: int | None = None,
+    ) -> subprocess.CompletedProcess[bytes]: ...
+
+
+def git_runner(git_dir: Path) -> BoundedGitRunner:
     import os
 
     env = {**os.environ, **_GIT_ENV}
 
-    def run(args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
+    def run(
+        args: Sequence[str],
+        *,
+        timeout: float = GIT_TIMEOUT_S,
+        max_output: int | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        return run_bounded(
             [
                 "git",
                 "--no-replace-objects",
@@ -202,9 +415,9 @@ def git_runner(git_dir: Path) -> GitRunner:
                 "core.quotepath=off",
                 *args,
             ],
-            capture_output=True,
-            env=env,
-            check=False,
+            env,
+            timeout,
+            max_output=max_output,
         )
 
     return run

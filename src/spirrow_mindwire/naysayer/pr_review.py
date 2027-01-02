@@ -95,6 +95,7 @@ from ..lexora.hold import NaysayerBackendHeld, classify_lexora_failure, is_trans
 from ..route_authority import route_authority
 from ..ulid_util import new_ulid
 from ..value_objects import join_backends
+from .attach_gate import AttachRecord, AttachSettings, append_review_record, driver_stage
 from .conditions_check import ConditionsOutcome, ConditionsResolver, DesignConditionsCheck
 from .final_check import OUTCOME_APPROVE as FC_OUTCOME_APPROVE
 from .final_check import R_CHANGED_AFTER_APPROVE as FC_R_CHANGED_AFTER_APPROVE
@@ -116,6 +117,7 @@ from .final_check_material import (
     build_prompt,
     ledger_refusal,
     open_objection_set,
+    prompt_size_summary,
     split_hunks,
 )
 from .final_check_store import FinalCheckStore
@@ -126,7 +128,8 @@ from .gate_input.capacity import (
     require_within_capacity,
 )
 from .gate_input.syntax_client import SyntaxUnitsClient
-from .interdiff import Interdiff, build_interdiff, special_changes_differ
+from .gather_pr import GatherInput
+from .interdiff import Interdiff, build_interdiff, special_changes
 from .n3_routing import (
     N3Request,
     TierDecision,
@@ -753,6 +756,19 @@ class PrReviewOutcome:
     # Obj-1); a ``None`` routes an APPROVE to the merge wait. The relay reads the CURRENT base
     # only as a check on the MERGE route, where a mismatch narrows it to the merge wait.
     base_ref: str | None = None
+    # T-advisory-triage-text-at-review-cap v0.2 (Bohr msg-15082, Einstein go): True only when
+    # THIS outcome is a verdict newly judged on the round at the review cap, so the relay can
+    # tell the implementer not to push (a push after a cap-round APPROVE becomes the final
+    # check and goes to the human as ``changed_after_approve``). Set on exactly two paths:
+    # (i) the content review, when the cap is enabled, the gate is not in shadow mode and
+    # ``verdict_rounds + 1 >= max_review_rounds`` (an unreadable review list reads as empty and
+    # can only under-count, so with a cap above 1 it keeps the pre-cap text; with cap 1 the
+    # verdict judged now is itself the cap round — see the comment at the computation);
+    # (ii) a final-check APPROVE judged in this
+    # run. Every re-emitting path (replay, head-unchanged skip, final-check restore) and every
+    # other path leaves it ``False``, and ``False`` keeps the pre-cap relay text
+    # (tests/test_advisory_triage_at_review_cap.py).
+    at_review_cap: bool = False
 
 
 # ─── T-gate-silently-suppresses-approve-on-truncated-diff ────────────────────────────
@@ -2889,7 +2905,11 @@ class NaysayerPrReviewDriver:
         syntax_client: SyntaxUnitsClient | None = None,
         review_outbox: ReviewOutbox | None = None,
         final_check: bool = False,
+        attach: AttachSettings | None = None,
     ) -> None:
+        # T-naysayer-reads-the-repo-read-only PR 1: the pass-1 attachment stage. ``None`` is
+        # the switch off, which sends today's prompt unchanged.
+        self._attach = attach if attach is not None else AttachSettings()
         # T-pr-gate-cap-final-closure-check v2 §8: the post-cap final check. It acts only when
         # ``max_review_rounds > 0``, ``shadow`` is off and the outbox is wired
         # (:meth:`_final_check_active`); otherwise the cap escalation is exactly as before.
@@ -3046,6 +3066,7 @@ class NaysayerPrReviewDriver:
         # measured.
         would_skip_head_unchanged = False
         would_cap = False
+        verdict_rounds = 0
         if self._skip_if_head_unchanged or self._max_review_rounds > 0:
             prior = [
                 r for r in await self._github.fetch_pr_reviews(pr) if r.login == self._review_login
@@ -3197,6 +3218,10 @@ class NaysayerPrReviewDriver:
             if routing is not None and routing.in_codex_limit_band
             else new_ulid()
         )
+        # The attach record travels with THIS review in a local holder, never on the shared
+        # driver, so overlapping reviews cannot swap records (tests/test_pr_review_driver.py::
+        # test_overlapping_reviews_keep_their_own_attach_record).
+        attach_sink: list[AttachRecord] = []
         pass1_result, pass2_selection, pass2_raw = await self._run_two_passes(
             view,
             pr.slug,
@@ -3207,6 +3232,10 @@ class NaysayerPrReviewDriver:
             trace_id=trace_id,
             conditions=conditions,
             widened_text=widened_text,
+            head_sha=diff_head,
+            attach_sink=attach_sink,
+            # The FULL PR diff, before any shortening, with the same ignore rules (msg-15918).
+            attach_input=GatherInput(diff, lambda p: rules.match(p) is None),
         )
 
         if isinstance(pass1_result, BaseException):
@@ -3331,8 +3360,17 @@ class NaysayerPrReviewDriver:
         # The diff fingerprint goes BELOW the critique (so the last-match parse can never pick a
         # marker the model quoted) and above the verdict footer / ADR marker, which keep their
         # fixed tail positions. The driver never truncates the body, so nothing cuts it off.
+        attach_record = attach_sink[-1] if attach_sink else None
+        # The attach footer is added only when the switch is on, so a gate with the switch off
+        # posts the same body as before (tests/test_pr_review_driver.py::
+        # test_driver_footer_only_when_enabled).
+        attach_footer = (
+            f"{attach_record.footer()}\n\n"
+            if attach_record is not None and attach_record.attach_enabled
+            else ""
+        )
         body = (
-            f"{body.rstrip()}\n\n{round_context.meta_line()}\n\n"
+            f"{body.rstrip()}\n\n{round_context.meta_line()}\n\n{attach_footer}"
             f"{render_reviewed_diff_sha256_marker(this_diff_sha256)}"
         )
         # Stamp the ADR-pointer section + marker onto the body BEFORE posting / submitting, so
@@ -3353,7 +3391,21 @@ class NaysayerPrReviewDriver:
         # pass-1 failure (timeout degrade / fail-loud raise) returns above without it — no
         # request reached a backend, so there would be no ledger row to read back, and
         # polling for one would only stall the degrade path.
-        await self._log_backend_attest(pr.slug, diff_head, tier=tier, trace_id=trace_id)
+        backend = await self._log_backend_attest(pr.slug, diff_head, tier=tier, trace_id=trace_id)
+        # The counting record: written only here, after the verdict was posted and submitted
+        # (msg-15853 Obj-28-2), so an attempt without a verdict leaves no counting line.
+        if attach_record is not None and self._attach.reviews_path is not None:
+            append_review_record(
+                self._attach.reviews_path,
+                repo=f"{pr.owner}/{pr.repo}",
+                pr=pr.number,
+                head=ci.head_sha or "",
+                verdict=str(getattr(verdict, "value", verdict)),
+                comment_id=str(receipt.chatroom_msg_id),
+                trace_id=trace_id,
+                record=attach_record,
+                backend=backend,
+            )
         return PrReviewOutcome(
             verdict=verdict,
             body=receipt.body,
@@ -3367,6 +3419,16 @@ class NaysayerPrReviewDriver:
             would_cap=would_cap,
             adr_pointer_selection=pass2_selection,
             base_ref=base_ref,
+            # An unreadable review list reads as empty, which can only under-count: with a cap
+            # above 1 that keeps the pre-cap text (tests/test_advisory_triage_at_review_cap.py::
+            # test_cap_two_with_an_unreadable_review_list_is_not_at_cap). With cap 1 the verdict
+            # judged now is itself round 1, so it is at the cap whatever the list read
+            # (::test_cap_one_with_an_unreadable_review_list_is_at_cap; PR #786 gate round 1).
+            at_review_cap=(
+                self._max_review_rounds > 0
+                and not self._shadow
+                and verdict_rounds + 1 >= self._max_review_rounds
+            ),
         )
 
     async def _file_out_of_scope_issues(
@@ -3628,7 +3690,7 @@ class NaysayerPrReviewDriver:
         except GitHubHTTPError as exc:
             logger.warning("naysayer round: PR diffs unreadable for %s (%s)", pr.slug, exc)
             return fallback("compare unreadable")
-        special = special_changes_differ(then_diff, now_diff)
+        special = special_changes(then_diff, now_diff)
         if special:
             return fallback(f"file mode, type or binary change ({', '.join(special[:3])})")
 
@@ -3754,8 +3816,11 @@ class NaysayerPrReviewDriver:
 
     async def _log_backend_attest(
         self, pr_slug: str, head_sha: str, *, tier: str, trace_id: str
-    ) -> None:
+    ) -> str:
         """Log which backend actually served this review, read back from the ledger.
+
+        Returns the backend it logged (``unknown`` when the read-back failed), which the
+        attach counting record carries as the attested backend.
 
         ``n3 routing: ... -> tier=`` is the tier chosen BEFORE the request; it does not say
         whether Lexora answered it with codex or fell back to Gemini. This reads the rows the
@@ -3800,13 +3865,14 @@ class NaysayerPrReviewDriver:
                     record.expected,
                     record.probe,
                 )
-                return
+                return str(record.backend)
         except TimeoutError:
             reason = f"read-back exceeded {_ATTEST_DEADLINE_SECONDS:g}s"
         except Exception as exc:  # fail-open by design (msg-7830): telemetry never gates
             reason = f"{type(exc).__name__}: {exc}"
         reason = " ".join(reason.split())
         logger.info("%s backend=unknown expected=%s reason=%s", prefix, expected, reason)
+        return "unknown"
 
     async def _run_two_passes(
         self,
@@ -3820,6 +3886,9 @@ class NaysayerPrReviewDriver:
         trace_id: str | None = None,
         conditions: DesignConditionsCheck | None = None,
         widened_text: str | None = None,
+        head_sha: str = "",
+        attach_sink: list[AttachRecord] | None = None,
+        attach_input: GatherInput | None = None,
     ) -> tuple[Any, AdrPointerSelection, str]:
         """Execute pass 1 + pass 2 concurrently, return their (typed) outcomes.
 
@@ -3863,6 +3932,20 @@ class NaysayerPrReviewDriver:
             conditions=conditions,
             ignore_report=view.ignore_report,
         )
+        # Gathering clones, fetches and greps: off the event loop so other reviews keep going
+        # (tests/test_pr_review_driver.py::test_slow_gatherer_does_not_block_the_event_loop).
+        attach_out = await asyncio.to_thread(
+            driver_stage,
+            self._attach,
+            pass1_messages,
+            pr=pr_slug,
+            head=head_sha,
+            inp=attach_input,
+        )
+        pass1_messages = attach_out.messages
+        if attach_sink is not None:
+            attach_sink.append(attach_out.record)
+        logger.info("naysayer-attach trace=%s %s", trace_id, attach_out.record.to_json())
         pass2_messages = _build_pass2_messages(text, pr_slug)
         selected = self._widened.select_k() if widened_text is not None else None
         if widened_text is not None:
@@ -4196,6 +4279,8 @@ class NaysayerPrReviewDriver:
             principles_version=principles_version() if fresh else None,
             rounds_capped=True,
             adr_pointer_selection=_not_attempted_selection(),
+            # A final-check APPROVE judged in this run is at the cap; a restored one is a re-emit.
+            at_review_cap=fresh and verdict is ReviewEvent.APPROVE,
         )
 
     async def _final_check_material(
@@ -4241,7 +4326,7 @@ class NaysayerPrReviewDriver:
             elif obj.obj_id in answers:
                 author = f"採用={answers[obj.obj_id].adoption}"
             else:
-                author = "回答なし"
+                author = "PR 本文に回答なし"
             facts[obj.obj_id] = f"gate: {gate_side} / author: {author}"
         try:
             ledger = build_ledger(
@@ -4258,15 +4343,34 @@ class NaysayerPrReviewDriver:
         assert ledger_text is not None
         text = interdiff.text if interdiff is not None else None
         examined = interdiff.examined if interdiff is not None else frozenset()
-        bad = check_delta(delta_facts, interdiff_text=text, examined=examined)
+        bad = check_delta(
+            delta_facts,
+            interdiff_text=text,
+            examined=examined,
+            interdiff_reason=interdiff.reason if interdiff is not None else "",
+        )
         if bad is not None:
             return Refused(bad[0], dict(facts, delta=bad[1]))
+        if delta_facts.prev_merge_base != delta_facts.now_merge_base:
+            old_mb = (delta_facts.prev_merge_base or "")[:12]
+            new_mb = (delta_facts.now_merge_base or "")[:12]
+            facts["base"] = (
+                f"{old_mb} -> {new_mb} (old merge-base is an ancestor of the new one;"
+                " L's change carried over by 3-way merge)"
+            )
         assert text is not None
         hunks, hunkless = split_hunks(text)
         if hunkless or not hunks:
             detail = f"no hunk: {', '.join(hunkless[:5])}" if hunkless else "no hunk"
             return Refused(FC_R_DELTA_UNREADABLE, dict(facts, delta=detail))
         prompt = build_prompt(
+            pr_slug=pr.slug,
+            ledger=ledger_text,
+            objections=oset.objections,
+            evidence=oset.evidence,
+            hunks=hunks,
+        )
+        facts["prompt bytes"] = prompt_size_summary(
             pr_slug=pr.slug,
             ledger=ledger_text,
             objections=oset.objections,
@@ -4293,11 +4397,20 @@ class NaysayerPrReviewDriver:
             range_files=frozenset(span.paths),
             special_changes=(),
         )
-        if facts.prev_merge_base != facts.now_merge_base or not facts.lists_complete:
+        if facts.prev_merge_base is None or facts.now_merge_base is None:
             return facts, None  # check_delta names the reason; nothing more is read
+        if facts.prev_merge_base != facts.now_merge_base:
+            advanced = await self._github.fetch_compare_status(
+                pr.owner, pr.repo, facts.prev_merge_base, facts.now_merge_base
+            )
+            facts = replace(facts, base_advanced=advanced == "ahead")
+            if not facts.base_advanced:
+                return facts, None
+        if not facts.lists_complete:
+            return facts, None
         then_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, last)
         now_diff = await self._github.fetch_compare_diff(pr.owner, pr.repo, base_ref, head)
-        facts = replace(facts, special_changes=special_changes_differ(then_diff, now_diff))
+        facts = replace(facts, special_changes=special_changes(then_diff, now_diff))
 
         async def read_at(path: str, ref: str) -> str | None:
             return await self._github.fetch_file_at(pr, path=path, ref=ref)
@@ -4311,7 +4424,7 @@ class NaysayerPrReviewDriver:
             prev_paths=then.paths,
             now_paths=now.paths,
         )
-        return facts, (built if built.text is not None else None)
+        return facts, built
 
     async def _final_check_call(self, system_prompt: str, user_prompt: str) -> ModelReply:
         """One call to the naysayer tier, no retry, no fallback (msg-12781), and the backend that

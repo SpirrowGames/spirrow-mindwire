@@ -25,6 +25,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationError,
     field_validator,
     model_validator,
@@ -508,6 +509,16 @@ class ConductorConfig(_StrictModel):
     spawnable: the roster is already the operator's statement that a persona is driven from
     here."""
 
+    identity_claim_enabled: bool = False
+    """T48 identity exclusive claim (design v6, thread T48-identity-exclusive-claim msg-13874):
+    **reserved and ineffective in both states** (gate #759 round 2 obj 1). The production
+    builder ``loop_runner.build_identity_claim_gate`` builds no gate whatever this says, so no
+    claim tool is called and spawning is not protected by an identity claim; when True it only
+    logs a warning that identity claims stay off. It takes effect once the claim lifecycle
+    (recovery, heartbeat, notices, executor attribution) is wired. Pinned by
+    ``tests/test_identity_claim_gate.py::test_config_switch_defaults_off`` and
+    ``tests/test_identity_claim_gate.py::test_loop_builds_no_gate_regardless_of_switch``."""
+
     force_naysayer_only_on_explicit_human: bool = False
     """Cost lever: when True, the conductor forces an Obj2 naysayer consult ONLY on an explicit
     ``NEXT: human`` (the genuine Tier-C handoff) — not on a guard-(i) design→implement redirect
@@ -667,6 +678,24 @@ class DeciderTierCConfig(_StrictModel):
     rules_path: Path | None = None
     rules_snapshot_dir: Path | None = None
     source: DeciderTierCSourceConfig = Field(default_factory=lambda: DeciderTierCSourceConfig())
+    etiquette: Literal["off", "shadow", "bounce"] = "off"
+    """The question-etiquette second stage's mode (T-question-etiquette-obligations-and-jev,
+    msg-12901 D-3b). ``off`` (the default) stops production use of the second stage; a bounce
+    needs both this and :attr:`mode` to be ``bounce``
+    (``tests/test_etiquette_table.py::test_row5_bounce_needs_both_modes``). A bounce is
+    record-only for now: it writes the bounce text and record to the conductor log, posts nothing
+    and sends nothing to the author, and the question still reaches the human
+    (``tests/test_etiquette_hook.py::test_stage_wired_logs_bounce_record``; Bohr msg-14522)."""
+    etiquette_tier: Literal["", "light", "heavy"] = ""
+    """The Lexora tier the question-etiquette second stage runs on (T-question-etiquette-
+    obligations-and-jev, Bohr msg-12903 D-3a', msg-12907 D-3a''). Empty (the default) means the
+    second stage neither calibrates nor runs. Calibration and production read this one key; two
+    processes can still load different snapshots of it, and what keeps a calibration on one tier
+    from enabling production on another is the pass-record equality check in
+    :func:`spirrow_mindwire.decider.etiquette_guard.check_before_send` (pinned by
+    ``tests/test_etiquette_guard.py::test_each_condition_refuses``). The backend name is not
+    configurable: it is looked up in
+    :data:`spirrow_mindwire.decider.etiquette_backend.TIER_BACKENDS`."""
 
     @field_validator("rules_path")
     @classmethod
@@ -731,6 +760,22 @@ class TierCGateConfig(_StrictModel):
     after Magickit's deploy is confirmed to accept the field and to identify the conductor's route
     (msg-12096 Obj-2-1 (b)). Routing does not read the field in PR-A; the body stays authoritative.
     Send records go to :func:`resolve_tier_c_send_log_path`."""
+
+
+class NaysayerAttachConfig(_StrictModel):
+    """``[naysayer_gating.attach]`` — attach the relevant code to the PR-gate prompt.
+
+    Thread T-naysayer-reads-the-repo-read-only, Takahito's ruling msg-15778 (B: PR gate only;
+    design review untouched) and Bohr's plan msg-15797. Off by default in the code; the switch
+    lives in the host ``mindwire.toml``, and ``MINDWIRE_NAYSAYER_GATING__ATTACH__ENABLED``
+    overrides it, so turning it on or off is one host edit with no promotion to ``main`` on the
+    stopping path (msg-15796 Obj-26-3). Pinned by ``tests/test_naysayer_attach_config.py``:
+    ``test_attach_is_off_by_default``, ``test_attach_read_from_toml`` and
+    ``test_env_overrides_toml``.
+    """
+
+    enabled: bool = False
+    """Attach code to PR-gate prompts. Env: ``MINDWIRE_NAYSAYER_GATING__ATTACH__ENABLED=true``."""
 
 
 class NaysayerGatingConfig(_StrictModel):
@@ -806,6 +851,9 @@ class NaysayerGatingConfig(_StrictModel):
     not a mechanical guarantee. An unreadable config does not start the process at all.
     """
 
+    attach: NaysayerAttachConfig = Field(default_factory=NaysayerAttachConfig)
+    """``[naysayer_gating.attach]`` — the PR gate's code attachment (Takahito msg-15778, B)."""
+
 
 class TurnGitConfig(_StrictModel):
     """``[turn.git]`` — the git-sync hook around a dispatched turn (ADR-2026-10-09-23 D7 / D8).
@@ -836,11 +884,28 @@ class TurnIsolationConfig(_StrictModel):
     user: str | None = Field(default=None, min_length=1)
 
 
+class TurnRelayConfig(_StrictModel):
+    """``[turn.relay]`` — design W's relay report tool (T-role-sessions-relay-w).
+
+    ``enabled = false`` (the default) means the tool is not attached to any session
+    (``tests/test_relay_wiring.py::test_spawn_attaches_relay_only_when_enabled_for_persona``).
+    There is no relay credential: the tool posts over the daemon's existing Magickit connection
+    (design v0.12, msg-13933). Turning it on is the enablement HUMAN-TASK of design v0.12 (X's
+    deploy, C5, ``relay_reference_authorizers``, the two remaining checks). ``personas`` is the
+    closed set of personas the tool is offered to; widening it is a human decision (msg-13559
+    DECIDED).
+    """
+
+    enabled: bool = False
+    personas: tuple[str, ...] = ("Bohr",)
+
+
 class TurnConfig(_StrictModel):
-    """``[turn]`` — per-turn hooks: ``[turn.git]`` and ``[turn.isolation]``."""
+    """``[turn]`` — per-turn hooks: ``[turn.git]``, ``[turn.isolation]`` and ``[turn.relay]``."""
 
     git: TurnGitConfig = Field(default_factory=TurnGitConfig)
     isolation: TurnIsolationConfig = Field(default_factory=TurnIsolationConfig)
+    relay: TurnRelayConfig = Field(default_factory=TurnRelayConfig)
 
 
 EXECUTOR_CAPABILITY_WILDCARD = "*"
@@ -973,6 +1038,15 @@ class ExecutorPoolConfig(_StrictModel):
     """Magickit's HTTP root (the part before ``/v1``), where the Conductor reads the remote
     executors' dynamic reports. Required when the ledger has a ``transport = "remote"`` row;
     unused otherwise (INV-0)."""
+    executor_recover: StrictBool = False
+    """Whether the sweep runs ``mindwire executor-recover`` before any launch (4c-3b; msg-12681
+    §3a, msg-12683 Obj-24-1). A ledger with a ``transport = "remote"`` row is refused at load
+    unless this is ``true``, so a run whose exit was never confirmed cannot be followed by a
+    launch on another machine. Pinned by tests/test_executor_pool_config.py::
+    test_remote_row_without_executor_recover_is_refused. Default off (INV-0). Strict: only the TOML
+    literals true/false, the same reading as deploy/lib/ExecutorRecoverGate.ps1 (thread msg-13988
+    advisory 1); pinned by tests/test_executor_pool_config.py::
+    test_executor_recover_reads_like_the_sweep."""
 
     @field_validator("magickit_url")
     @classmethod
@@ -1174,6 +1248,12 @@ class MindwireSettings(BaseSettings):
             raise ValueError(
                 f"[executors] has transport='remote' rows {remotes}, so "
                 "[executor_pool].magickit_url must be set: their reports are read from Magickit"
+            )
+        if remotes and not pool.executor_recover:
+            # No setting value is echoed (msg-12683 Obj-24-1): only the rule and the key.
+            raise ValueError(
+                "[executors] has a transport='remote' row, so [executor_pool].executor_recover "
+                "must be true: a remote run whose exit was not confirmed must hold every launch"
             )
         return self
 

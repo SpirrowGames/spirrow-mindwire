@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 TURN_REQUESTS_PATH = "/v1/executor-pool/turn-requests"
 DEFAULT_TIMEOUT_SECONDS = 10.0
-_REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 # Obj-r1-3: a 422 diagnostic keeps only values from these fixed sets; anything else (which a
@@ -130,7 +130,7 @@ class HttpRequestPort:
 
     def _post(self, request_id: str, op: str, body: dict[str, Any]) -> httpx.Response | None:
         """The 200 response, or ``None`` for a 409 / 422 (logged, never re-sent)."""
-        if not _REQUEST_ID.fullmatch(request_id):
+        if not REQUEST_ID.fullmatch(request_id):
             raise RequestPortError(f"{op}: request id is not one URL path segment")
         url = f"{self._base}/{request_id}/{op}"
         response = self._send("POST", url, json=body)
