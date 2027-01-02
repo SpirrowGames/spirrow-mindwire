@@ -353,6 +353,17 @@ HEARTBEAT_LOSS_CODES = HEARTBEAT_ERROR_CODES
 HEARTBEAT_INTERVAL_S = 60.0
 
 
+class IdentityClaimLost(Exception):  # noqa: N818 - the name states the event, not a fault
+    """Raised by ``Conductor.run`` when a heartbeat confirmed the identity claim is lost mid-run
+    (T48 C1, design v3 §2): the rounds were cancelled through the run's own cancel path, and
+    the raised end then runs as for any other error. The message carries no request id.
+    Pinned by tests/test_conductor_heartbeat_wiring.py::test_lost_mid_run_cancels_rounds."""
+
+    def __init__(self, request_id: str) -> None:
+        super().__init__("identity claim lost during the run (heartbeat: confirmed loss)")
+        self.request_id = request_id
+
+
 class HeartbeatOutcome(StrEnum):
     """One heartbeat's result (T48 increment C1)."""
 

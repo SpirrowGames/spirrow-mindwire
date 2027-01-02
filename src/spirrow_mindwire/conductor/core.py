@@ -71,6 +71,7 @@ structurally out of the loop.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -124,6 +125,7 @@ from ..identity.claim_gate import (
     HeartbeatSupervisor,
     HeldClaim,
     IdentityClaimGate,
+    IdentityClaimLost,
     NoticeKind,
     NotStartedProof,
     held_notice_kind,
@@ -1183,6 +1185,11 @@ class Conductor:
         # by request id. Started in :meth:`_spawn`, stopped and awaited at run end by
         # :meth:`_stop_heartbeats` before any end-of-run notice or release.
         self._heartbeats: dict[str, HeartbeatSupervisor] = {}
+        # T48 C1: the task the rounds run in while an identity claim gate is enabled, and the
+        # request id of the first claim a heartbeat reported ``LOST`` for (set by
+        # :meth:`_on_heartbeat_done`, read by :meth:`_run_rounds_watched`).
+        self._rounds_task: asyncio.Future[ConductorOutcome] | None = None
+        self._claim_lost: str | None = None
         # T48 increment A2b-1b: the identity each held claim was taken for (by request id), the
         # ``exit_confirmed`` the board end read for each identity, and the notice kind of each
         # held claim computed at run end. Read at run end (increment A2b-2). Read at e8696925 on
@@ -1307,7 +1314,7 @@ class Conductor:
         self._held_claim_kinds = {}
         try:
             try:
-                outcome = await self._run_rounds(sessions)
+                outcome = await self._run_rounds_watched(sessions)
             except _BudgetYield as y:
                 outcome = self._stop(
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
@@ -1370,6 +1377,49 @@ class Conductor:
             self._report_unresolved_claims()
             self._release_etiquette_delivery()
         return outcome
+
+    async def _run_rounds_watched(self, sessions: dict[str, SessionHandle]) -> ConductorOutcome:
+        """Run the rounds; with an enabled identity claim gate, in a task a confirmed loss cancels.
+
+        T48 C1 (design v3 §2): a heartbeat loop never cancels anything itself. It ends with
+        ``LOST``, and :meth:`_on_heartbeat_done` cancels the rounds task — the same cancellation
+        the run's wall-clock budget uses, so the dispatch in flight stops as it does there. The
+        cancel is then raised as :class:`IdentityClaimLost`, an ``Exception``, so the raised end
+        (board end, heartbeat stop, held-claim notice) runs. A cancel of ``run()`` itself from
+        outside stays a plain ``CancelledError``. With no enabled gate the rounds are awaited
+        directly, exactly as before. Pinned by
+        tests/test_conductor_heartbeat_wiring.py::test_lost_mid_run_cancels_rounds and
+        ::test_outside_cancel_stays_cancel_and_stops_heartbeat.
+        """
+        gate = self._identity_claim_gate
+        if gate is None or not gate.enabled:
+            return await self._run_rounds(sessions)
+        self._claim_lost = None
+        task = asyncio.ensure_future(self._run_rounds(sessions))
+        self._rounds_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            outside = current is not None and current.cancelling() > 0
+            if self._claim_lost is not None and not outside:
+                raise IdentityClaimLost(self._claim_lost) from None
+            raise
+        finally:
+            self._rounds_task = None
+
+    def _on_heartbeat_done(self, request_id: str, task: asyncio.Future[HeartbeatOutcome]) -> None:
+        """Done callback of a heartbeat loop: on ``LOST``, cancel the rounds (first loss wins)."""
+        if task.cancelled() or task.exception() is not None:
+            return
+        if task.result() is not HeartbeatOutcome.LOST or self._claim_lost is not None:
+            return
+        rounds = self._rounds_task
+        if rounds is None or rounds.done():
+            return
+        self._claim_lost = request_id
+        logger.warning("identity_claim.heartbeat_lost_cancel thread=%s", self._thread_ref.thread_id)
+        rounds.cancel()
 
     async def _stop_heartbeats(self) -> None:
         """Stop every heartbeat supervisor of this run and wait for each to finish (T48 C1).
@@ -6037,7 +6087,9 @@ class Conductor:
                     request_id = held_claim.decision.request.request_id
                     if request_id not in self._heartbeats:
                         supervisor = HeartbeatSupervisor(gate, held_claim.decision.request)
-                        supervisor.start()
+                        supervisor.start().add_done_callback(
+                            functools.partial(self._on_heartbeat_done, request_id)
+                        )
                         self._heartbeats[request_id] = supervisor
                 return handle
             except NaysayerBackendHeld as held:
