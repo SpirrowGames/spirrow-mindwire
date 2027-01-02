@@ -47,14 +47,18 @@ def make_pr_gatherer(
         try:
             git_dir = prepare_pr_head(data_dir, pr, head, git)
             reader = RepoReader([RepoSource("head", git_dir, head)])
+            notes: list[at.NotAttached] = []
             reqs = select_spans(
                 inp.diff,
                 sha=head,
                 read_lines=lambda p: reader.pinned_lines("head", p),
                 run=git_runner(git_dir),
                 eligible=inp.eligible,
+                not_attached=notes,
             )
-            return at.gather_spans(reader, reqs)
+            got = at.gather_spans(reader, reqs)
+            got.not_attached[:0] = notes
+            return got
         except BareRepositoryError as exc:
             logger.warning("naysayer-attach gather failed: pr=%s reason=%s", pr, exc.reason)
         except (GatherError, RepoReadConfigError, RepoReadGitError, ValueError) as exc:

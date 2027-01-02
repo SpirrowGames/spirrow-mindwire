@@ -1,0 +1,198 @@
+"""PR 1b-2: readers of changed settings keys (Bohr msg-15959, Einstein msg-15958 / round 34)."""
+
+from __future__ import annotations
+
+import itertools
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from test_naysayer_gather_select import Repo, _git
+
+from spirrow_mindwire.naysayer import attach as at
+from spirrow_mindwire.naysayer import config_keys as ck
+from spirrow_mindwire.naysayer import gather_select as gs
+from spirrow_mindwire.naysayer.repo_read import RepoReader, RepoSource, git_runner
+
+
+def _run(
+    tmp_path: Path,
+    before: dict[str, str | None],
+    after: dict[str, str | None],
+    **kw: object,
+) -> tuple[list[at.SpanRequest], list[at.NotAttached]]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    repo = Repo(tmp_path / "r")
+    base = repo.commit(before)
+    head = repo.commit(after)
+    diff = _git(repo.root, "diff", base, head)
+    git_dir = repo.root / ".git"
+    reader = RepoReader([RepoSource("head", git_dir, head)])
+    notes: list[at.NotAttached] = []
+    reqs = gs.select_spans(
+        diff,
+        sha=head,
+        read_lines=lambda p: reader.pinned_lines("head", p),
+        run=kw.pop("run", None) or git_runner(git_dir),  # type: ignore[arg-type]
+        eligible=lambda _p: True,
+        not_attached=notes,
+        **kw,  # type: ignore[arg-type]
+    )
+    return reqs, notes
+
+
+def _config_paths(reqs: Sequence[at.SpanRequest]) -> set[str]:
+    return {r.path for r in reqs if r.note == "kind=config_key"}
+
+
+def _keys(fmt: str, line: str) -> list[str]:
+    return ck.line_keys(fmt, line)[0]
+
+
+def test_key_extraction_per_format() -> None:
+    assert _keys("ini", "+Paths=../Content") == ["Paths"]  # UE array syntax
+    assert _keys("ini", "[/Script/Engine.Engine]") == []  # section header, not a key
+    assert _keys("ini", "; Key=1") == []
+    assert _keys("toml", '"build target" = "x"') == ["build target"]
+    assert _keys("toml", "'timeout' = 3") == ["timeout"]  # quotes are not part of the term
+    assert _keys("yaml", "  allowed_roles:") == ["allowed_roles"]
+    assert _keys("yaml", '"build target": x') == ["build target"]
+    assert _keys("json", '{"id": 1, "name": "x"}') == ["id", "name"]  # every key on the line
+    assert ck.config_format("Game.uproject") == "json"
+    assert ck.config_format("P.uplugin") == "json"
+    assert ck.config_format("m.py") is None
+
+
+def test_toml_dotted_key_adds_its_last_part(tmp_path: Path) -> None:
+    reqs, _ = _run(
+        tmp_path,
+        {"c.toml": "server.timeout = 30\n", "r.py": "x = 1\n" * 30 + 'c["timeout"]\n'},
+        {"c.toml": "server.timeout = 40\n"},
+    )
+    assert ck.line_keys("toml", "server.timeout = 1")[0] == ["server.timeout", "timeout"]
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_two_character_key_is_searched(tmp_path: Path) -> None:
+    # Obj-33-1: no length cut; rule 8 covers every changed setting.
+    reqs, _ = _run(
+        tmp_path,
+        {"c.json": '{"id": 1}\n', "r.py": 'v = cfg["id"]\n'},
+        {"c.json": '{"id": 2}\n'},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_removed_key_readers_are_attached(tmp_path: Path) -> None:
+    reqs, _ = _run(
+        tmp_path,
+        {"c.ini": "[s]\nlegacy_flag=1\nother=2\n", "r.py": 'cfg.get("legacy_flag")\n'},
+        {"c.ini": "[s]\nother=2\n"},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+YAML_SAME_DEPTH = "permissions:\n  allowed_roles:\n  - reviewer\n  - proposer\n"
+
+
+def test_yaml_same_depth_list_searches_every_key(tmp_path: Path) -> None:
+    # Obj-34-1: the list item is at the owner's depth; no owner is guessed, every key is searched.
+    reqs, notes = _run(
+        tmp_path,
+        {"c.yaml": YAML_SAME_DEPTH, "r.py": 'roles = conf["allowed_roles"]\n'},
+        {"c.yaml": YAML_SAME_DEPTH.replace("proposer", "implementer")},
+    )
+    assert "r.py" in _config_paths(reqs)
+    assert notes == []
+
+
+def test_unindented_toml_array_searches_every_key(tmp_path: Path) -> None:
+    src = 'allowed_roles = [\n"reviewer",\n"proposer",\n]\n'
+    reqs, _ = _run(
+        tmp_path,
+        {"c.toml": src, "r.py": 'conf["allowed_roles"]\n'},
+        {"c.toml": src.replace("proposer", "implementer")},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_json_array_element_searches_every_key(tmp_path: Path) -> None:
+    src = '{\n  "allowed_roles": [\n    "reviewer",\n    "proposer"\n  ]\n}\n'
+    reqs, _ = _run(
+        tmp_path,
+        {"c.json": src, "r.py": 'conf["allowed_roles"]\n'},
+        {"c.json": src.replace("proposer", "implementer")},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_file_with_no_key_is_unresolved(tmp_path: Path) -> None:
+    reqs, notes = _run(tmp_path, {"c.json": "[1, 2]\n"}, {"c.json": "[1, 3]\n"})
+    assert _config_paths(reqs) == set()
+    assert notes == [at.NotAttached("head:c.json", "config_key_unresolved")]
+
+
+SYMBOL_BEFORE: dict[str, str | None] = {
+    "m.py": "def f():\n    return 1\n",
+    "u.py": "f()\n",
+    "c.json": '{"timeout": 1}\n',
+    "r.py": "x = 0\n" * 30 + 'cfg["timeout"]\n',
+}
+
+
+def test_config_search_leaves_symbol_attachments_unchanged(tmp_path: Path) -> None:
+    # Advisory 34-3: the same diff, config search on vs. off (no config keys), same symbols.
+    after: dict[str, str | None] = {
+        "m.py": "def f():\n    return 2\n",
+        "c.json": '{"timeout": 2}\n',
+    }
+    reqs, _ = _run(tmp_path / "a", SYMBOL_BEFORE, after)
+    callers = [r for r in reqs if r.priority is at.Priority.CALLER and not r.note]
+    config = [r for r in reqs if r.note == "kind=config_key"]
+    assert {r.path for r in callers} == {"u.py"}
+    assert {r.path for r in config} == {"r.py"}
+    # Config readers come after every symbol caller, so the fit drops them first.
+    assert reqs.index(config[0]) > max(reqs.index(r) for r in callers)
+    before_off: dict[str, str | None] = {**SYMBOL_BEFORE, "c.json": "[1]\n"}
+    after_off: dict[str, str | None] = {**after, "c.json": "[2]\n"}
+    off, _ = _run(tmp_path / "b", before_off, after_off)
+    assert [r for r in off if r.priority is at.Priority.CALLER and not r.note] == callers
+
+
+def test_config_budget_exhaustion_keeps_symbol_spans(tmp_path: Path) -> None:
+    # Advisory 34-3: the deadline passes during the config stage; symbols survive.
+    after: dict[str, str | None] = {
+        "m.py": "def f():\n    return 2\n",
+        "c.json": '{"timeout": 2}\n',
+    }
+    greps: list[str] = []
+    real: list[object] = []
+
+    def run(args: Sequence[str], **kw: object) -> subprocess.CompletedProcess[bytes]:
+        greps.append(args[6])
+        return real[0](args, **kw)  # type: ignore[operator, no-any-return]
+
+    repo = Repo(tmp_path / "r")
+    base = repo.commit(SYMBOL_BEFORE)
+    head = repo.commit(after)
+    diff = _git(repo.root, "diff", base, head)
+    git_dir = repo.root / ".git"
+    real.append(git_runner(git_dir))
+    reader = RepoReader([RepoSource("head", git_dir, head)])
+    # In time through the symbol stage, past the budget from the config grep on.
+    ticks = itertools.chain([0.0] * 6, itertools.repeat(10.0)).__next__
+    notes: list[at.NotAttached] = []
+    reqs = gs.select_spans(
+        diff,
+        sha=head,
+        read_lines=lambda p: reader.pinned_lines("head", p),
+        run=run,
+        eligible=lambda _p: True,
+        max_seconds=5.0,
+        clock=ticks,
+        not_attached=notes,
+    )
+    assert "f" in greps
+    assert {r.path for r in reqs if r.priority is at.Priority.CALLER} == {"u.py"}
+    assert _config_paths(reqs) == set()
+    assert notes == [at.NotAttached("head:config keys", "config_search_budget")]

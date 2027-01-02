@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from spirrow_mindwire.naysayer import attach as at
+from spirrow_mindwire.naysayer.config_keys import config_format, file_keys
 from spirrow_mindwire.naysayer.repo_read import (
     GIT_OUTPUT_LIMIT_EXIT,
     GIT_TIMEOUT_EXIT,
@@ -69,6 +70,10 @@ class GatherError(Exception):
     """A real git failure while selecting; the caller falls back to ``gather_failed``."""
 
 
+class _BudgetError(GatherError):
+    """The search time or output budget ran out (a :class:`GatherError` for the symbol stage)."""
+
+
 @dataclass
 class FileChange:
     path: str
@@ -78,6 +83,9 @@ class FileChange:
     removed_names: set[str] = field(default_factory=set)
     #: The file is gone at the head: only its removed names are used, no head spans.
     deleted: bool = False
+    #: Texts of the ``+`` / ``-`` rows, used for settings files only (PR 1b-2).
+    added_text: list[str] = field(default_factory=list)
+    removed_text: list[str] = field(default_factory=list)
 
 
 _C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
@@ -180,6 +188,8 @@ def parse_changes(diff_text: str) -> list[FileChange]:
         tag, text = line[:1], line[1:]
         if tag == "-":
             old_left -= 1
+            if cur is not None:
+                cur.removed_text.append(text)
             m2 = _REMOVED_DEF_RE.match(text)
             if m2:
                 removed_names.add(m2.group(1))
@@ -193,6 +203,7 @@ def parse_changes(diff_text: str) -> list[FileChange]:
             new_left -= 1
             if cur is not None:
                 cur.added.add(new_no)
+                cur.added_text.append(text)
             new_no += 1
         else:
             old_left -= 1
@@ -277,9 +288,9 @@ def _parse_grep(
     if out.returncode == 1:
         return []
     if out.returncode == GIT_OUTPUT_LIMIT_EXIT:
-        raise GatherError("search output budget exhausted")
+        raise _BudgetError("search output budget exhausted")
     if out.returncode == GIT_TIMEOUT_EXIT:
-        raise GatherError("search time budget exhausted")
+        raise _BudgetError("search time budget exhausted")
     if out.returncode != 0:
         raise GatherError(f"git grep exit={out.returncode}")
     hits: list[tuple[str, int]] = []
@@ -305,8 +316,19 @@ def select_spans(
     max_output_bytes: int = MAX_SEARCH_OUTPUT_BYTES,
     max_seconds: float = MAX_SEARCH_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    not_attached: list[at.NotAttached] | None = None,
 ) -> list[at.SpanRequest]:
-    """The span requests for the PR, changed units first, then search hits."""
+    """The span requests for the PR, changed units first, then symbol hits, then config hits.
+
+    Settings-key readers (PR 1b-2) are searched only after every symbol search has finished,
+    and their requests come after the symbol callers at the same priority, so the prompt fit
+    (which drops the last-added first within a priority) drops them before any symbol caller
+    (tests/test_naysayer_config_keys.py::test_config_search_leaves_symbol_attachments_unchanged).
+    A budget that runs out during the config stage keeps the symbol results and lists
+    ``config_search_budget`` in ``not_attached``
+    (tests/test_naysayer_config_keys.py::test_config_budget_exhaustion_keeps_symbol_spans).
+    """
+    notes = not_attached if not_attached is not None else []
     cache: dict[str, list[str] | None] = {}
 
     def lines_of(path: str) -> list[str] | None:
@@ -315,11 +337,23 @@ def select_spans(
         return cache[path]
 
     names: set[str] = set()
+    config_keys: dict[str, set[str]] = {}
     per_file: dict[str, list[tuple[int, int]]] = {}
     for fc in parse_changes(diff_text):
         if not eligible(fc.path):
             continue
         names |= fc.removed_names
+        fmt = config_format(fc.path)
+        if fmt is not None and (fc.added_text or fc.removed_text):
+            head = [] if fc.deleted else (lines_of(fc.path) or [])
+            keys, found_any = file_keys(
+                fmt, [*fc.added_text, *fc.removed_text], [*head, *fc.removed_text]
+            )
+            if found_any:
+                for k in keys:
+                    config_keys.setdefault(k, set()).add(fc.path)
+            else:
+                notes.append(at.NotAttached(f"{source_id}:{fc.path}", "config_key_unresolved"))
         if fc.deleted:
             continue
         per_file.setdefault(fc.path, []).extend(_select_file(fc, lines_of(fc.path), names))
@@ -331,7 +365,7 @@ def select_spans(
     def left() -> float:
         rest = max_seconds - (clock() - started)
         if rest <= 0:
-            raise GatherError("search time budget exhausted")
+            raise _BudgetError("search time budget exhausted")
         return rest
 
     def still_in_time() -> None:
@@ -365,8 +399,73 @@ def select_spans(
         for p, rs in hits.items()
         for s, e in _merge(rs)
     ]
-    # Last reading of the clock, after the caller ranges are merged: nothing that runs after
-    # it can cross the budget (tests/test_naysayer_gather_select.py::
+    # Last reading of the clock for the symbol stage, after the caller ranges are merged:
+    # nothing of that stage can cross the budget unseen (tests/test_naysayer_gather_select.py::
     # test_deadline_crossed_while_merging_caller_ranges_is_a_gather_error).
     still_in_time()
+    reqs += _config_requests(
+        config_keys,
+        sha,
+        run,
+        eligible,
+        source_id,
+        changed,
+        hits,
+        left,
+        still_in_time,
+        max_output_bytes - spent,
+        notes,
+    )
+    return reqs
+
+
+def _config_requests(
+    config_keys: dict[str, set[str]],
+    sha: str,
+    run: BoundedGitRunner,
+    eligible: Callable[[str], bool],
+    source_id: str,
+    changed: dict[str, list[tuple[int, int]]],
+    hits: dict[str, list[tuple[int, int]]],
+    left: Callable[[], float],
+    still_in_time: Callable[[], None],
+    allowance: int,
+    notes: list[at.NotAttached],
+) -> list[at.SpanRequest]:
+    """Readers of changed settings keys, searched with what is left of the shared budget.
+
+    A budget that runs out here (during a grep, while reading hits, or at the final clock
+    reading) drops only these requests and records ``config_search_budget``
+    (tests/test_naysayer_config_keys.py::test_config_budget_exhaustion_keeps_symbol_spans).
+    """
+    found_at: dict[str, list[tuple[int, int]]] = {}
+    spent = 0
+    try:
+        for key in sorted(config_keys):
+            out = run(
+                _grep_args(sha, key),
+                timeout=min(GIT_TIMEOUT_S, left()),
+                max_output=allowance - spent,
+            )
+            found = _parse_grep(out, sha, still_in_time)
+            spent += len(out.stdout)
+            for i, (path, ln) in enumerate(found):
+                if i % 4096 == 0:
+                    still_in_time()
+                if not eligible(path):
+                    continue
+                if any(s <= ln <= e for s, e in changed.get(path, ())):
+                    continue
+                if any(s <= ln <= e for s, e in hits.get(path, ())):
+                    continue
+                found_at.setdefault(path, []).append(_window(ln))
+        reqs = [
+            at.SpanRequest(source_id, p, s, e, at.Priority.CALLER, note="kind=config_key")
+            for p, rs in found_at.items()
+            for s, e in _merge(rs)
+        ]
+        still_in_time()
+    except _BudgetError:
+        notes.append(at.NotAttached(f"{source_id}:config keys", "config_search_budget"))
+        return []
     return reqs

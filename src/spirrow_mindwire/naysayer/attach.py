@@ -57,7 +57,14 @@ class Priority(IntEnum):
 
 
 Role = Literal["review_state", "citation"]
-NotAttachedReason = Literal["over_limit", "redaction_failed", "unreadable", "chatroom_locator"]
+NotAttachedReason = Literal[
+    "over_limit",
+    "redaction_failed",
+    "unreadable",
+    "chatroom_locator",
+    "config_key_unresolved",
+    "config_search_budget",
+]
 
 
 @dataclass(frozen=True)
