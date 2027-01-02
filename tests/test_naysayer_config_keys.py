@@ -320,6 +320,8 @@ def test_multiline_scalar_with_node_properties(tmp_path: Path) -> None:
         ("c.toml", '"timeout\\nretry" = 30\n', '"timeout\\nretry" = 40\n'),
         # #808 round 3 Obj-2: an unpaired surrogate does not encode as a subprocess argument.
         ("c.json", '{"a\\ud800b": 1}\n', '{"a\\ud800b": 2}\n'),
+        # #808 round 4 Obj-1: an empty JSON key must reach the guard, not be skipped for `timeout`.
+        ("c.json", '{"": 1, "timeout": 30}\n', '{"": 2, "timeout": 30}\n'),
     ],
 )
 def test_unsafe_decoded_key_is_unresolved_and_keeps_symbols(

@@ -54,7 +54,9 @@ _YAML_RE = re.compile(
     + _QUOTED
     + r"|([^\s\"'#:{}\[\],-](?:[^:#{}\[\]]*?[^\s:#{}\[\],])?))\s*:(?:\s|$)"
 )
-_JSON_RE = re.compile(r"\"((?:[^\"\\]|\\.)+)\"\s*:")
+#: ``*``, not ``+``: an empty key ``""`` is captured so ``_searchable`` refuses it (#808 round 4,
+#: tests/test_naysayer_config_keys.py::test_unsafe_decoded_key_is_unresolved_and_keeps_symbols).
+_JSON_RE = re.compile(r"\"((?:[^\"\\]|\\.)*)\"\s*:")
 #: Lines that open a multi-line scalar, whose content lines may look like assignments
 #: (tests/test_naysayer_config_keys.py::test_multiline_scalar_searches_every_key).
 #: Conservative (#808 round 2 Obj-3, ``fix_cut``): any ``|`` / ``>`` indicator that ends a line,
