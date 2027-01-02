@@ -1455,3 +1455,38 @@ def test_held_claim_has_no_proof_after_timeout_then_refusal(tmp_path: Any) -> No
         held_notice_kind(not_started=held[0].not_started, exit_confirmed=None)
         is NoticeKind.EXIT_UNCONFIRMED
     )
+
+
+def test_identity_claim_spawn_starts_heartbeat_and_run_end_stops_it(tmp_path: Any) -> None:
+    # T48 C1: a spawn under a held claim starts one heartbeat supervisor for that claim; the run
+    # end stops and awaits it (Conductor._stop_heartbeats), so none is left after run().
+    import asyncio
+
+    from spirrow_mindwire.identity.claim_gate import HeartbeatSupervisor
+
+    chat = _human_to_implementer()
+    disp = _Dispatcher(chat, _REPLIES)
+    gate, _ = _identity_gate(tmp_path, {"state": "active", "claim_id": "c-1"})
+    conductor = _conductor_with_identity_gate(chat, disp, gate)
+    started: list[str] = []
+    stopped: list[str] = []
+    orig_start, orig_stop = HeartbeatSupervisor.start, HeartbeatSupervisor.stop
+
+    def _start(self: Any) -> Any:
+        started.append(self._request.request_id)
+        return orig_start(self)
+
+    async def _stop(self: Any) -> Any:
+        stopped.append(self._request.request_id)
+        return await orig_stop(self)
+
+    HeartbeatSupervisor.start = _start  # type: ignore[method-assign]
+    HeartbeatSupervisor.stop = _stop  # type: ignore[method-assign]
+    try:
+        asyncio.run(conductor.run())
+    finally:
+        HeartbeatSupervisor.start = orig_start  # type: ignore[method-assign]
+        HeartbeatSupervisor.stop = orig_stop  # type: ignore[method-assign]
+    assert started and sorted(started) == sorted(conductor._held_claims)
+    assert sorted(stopped) == sorted(started)
+    assert conductor._heartbeats == {}

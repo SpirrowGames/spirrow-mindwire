@@ -120,6 +120,8 @@ from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.claim_gate import (
     RECOVER_LIST_COMMAND,
     ClaimDecision,
+    HeartbeatOutcome,
+    HeartbeatSupervisor,
     HeldClaim,
     IdentityClaimGate,
     NoticeKind,
@@ -1177,6 +1179,10 @@ class Conductor:
         # T48 increment A1: every identity claim taken in this run, by request id, with the
         # proof (if any) that nothing started under it. Read at run end (increment A2).
         self._held_claims: dict[str, HeldClaim] = {}
+        # T48 increment C1: one heartbeat supervisor per held claim whose session was spawned,
+        # by request id. Started in :meth:`_spawn`, stopped and awaited at run end by
+        # :meth:`_stop_heartbeats` before any end-of-run notice or release.
+        self._heartbeats: dict[str, HeartbeatSupervisor] = {}
         # T48 increment A2b-1b: the identity each held claim was taken for (by request id), the
         # ``exit_confirmed`` the board end read for each identity, and the notice kind of each
         # held claim computed at run end. Read at run end (increment A2b-2). Read at e8696925 on
@@ -1323,6 +1329,15 @@ class Conductor:
                     self._thread_ref.thread_id,
                     type(cleanup_exc).__name__,
                 )
+            try:
+                await self._stop_heartbeats()
+            except BaseException as hb_exc:
+                # Nothing the heartbeat stop raises replaces the run's own exception.
+                logger.error(
+                    "identity_claim.heartbeat_stop_failed thread=%s (%s)",
+                    self._thread_ref.thread_id,
+                    type(hb_exc).__name__,
+                )
             self._record_held_claim_kinds()
             # T48 A2b-2b-2 (raised end): only for an ``Exception``; a cancel or interrupt does
             # not wait on a read and a post. Nothing the notice raises, a cancel included,
@@ -1341,6 +1356,7 @@ class Conductor:
             raise orig
         try:
             await self._end_board_sessions(sessions)
+            await self._stop_heartbeats()
             self._record_held_claim_kinds()
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
@@ -1354,6 +1370,25 @@ class Conductor:
             self._report_unresolved_claims()
             self._release_etiquette_delivery()
         return outcome
+
+    async def _stop_heartbeats(self) -> None:
+        """Stop every heartbeat supervisor of this run and wait for each to finish (T48 C1).
+
+        Runs after the board end and before the held-claim notice, so no local heartbeat is
+        still running when the claim is reported or (from C2) released. A loop that had already
+        ended on its own (``LOST`` / ``NOT_HELD``) is logged. Pinned by
+        tests/test_conductor_heartbeat_wiring.py::test_run_end_stops_heartbeat_before_notice and
+        ::test_raised_end_stops_heartbeat.
+        """
+        supervisors, self._heartbeats = self._heartbeats, {}
+        for request_id, supervisor in supervisors.items():
+            outcome = await supervisor.stop()
+            if outcome is HeartbeatOutcome.LOST:
+                logger.warning(
+                    "identity_claim.heartbeat_lost thread=%s request_id=%s",
+                    self._thread_ref.thread_id,
+                    request_id,
+                )
 
     def _record_held_claim_kinds(self) -> None:
         """Classify every held claim of this run once, from the board end's ``exit_confirmed``.
@@ -5998,6 +6033,12 @@ class Conductor:
                         self._thread_ref, role, identity, **spawn_kwargs
                     )
                 self._any_role_spawned = True
+                if held_claim is not None and held_claim.decision.request is not None and gate:
+                    request_id = held_claim.decision.request.request_id
+                    if request_id not in self._heartbeats:
+                        supervisor = HeartbeatSupervisor(gate, held_claim.decision.request)
+                        supervisor.start()
+                        self._heartbeats[request_id] = supervisor
                 return handle
             except NaysayerBackendHeld as held:
                 if self._stop_slot is not None:
