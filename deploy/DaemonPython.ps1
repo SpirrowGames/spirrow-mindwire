@@ -493,8 +493,7 @@ function Write-DaemonJsonAtomic {
     [System.IO.File]::WriteAllText($tmp, ($Object | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
     # File.Move, not Move-Item: Move-Item onto an existing directory moves the file INTO it and
     # reports success, so a record written to a path that is a directory would be lost silently
-    # (the integration fixture that pins this, tests/Test-SyncRepo.ps1 "record fails -> failed, not
-    # updated", moves to PR-b2 with sync-repo's record writer).
+    # (pinned by tests/Test-SyncRepo.ps1 "record fails -> failed, not updated").
     [System.IO.File]::Move($tmp, $Path, $true)
 }
 
