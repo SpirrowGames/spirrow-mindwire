@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
 from test_naysayer_gather_select import Repo, _git
 
 from spirrow_mindwire.naysayer import attach as at
@@ -310,3 +311,27 @@ def test_multiline_scalar_with_node_properties(tmp_path: Path) -> None:
             {"c.yaml": f"{opener}\n  status: complete\n"},
         )
         assert "r.py" in _config_paths(reqs)
+
+
+@pytest.mark.parametrize(
+    ("name", "before_text", "after_text"),
+    [
+        # #808 round 3 Obj-1: a decoded newline would split into two git grep patterns.
+        ("c.toml", '"timeout\\nretry" = 30\n', '"timeout\\nretry" = 40\n'),
+        # #808 round 3 Obj-2: an unpaired surrogate does not encode as a subprocess argument.
+        ("c.json", '{"a\\ud800b": 1}\n', '{"a\\ud800b": 2}\n'),
+    ],
+)
+def test_unsafe_decoded_key_is_unresolved_and_keeps_symbols(
+    tmp_path: Path, name: str, before_text: str, after_text: str
+) -> None:
+    after: dict[str, str | None] = {"m.py": "def f():\n    return 2\n", name: after_text}
+    before: dict[str, str | None] = {
+        **SYMBOL_BEFORE,
+        "t.py": 'cfg["timeout"]\ncfg["retry"]\ncfg["a"]\n',
+        name: before_text,
+    }
+    reqs, notes = _run(tmp_path, before, after)
+    assert {r.path for r in reqs if r.priority is at.Priority.CALLER and not r.note} == {"u.py"}
+    assert not _config_paths(reqs)
+    assert [n.reason for n in notes if n.what.endswith(name)] == ["config_key_unresolved"]

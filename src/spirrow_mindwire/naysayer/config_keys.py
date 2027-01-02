@@ -47,7 +47,6 @@ _QUOTED = r"\"([^\"]+)\"|'([^']+)'"
 _INI_RE = re.compile(r"^\s*[+\-.!]?(?:" + _QUOTED + r"|([^\s\"'=\[;#][^\s=]*))\s*=")
 _TOML_PART = r"\"(?:[^\"\\]|\\.)*\"|'[^']*'|[A-Za-z0-9_\-]+"
 _TOML_RE = re.compile(r"^\s*((?:" + _TOML_PART + r")(?:\s*\.\s*(?:" + _TOML_PART + r"))*)\s*=")
-_TOML_PART_RE = re.compile(_TOML_PART)
 #: A plain YAML key may contain spaces (``build target: x``); it ends at the first ``:`` that is
 #: followed by a blank (tests/test_naysayer_config_keys.py::test_yaml_plain_key_with_space).
 _YAML_RE = re.compile(
@@ -148,6 +147,17 @@ def _has_multiline_scalar(fmt: str, lines: Iterable[str]) -> bool:
     return False
 
 
+def _searchable(key: str) -> bool:
+    """Whether ``key`` can be passed to ``git grep -F -e`` as one literal term."""
+    if not key or any(c in key for c in "\x00\n\r"):
+        return False
+    try:
+        key.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def file_keys(fmt: str, changed: Iterable[str], whole: Iterable[str]) -> tuple[set[str], bool]:
     """Keys to search for one settings file, and whether any were found.
 
@@ -155,9 +165,12 @@ def file_keys(fmt: str, changed: Iterable[str], whole: Iterable[str]) -> tuple[s
     lines. ``whole`` is searched for a multi-line scalar opener, and its keys are used when one is
     found or when some changed line is not a simple assignment.
 
-    A key that cannot be passed to ``git grep`` (an embedded NUL, from a decoded escape) makes the
-    whole file unresolved: ``(set(), False)``, so no search runs for it
-    (tests/test_naysayer_config_keys.py::test_nul_key_is_unresolved_and_keeps_symbols).
+    A key that is not a safe ``git grep`` term makes the whole file unresolved: ``(set(), False)``,
+    so no search runs for it. Unsafe is an empty key, an embedded NUL (not a valid argument), a
+    newline or carriage return (``git grep`` splits patterns on newlines, even with ``-F``), or a
+    string that does not encode as UTF-8, such as an unpaired surrogate from ``\\ud800``
+    (tests/test_naysayer_config_keys.py::test_nul_key_is_unresolved_and_keeps_symbols,
+    tests/test_naysayer_config_keys.py::test_unsafe_decoded_key_is_unresolved_and_keeps_symbols).
     """
     changed = list(changed)
     whole = list(whole)
@@ -175,6 +188,6 @@ def file_keys(fmt: str, changed: Iterable[str], whole: Iterable[str]) -> tuple[s
     if need_all:
         for text in whole:
             keys.update(line_keys(fmt, text)[0])
-    if any("\x00" in k for k in keys):
+    if not all(_searchable(k) for k in keys):
         return set(), False
     return keys, bool(keys)
