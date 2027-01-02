@@ -83,6 +83,33 @@ def late_count(line: Mapping[str, Any]) -> int:
     return value
 
 
+def _key(line: Mapping[str, Any], what: str) -> Key:
+    repo, pr, head = line.get("repo"), line.get("pr"), line.get("head")
+    if not isinstance(repo, str) or not repo:
+        raise InputError(f"{what}: repo {repo!r} is not a nonempty string")
+    if isinstance(pr, bool) or not isinstance(pr, int):
+        raise InputError(f"{what}: pr {pr!r} is not an integer")
+    if not isinstance(head, str) or not head:
+        raise InputError(f"{what}: head {head!r} is not a nonempty string")
+    return (repo, pr, head)
+
+
+def validate_verdict(line: Mapping[str, Any]) -> None:
+    """Refuse a verdict line the report cannot classify (round 2 Obj-2-1): ``repo``/``pr``/
+    ``head`` as in :func:`_key`, a parseable ``at``, a string ``comment_id``, and boolean
+    ``attach_enabled`` and ``attached``. Runs on every line before deduplication. Pinned by
+    ``tests/test_attach_late_rate.py::test_unclassifiable_verdict_is_refused``.
+    """
+    _key(line, "verdict")
+    if parse_at(line.get("at")) is None:
+        raise InputError(f"verdict: at {line.get('at')!r} is not an ISO time")
+    if not isinstance(line.get("comment_id"), str):
+        raise InputError("verdict: comment_id is not a string")
+    for flag in ("attach_enabled", "attached"):
+        if not isinstance(line.get(flag), bool):
+            raise InputError(f"verdict: {flag} {line.get(flag)!r} is not a boolean")
+
+
 def _rate(late: int, n: int) -> float | None:
     return late / n if n else None
 
@@ -92,16 +119,21 @@ def compare(
     late_lines: Iterable[Mapping[str, Any]],
     activation: datetime,
 ) -> dict[str, Any]:
-    """The report. Pinned by ``tests/test_attach_late_rate.py``."""
+    """The report. Every verdict and every LATE line is validated first, joined or not
+    (round 2 Obj-2-1, Obj-2-2). Pinned by ``tests/test_attach_late_rate.py``."""
+    reviews = list(reviews)
+    for v in reviews:
+        validate_verdict(v)
     verdicts = counted_verdicts(reviews)
     late: dict[Key, int] = {}
     unjoined = 0
     for line in late_lines:
-        key = (str(line["repo"]), int(line["pr"]), str(line["head"]))
+        key = _key(line, "late line")
+        count = late_count(line)
         if key not in verdicts:
             unjoined += 1
             continue
-        late[key] = late.get(key, 0) + late_count(line)
+        late[key] = late.get(key, 0) + count
     side = {"before": [0, 0], "after": [0, 0], "attached": [0, 0]}
     for key, v in verdicts.items():
         after = is_after(v, activation)

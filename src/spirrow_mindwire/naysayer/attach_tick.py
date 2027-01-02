@@ -213,6 +213,17 @@ def save_state(path: Path, state: NoticeState) -> None:
     os.replace(tmp, path)
 
 
+def keeps_stored_crossing(prior: NoticeState | None, activation: datetime) -> bool:
+    """Whether :func:`evaluate` returns ``prior`` unchanged: it has a crossing, and it is for
+    ``activation`` or not yet delivered. The one rule both :func:`evaluate` and :func:`run_tick`
+    (which then skips the review history) use (round 2 advisory 4)."""
+    return (
+        prior is not None
+        and prior.crossed_at is not None
+        and (prior.activation == activation or prior.notified_at is None)
+    )
+
+
 def evaluate(
     prior: NoticeState | None,
     activation: datetime,
@@ -228,12 +239,8 @@ def evaluate(
     ``tests/test_naysayer_attach_tick.py::test_new_activation_resets_marker`` and
     ``tests/test_naysayer_attach_tick.py::test_undelivered_notice_survives_reactivation``.
     """
-    if (
-        prior is not None
-        and prior.activation != activation
-        and prior.crossed_at is not None
-        and prior.notified_at is None
-    ):
+    if keeps_stored_crossing(prior, activation):
+        assert prior is not None
         return prior
     state = prior if prior is not None and prior.activation == activation else None
     if state is None:
@@ -289,11 +296,7 @@ def run_tick(state_dir: Path, *, enabled: bool, source: str, now: datetime) -> d
     prior = load_state(state_path)
     # A crossing already stored for the state evaluate keeps is never moved, so the review
     # history is not read for it (round 1 advisory 7); ``eligible_reviews`` is then ``None``.
-    keeps_crossing = (
-        prior is not None
-        and prior.crossed_at is not None
-        and (prior.activation == activation or prior.notified_at is None)
-    )
+    keeps_crossing = keeps_stored_crossing(prior, activation)
     times: list[datetime] | None = None
     if not keeps_crossing:
         times = eligible_review_times(read_jsonl(state_dir / ATTACH_REVIEWS_FILENAME), activation)

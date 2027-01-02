@@ -18,6 +18,11 @@ $functions = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Langu
 $fn = $functions | Where-Object { $_.Name -eq 'Invoke-AttachTickStep' } | Select-Object -First 1
 if (-not $fn) { throw 'function not found in sweep script: Invoke-AttachTickStep' }
 Invoke-Expression $fn.Extent.Text
+foreach ($name in @('ConvertFrom-AttachTickProbe', 'Get-ProbeJsonLine')) {
+    $f = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $f) { throw "function not found in sweep script: $name" }
+    Invoke-Expression $f.Extent.Text
+}
 
 $script:failures = 0
 function Check {
@@ -84,7 +89,19 @@ Reset-Stubs
 $script:markReturn = @{ ok = $false; exitCode = 1; summary = [pscustomobject]@{ result = 'error'; error_class = 'OSError' } }
 Invoke-AttachTickStep
 $script:markReturn = $null
-CheckTrue 'mark failed: logged with exit and class' (($script:logLines -match 'mark-notified FAILED exit=1 result=error error=OSError').Count -eq 1)
+CheckTrue 'mark failed: logged with exit and class' (($script:logLines -match 'mark-notified FAILED exit=1 result=error error=OSError; delivery acknowledgment unconfirmed').Count -eq 1)
+
+Write-Host 'Real converter: fractional activation kept verbatim (round 2 Obj-2-3)'
+Reset-Stubs
+$script:sendStatus = 'sent'
+$act = '2027-01-01T00:00:00.123456+00:00'
+$stdout = 'noise' + "`n" + ('{"activation": "' + $act + '", "attach_enabled": true, "crossed_at": "2027-01-15T00:00:00.654321+00:00", "crossed_by": "deadline", "latest_activation": "' + $act + '", "notice": "attach report due - x", "notified": false, "result": "ok", "source": "file"}')
+$script:tickReturn = ConvertFrom-AttachTickProbe -Probe @{ ok = $true; code = 0; stdout = $stdout }
+Check 'real converter: activation is a string' 'String' $script:tickReturn.summary.activation.GetType().Name
+Invoke-AttachTickStep
+Check 'real converter: marked once' 1 $script:marked.Count
+Check 'real converter: fractional activation kept verbatim' $act $script:marked[0]
+Check 'real converter: crossed_at verbatim' '2027-01-15T00:00:00.654321+00:00' $script:tickReturn.summary.crossed_at
 
 Write-Host 'Notice failed: not marked, retried next tick'
 Reset-Stubs

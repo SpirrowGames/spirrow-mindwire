@@ -6459,12 +6459,33 @@ function Invoke-AttachMarkNotifiedCli {
     return (ConvertFrom-AttachTickProbe -Probe $p)
 }
 
+# ConvertFrom-Json turns an ISO-looking string into a [datetime], and [string] of that loses the
+# original text and its fractional seconds, so mark-notified would no longer name the activation
+# (PR #811 gate round 2 Obj-2-3). The timestamp fields are therefore re-read verbatim with
+# System.Text.Json, as ConvertFrom-OperatorMaterialJson does. Pinned by
+# tests/Test-AttachTickWiring.ps1 ('real converter: fractional activation kept verbatim').
 function ConvertFrom-AttachTickProbe {
     param($Probe)
     if (-not $Probe.ok) { return @{ ok = $false; exitCode = $Probe.code; summary = $null } }
     $line = Get-ProbeJsonLine -Result $Probe
     $summary = $null
-    if ($line) { try { $summary = $line | ConvertFrom-Json } catch { $summary = $null } }
+    if ($line) {
+        try {
+            $summary = $line | ConvertFrom-Json
+            $doc = [System.Text.Json.JsonDocument]::Parse($line)
+            try {
+                foreach ($name in @('activation', 'latest_activation', 'crossed_at')) {
+                    $el = [System.Text.Json.JsonElement]::new()
+                    if ($doc.RootElement.TryGetProperty($name, [ref]$el)) {
+                        $val = if ($el.ValueKind -eq 'String') { $el.GetString() } else { $null }
+                        $summary | Add-Member -NotePropertyName $name -NotePropertyValue $val -Force
+                    }
+                }
+            }
+            finally { $doc.Dispose() }
+        }
+        catch { $summary = $null }
+    }
     return @{ ok = ($Probe.code -eq 0 -and $null -ne $summary); exitCode = $Probe.code; summary = $summary }
 }
 
@@ -6485,10 +6506,11 @@ function Invoke-AttachTickStep {
                 $m = Invoke-AttachMarkNotifiedCli -Activation ([string]$s.activation)
                 $res = if ($null -ne $m.summary) { $m.summary.result } else { 'no summary line' }
                 if (-not $m.ok -or $res -ne 'ok') {
-                    # sent but not marked: the next tick sends it again, so keep this log
+                    # sent, acknowledgment unconfirmed (the state may or may not have been written),
+                    # so keep this log
                     Confirm-LogWorthKeeping
                     $cls = if ($null -ne $m.summary -and $m.summary.error_class) { " error=$($m.summary.error_class)" } else { '' }
-                    Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified FAILED exit=$($m.exitCode) result=$res$cls; the notice will be sent again")
+                    Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified FAILED exit=$($m.exitCode) result=$res$cls; delivery acknowledgment unconfirmed; notice may be retried")
                 }
                 else {
                     Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified result=$res")

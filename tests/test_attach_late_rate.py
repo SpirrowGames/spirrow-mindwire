@@ -150,3 +150,42 @@ def test_invalid_late_count_is_refused(lr: ModuleType, value: object) -> None:
         line["late"] = value
     with pytest.raises(lr.InputError):
         lr.compare(reviews, [line], ACT)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("at", "invalid"),
+        ("at", None),
+        ("attach_enabled", None),
+        ("attach_enabled", "true"),
+        ("attached", 1),
+        ("pr", "2"),
+        ("comment_id", None),
+    ],
+)
+def test_unclassifiable_verdict_is_refused(lr: ModuleType, field: str, value: object) -> None:
+    # round 2 Obj-2-1: with at="invalid" this verdict used to land in the before period
+    bad = _v(3, 2, 12, enabled=True)
+    if value is None:
+        del bad[field]
+    else:
+        bad[field] = value
+    reviews = [_v(1, -1, 10, enabled=False), _v(2, 1, 11, enabled=True), bad]
+    with pytest.raises(lr.InputError):
+        lr.compare(reviews, [_late(3)], ACT)
+    good = [_v(1, -1, 10, enabled=False), _v(2, 1, 11, enabled=True), _v(3, 2, 12, enabled=True)]
+    assert lr.compare(good, [_late(3)], ACT)["decision"] == "stop"
+
+
+@pytest.mark.parametrize("value", [None, -1, 0.9, True])
+def test_malformed_unjoined_late_line_is_refused(lr: ModuleType, value: object) -> None:
+    # round 2 Obj-2-2: validation runs before the join
+    reviews = [_v(1, -1, 10, enabled=False), _v(2, 1, 11, enabled=True)]
+    line: dict[str, Any] = {"repo": "o/r", "pr": 999, "head": "missing"}
+    if value is not None:
+        line["late"] = value
+    with pytest.raises(lr.InputError):
+        lr.compare(reviews, [line], ACT)
+    ok = lr.compare(reviews, [{"repo": "o/r", "pr": 999, "head": "missing", "late": 1}], ACT)
+    assert ok["unjoined_late_lines"] == 1
