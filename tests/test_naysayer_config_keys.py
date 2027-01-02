@@ -273,3 +273,40 @@ def test_changed_text_is_kept_for_settings_files_only() -> None:
     by_path = {fc.path: fc for fc in gs.parse_changes(diff)}
     assert by_path["m.py"].added_text == [] and by_path["m.py"].removed_text == []
     assert by_path["c.ini"].added_text == ["k=2"] and by_path["c.ini"].removed_text == ["k=1"]
+
+
+def test_nul_key_is_unresolved_and_keeps_symbols(tmp_path: Path) -> None:
+    # #808 round 2 Obj-1: a decoded key with an embedded NUL cannot be a git argument; the file is
+    # reported unresolved, nothing raises, and the symbol callers are still attached.
+    after: dict[str, str | None] = {
+        "m.py": "def f():\n    return 2\n",
+        "c.json": '{"a\\u0000b": 2}\n',
+    }
+    before: dict[str, str | None] = {**SYMBOL_BEFORE, "c.json": '{"a\\u0000b": 1}\n'}
+    reqs, notes = _run(tmp_path, before, after)
+    assert {r.path for r in reqs if r.priority is at.Priority.CALLER and not r.note} == {"u.py"}
+    assert not _config_paths(reqs)
+    assert [n.reason for n in notes if n.what.endswith("c.json")] == ["config_key_unresolved"]
+
+
+def test_toml_escaped_dotted_key_is_decoded(tmp_path: Path) -> None:
+    # #808 round 2 Obj-2: basic quoted parts are decoded, literal parts kept as written.
+    assert _keys("toml", 'server . "time\\u006fut" = 30') == ["server.timeout", "timeout"]
+    assert _keys("toml", "'a\\b' = 1") == ["a\\b"]
+    reqs, _ = _run(
+        tmp_path,
+        {"c.toml": 'server . "time\\u006fut" = 30\n', "r.py": 'c["server"]["timeout"]\n'},
+        {"c.toml": 'server . "time\\u006fut" = 40\n'},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_multiline_scalar_with_node_properties(tmp_path: Path) -> None:
+    # #808 round 2 Obj-3: an anchor or tag before the block indicator still forces a whole search.
+    for i, opener in enumerate(["message: &msg |", "message: !!str >-  # note"]):
+        reqs, _ = _run(
+            tmp_path / str(i),
+            {"c.yaml": f"{opener}\n  status: pending\n", "r.py": 'v = cfg["message"]\n'},
+            {"c.yaml": f"{opener}\n  status: complete\n"},
+        )
+        assert "r.py" in _config_paths(reqs)

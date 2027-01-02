@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from collections.abc import Iterable
 
 #: Extension -> format. ``.uproject`` / ``.uplugin`` are UE's JSON settings files.
@@ -57,7 +58,10 @@ _YAML_RE = re.compile(
 _JSON_RE = re.compile(r"\"((?:[^\"\\]|\\.)+)\"\s*:")
 #: Lines that open a multi-line scalar, whose content lines may look like assignments
 #: (tests/test_naysayer_config_keys.py::test_multiline_scalar_searches_every_key).
-_YAML_BLOCK_RE = re.compile(r":\s*[|>][-+0-9]*\s*(#.*)?$")
+#: Conservative (#808 round 2 Obj-3, ``fix_cut``): any ``|`` / ``>`` indicator that ends a line,
+#: so node properties before it (``key: &a |``, ``key: !!str >-``) are covered
+#: (tests/test_naysayer_config_keys.py::test_multiline_scalar_with_node_properties).
+_YAML_BLOCK_RE = re.compile(r"(?:^|\s)[|>][-+0-9]*\s*(?:#.*)?$")
 _TOML_MULTILINE = ('"""', "'''")
 
 
@@ -89,8 +93,23 @@ def _json_keys(text: str) -> tuple[list[str], bool]:
     return keys, ok and bool(keys)
 
 
-def _toml_key(group: str) -> list[str]:
-    parts = [p[1:-1] if p[:1] in "\"'" else p for p in _TOML_PART_RE.findall(group)]
+def _toml_key(group: str) -> list[str] | None:
+    """The key's parts decoded with TOML string semantics, via ``tomllib``.
+
+    A basic quoted part has its escapes decoded (``"time\\u006fut"`` -> ``timeout``), a literal
+    ``'...'`` part is kept as written. ``None`` when ``tomllib`` rejects the key
+    (tests/test_naysayer_config_keys.py::test_toml_escaped_dotted_key_is_decoded).
+    """
+    try:
+        node: object = tomllib.loads(group + " = 0")
+    except tomllib.TOMLDecodeError:
+        return None
+    parts: list[str] = []
+    while isinstance(node, dict) and len(node) == 1:
+        ((k, node),) = node.items()
+        parts.append(k)
+    if not parts:
+        return None
     if len(parts) > 1:
         return [".".join(parts), parts[-1]]
     return parts
@@ -110,7 +129,8 @@ def line_keys(fmt: str, text: str) -> tuple[list[str], bool]:
         t = _TOML_RE.match(text)
         if not t:
             return [], False
-        return _toml_key(t.group(1)), True
+        parts = _toml_key(t.group(1))
+        return (parts, True) if parts is not None else ([], False)
     m = _INI_RE.match(text)
     if not m:
         return [], False
@@ -132,7 +152,12 @@ def file_keys(fmt: str, changed: Iterable[str], whole: Iterable[str]) -> tuple[s
     """Keys to search for one settings file, and whether any were found.
 
     ``changed`` is the added and removed line texts; ``whole`` the head lines plus the removed
-    lines, used only when some changed line is not a simple assignment.
+    lines. ``whole`` is searched for a multi-line scalar opener, and its keys are used when one is
+    found or when some changed line is not a simple assignment.
+
+    A key that cannot be passed to ``git grep`` (an embedded NUL, from a decoded escape) makes the
+    whole file unresolved: ``(set(), False)``, so no search runs for it
+    (tests/test_naysayer_config_keys.py::test_nul_key_is_unresolved_and_keeps_symbols).
     """
     changed = list(changed)
     whole = list(whole)
@@ -150,4 +175,6 @@ def file_keys(fmt: str, changed: Iterable[str], whole: Iterable[str]) -> tuple[s
     if need_all:
         for text in whole:
             keys.update(line_keys(fmt, text)[0])
+    if any("\x00" in k for k in keys):
+        return set(), False
     return keys, bool(keys)
