@@ -1,0 +1,117 @@
+"""LATE rate per eligible review, before versus after the attach activation (PR 1c item 5).
+
+T-naysayer-reads-the-repo-read-only, msg-15797 Obj-26-4 (fix_cut), msg-15851 round-27
+advisories 4-5, round 29 advisories 3-4, scope msg-15982. Read-only: it reads files and prints
+one JSON report.
+
+Inputs:
+
+- ``--reviews``: verdict lines in the ``attach-reviews.jsonl`` shape (``repo``, ``pr``,
+  ``head``, ``at``, ``comment_id``, ``attach_enabled``, ``attached``). Give the file more than
+  once to add a historical baseline made from verdict posts in the same shape. Each repository +
+  PR + head counts once, as the verdict :func:`~spirrow_mindwire.naysayer.attach_gate.
+  current_verdicts` picks (highest chatroom msg number).
+- ``--late``: JSONL of ``{"repo", "pr", "head", "late"}``: the LATE objections that concern the
+  verdict for that PR + head (compiled from the gate posts, e.g. with
+  ``scripts/naysayer_round_stats.py``). A line whose PR + head has no counted verdict is reported
+  as ``unjoined`` and counts nowhere.
+- ``--activation``: the activation time (``activation`` in the tick summary /
+  ``attach-notice.json``).
+
+A verdict is in the *after* period when it was posted at or after the activation and the
+driver loaded ``attach_enabled=true`` for it (the driver's value decides, round-27 advisory 4);
+every other verdict is *before*. The stop rule: ``stop`` when the after rate is higher than the
+before rate, ``continue`` otherwise, ``indeterminate`` when either side has no eligible review.
+The attached-only rate is diagnostic only, ``indeterminate`` when nothing was attached.
+
+Usage::
+
+    uv run python scripts/attach_late_rate.py --reviews <data_dir>/state/attach-reviews.jsonl \\
+        --late late.jsonl --activation 2027-01-10T03:00:00+00:00
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from spirrow_mindwire.naysayer.attach_tick import counted_verdicts, parse_at, read_jsonl
+
+Key = tuple[str, int, str]
+
+
+def _rate(late: int, n: int) -> float | None:
+    return late / n if n else None
+
+
+def compare(
+    reviews: Iterable[Mapping[str, Any]],
+    late_lines: Iterable[Mapping[str, Any]],
+    activation: datetime,
+) -> dict[str, Any]:
+    """The report. Pinned by ``tests/test_attach_late_rate.py``."""
+    verdicts = counted_verdicts(reviews)
+    late: dict[Key, int] = {}
+    unjoined = 0
+    for line in late_lines:
+        key = (str(line["repo"]), int(line["pr"]), str(line["head"]))
+        if key not in verdicts:
+            unjoined += 1
+            continue
+        late[key] = late.get(key, 0) + int(line.get("late", 0))
+    side = {"before": [0, 0], "after": [0, 0], "attached": [0, 0]}
+    for key, v in verdicts.items():
+        at = parse_at(v.get("at"))
+        after = at is not None and at >= activation and v.get("attach_enabled") is True
+        n_late = late.get(key, 0)
+        bucket = side["after" if after else "before"]
+        bucket[0] += 1
+        bucket[1] += n_late
+        if after and v.get("attached") is True:
+            side["attached"][0] += 1
+            side["attached"][1] += n_late
+    before = _rate(side["before"][1], side["before"][0])
+    after_rate = _rate(side["after"][1], side["after"][0])
+    if before is None or after_rate is None:
+        decision = "indeterminate"
+    else:
+        decision = "stop" if after_rate > before else "continue"
+    attached = _rate(side["attached"][1], side["attached"][0])
+    return {
+        "activation": activation.isoformat(),
+        "before": {"reviews": side["before"][0], "late": side["before"][1], "rate": before},
+        "after": {"reviews": side["after"][0], "late": side["after"][1], "rate": after_rate},
+        "attached_only": {
+            "reviews": side["attached"][0],
+            "late": side["attached"][1],
+            "rate": attached if attached is not None else "indeterminate",
+        },
+        "unjoined_late_lines": unjoined,
+        "decision": decision,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="attach_late_rate")
+    p.add_argument("--reviews", type=Path, action="append", required=True)
+    p.add_argument("--late", type=Path, required=True)
+    p.add_argument("--activation", required=True)
+    args = p.parse_args(argv)
+    activation = parse_at(args.activation)
+    if activation is None:
+        print("--activation is not an ISO time", file=sys.stderr)
+        return 2
+    reviews: list[dict[str, Any]] = []
+    for path in args.reviews:
+        reviews.extend(read_jsonl(path))
+    print(json.dumps(compare(reviews, read_jsonl(args.late), activation), sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

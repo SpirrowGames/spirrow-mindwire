@@ -6431,6 +6431,68 @@ function Invoke-ReferBackTickStep {
     }
 }
 
+# --- attach tick (T-naysayer-reads-the-repo-read-only PR 1c, msg-15797 Obj-26-1/-2, msg-15982) ----
+# Once per sweep the wrapper runs `python -m spirrow_mindwire.naysayer.attach_tick tick`. Python
+# loads the settings in this process's environment, appends one line to
+# <data_dir>/state/attach-effective.jsonl and keeps the report-due state; this side only sends the
+# notice it returns and, after the send succeeded, runs `mark-notified`. A send that did not succeed
+# is not marked, so the next tick returns the same notice again (msg-15797 advisory 7). A failed
+# step is one log line and never stops the sweep. Pinned by tests/Test-AttachTickWiring.ps1.
+$AttachTickTimeoutSeconds = 60
+
+# The seams tests override. Each returns @{ ok; exitCode; summary }: summary is the parsed JSON line.
+function Invoke-AttachTickCli {
+    param([int]$TimeoutSeconds = $AttachTickTimeoutSeconds)
+    $p = Invoke-BoundedUvProbe -Label 'attach-tick' -TimeoutSeconds $TimeoutSeconds `
+        -Arguments @('-m', 'spirrow_mindwire.naysayer.attach_tick', 'tick')
+    return (ConvertFrom-AttachTickProbe -Probe $p)
+}
+
+function Invoke-AttachMarkNotifiedCli {
+    param([string]$Activation, [int]$TimeoutSeconds = $AttachTickTimeoutSeconds)
+    $p = Invoke-BoundedUvProbe -Label 'attach-mark-notified' -TimeoutSeconds $TimeoutSeconds `
+        -Arguments @('-m', 'spirrow_mindwire.naysayer.attach_tick', 'mark-notified', '--activation', $Activation)
+    return (ConvertFrom-AttachTickProbe -Probe $p)
+}
+
+function ConvertFrom-AttachTickProbe {
+    param($Probe)
+    if (-not $Probe.ok) { return @{ ok = $false; exitCode = $Probe.code; summary = $null } }
+    $line = Get-ProbeJsonLine -Result $Probe
+    $summary = $null
+    if ($line) { try { $summary = $line | ConvertFrom-Json } catch { $summary = $null } }
+    return @{ ok = ($Probe.code -eq 0 -and $null -ne $summary); exitCode = $Probe.code; summary = $summary }
+}
+
+function Invoke-AttachTickStep {
+    try {
+        $r = Invoke-AttachTickCli
+        $s = $r.summary
+        if (-not $r.ok) {
+            Confirm-LogWorthKeeping
+            $cls = if ($null -ne $s) { $s.error_class } else { 'no summary line' }
+            Write-Log (ConvertTo-SingleLogLine "attach tick: exit=$($r.exitCode) result=error error=$cls")
+            return
+        }
+        Write-Log (ConvertTo-SingleLogLine "attach tick: enabled=$($s.attach_enabled) source=$($s.source) activation=$($s.activation) crossed_at=$($s.crossed_at) notified=$($s.notified)")
+        if ($s.notice) {
+            $sent = Send-Notification -Message ([string]$s.notice)
+            if ($sent.status -eq 'sent') {
+                $m = Invoke-AttachMarkNotifiedCli -Activation ([string]$s.activation)
+                $res = if ($null -ne $m.summary) { $m.summary.result } else { 'no summary line' }
+                Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified result=$res")
+            }
+            else {
+                Write-Log (ConvertTo-SingleLogLine "attach tick: notice not sent (status=$($sent.status)); retried next tick")
+            }
+        }
+    }
+    catch {
+        Confirm-LogWorthKeeping
+        Write-Log (ConvertTo-SingleLogLine "attach tick: FAILED (wrapper error) $($_.Exception.GetType().Name) — sweep continues")
+    }
+}
+
 # Invoke the CLI with the input JSON on stdin, return @{ ok; envelope; error }. This is the seam
 # tests override: replacing the function with a stub lets the wiring be exercised without spawning
 # uv. On success `ok=$true` and `envelope` holds the parsed hash; on any failure `ok=$false` and
@@ -10568,6 +10630,8 @@ try {
     # PR-C: the refer-back tick, once per sweep, after the composer step and the saves (see
     # Invoke-ReferBackTickStep; it never throws).
     Invoke-ReferBackTickStep -StateDir (Join-Path $dataDir 'state')
+    # PR 1c: the attach tick record and report notice (see Invoke-AttachTickStep; it never throws).
+    Invoke-AttachTickStep
 }
 catch {
     $exitCode = 1

@@ -475,7 +475,10 @@ exit 3
     # +1 for the executor-recover gate (ADR-2026-10-09-23 4c-3b): the -Invoke scriptblock handed to
     # Invoke-ExecutorRecoverGate once per tick before the candidate loop, run only when
     # [executor_pool].executor_recover is on; -m spirrow_mindwire.cli executor-recover; no -UvOptions.
-    Check 'forty-one helper call sites in the sweep script' 41 $helperCalls.Count
+    # +2 for Invoke-AttachTickCli and Invoke-AttachMarkNotifiedCli (T-naysayer-reads-the-repo-read-only
+    # PR 1c): -m spirrow_mindwire.naysayer.attach_tick tick / mark-notified once per sweep after the
+    # refer-back tick; default launcher; no -UvOptions.
+    Check 'forty-three helper call sites in the sweep script' 43 $helperCalls.Count
     $withUvOptions = @($helperCalls | Where-Object { $_.CommandElements | Where-Object {
                 $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'UvOptions' } })
     Check 'exactly one call site passes -UvOptions' 1 $withUvOptions.Count
