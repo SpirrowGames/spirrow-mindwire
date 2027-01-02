@@ -196,3 +196,80 @@ def test_config_budget_exhaustion_keeps_symbol_spans(tmp_path: Path) -> None:
     assert {r.path for r in reqs if r.priority is at.Priority.CALLER} == {"u.py"}
     assert _config_paths(reqs) == set()
     assert notes == [at.NotAttached("head:config keys", "config_search_budget")]
+
+
+def test_toml_leading_hyphen_key_is_kept(tmp_path: Path) -> None:
+    # #808 round 1 Obj-1: the UE operator prefix is INI-only; "-timeout" is a bare TOML key.
+    assert _keys("toml", "-timeout = 30") == ["-timeout"]
+    assert _keys("ini", "-Paths=x") == ["Paths"]
+    reqs, _ = _run(
+        tmp_path,
+        {"c.toml": "-timeout = 30\n", "r.py": 'v = cfg["-timeout"]\n'},
+        {"c.toml": "-timeout = 40\n"},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_json_escaped_key_is_decoded(tmp_path: Path) -> None:
+    # #808 round 1 Obj-2: the key is searched as the decoded string, not its serialized form.
+    reqs, _ = _run(
+        tmp_path,
+        {"c.json": '{"time\\u006fut": 30}\n', "r.py": 'v = cfg["timeout"]\n'},
+        {"c.json": '{"time\\u006fut": 40}\n'},
+    )
+    assert "r.py" in _config_paths(reqs)
+    # A key that does not decode is not simple, so the whole file is searched.
+    assert ck.line_keys("json", '"bad\\x": 1') == ([], False)
+
+
+def test_multiline_scalar_searches_every_key(tmp_path: Path) -> None:
+    # #808 round 1 Obj-3: assignment-shaped content of a multi-line scalar also searches its owner.
+    reqs, _ = _run(
+        tmp_path / "y",
+        {"c.yaml": "message: |\n  status: pending\n", "r.py": 'v = cfg["message"]\n'},
+        {"c.yaml": "message: |\n  status: complete\n"},
+    )
+    assert "r.py" in _config_paths(reqs)
+    reqs, _ = _run(
+        tmp_path / "t",
+        {"c.toml": 'message = """\nstatus = 1\n"""\n', "r.py": 'v = cfg["message"]\n'},
+        {"c.toml": 'message = """\nstatus = 2\n"""\n'},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_yaml_plain_key_with_space(tmp_path: Path) -> None:
+    # #808 round 1 Obj-4: an unrelated recognised key ("enabled") must not hide the changed one.
+    assert _keys("yaml", "build target: production") == ["build target"]
+    reqs, notes = _run(
+        tmp_path / "y",
+        {
+            "c.yaml": "enabled: true\nbuild target: development\n",
+            "r.py": 'v = cfg["build target"]\n',
+        },
+        {"c.yaml": "enabled: true\nbuild target: production\n"},
+    )
+    assert "r.py" in _config_paths(reqs)
+    assert not [n for n in notes if n.reason == "config_key_unresolved"]
+
+
+def test_toml_dotted_key_with_spaces_around_dots(tmp_path: Path) -> None:
+    # #808 round 1 Obj-4: whitespace around a dotted-key separator is legal TOML.
+    assert _keys("toml", "server . timeout = 30") == ["server.timeout", "timeout"]
+    reqs, _ = _run(
+        tmp_path,
+        {"c.toml": "enabled = true\nserver . timeout = 30\n", "r.py": 'c["timeout"]\n'},
+        {"c.toml": "enabled = true\nserver . timeout = 40\n"},
+    )
+    assert "r.py" in _config_paths(reqs)
+
+
+def test_changed_text_is_kept_for_settings_files_only() -> None:
+    # #808 round 1 advisory 6: source-code diffs keep no added / removed text.
+    diff = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n"
+        "diff --git a/c.ini b/c.ini\n--- a/c.ini\n+++ b/c.ini\n@@ -1 +1 @@\n-k=1\n+k=2\n"
+    )
+    by_path = {fc.path: fc for fc in gs.parse_changes(diff)}
+    assert by_path["m.py"].added_text == [] and by_path["m.py"].removed_text == []
+    assert by_path["c.ini"].added_text == ["k=2"] and by_path["c.ini"].removed_text == ["k=1"]

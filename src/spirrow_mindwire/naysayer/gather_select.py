@@ -83,9 +83,14 @@ class FileChange:
     removed_names: set[str] = field(default_factory=set)
     #: The file is gone at the head: only its removed names are used, no head spans.
     deleted: bool = False
-    #: Texts of the ``+`` / ``-`` rows, used for settings files only (PR 1b-2).
+    #: Texts of the ``+`` / ``-`` rows, kept for settings files only (PR 1b-2, #808 advisory 6;
+    #: tests/test_naysayer_config_keys.py::test_changed_text_is_kept_for_settings_files_only).
     added_text: list[str] = field(default_factory=list)
     removed_text: list[str] = field(default_factory=list)
+
+    @property
+    def is_config(self) -> bool:
+        return config_format(self.path) is not None
 
 
 _C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
@@ -188,7 +193,7 @@ def parse_changes(diff_text: str) -> list[FileChange]:
         tag, text = line[:1], line[1:]
         if tag == "-":
             old_left -= 1
-            if cur is not None:
+            if cur is not None and cur.is_config:
                 cur.removed_text.append(text)
             m2 = _REMOVED_DEF_RE.match(text)
             if m2:
@@ -203,7 +208,8 @@ def parse_changes(diff_text: str) -> list[FileChange]:
             new_left -= 1
             if cur is not None:
                 cur.added.add(new_no)
-                cur.added_text.append(text)
+                if cur.is_config:
+                    cur.added_text.append(text)
             new_no += 1
         else:
             old_left -= 1
@@ -337,7 +343,7 @@ def select_spans(
         return cache[path]
 
     names: set[str] = set()
-    config_keys: dict[str, set[str]] = {}
+    config_keys: set[str] = set()
     per_file: dict[str, list[tuple[int, int]]] = {}
     for fc in parse_changes(diff_text):
         if not eligible(fc.path):
@@ -350,8 +356,7 @@ def select_spans(
                 fmt, [*fc.added_text, *fc.removed_text], [*head, *fc.removed_text]
             )
             if found_any:
-                for k in keys:
-                    config_keys.setdefault(k, set()).add(fc.path)
+                config_keys |= keys
             else:
                 notes.append(at.NotAttached(f"{source_id}:{fc.path}", "config_key_unresolved"))
         if fc.deleted:
@@ -420,7 +425,7 @@ def select_spans(
 
 
 def _config_requests(
-    config_keys: dict[str, set[str]],
+    config_keys: set[str],
     sha: str,
     run: BoundedGitRunner,
     eligible: Callable[[str], bool],
