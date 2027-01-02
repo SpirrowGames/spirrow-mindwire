@@ -169,8 +169,16 @@ from .claude_code_sdk import (
 # The spawn budget is the shared connect budget: the proposer uses the same number (Bohr msg-5053
 # D-4), and defining this one from it is what keeps the two from drifting.
 _DEFAULT_SPAWN_TIMEOUT_SECONDS = DEFAULT_CONNECT_TIMEOUT_SECONDS
-_DEFAULT_TURN_TIMEOUT_SECONDS = 30 * 60.0  # 30 minutes — a long turn is fine,
-# a session that eats hours is what we exist to break.
+#: 63 minutes (T-implementer-long-job-outlives-turn-budget PR-2, ruling msg-15786 A, Bohr
+#: msg-15834 §1.1): a full gate plus a fix fits one turn. A wedged turn is now ended by the
+#: 600 s silence stop (:data:`_STALL_POLL_S`), not by this ceiling. The conductor's reserve is
+#: this + ``YIELD_MARGIN_S`` and must fit the soft run budget, pinned by
+#: tests/test_implementer_stall_observer.py::test_default_turn_reserve_fits_soft_run_budget.
+_DEFAULT_TURN_TIMEOUT_SECONDS = 3780.0
+
+#: How often the turn watchdog asks the stall observer whether the silence stop is due (PR-2).
+#: A wedged turn sends no next message, so judging on arrival alone could never fire.
+_STALL_POLL_S = 5.0
 
 
 #: T-implementer-long-job-outlives-turn-budget v6 §2 — how long the turn drain may take to
@@ -260,6 +268,20 @@ def _call_expired(on_expired: Callable[[], None]) -> None:
             logger.warning("implementer.on_expired failed; cancelling anyway", exc_info=True)
 
 
+class SdkTurnStalledError(SdkTurnTimeoutError):
+    """The turn was stopped by the PR-2 silence watchdog, not by the ceiling.
+
+    A subclass of :class:`SdkTurnTimeoutError` so everything after the stop is the timeout's
+    handling (same cancel, same exit 7 when unconfirmed, same ``adapter.turn_timeout`` code);
+    only the ``implementer.stall_stop`` log line tells the two apart. Pinned by
+    tests/test_implementer_stall_observer.py::test_stall_stop_is_handled_as_turn_timeout.
+    """
+
+    def __init__(self, message: str, *, silence_s: float) -> None:
+        super().__init__(message)
+        self.silence_s = silence_s
+
+
 class _NotStartedBeforeDeadlineError(Exception):
     """Raised inside :func:`_run_bounded`'s task when its first run comes after the deadline."""
 
@@ -277,6 +299,8 @@ async def _run_bounded(
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
     what: str = "SDK turn",
+    stall_due: Callable[[], float | None] | None = None,
+    poll_s: float | None = None,
 ) -> Any:
     """Run ``make()`` as its own task, bounded by the absolute ``deadline`` (v6 §2, v12 B-1).
 
@@ -300,6 +324,12 @@ async def _run_bounded(
     confirmed via :func:`_confirm_cancelled`; a confirmed cancel raises
     :class:`SdkTurnTimeoutError`. A cancel of the caller also goes through the same
     confirmation before it propagates. Pinned by tests/test_implementer_shutdown_unconfirmed.py.
+    With ``stall_due`` (PR-2), the wait wakes every ``poll_s`` and asks it for a due silence;
+    a due silence runs the same ``on_expired`` + cancel + confirm and raises
+    :class:`SdkTurnStalledError`. The task's own completion is checked first on every wake, so a
+    turn that finished is never also stopped. Pinned by
+    tests/test_implementer_stall_observer.py::test_watchdog_stops_silent_turn and
+    ::test_watchdog_prefers_finished_task.
     """
     if time.monotonic() >= deadline:
         _call_expired(on_expired)
@@ -320,14 +350,34 @@ async def _run_bounded(
         return result
 
     task = asyncio.ensure_future(_start_if_in_time())
+    poll = _STALL_POLL_S if poll_s is None else poll_s
+    stalled: float | None = None
     try:
-        done, _ = await asyncio.wait({task}, timeout=max(deadline - time.monotonic(), 0.0))
+        while True:
+            remaining = max(deadline - time.monotonic(), 0.0)
+            wait_s = remaining if stall_due is None else min(remaining, poll)
+            done, _ = await asyncio.wait({task}, timeout=wait_s)
+            if task in done or time.monotonic() >= deadline:
+                break
+            if stall_due is not None:
+                stalled = stall_due()
+                if stalled is not None:
+                    break
     except BaseException:
         try:
             _call_expired(on_expired)
         finally:
             await _confirm_cancelled(task, on_unconfirmed)
         raise
+    if stalled is not None:
+        try:
+            _call_expired(on_expired)
+        finally:
+            await _confirm_cancelled(task, on_unconfirmed)
+        raise SdkTurnStalledError(
+            f"{what} stopped after {stalled:.1f} s of silence with no tool pending",
+            silence_s=stalled,
+        )
     if task in done:
         if not task.cancelled():
             exc = task.exception()
@@ -353,8 +403,11 @@ async def _drain_reply_bounded(
     on_unconfirmed: Callable[[], NoReturn],
     on_expired: Callable[[], None] = lambda: None,
     on_rate_limit: Callable[[Any], None] | None = None,
+    stall_due: Callable[[], float | None] | None = None,
 ) -> str:
     """The turn drain under :func:`_run_bounded`, bounded by the absolute ``deadline``.
+
+    ``stall_due`` is the PR-2 silence watchdog's check (see :func:`_run_bounded`).
 
     ``on_rate_limit`` is passed through to :func:`_drain_reply` (C1, T-quota-aware-backend-swap-
     claude-codex W3); ``None`` leaves the drain as before."""
@@ -363,6 +416,7 @@ async def _drain_reply_bounded(
         deadline=deadline,
         on_unconfirmed=on_unconfirmed,
         on_expired=on_expired,
+        stall_due=stall_due,
     )
     return result
 
@@ -1381,7 +1435,20 @@ class ImplementerSdkAdapter:
                     on_unconfirmed=_unconfirmed,
                     on_expired=lambda: _finalize(False),
                     on_rate_limit=None if session.quota is None else session.quota.on_rate_limit,
+                    stall_due=observer.stall_due,
                 )
+            except SdkTurnStalledError as exc:
+                _finalize(False)
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "implementer.stall_stop silence_s=%.1f threshold_s=%.1f last_event=%s "
+                        "session=%s",
+                        exc.silence_s,
+                        observer.silence_s,
+                        observer.last_event or "none",
+                        handle.session_id,
+                    )
+                raise
             except BaseException:
                 _finalize(False)
                 raise

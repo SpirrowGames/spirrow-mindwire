@@ -1,10 +1,13 @@
-"""Observation-only stall watch for the implementer turn.
+"""Stall watch for the implementer turn.
 
 Thread: T-implementer-long-job-outlives-turn-budget.
 
-PR-1 of design v6 (Bohr msg-11888, Einstein go msg-11889). Nothing here stops a turn: the
-observer records what a later stop rule (PR-2) *would* have read, so its thresholds can be set
-from data instead of a guess. The fixed turn budget stays the only thing that ends a turn.
+PR-1 of design v6 (Bohr msg-11888, Einstein go msg-11889) made this an observer: it records what
+a stop rule *would* have read. PR-2 (Bohr msg-15834 / msg-15940, Einstein go msg-15941, ruling
+msg-15786) adds :meth:`StallObserver.stall_due`, which the turn's watchdog in
+``implementer._run_bounded`` polls: a no-tool-pending silence of at least ``silence_s`` (600 s)
+stops the turn through the same cancel path as the turn ceiling. The watchdog reads this
+observer's activity and pending-tool state; it keeps none of its own (msg-15940, Obj-10-1).
 
 What it reads, per v6 §1 / v5 §2:
 
@@ -42,10 +45,12 @@ from claude_agent_sdk.types import StreamEvent, ToolResultBlock, ToolUseBlock
 
 logger = logging.getLogger(__name__)
 
-#: Default observation threshold for ``would_stop``. Not a decision: v4 §2 sets the PR-2 value from
-#: the measured maximum (>= 2x the uncensored max and >= 10 min); this only marks gaps worth
-#: reading.
+#: Silence threshold for ``would_stop`` and for the PR-2 stop. msg-14466 DECIDED set it to 600 s:
+#: the measured uncensored maximum was 12.5 s (msg-14297 §2), 2x that is under the 10 min floor.
 DEFAULT_OBSERVE_SILENCE_S = 600.0
+
+#: The PR-2 stop threshold (the same value; named for the stop rule's readers).
+DEFAULT_STOP_SILENCE_S = DEFAULT_OBSERVE_SILENCE_S
 
 #: Stream events that count as generation activity (the same block growing counts — Obj-4-2).
 _ACTIVITY_STREAM_EVENTS = frozenset({"content_block_delta", "content_block_start"})
@@ -75,10 +80,31 @@ class StallObserver:
     tool_waits: list[tuple[str, str, int | None, float]] = field(default_factory=list)
     api_key_source: str | None = None
     closed: bool = False
+    #: What the last activity was (``start`` / ``stream`` / ``block`` / ``tool_use`` /
+    #: ``tool_result`` / ``result``), for the ``implementer.stall_stop`` line.
+    last_event: str = ""
 
     def start(self) -> None:
         """Mark the turn start (the prompt was sent): the first silence is measured from here."""
         self._last_activity = self.clock()
+        self.last_event = "start"
+
+    def stall_due(self) -> float | None:
+        """The open silence, in seconds, when it has reached ``silence_s``; else ``None``.
+
+        Read by the turn watchdog. ``None`` while a tool is pending (a tool wait is bounded by
+        the turn ceiling only, v6), before :meth:`start`, and after :meth:`close` (the turn has
+        already ended one way; the stop is decided once). The silence restarts when the last
+        pending tool answers, so a long tool wait that just ended is not a silence. Pinned by
+        tests/test_implementer_stall_observer.py::test_stall_due_not_right_after_long_tool_wait,
+        ::test_stall_due_waits_for_every_parallel_tool,
+        ::test_stall_due_counts_from_start_without_activity
+        and ::test_stall_due_none_after_close.
+        """
+        if self.closed or self._pending or self._last_activity is None:
+            return None
+        gap = self.clock() - self._last_activity
+        return gap if gap >= self.silence_s else None
 
     def _gap(self, now: float) -> None:
         if self._last_activity is None or self._pending:
@@ -96,9 +122,10 @@ class StallObserver:
                 self.session,
             )
 
-    def _activity(self, now: float) -> None:
+    def _activity(self, now: float, kind: str) -> None:
         self._gap(now)
         self._last_activity = now
+        self.last_event = kind
 
     def observe(self, msg: Any) -> None:
         """Record one stream message. Never raises: an observer must not break the turn.
@@ -120,7 +147,7 @@ class StallObserver:
             event = msg.event if isinstance(msg.event, Mapping) else {}
             if event.get("type") in _ACTIVITY_STREAM_EVENTS:
                 self.partial_events_seen += 1
-                self._activity(now)
+                self._activity(now, "stream")
             return
         if isinstance(msg, SystemMessage):
             if msg.subtype == "init" and isinstance(msg.data, Mapping):
@@ -143,7 +170,7 @@ class StallObserver:
                 new = True
                 if isinstance(block, ToolUseBlock):
                     # Activity first: the gap before this tool_use is a no-tool-pending gap.
-                    self._activity(now)
+                    self._activity(now, "tool_use")
                     self._pending[block.id] = _PendingTool(
                         name=block.name,
                         declared_timeout_ms=_declared_timeout_ms(block),
@@ -151,7 +178,7 @@ class StallObserver:
                     )
                     continue
             if new:
-                self._activity(now)
+                self._activity(now, "block")
             return
         if isinstance(msg, UserMessage) and isinstance(msg.content, list):
             for block in msg.content:
@@ -173,9 +200,10 @@ class StallObserver:
                     if not self._pending:
                         # The silence clock restarts when the last pending tool answers.
                         self._last_activity = now
+                        self.last_event = "tool_result"
             return
         if isinstance(msg, ResultMessage):
-            self._activity(now)
+            self._activity(now, "result")
 
     def close(self, *, completed: bool) -> None:
         """End of turn: log the summary, and the open measurements of a cut-off turn as censored.

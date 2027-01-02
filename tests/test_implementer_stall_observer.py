@@ -21,7 +21,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from claude_agent_sdk import (
@@ -49,6 +49,7 @@ from spirrow_mindwire.adapters._stall_observer import (
     job_activity_from_info,
     spawn_env_has_api_key,
 )
+from spirrow_mindwire.adapters.claude_code_sdk import SdkTurnTimeoutError
 from spirrow_mindwire.adapters.implementer import ImplementerSdkAdapter
 from spirrow_mindwire.value_objects import ReplyDraft, Role
 
@@ -510,5 +511,240 @@ async def test_cutoff_logs_summary_before_unconfirmed_exit(
     with caplog.at_level(logging.INFO), pytest.raises(impl.ImplementerSdkDeliveryError):
         await _run(adapter)
     assert seen_at_hook and "implementer.stall_watch_summary completed=false" in seen_at_hook[0]
+    gate.set()
+    await asyncio.sleep(0)
+
+
+# --------------------------------------------------------------------------- #
+# PR-2: the silence stop (Bohr msg-15834 §1 / msg-15940, Einstein go msg-15941)
+# --------------------------------------------------------------------------- #
+
+
+def test_default_turn_reserve_fits_soft_run_budget() -> None:
+    """msg-15834 §1.1: the 63 min ceiling + the yield margin fits the 3,940 s soft budget."""
+    from spirrow_mindwire.conductor.run_budget import YIELD_MARGIN_S
+    from spirrow_mindwire.config import DEFAULT_CONDUCTOR_RUN_BUDGET_S
+
+    assert impl._DEFAULT_TURN_TIMEOUT_SECONDS == 3780.0
+    assert impl._DEFAULT_TURN_TIMEOUT_SECONDS + YIELD_MARGIN_S <= DEFAULT_CONDUCTOR_RUN_BUDGET_S
+
+
+def test_stall_due_after_silence_with_nothing_pending() -> None:
+    obs, clock = _observer()
+    _feed(obs, clock, [(10.0, _text("thinking"))])
+    clock.now = 10.0 + SILENCE - 1
+    assert obs.stall_due() is None
+    clock.now = 10.0 + SILENCE
+    assert obs.stall_due() == SILENCE
+    assert obs.last_event == "block"
+
+
+def test_stall_due_never_while_tool_pending() -> None:
+    obs, clock = _observer()
+    _feed(obs, clock, [(1.0, AssistantMessage(content=[_tool("t1")], model="m", message_id="a"))])
+    clock.now = 1.0 + 10 * SILENCE
+    assert obs.stall_due() is None
+
+
+def test_stall_due_not_right_after_long_tool_wait() -> None:
+    """Obj-10-1 (a): a tool wait past 600 s that just answered is not a silence."""
+    obs, clock = _observer()
+    _feed(
+        obs,
+        clock,
+        [
+            (1.0, AssistantMessage(content=[_tool("t1")], model="m", message_id="a")),
+            (1.0 + 3 * SILENCE, _result_of("t1")),
+        ],
+    )
+    assert obs.stall_due() is None
+    assert obs.last_event == "tool_result"
+    clock.now = 1.0 + 4 * SILENCE - 1
+    assert obs.stall_due() is None
+    clock.now = 1.0 + 4 * SILENCE
+    assert obs.stall_due() == SILENCE
+
+
+def test_stall_due_waits_for_every_parallel_tool() -> None:
+    """Obj-10-1 (b): one of two parallel tools answering leaves the other pending."""
+    obs, clock = _observer()
+    _feed(
+        obs,
+        clock,
+        [
+            (1.0, AssistantMessage(content=[_tool("t1"), _tool("t2")], model="m", message_id="a")),
+            (2.0, _result_of("t1")),
+        ],
+    )
+    clock.now = 2.0 + 5 * SILENCE
+    assert obs.stall_due() is None
+    _feed(obs, clock, [(2.0 + 5 * SILENCE, _result_of("t2"))])
+    clock.now = 2.0 + 6 * SILENCE
+    assert obs.stall_due() == SILENCE
+
+
+def test_stall_due_counts_from_start_without_activity() -> None:
+    """Obj-10-1 (d): with no activity at all, the silence runs from :meth:`start` (PR-1)."""
+    clock = _Clock()
+    obs = StallObserver(silence_s=SILENCE, clock=clock, session="s")
+    clock.now = 5 * SILENCE
+    assert obs.stall_due() is None  # not started: the query phase is bounded by the ceiling
+    clock.now = 100.0
+    obs.start()
+    clock.now = 100.0 + SILENCE
+    assert obs.stall_due() == SILENCE
+    assert obs.last_event == "start"
+
+
+def test_stall_due_not_while_deltas_keep_coming() -> None:
+    obs, clock = _observer()
+    _feed(obs, clock, [(float(t), _delta()) for t in range(0, 3000, 300)])
+    clock.now = 2700.0 + SILENCE - 1
+    assert obs.stall_due() is None
+
+
+def test_stall_due_none_after_close() -> None:
+    """Obj-10-1 (c): once the turn ended one way, the watchdog decides nothing more."""
+    obs, clock = _observer()
+    clock.now = 2 * SILENCE
+    obs.close(completed=True)
+    assert obs.stall_due() is None
+
+
+def _never_unconfirmed() -> NoReturn:
+    raise AssertionError("cancel should be confirmed")
+
+
+@pytest.mark.anyio
+async def test_watchdog_stops_silent_turn() -> None:
+    expired: list[int] = []
+
+    async def _hang() -> str:
+        await asyncio.sleep(60)
+        return "never"
+
+    def _unconfirmed() -> Any:
+        raise AssertionError("cancel should be confirmed")
+
+    started = time.monotonic()
+    with pytest.raises(impl.SdkTurnStalledError) as info:
+        await impl._run_bounded(
+            _hang,
+            deadline=time.monotonic() + 30,
+            on_unconfirmed=_unconfirmed,
+            on_expired=lambda: expired.append(1),
+            stall_due=lambda: 601.0,
+            poll_s=0.01,
+        )
+    assert time.monotonic() - started < 5
+    assert info.value.silence_s == 601.0
+    assert expired == [1]
+
+
+@pytest.mark.anyio
+async def test_watchdog_prefers_finished_task() -> None:
+    """Obj-10-1 (c): a task that finished is returned, never also stopped."""
+    calls: list[int] = []
+
+    async def _quick() -> str:
+        return "done"
+
+    def _due() -> float:
+        calls.append(1)
+        return 601.0
+
+    result = await impl._run_bounded(
+        _quick,
+        deadline=time.monotonic() + 30,
+        on_unconfirmed=_never_unconfirmed,
+        stall_due=_due,
+        poll_s=0.01,
+    )
+    assert result == "done"
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_watchdog_ceiling_wins_over_stall_at_deadline() -> None:
+    """Obj-10-1 (c): at the ceiling the stop is the timeout, decided once."""
+    expired: list[int] = []
+
+    async def _hang() -> str:
+        await asyncio.sleep(60)
+        return "never"
+
+    with pytest.raises(SdkTurnTimeoutError) as info:
+        await impl._run_bounded(
+            _hang,
+            deadline=time.monotonic() + 0.05,
+            on_unconfirmed=_never_unconfirmed,
+            on_expired=lambda: expired.append(1),
+            stall_due=lambda: None,
+            poll_s=1.0,
+        )
+    assert not isinstance(info.value, impl.SdkTurnStalledError)
+    assert expired == [1]
+
+
+@pytest.mark.anyio
+async def test_stall_stop_is_handled_as_turn_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A silent turn ends as ``adapter.turn_timeout`` with a distinct ``stall_stop`` log line."""
+    real = StallObserver
+    monkeypatch.setattr(impl, "StallObserver", lambda **kw: real(silence_s=0.1, **kw))
+    monkeypatch.setattr(impl, "_STALL_POLL_S", 0.02)
+    client = _RecordingClient([[_final()]])
+    client._receive_hang = 30
+    adapter = _adapter(tmp_path, client, turn_timeout_seconds=20.0)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO), pytest.raises(impl.ImplementerSdkTurnTimeoutError):
+        await _run(adapter)
+    assert time.monotonic() - started < 5
+    assert "implementer.stall_stop silence_s=" in caplog.text
+    assert "last_event=start" in caplog.text
+    assert "implementer.stall_watch_summary completed=false" in caplog.text
+    session = next(iter(adapter._sessions.values()))
+    assert session.error is not None and session.error.code == "adapter.turn_timeout"
+
+
+@pytest.mark.anyio
+async def test_stall_stop_unconfirmed_cancel_takes_exit_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stall stop whose cancel is ignored goes to the same shutdown-unconfirmed hook (exit 7)."""
+    hooked: list[str] = []
+
+    class _ExitError(Exception):
+        pass
+
+    def _hook(what: str, _state: Any) -> Any:
+        hooked.append(what)
+        raise _ExitError
+
+    real = StallObserver
+    monkeypatch.setattr(impl, "StallObserver", lambda **kw: real(silence_s=0.1, **kw))
+    monkeypatch.setattr(impl, "_STALL_POLL_S", 0.02)
+    monkeypatch.setattr(impl, "_DRAIN_CANCEL_CONFIRM_S", 0.05)
+    gate = asyncio.Event()
+
+    async def _never(_client: Any, **_kw: Any) -> str:
+        while not gate.is_set():
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                continue
+        return "late"
+
+    monkeypatch.setattr(impl, "_drain_reply", _never)
+    adapter = _adapter(
+        tmp_path,
+        _RecordingClient([[_final()]]),
+        turn_timeout_seconds=20.0,
+        on_shutdown_unconfirmed=_hook,
+    )
+    with pytest.raises(impl.ImplementerSdkDeliveryError):
+        await _run(adapter)
+    assert hooked == ["drain"]
     gate.set()
     await asyncio.sleep(0)
