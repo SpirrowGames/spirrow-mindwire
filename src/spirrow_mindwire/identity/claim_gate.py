@@ -562,8 +562,16 @@ async def run_heartbeat_loop(
     *,
     interval: float = HEARTBEAT_INTERVAL_S,
     sleep: Sleep = asyncio.sleep,
+    stop: asyncio.Event | None = None,
 ) -> HeartbeatOutcome:
     """Send heartbeats one at a time until the claim is lost or not held, and return that outcome.
+
+    ``stop`` is the supervisor's explicit stop signal. It is checked before each interval, before
+    each heartbeat and after each answer; once it is set the loop ends as cancelled and sends
+    nothing more, even when the RPC turned its cancellation into an ordinary exception (which
+    :meth:`IdentityClaimGate.heartbeat_check` classifies as ``TRANSIENT``). Pinned by
+    ``tests/test_identity_claim_gate.py::test_supervisor_stop_ends_loop_when_rpc_swallows_cancel``
+    (PR #812 gate round 2 Obj 1).
 
     Each call starts ``interval`` seconds after the previous one ended. ``TRANSIENT`` keeps the
     loop going (the turn continues; the warning is logged by :meth:`IdentityClaimGate.
@@ -572,9 +580,19 @@ async def run_heartbeat_loop(
     §2, kept in v3), so it never waits on itself. Pinned by
     ``tests/test_identity_claim_gate.py::test_heartbeat_loop_continues_on_transient_and_returns_lost``
     and ``::test_heartbeat_loop_waits_interval_between_calls``."""
+
+    def _stopping() -> bool:
+        return stop is not None and stop.is_set()
+
     while True:
+        if _stopping():
+            raise asyncio.CancelledError
         await sleep(interval)
+        if _stopping():
+            raise asyncio.CancelledError
         outcome = await gate.heartbeat_check(request)
+        if _stopping():
+            raise asyncio.CancelledError
         if outcome in (HeartbeatOutcome.LOST, HeartbeatOutcome.NOT_HELD):
             return outcome
 
@@ -604,13 +622,18 @@ class HeartbeatSupervisor:
         self._interval = interval
         self._sleep = sleep
         self._task: asyncio.Task[HeartbeatOutcome] | None = None
+        self._stop = asyncio.Event()
 
     def start(self) -> asyncio.Task[HeartbeatOutcome]:
         """Start the loop once; the returned task finishes only on ``LOST`` / ``NOT_HELD``."""
         if self._task is None:
             self._task = asyncio.create_task(
                 run_heartbeat_loop(
-                    self._gate, self._request, interval=self._interval, sleep=self._sleep
+                    self._gate,
+                    self._request,
+                    interval=self._interval,
+                    sleep=self._sleep,
+                    stop=self._stop,
                 )
             )
         return self._task
@@ -621,12 +644,17 @@ class HeartbeatSupervisor:
 
         A cancel of the caller while it waits is not forwarded into the loop's task and is not
         swallowed: the task is still drained to its end, then ``CancelledError`` is raised.
-        Pinned by
-        ``tests/test_identity_claim_gate.py::test_supervisor_stop_propagates_caller_cancel``."""
+        The loop is also given the explicit stop signal, so it sends no further heartbeat when
+        the RPC in flight answers its cancel with an ordinary exception. Pinned by
+        ``tests/test_identity_claim_gate.py::test_supervisor_stop_propagates_caller_cancel`` and
+        ``::test_supervisor_stop_ends_loop_when_rpc_swallows_cancel``."""
         task = self._task
         if task is None:
             return None
         if not task.done():
+            # The stop signal first: the loop then ends even if the RPC in flight turns the
+            # cancel into an ordinary exception (PR #812 gate round 2 Obj 1).
+            self._stop.set()
             task.cancel()
         caller_cancelled = False
         while not task.done():

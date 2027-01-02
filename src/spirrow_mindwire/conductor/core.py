@@ -1336,15 +1336,7 @@ class Conductor:
                     self._thread_ref.thread_id,
                     type(cleanup_exc).__name__,
                 )
-            try:
-                await self._stop_heartbeats()
-            except BaseException as hb_exc:
-                # Nothing the heartbeat stop raises replaces the run's own exception.
-                logger.error(
-                    "identity_claim.heartbeat_stop_failed thread=%s (%s)",
-                    self._thread_ref.thread_id,
-                    type(hb_exc).__name__,
-                )
+            await self._stop_heartbeats_keeping_failure()
             self._record_held_claim_kinds()
             # T48 A2b-2b-2 (raised end): only for an ``Exception``; a cancel or interrupt does
             # not wait on a read and a post. Nothing the notice raises, a cancel included,
@@ -1368,14 +1360,7 @@ class Conductor:
                 # A board end that raises (or is cancelled) still stops every heartbeat; nothing
                 # the stop raises replaces the board end's own failure. Pinned by tests/
                 # test_conductor_heartbeat_wiring.py::test_board_end_failure_still_stops_heartbeat.
-                try:
-                    await self._stop_heartbeats()
-                except BaseException as hb_exc:
-                    logger.error(
-                        "identity_claim.heartbeat_stop_failed thread=%s (%s)",
-                        self._thread_ref.thread_id,
-                        type(hb_exc).__name__,
-                    )
+                await self._stop_heartbeats_keeping_failure()
                 raise
             await self._stop_heartbeats()
             self._record_held_claim_kinds()
@@ -1438,6 +1423,23 @@ class Conductor:
         self._claim_lost = request_id
         logger.warning("identity_claim.heartbeat_lost_cancel thread=%s", self._thread_ref.thread_id)
         rounds.cancel()
+
+    async def _stop_heartbeats_keeping_failure(self) -> None:
+        """:meth:`_stop_heartbeats` on a path that is already failing: whatever the stop raises,
+        a cancel included, is logged and not raised, so it never replaces the failure in flight
+        (PR #812 gate round 2 advisory 2: one helper for the raised-rounds and board-end paths).
+        Pinned by tests/test_conductor_heartbeat_wiring.py::
+        test_board_end_failure_still_stops_heartbeat and
+        ::test_failed_supervisor_does_not_skip_the_others.
+        """
+        try:
+            await self._stop_heartbeats()
+        except BaseException as hb_exc:
+            logger.error(
+                "identity_claim.heartbeat_stop_failed thread=%s (%s)",
+                self._thread_ref.thread_id,
+                type(hb_exc).__name__,
+            )
 
     async def _stop_heartbeats(self) -> None:
         """Stop every heartbeat supervisor of this run and wait for each to finish (T48 C1).

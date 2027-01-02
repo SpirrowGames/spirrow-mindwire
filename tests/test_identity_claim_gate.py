@@ -665,3 +665,44 @@ def test_supervisor_stop_propagates_caller_cancel(tmp_path: Path) -> None:
 
     asyncio.run(run())
     assert order == ["heartbeat-ended", "waiter-cancelled"]
+
+
+@pytest.mark.parametrize("translated", [RuntimeError, TimeoutError])
+def test_supervisor_stop_ends_loop_when_rpc_swallows_cancel(
+    tmp_path: Path, translated: type[Exception]
+) -> None:
+    # PR #812 gate round 2 Obj 1: an RPC whose cancellation cleanup raises an ordinary exception
+    # is classified TRANSIENT by heartbeat_check; the explicit stop signal still ends the loop,
+    # stop() completes, and no further heartbeat is sent. A second heartbeat (the old behaviour)
+    # would answer ``stale`` and end the loop as LOST, so the assertions tell the two apart.
+    entered = asyncio.Event()
+    heartbeats: list[str] = []
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        if name == TOOL_CLAIM:
+            return _active()
+        heartbeats.append(name)
+        if len(heartbeats) > 1:
+            return {"ok": False, "error": "stale"}
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise translated("cancel cleanup failed") from None
+        return _hb_ok()
+
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    decision = _acquire(gate)
+
+    async def run() -> tuple[Any, bool]:
+        sup = HeartbeatSupervisor(gate, decision.request, sleep=_Sleeps())
+        task = sup.start()
+        await entered.wait()
+        result = await asyncio.wait_for(sup.stop(), timeout=5)
+        return result, task.done()
+
+    result, done = asyncio.run(run())
+    assert result is None
+    assert done
+    assert heartbeats == [TOOL_HEARTBEAT]
