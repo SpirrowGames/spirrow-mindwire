@@ -220,7 +220,7 @@ def test_board_end_failure_still_stops_heartbeat() -> None:
     assert conductor._heartbeats == {}
 
 
-def test_failed_supervisor_does_not_skip_the_others() -> None:
+def test_failed_supervisor_does_not_skip_the_others(caplog: pytest.LogCaptureFixture) -> None:
     # Obj 2: the first supervisor's stop raises; the second is still stopped and awaited before
     # the notice, and the run's own exception is the one raised.
     conductor, handles = _setup()
@@ -241,10 +241,21 @@ def test_failed_supervisor_does_not_skip_the_others() -> None:
     conductor._run_rounds = _rounds  # type: ignore[method-assign]
     conductor._finalize_stop_row = _noop  # type: ignore[method-assign]
     conductor._notify_held_claims = _notice  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match="A"):
+    with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match="A"):
         asyncio.run(conductor.run())
     assert order == ["failing_stop", "notice done=True"]
     assert conductor._heartbeats == {}
+    # Round 3 advisory 1: one failed supervisor gives one error record (with its request_id);
+    # the helper's suppression is a separate warning event, not a second error.
+    errors = [r for r in caplog.records if "identity_claim.heartbeat_stop_failed" in r.getMessage()]
+    assert len(errors) == 1
+    assert errors[0].levelno == logging.ERROR
+    assert "request_id=rid-1" in errors[0].getMessage()
+    suppressed = [
+        r for r in caplog.records if "identity_claim.heartbeat_stop_suppressed" in r.getMessage()
+    ]
+    assert len(suppressed) == 1
+    assert suppressed[0].levelno == logging.WARNING
 
 
 def test_lost_in_previously_cancelled_caller() -> None:

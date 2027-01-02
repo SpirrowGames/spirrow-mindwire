@@ -1428,15 +1428,20 @@ class Conductor:
         """:meth:`_stop_heartbeats` on a path that is already failing: whatever the stop raises,
         a cancel included, is logged and not raised, so it never replaces the failure in flight
         (PR #812 gate round 2 advisory 2: one helper for the raised-rounds and board-end paths).
-        Pinned by tests/test_conductor_heartbeat_wiring.py::
+        Each supervisor failure is already logged as ``identity_claim.heartbeat_stop_failed``
+        by :meth:`_stop_heartbeats`; this helper records only that it suppressed the raised
+        failure, under its own event ``identity_claim.heartbeat_stop_suppressed`` at warning
+        level, so log monitoring counts one error per failed supervisor (round 3 advisory 1;
+        pinned by ...::test_failed_supervisor_does_not_skip_the_others). Pinned by
+        tests/test_conductor_heartbeat_wiring.py::
         test_board_end_failure_still_stops_heartbeat and
         ::test_failed_supervisor_does_not_skip_the_others.
         """
         try:
             await self._stop_heartbeats()
         except BaseException as hb_exc:
-            logger.error(
-                "identity_claim.heartbeat_stop_failed thread=%s (%s)",
+            logger.warning(
+                "identity_claim.heartbeat_stop_suppressed thread=%s (%s)",
                 self._thread_ref.thread_id,
                 type(hb_exc).__name__,
             )
