@@ -1533,6 +1533,78 @@ async def test_request_open_failure_is_noticed_once_then_fires_on_recovery(
     assert len(_notices(gh)) == 1
 
 
+class _UnreadableRecvMcp(RequestMcp):
+    """RequestMcp whose receiving-thread read fails while ``down`` (SC-5 THREAD-READ)."""
+
+    ERROR = "magickit timeout talking to internal-host-xyz (Traceback secret-detail)"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.down = True
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if (
+            self.down
+            and name == "chatroom_get_thread"
+            and arguments["thread_id"].startswith("T-gate-request-")
+        ):
+            raise MagickitMcpError(self.ERROR)
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["ready", "draft"])
+async def test_unreadable_receiving_thread_is_noticed_once_then_fires(
+    tmp_path: Path, draft: bool
+) -> None:
+    """T-conductor-owns-thread-state-machine msg-14768 (SC-5): a receiving thread that cannot be
+    read is told on the PR once per (event, reason), also on a draft (which the stall ledger
+    skips); the comment and marker carry the fixed code only; recovery still fires."""
+    mcp = _UnreadableRecvMcp({})
+    gh = FakeGh([_req_pr(draft=draft)])
+    gh.events[7] = [_ev(11)]
+    for _ in range(3):
+        report = await _run(mcp, gh, tmp_path)
+        assert report.fired == 0 and _fires(mcp) == 0
+        # the diagnostic skip row is kept, with the read error in it
+        assert any(
+            str(f.get("reason", "")).startswith("thread-unreadable:") for f in report.failures
+        )
+    [notice] = _notices(gh)
+    assert "受け取りスレッドを読めなかった" in notice
+    assert '"event": 11, "reason": "receiving-thread-unreadable"' in notice
+    for leaked in ("internal-host-xyz", "secret-detail", "Traceback", "thread-unreadable:"):
+        assert leaked not in notice
+    # Recovery: the existing notice does not stop the fire.
+    mcp.down = False
+    await _run(mcp, gh, tmp_path)
+    assert _fires(mcp) == 1
+    assert len(_notices(gh)) == 1
+
+
+async def test_unreadable_receiving_thread_notice_is_retried_after_a_failed_post(
+    tmp_path: Path,
+) -> None:
+    """SC-5: a notice that could not be written leaves no marker, so the next tick tries again
+    and the digest line is rebuilt each tick meanwhile."""
+    mcp = _UnreadableRecvMcp({})
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    gh.comment_post_error = GitHubHTTPError("no", status_code=502)
+    for _ in range(2):
+        report = await _run(mcp, gh, tmp_path)
+        assert report.undeliverable == [f"{_REPO}#7"]
+        assert any(
+            str(f.get("reason", "")).startswith(
+                "notice-undeliverable: 502 (receiving-thread-unreadable)"
+            )
+            for f in report.failures
+        )
+    assert _notices(gh) == []
+    gh.comment_post_error = None
+    await _run(mcp, gh, tmp_path)
+    assert len(_notices(gh)) == 1
+
+
 def _parked_receiving_thread(tail: str, *, next_participant: str | None) -> RequestMcp:
     """A receiving thread whose earlier request (event 10) fired and whose tail is ``tail``."""
     fired = request_post(repo=_REPO, number=7, event=_ev(10), thread_refs=()).render()
@@ -1880,3 +1952,190 @@ async def test_unresolved_project_waits_an_hour_then_notices(tmp_path: Path) -> 
     await run(_NOW + timedelta(hours=2))
     assert len(_notices(gh)) == 1 and "pr-project-incomplete" in _notices(gh)[0]
     assert _fires(mcp) == 0
+
+
+# ---- SC-5 (T-conductor-owns-thread-state-machine msg-14773): 1c read skips told on the PR ---- #
+
+
+class _CountingGh(FakeGh):
+    """FakeGh that counts the notice path's comment reads."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.comment_reads = 0
+
+    async def list_issue_comments(self, pr: PrRef) -> list[IssueCommentInfo]:
+        self.comment_reads += 1
+        return await super().list_issue_comments(pr)
+
+
+_SECRET = "internal-host-xyz Traceback secret-detail"
+
+
+@pytest.mark.parametrize("which", ["6-READ", "8-READ"])
+async def test_auto_gate_read_skip_is_noticed_once_per_window(tmp_path: Path, which: str) -> None:
+    """Three failing ticks and a push in between: one comment with the fixed code only, the
+    skip row kept; on recovery the PR fires. For 8-READ the notice's own review read fails too
+    (window = whole PR), and it still stays at one."""
+    if which == "6-READ":
+        mcp = FakeMcp({})
+        gh = _CountingGh([_pr()])
+        code = "chatroom-thread-unreadable"
+    else:
+        mcp = FakeMcp()
+        gh = _CountingGh([_pr()], review_error=RuntimeError(_SECRET))
+        code = "reviews-unreadable"
+    for tick in range(3):
+        if tick == 2:
+            gh.prs = [_pr(head="pushed-again")]
+        report = await _run(mcp, gh, tmp_path)
+        assert mcp.posts == []
+        assert report.failures and report.failures[0]["reason"].startswith(
+            "thread-unreadable" if which == "6-READ" else "gh-error"
+        )
+    [notice] = _notices(gh)
+    assert f'"event": null, "reason": "{code}"' in notice
+    assert "gate はまだ起動していません" in notice
+    for leaked in ("internal-host-xyz", "secret-detail", "Traceback", "gh-error", "no such"):
+        assert leaked not in notice
+    # One comment-list read per failing tick: the notice path's API cost (msg-14773 adv.3).
+    assert gh.comment_reads == 3
+    # ...and one review-list read per failing tick on top of the judgement's own (8-READ: 1).
+    assert gh.review_calls == (3 if which == "6-READ" else 6)
+    # Recovery fires and adds no comment.
+    if which == "6-READ":
+        mcp.threads["T-x"] = [_msg("done\n\nNEXT: none")]
+    else:
+        gh.review_error = None
+    await _run(mcp, gh, tmp_path)
+    assert len(mcp.posts) == 1
+    assert len(_notices(gh)) == 1
+
+
+@pytest.mark.parametrize("which", ["6-READ", "8-READ"])
+async def test_auto_gate_read_skip_notice_is_retried_and_digested(
+    tmp_path: Path, which: str
+) -> None:
+    """A notice that cannot be written leaves no marker: each tick tries again and lands in the
+    same ``undeliverable`` list the digest's notice line is built from."""
+    if which == "6-READ":
+        mcp, gh = FakeMcp({}), FakeGh([_pr()])
+    else:
+        mcp, gh = FakeMcp(), FakeGh([_pr()], review_error=RuntimeError("503"))
+    gh.comment_post_error = GitHubHTTPError("no", status_code=502)
+    for _ in range(2):
+        report = await _run(mcp, gh, tmp_path)
+        assert report.undeliverable == [f"{_REPO}#7"]
+        row = next(f for f in report.failures if f.get("failure") == "notice")
+        assert row["trigger"] == "auto-gate"
+        assert row["reason"].startswith("notice-undeliverable: 502 (")
+        line = undeliverable_digest_line(report.undeliverable)
+        assert line is not None and f"{_REPO}#7" in line
+    assert _notices(gh) == []
+    gh.comment_post_error = None
+    await _run(mcp, gh, tmp_path)
+    assert len(_notices(gh)) == 1
+
+
+async def test_both_passes_undeliverable_in_one_tick_share_the_digest_line(
+    tmp_path: Path,
+) -> None:
+    """msg-14774 adv.2: a request-pass notice and a 1c notice failing in the same tick are both
+    in the one ``undeliverable`` list, so the digest line names both PRs."""
+    mcp = _UnreadableRecvMcp({})  # receiving threads unreadable; T-x absent -> 6-READ
+    gh = FakeGh([_req_pr(7), _pr(8)])
+    gh.events[7] = [_ev(11)]
+    gh.comment_post_error = GitHubHTTPError("no", status_code=502)
+    report = await _run(mcp, gh, tmp_path)
+    assert sorted(report.undeliverable) == [f"{_REPO}#7", f"{_REPO}#8"]
+    line = undeliverable_digest_line(report.undeliverable)
+    assert line is not None and "2 件" in line
+    assert f"{_REPO}#7" in line and f"{_REPO}#8" in line
+
+
+@pytest.mark.parametrize("which", ["6-READ", "8-READ"])
+async def test_dry_run_read_skip_adds_no_notice_reads_or_writes(tmp_path: Path, which: str) -> None:
+    """msg-14774 adv.3: dry-run keeps the judgement's own reads and adds none for the notice."""
+    if which == "6-READ":
+        mcp, gh = FakeMcp({}), _CountingGh([_pr()])
+    else:
+        mcp, gh = FakeMcp(), _CountingGh([_pr()], review_error=RuntimeError("503"))
+    report = await _run(mcp, gh, tmp_path, config=AutoGateConfig())
+    assert report.failures
+    assert gh.comment_reads == 0 and _notices(gh) == []
+    assert gh.review_calls == (0 if which == "6-READ" else 1)
+
+
+async def test_old_marker_with_reviews_unread_goes_to_the_digest_each_tick(
+    tmp_path: Path,
+) -> None:
+    """msg-14777 Obj-1 / msg-14778: 8-READ commented, reviews recover and the gate reviews, then
+    8-READ again with the review list unread. The old comment cannot stand for the new incident:
+    no second comment, but ``notice-window-unknown`` in ``undeliverable`` and the digest line,
+    on every tick while it lasts."""
+    mcp = FakeMcp()
+    gh = FakeGh([_pr()], review_error=RuntimeError("503"))
+    await _run(mcp, gh, tmp_path)
+    assert len(_notices(gh)) == 1
+    gh.review_error = None
+    gh.reviews = [_gate_review(_NOW + timedelta(minutes=1))]
+    gh.prs = [_pr(head="after-review")]
+    gh.comment_clock = _NOW + timedelta(minutes=2)
+    gh.review_error = RuntimeError("503 again")
+    for _ in range(2):
+        report = await _run(mcp, gh, tmp_path)
+        assert report.undeliverable == [f"{_REPO}#7"]
+        row = next(f for f in report.failures if f.get("failure") == "notice")
+        assert row["reason"] == "notice-undeliverable: notice-window-unknown (reviews-unreadable)"
+        assert "503" not in row["reason"]
+        assert "notice-already-posted" not in report.noops
+        line = undeliverable_digest_line(report.undeliverable)
+        assert line is not None and f"{_REPO}#7" in line and "確認できない" in line
+    assert len(_notices(gh)) == 1
+
+
+async def test_old_marker_inside_a_read_window_stays_suppressed(tmp_path: Path) -> None:
+    """The review list reads and the old comment is after the gate's last review: suppressed as
+    before, no digest line."""
+    mcp = FakeMcp({})  # 6-READ, reviews readable
+    gh = FakeGh([_pr()])
+    gh.reviews = [_gate_review(_NOW - timedelta(hours=1))]
+    for _ in range(2):
+        report = await _run(mcp, gh, tmp_path)
+    assert len(_notices(gh)) == 1
+    assert report.undeliverable == []
+    assert report.noops.get("notice-already-posted") == [f"{_REPO}#7"]
+
+
+async def test_old_marker_with_no_gate_review_yet_stays_suppressed(tmp_path: Path) -> None:
+    """msg-14779 adv.1: a review list that reads but holds no gate review also gives the whole
+    PR as window; that is not "unknown", so the old comment still suppresses and no digest line."""
+    mcp = FakeMcp({})
+    gh = FakeGh([_pr()])  # reviews read fine, none by the gate login
+    for _ in range(2):
+        report = await _run(mcp, gh, tmp_path)
+    assert len(_notices(gh)) == 1
+    assert report.undeliverable == []
+    assert report.noops.get("notice-already-posted") == [f"{_REPO}#7"]
+
+
+async def test_request_notice_for_a_new_event_is_not_held_by_an_old_events_marker(
+    tmp_path: Path,
+) -> None:
+    """msg-14779 adv.2: the match stays per (event, reason). With reviews unread, the same
+    event's marker sends the PR to the digest; another event's marker does not match, so the
+    new request gets its own comment."""
+    mcp = _UnreadableRecvMcp({})
+    gh = FakeGh([_req_pr()])
+    gh.events[7] = [_ev(11)]
+    await _run(mcp, gh, tmp_path)
+    assert len(_notices(gh)) == 1
+    gh.review_error = RuntimeError("503")
+    report = await _run(mcp, gh, tmp_path)  # same event 11, window unknown
+    assert report.undeliverable == [f"{_REPO}#7"]
+    assert len(_notices(gh)) == 1
+    gh.events[7] = [_ev(11), _ev(12)]  # a new request
+    report = await _run(mcp, gh, tmp_path)
+    assert report.undeliverable == []
+    assert len(_notices(gh)) == 2
+    assert '"event": 12, "reason": "receiving-thread-unreadable"' in _notices(gh)[1]

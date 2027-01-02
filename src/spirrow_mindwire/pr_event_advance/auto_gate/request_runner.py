@@ -7,8 +7,9 @@ timeline is read before the project is resolved):
 1. the timeline -> the newest request naming the review login (failure: notice, v1.2 §B);
 2. the PR's own project (unresolved: wait an hour from the request, then notice);
 3. M1 / M2 -> notice;
-4. the receiving thread ``T-gate-request-<repo>-<n>``: a marker for this request -> noop;
-   resolved -> notice ``receiving-thread-closed``;
+4. the receiving thread ``T-gate-request-<repo>-<n>``: unreadable -> notice
+   ``receiving-thread-unreadable`` (the read error in ``detail`` only); a marker for this
+   request -> noop; resolved -> notice ``receiving-thread-closed``;
 5. M6: the day's cap -> notice ``cap``. A tick whose slots ran out waits silently: the next tick
    (minutes later) takes it, and a "daily cap" notice would be false (D6: a wait is not noticed);
 6. M7: the thread's tail is someone else's turn -> wait; when that turn is ``human`` (the tail's
@@ -257,6 +258,12 @@ async def _judge_and_fire(
     messages, status, why = await _read_thread(ctx, project, thread_id)
     if why is not None:
         _skip(ctx, pr, why)
+        # SC-5 (msg-14768): told on the PR once per (event, reason), like the timeline failure;
+        # the read error stays in ``detail`` (tick JSON) and never reaches the comment or marker
+        # (tests/test_auto_gate.py::test_unreadable_receiving_thread_is_noticed_once_then_fires).
+        await _notice(
+            ctx, pr, event.event_id, RequestNotice.RECEIVING_THREAD_UNREADABLE.value, detail=why
+        )
         return "done"
     repo = f"{pr.ref.owner}/{pr.ref.repo}"
     number = pr.ref.number
@@ -389,8 +396,39 @@ async def _post(
     return (str(msg.get("msg_id") or "") if isinstance(msg, dict) else ""), None
 
 
+async def notice_auto_gate_skip(
+    *,
+    mcp: McpToolCaller,
+    gh: RequestSource,
+    budget: FireBudget,
+    review_login: str,
+    now: datetime,
+    roster: Mapping[str, Role] | None,
+    result: RequestPassResult,
+    pr: GatePr,
+    reason: str,
+    detail: str | None,
+) -> None:
+    """SC-5 (T-conductor-owns-thread-state-machine msg-14773): tell a 1c skip on the PR.
+
+    Live passes only; the caller does not call this in dry-run. The same :func:`_notice` as the
+    review-request pass, event ``None``, so one comment per reason per window and an unwritable
+    one lands in ``result.undeliverable`` (the digest's notice line)
+    (tests/test_auto_gate.py::test_auto_gate_read_skip_is_noticed_once_per_window,
+    ::test_auto_gate_read_skip_notice_is_retried_and_digested).
+    """
+    ctx = _Ctx(mcp, gh, budget, review_login, now, True, roster, result)
+    await _notice(ctx, pr, None, reason, detail=detail, trigger="auto-gate")
+
+
 async def _notice(
-    ctx: _Ctx, pr: GatePr, event: int | None, reason: str, *, detail: str | None = None
+    ctx: _Ctx,
+    pr: GatePr,
+    event: int | None,
+    reason: str,
+    *,
+    detail: str | None = None,
+    trigger: str = "review-request",
 ) -> None:
     """Write the D6 notice once per ``(event, reason)`` in the window (v1.2 §B)."""
     row: dict[str, Any] = {"pr_ref": pr.ref.slug, "event": event, "reason": reason}
@@ -399,45 +437,69 @@ async def _notice(
     if not ctx.live:
         _decision(ctx, pr, "would-notice", reason)
         return
+    reviews_unread = False
     try:
         since = notice_window_start(await ctx.gh.fetch_pr_reviews_strict(pr.ref), ctx.review_login)
     except Exception:  # the review list unread -> the whole PR (keeps it to one notice)
         since = None
+        reviews_unread = True
     try:
         comments = await ctx.gh.list_issue_comments(pr.ref)
     except GateRequestReadError as exc:
         # Without the comments there is no de-duplication, and a notice posted blind would
         # repeat every tick. Recorded as undeliverable instead, so it still surfaces.
-        _undeliverable(ctx, pr, row, f"comments-unreadable: {exc.code}")
+        _undeliverable(ctx, pr, row, f"comments-unreadable: {exc.code}", trigger)
         return
     if notice_already_posted(
         comments, event=event, reason=reason, review_login=ctx.review_login, since=since
     ):
+        if reviews_unread:
+            # SC-5 (T-conductor-owns-thread-state-machine msg-14778): with the window unknown the
+            # matching comment may be about an incident already cleared, so it cannot stand for
+            # this one. No second comment; the PR goes to the digest's notice line instead, each
+            # tick while it lasts (tests/test_auto_gate.py::
+            # test_old_marker_with_reviews_unread_goes_to_the_digest_each_tick). A review list
+            # that reads with no gate review is not this case (::
+            # test_old_marker_with_no_gate_review_yet_stays_suppressed).
+            _undeliverable(ctx, pr, row, NOTICE_WINDOW_UNKNOWN, trigger)
+            return
         ctx.result.noops.setdefault("notice-already-posted", []).append(pr.ref.slug)
         return
     try:
         await ctx.gh.post_issue_comment(pr.ref, render_notice(event=event, reason=reason))
     except GitHubHTTPError as exc:
-        _undeliverable(ctx, pr, row, str(exc.status_code or "transport"))
+        _undeliverable(ctx, pr, row, str(exc.status_code or "transport"), trigger)
         return
     ctx.result.notices.append(row)
 
 
-def _undeliverable(ctx: _Ctx, pr: GatePr, row: dict[str, Any], status: str) -> None:
-    ctx.result.failures.append({**row, "trigger": "review-request", "failure": "notice"})
+#: The ``undeliverable`` status for a notice skipped because a matching comment was found while the
+#: review list could not be read (msg-14778). Fixed text: no error body.
+NOTICE_WINDOW_UNKNOWN = "notice-window-unknown"
+
+
+def _undeliverable(
+    ctx: _Ctx, pr: GatePr, row: dict[str, Any], status: str, trigger: str = "review-request"
+) -> None:
+    ctx.result.failures.append({**row, "trigger": trigger, "failure": "notice"})
     ctx.result.failures[-1]["reason"] = f"notice-undeliverable: {status} ({row['reason']})"
     ctx.result.undeliverable.append(pr.ref.slug)
 
 
 def undeliverable_digest_line(refs: Collection[str]) -> str | None:
-    """The digest line for notices that could not be written (v1.1 §B), or ``None``."""
+    """The digest line for notices not confirmed on the PR, or ``None``.
+
+    Both kinds share it: a comment that could not be written (v1.1 §B) and one skipped because the
+    review list was unread while a matching comment existed (``notice-window-unknown``, msg-14778).
+    """
     if not refs:
         return None
     unique = sorted(set(refs))
-    return f"gate-request: PR に通知できなかった依頼 {len(unique)} 件: {', '.join(unique)}"
+    return f"gate-request: PR への通知を確認できない依頼 {len(unique)} 件: {', '.join(unique)}"
 
 
 __all__ = [
+    "NOTICE_WINDOW_UNKNOWN",
     "RECEIVING_OWNER",
     "RECEIVING_TAGS",
     "WAIT_QUEUED_BEHIND",
@@ -446,6 +508,7 @@ __all__ = [
     "RequestPassResult",
     "RequestSource",
     "RequestTarget",
+    "notice_auto_gate_skip",
     "run_request_pass",
     "undeliverable_digest_line",
 ]

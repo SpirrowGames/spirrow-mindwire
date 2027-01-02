@@ -515,6 +515,20 @@ def test_a_source_the_watchdog_cannot_read_is_noticed_after_an_hour() -> None:
     assert p2.recovered == ["chatroom:spirrow-lexora"]
 
 
+def test_a_failing_source_is_not_blind_just_before_the_hour() -> None:
+    """SC-5 (T-conductor-owns-thread-state-machine msg-14768): the blind bound is ``>=``, so one
+    second short of SOURCE_BLIND_AFTER is still quiet; the hour itself is pinned above."""
+    state = NoticeState()
+    failing = {"github:o/r": "partial: 1 of 2 unreadable"}
+    p0 = plan([], state=state, failing_sources=failing, now=LAST)
+    apply_delivered(state, p0, p0.messages, stops=[], failing_sources=failing, now=LAST)
+    early = LAST + SOURCE_BLIND_AFTER - timedelta(seconds=1)
+    p1 = plan([], state=state, failing_sources=failing, now=early)
+    assert p1.blind == [] and p1.messages == []
+    p2 = plan([], state=state, failing_sources=failing, now=LAST + SOURCE_BLIND_AFTER)
+    assert [name for name, _o, _s in p2.blind] == ["github:o/r"]
+
+
 def test_a_source_that_recovers_before_the_hour_is_forgotten() -> None:
     state = NoticeState()
     failing = {"conductor": "file_missing"}

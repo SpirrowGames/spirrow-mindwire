@@ -50,10 +50,12 @@ from .decide import (
     settled_tail_refusal,
     tail_decision,
 )
+from .request import RequestNotice
 from .request_runner import (
     RequestPassResult,
     RequestSource,
     RequestTarget,
+    notice_auto_gate_skip,
     run_request_pass,
 )
 
@@ -234,6 +236,8 @@ class _Judged:
     post: Post | None = None
     skip: str | None = None
     detail: dict[str, Any] | None = None
+    #: With ``skip``: the fixed PR-notice code for a read failure (6-READ / 8-READ, SC-5).
+    notice: str | None = None
 
 
 async def _judge(
@@ -327,13 +331,23 @@ async def _judge_thread(
             {"project": project, "thread_id": thread_id, "mode": "full"},
         )
     except MagickitMcpError as exc:
-        return _Judged(thread_id=thread_id, project=project, skip=f"thread-unreadable: {exc}")
+        return _Judged(
+            thread_id=thread_id,
+            project=project,
+            skip=f"thread-unreadable: {exc}",
+            notice=RequestNotice.CHATROOM_THREAD_UNREADABLE.value,
+        )
     raw_messages = result.get("messages") if isinstance(result, dict) else None
     messages = (
         [m for m in raw_messages if isinstance(m, dict)] if isinstance(raw_messages, list) else []
     )
     if not messages:
-        return _Judged(thread_id=thread_id, project=project, skip="thread-unreadable: no messages")
+        return _Judged(
+            thread_id=thread_id,
+            project=project,
+            skip="thread-unreadable: no messages",
+            notice=RequestNotice.CHATROOM_THREAD_UNREADABLE.value,
+        )
     thread_meta = result.get("thread") if isinstance(result, dict) else None
     status = thread_meta.get("status") if isinstance(thread_meta, dict) else None
     if isinstance(status, str) and is_terminal_status(status):
@@ -346,7 +360,12 @@ async def _judge_thread(
             return _Judged(thread_id=thread_id, project=project, noop=AutoGateNoop.ALREADY_GATED)
     except Exception as exc:  # isolation boundary: fail closed for this PR, reported
         logger.warning("auto-gate: reviews of %s unreadable: %r", pr.ref.slug, exc)
-        return _Judged(thread_id=thread_id, project=project, skip=f"gh-error: {exc!r}")
+        return _Judged(
+            thread_id=thread_id,
+            project=project,
+            skip=f"gh-error: {exc!r}",
+            notice=RequestNotice.REVIEWS_UNREADABLE.value,
+        )
     tail = messages[-1]
     tail_body = str(tail.get("content", ""))
     raw_np = tail.get("next_participant")
@@ -616,6 +635,23 @@ async def run_pass(
                 _record_noop(report, ref, judged)
             elif judged.skip is not None:
                 report.failures.append(_failure_row(ref, judged, judged.skip))
+                if config.live and judged.notice is not None:
+                    # SC-5 (msg-14773): a read failure is told on the PR, as the request pass
+                    # does; the read error stays in ``failures`` / ``detail``, not the comment.
+                    told = RequestPassResult()
+                    await notice_auto_gate_skip(
+                        mcp=mcp,
+                        gh=gh,
+                        budget=budget,
+                        review_login=review_login,
+                        now=now,
+                        roster=roster,
+                        result=told,
+                        pr=pr,
+                        reason=judged.notice,
+                        detail=judged.skip,
+                    )
+                    _merge_request_result(report, told)
             elif (
                 config.live
                 and judged.post is not None
