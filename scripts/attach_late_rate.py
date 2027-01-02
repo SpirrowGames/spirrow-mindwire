@@ -40,9 +40,47 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from spirrow_mindwire.naysayer.attach_tick import counted_verdicts, parse_at, read_jsonl
+from spirrow_mindwire.naysayer.attach_tick import counted_verdicts, is_after, parse_at
 
 Key = tuple[str, int, str]
+
+
+class InputError(ValueError):
+    """An explicitly given input is missing or not in the documented shape."""
+
+
+def read_jsonl_strict(path: Path) -> list[dict[str, Any]]:
+    """Every non-blank line of ``path`` as a JSON object. A missing file, or any line that is not
+    a JSON object, is :class:`InputError` (round 1 Obj-1-2); an empty file is an empty list.
+    Pinned by ``tests/test_attach_late_rate.py::test_missing_or_malformed_input_is_refused``.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise InputError(f"{path}: cannot read ({type(exc).__name__})") from exc
+    out: list[dict[str, Any]] = []
+    for n, raw in enumerate(text.splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError as exc:
+            raise InputError(f"{path}:{n}: not JSON") from exc
+        if not isinstance(obj, dict):
+            raise InputError(f"{path}:{n}: not a JSON object")
+        out.append(obj)
+    return out
+
+
+def late_count(line: Mapping[str, Any]) -> int:
+    """The ``late`` count of a LATE line: present, an ``int`` (not ``bool``) and not negative,
+    else :class:`InputError` (round 1 Obj-1-3). Pinned by
+    ``tests/test_attach_late_rate.py::test_invalid_late_count_is_refused``.
+    """
+    value = line.get("late")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise InputError(f"late count {value!r} is not a nonnegative integer")
+    return value
 
 
 def _rate(late: int, n: int) -> float | None:
@@ -63,11 +101,10 @@ def compare(
         if key not in verdicts:
             unjoined += 1
             continue
-        late[key] = late.get(key, 0) + int(line.get("late", 0))
+        late[key] = late.get(key, 0) + late_count(line)
     side = {"before": [0, 0], "after": [0, 0], "attached": [0, 0]}
     for key, v in verdicts.items():
-        at = parse_at(v.get("at"))
-        after = at is not None and at >= activation and v.get("attach_enabled") is True
+        after = is_after(v, activation)
         n_late = late.get(key, 0)
         bucket = side["after" if after else "before"]
         bucket[0] += 1
@@ -106,10 +143,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if activation is None:
         print("--activation is not an ISO time", file=sys.stderr)
         return 2
-    reviews: list[dict[str, Any]] = []
-    for path in args.reviews:
-        reviews.extend(read_jsonl(path))
-    print(json.dumps(compare(reviews, read_jsonl(args.late), activation), sort_keys=True))
+    try:
+        reviews: list[dict[str, Any]] = []
+        for path in args.reviews:
+            reviews.extend(read_jsonl_strict(path))
+        report = compare(reviews, read_jsonl_strict(args.late), activation)
+    except (InputError, KeyError, TypeError, ValueError) as exc:
+        print(f"input refused: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True))
     return 0
 
 

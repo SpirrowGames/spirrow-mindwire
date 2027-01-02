@@ -14,7 +14,9 @@ from spirrow_mindwire.naysayer.attach_gate import ATTACH_REVIEWS_FILENAME as GAT
 T0 = datetime(2027, 1, 1, tzinfo=UTC)
 
 
-def _review(path: Path, *, pr: int, at: datetime, msg: int, attached: bool = True) -> None:
+def _review(
+    path: Path, *, pr: int, at: datetime, msg: int, attached: bool = True, enabled: bool = True
+) -> None:
     line = {
         "at": at.isoformat(),
         "repo": "o/r",
@@ -22,7 +24,7 @@ def _review(path: Path, *, pr: int, at: datetime, msg: int, attached: bool = Tru
         "head": f"h{pr}",
         "verdict": "APPROVE",
         "comment_id": f"msg-{msg}",
-        "attach_enabled": True,
+        "attach_enabled": enabled,
         "attached": attached,
         "reason": "attached" if attached else "gather_failed",
     }
@@ -143,3 +145,83 @@ def test_main_error_is_one_summary_line(
 
 def test_reviews_filename_matches() -> None:
     assert tk.ATTACH_REVIEWS_FILENAME == GATE_REVIEWS
+
+
+def test_disabled_verdict_does_not_count_toward_threshold(tmp_path: Path) -> None:
+    # round 1 Obj-1-1: 49 enabled + 1 disabled after activation is not the 50th eligible review
+    tk.run_tick(tmp_path, enabled=True, source="file", now=T0)
+    rev = tmp_path / tk.ATTACH_REVIEWS_FILENAME
+    for i in range(49):
+        _review(rev, pr=i, at=T0 + timedelta(hours=i + 1), msg=100 + i, attached=i % 2 == 0)
+    _review(rev, pr=99, at=T0 + timedelta(hours=60), msg=300, enabled=False)
+    s = tk.run_tick(tmp_path, enabled=True, source="file", now=T0 + timedelta(days=3))
+    assert s["eligible_reviews"] == 49 and s["crossed_at"] is None
+    _review(rev, pr=100, at=T0 + timedelta(hours=61), msg=301, attached=False)
+    s = tk.run_tick(tmp_path, enabled=True, source="file", now=T0 + timedelta(days=3))
+    assert s["eligible_reviews"] == 50 and s["crossed_by"] == "reviews"
+
+
+def test_undelivered_notice_survives_reactivation(tmp_path: Path) -> None:
+    # round 1 Obj-1-4: send fails, a disabled tick's retry fails, then attach is turned on again
+    tk.run_tick(tmp_path, enabled=True, source="file", now=T0)
+    s1 = tk.run_tick(tmp_path, enabled=True, source="file", now=T0 + timedelta(days=15))
+    s2 = tk.run_tick(tmp_path, enabled=False, source="file", now=T0 + timedelta(days=16))
+    later = T0 + timedelta(days=17)
+    s3 = tk.run_tick(tmp_path, enabled=True, source="file", now=later)
+    assert s1["notice"] and s2["notice"] == s1["notice"] and s3["notice"] == s1["notice"]
+    assert s3["activation"] == T0.isoformat() and s3["latest_activation"] == later.isoformat()
+    assert tk.mark_notified(tmp_path, activation=s3["activation"], now=later)
+    s4 = tk.run_tick(tmp_path, enabled=True, source="file", now=later + timedelta(hours=1))
+    assert s4["activation"] == later.isoformat() and s4["notice"] is None
+    assert s4["crossed_at"] is None and s4["notified"] is False
+    s5 = tk.run_tick(tmp_path, enabled=True, source="file", now=later + timedelta(days=15))
+    assert s5["crossed_at"] == (later + tk.DEADLINE).isoformat() and s5["notice"]
+
+
+def test_partial_last_line_does_not_swallow_next_tick(tmp_path: Path) -> None:
+    # round 1 Obj-1-5: an interrupted write leaves a fragment with no newline
+    tk.run_tick(tmp_path, enabled=True, source="file", now=T0)
+    eff = tmp_path / tk.ATTACH_EFFECTIVE_FILENAME
+    with eff.open("a", encoding="utf-8") as fh:
+        fh.write('{"at": "2027-01-01T00:30:00+00:00", "attach_en')
+    tk.run_tick(tmp_path, enabled=False, source="file", now=T0 + timedelta(hours=1))
+    later = T0 + timedelta(hours=2)
+    s = tk.run_tick(tmp_path, enabled=True, source="file", now=later)
+    assert [t["attach_enabled"] for t in tk.read_jsonl(eff)] == [True, False, True]
+    assert s["activation"] == later.isoformat()
+
+
+def test_cli_tick_and_mark_notified_use_production_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # round 1 Obj-1-6: the real loader, a real env override, the configured data_dir
+    data = tmp_path / "data"
+    cfg = tmp_path / "mindwire.toml"
+    cfg.write_text(f'[paths]\ndata_dir = "{data.as_posix()}"\n', encoding="utf-8")
+    # the host may set a data_dir override; point it at this test's directory
+    monkeypatch.setenv("MINDWIRE_PATHS__DATA_DIR", str(data))
+    monkeypatch.setenv(tk.ATTACH_ENV_VAR, "true")
+    assert tk.main(["tick", "--config", str(cfg)]) == 0
+    s = json.loads(capsys.readouterr().out)
+    assert s["attach_enabled"] is True and s["source"] == f"env:{tk.ATTACH_ENV_VAR}"
+    state = data / "state"
+    line = tk.read_jsonl(state / tk.ATTACH_EFFECTIVE_FILENAME)[-1]
+    assert line["attach_enabled"] is True and line["source"] == s["source"]
+    assert s["activation"] == line["at"] and s["notice"] is None
+    # force the deadline: move the stored activation back by 15 days
+    old = (datetime.fromisoformat(line["at"]) - timedelta(days=15)).isoformat()
+    (state / tk.ATTACH_EFFECTIVE_FILENAME).write_text(
+        json.dumps({"at": old, "attach_enabled": True, "source": "file"}) + "\n",
+        encoding="utf-8",
+    )
+    (state / tk.ATTACH_NOTICE_FILENAME).unlink()
+    assert tk.main(["tick", "--config", str(cfg)]) == 0
+    s = json.loads(capsys.readouterr().out)
+    assert s["activation"] == old and s["crossed_by"] == "deadline" and s["notice"]
+    assert tk.main(["mark-notified", "--config", str(cfg), "--activation", old]) == 0
+    assert json.loads(capsys.readouterr().out) == {"result": "ok"}
+    assert tk.load_state(state / tk.ATTACH_NOTICE_FILENAME).notified_at is not None  # type: ignore[union-attr]
+    monkeypatch.setenv(tk.ATTACH_ENV_VAR, "false")
+    assert tk.main(["tick", "--config", str(cfg)]) == 0
+    s = json.loads(capsys.readouterr().out)
+    assert s["attach_enabled"] is False and s["notified"] is True and s["notice"] is None

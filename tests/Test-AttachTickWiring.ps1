@@ -41,9 +41,11 @@ function Invoke-AttachTickCli {
     if ($script:tickThrow) { throw [System.IO.IOException]::new('secret detail') }
     return $script:tickReturn
 }
+$script:markReturn = $null
 function Invoke-AttachMarkNotifiedCli {
     param([string]$Activation)
     $script:marked.Add($Activation)
+    if ($null -ne $script:markReturn) { return $script:markReturn }
     return @{ ok = $true; exitCode = 0; summary = [pscustomobject]@{ result = 'ok' } }
 }
 function Send-Notification {
@@ -74,6 +76,15 @@ Invoke-AttachTickStep
 Check 'sent: one notice' 1 $script:sent.Count
 Check 'sent: marked once' 1 $script:marked.Count
 Check 'sent: marked activation' '2027-01-01T00:00:00+00:00' $script:marked[0]
+
+CheckTrue 'sent: marked logged ok' (($script:logLines -match 'mark-notified result=ok$').Count -eq 1)
+
+Write-Host 'Notice sent, marking failed: exit code and class logged (round 1 advisory 8)'
+Reset-Stubs
+$script:markReturn = @{ ok = $false; exitCode = 1; summary = [pscustomobject]@{ result = 'error'; error_class = 'OSError' } }
+Invoke-AttachTickStep
+$script:markReturn = $null
+CheckTrue 'mark failed: logged with exit and class' (($script:logLines -match 'mark-notified FAILED exit=1 result=error error=OSError').Count -eq 1)
 
 Write-Host 'Notice failed: not marked, retried next tick'
 Reset-Stubs

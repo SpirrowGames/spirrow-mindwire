@@ -6435,9 +6435,13 @@ function Invoke-ReferBackTickStep {
 # Once per sweep the wrapper runs `python -m spirrow_mindwire.naysayer.attach_tick tick`. Python
 # loads the settings in this process's environment, appends one line to
 # <data_dir>/state/attach-effective.jsonl and keeps the report-due state; this side only sends the
-# notice it returns and, after the send succeeded, runs `mark-notified`. A send that did not succeed
-# is not marked, so the next tick returns the same notice again (msg-15797 advisory 7). A failed
-# step is one log line and never stops the sweep. Pinned by tests/Test-AttachTickWiring.ps1.
+# notice it returns and, after the send succeeded, runs `mark-notified` for the summary's
+# `activation` (the activation the notice belongs to). A send that did not succeed is not marked,
+# so the next tick returns the same notice again (msg-15797 advisory 7); that holds across a later
+# switch off and on, because Python keeps an undelivered notice's state until it is marked and only
+# then moves to the latest activation (round 1 Obj-1-4). A failed step is one log line and never
+# stops the sweep. Pinned by tests/Test-AttachTickWiring.ps1 and
+# tests/test_naysayer_attach_tick.py::test_undelivered_notice_survives_reactivation.
 $AttachTickTimeoutSeconds = 60
 
 # The seams tests override. Each returns @{ ok; exitCode; summary }: summary is the parsed JSON line.
@@ -6480,7 +6484,15 @@ function Invoke-AttachTickStep {
             if ($sent.status -eq 'sent') {
                 $m = Invoke-AttachMarkNotifiedCli -Activation ([string]$s.activation)
                 $res = if ($null -ne $m.summary) { $m.summary.result } else { 'no summary line' }
-                Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified result=$res")
+                if (-not $m.ok -or $res -ne 'ok') {
+                    # sent but not marked: the next tick sends it again, so keep this log
+                    Confirm-LogWorthKeeping
+                    $cls = if ($null -ne $m.summary -and $m.summary.error_class) { " error=$($m.summary.error_class)" } else { '' }
+                    Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified FAILED exit=$($m.exitCode) result=$res$cls; the notice will be sent again")
+                }
+                else {
+                    Write-Log (ConvertTo-SingleLogLine "attach tick: notice sent, mark-notified result=$res")
+                }
             }
             else {
                 Write-Log (ConvertTo-SingleLogLine "attach tick: notice not sent (status=$($sent.status)); retried next tick")

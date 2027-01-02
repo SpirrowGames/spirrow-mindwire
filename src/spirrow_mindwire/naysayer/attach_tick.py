@@ -19,6 +19,9 @@ posted at or after the activation). The first crossing is written to
 tick (round 28 advisory 6, round 29 advisory 4). The notice is marked delivered only by
 ``mark-notified``, which the wrapper runs after the send succeeded; until then every tick
 reports the notice again, so a failed send is retried on the next tick (msg-15797 advisory 7).
+An undelivered notice survives a later activation: the stored state for the old activation is
+kept, and its notice reported, until it is marked delivered; only then does the state move to
+the latest activation, which is read again from the tick history (round 1 Obj-1-4 fix_cut).
 
 The tick never raises out of ``main``: any failure is one summary line with an exception class
 name and exit 1, and the sweep goes on.
@@ -88,8 +91,21 @@ def append_tick(path: Path, *, at: datetime, enabled: bool, source: str) -> None
         {"at": at.isoformat(), "attach_enabled": enabled, "source": source}, sort_keys=True
     )
     path.parent.mkdir(parents=True, exist_ok=True)
+    # An interrupted earlier write can leave a last line with no newline; start a new record so
+    # this one is not glued onto the fragment (round 1 Obj-1-5). Pinned by
+    # ``tests/test_naysayer_attach_tick.py::test_partial_last_line_does_not_swallow_next_tick``.
+    lead = ""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() > 0:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    lead = "\n"
+    except FileNotFoundError:
+        pass
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+        fh.write(lead + line + "\n")
 
 
 def activation_time(ticks: Iterable[Mapping[str, Any]]) -> datetime | None:
@@ -123,17 +139,28 @@ def counted_verdicts(
     return current_verdicts(reviews)
 
 
+def is_after(verdict: Mapping[str, Any], activation: datetime) -> bool:
+    """A counted verdict posted at or after ``activation`` for which the driver loaded
+    ``attach_enabled=true``. The one eligibility rule for both the tick's 50-review count and
+    the report's *after* period (round 1 Obj-1-1); ``attached`` plays no part, so an enabled
+    fallback review counts. Pinned by
+    ``tests/test_naysayer_attach_tick.py::test_disabled_verdict_does_not_count_toward_threshold``.
+    """
+    at = parse_at(verdict.get("at"))
+    return at is not None and at >= activation and verdict.get("attach_enabled") is True
+
+
 def eligible_review_times(
     reviews: Iterable[Mapping[str, Any]], activation: datetime
 ) -> list[datetime]:
     """Posting times of the counted verdicts at or after ``activation``, oldest first.
 
-    A fallback review (``attached=false``) is eligible like any other: the switch was on.
+    Eligible is :func:`is_after`.
     """
     times: list[datetime] = []
     for line in counted_verdicts(reviews).values():
         at = parse_at(line.get("at"))
-        if at is not None and at >= activation:
+        if at is not None and is_after(line, activation):
             times.append(at)
     return sorted(times)
 
@@ -194,11 +221,20 @@ def evaluate(
 ) -> NoticeState:
     """The notice state for ``activation`` at ``now``; a stored crossing is never moved.
 
-    A state kept for another activation is replaced, so an old marker never suppresses a later
-    period. Pinned by
-    ``tests/test_naysayer_attach_tick.py::test_rerun_after_crossing_keeps_deadline`` and
-    ``tests/test_naysayer_attach_tick.py::test_new_activation_resets_marker``.
+    A state kept for another activation is kept unchanged while its crossing is undelivered
+    (round 1 Obj-1-4), and replaced once it is delivered or has not crossed, so an old marker
+    never suppresses a later period. Pinned by
+    ``tests/test_naysayer_attach_tick.py::test_rerun_after_crossing_keeps_deadline``,
+    ``tests/test_naysayer_attach_tick.py::test_new_activation_resets_marker`` and
+    ``tests/test_naysayer_attach_tick.py::test_undelivered_notice_survives_reactivation``.
     """
+    if (
+        prior is not None
+        and prior.activation != activation
+        and prior.crossed_at is not None
+        and prior.notified_at is None
+    ):
+        return prior
     state = prior if prior is not None and prior.activation == activation else None
     if state is None:
         state = NoticeState(activation=activation)
@@ -249,15 +285,27 @@ def run_tick(state_dir: Path, *, enabled: bool, source: str, now: datetime) -> d
     activation = activation_time(read_jsonl(effective))
     if activation is None:
         return summary
-    times = eligible_review_times(read_jsonl(state_dir / ATTACH_REVIEWS_FILENAME), activation)
     state_path = state_dir / ATTACH_NOTICE_FILENAME
     prior = load_state(state_path)
-    state = evaluate(prior, activation, times, now)
+    # A crossing already stored for the state evaluate keeps is never moved, so the review
+    # history is not read for it (round 1 advisory 7); ``eligible_reviews`` is then ``None``.
+    keeps_crossing = (
+        prior is not None
+        and prior.crossed_at is not None
+        and (prior.activation == activation or prior.notified_at is None)
+    )
+    times: list[datetime] | None = None
+    if not keeps_crossing:
+        times = eligible_review_times(read_jsonl(state_dir / ATTACH_REVIEWS_FILENAME), activation)
+    state = evaluate(prior, activation, times or [], now)
     if state != prior:
         save_state(state_path, state)
+    # ``activation`` names the state reported (the one ``mark-notified`` must name); while an
+    # older undelivered notice is kept it differs from ``latest_activation``.
     summary.update(
-        activation=activation.isoformat(),
-        eligible_reviews=len(times),
+        activation=state.activation.isoformat(),
+        latest_activation=activation.isoformat(),
+        eligible_reviews=len(times) if times is not None else None,
         crossed_at=state.crossed_at.isoformat() if state.crossed_at else None,
         crossed_by=state.crossed_by,
         notified=state.notified_at is not None,

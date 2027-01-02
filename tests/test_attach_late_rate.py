@@ -98,3 +98,55 @@ def test_cli_prints_one_report(
         lr.main(["--reviews", str(rev), "--late", str(late), "--activation", ACT.isoformat()]) == 0
     )
     assert json.loads(capsys.readouterr().out)["after"]["reviews"] == 1
+
+
+def test_missing_or_malformed_input_is_refused(
+    lr: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # round 1 Obj-1-2
+    rev = tmp_path / "r.jsonl"
+    rev.write_text(
+        json.dumps(_v(1, -1, 10, enabled=False))
+        + "\n"
+        + json.dumps(_v(2, 1, 11, enabled=True))
+        + "\n",
+        encoding="utf-8",
+    )
+    act = ACT.isoformat()
+    assert (
+        lr.main(["--reviews", str(rev), "--late", str(tmp_path / "nope"), "--activation", act]) == 2
+    )
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(json.dumps(_late(1)) + "\n" + '{"repo": "o/r", "pr"', encoding="utf-8")
+    assert lr.main(["--reviews", str(rev), "--late", str(bad), "--activation", act]) == 2
+    empty = tmp_path / "e.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert (
+        lr.main(
+            [
+                "--reviews",
+                str(rev),
+                "--reviews",
+                str(tmp_path / "gone"),
+                "--late",
+                str(empty),
+                "--activation",
+                act,
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+    assert lr.main(["--reviews", str(rev), "--late", str(empty), "--activation", act]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "continue"
+
+
+@pytest.mark.parametrize("value", [None, -1, 0.9, True, "1"])
+def test_invalid_late_count_is_refused(lr: ModuleType, value: object) -> None:
+    # round 1 Obj-1-3
+    reviews = [_v(1, -1, 10, enabled=False), _v(2, 1, 11, enabled=True)]
+    line: dict[str, Any] = {"repo": "o/r", "pr": 2, "head": "h2"}
+    if value is not None:
+        line["late"] = value
+    with pytest.raises(lr.InputError):
+        lr.compare(reviews, [line], ACT)
