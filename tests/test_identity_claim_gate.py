@@ -12,10 +12,14 @@ import pytest
 
 from spirrow_mindwire.conductor.session_claim_store import ClaimStoreRefused
 from spirrow_mindwire.identity.claim_gate import (
+    HEARTBEAT_INTERVAL_S,
+    HEARTBEAT_LOSS_CODES,
     RECOVER_LIST_COMMAND,
     TOOL_CLAIM,
     TOOL_HEARTBEAT,
     ClaimRequest,
+    HeartbeatOutcome,
+    HeartbeatSupervisor,
     IdentityClaimGate,
     IdentityClaimStore,
     NoticeKind,
@@ -24,6 +28,7 @@ from spirrow_mindwire.identity.claim_gate import (
     heartbeat_succeeded,
     held_notice_kind,
     release_notice,
+    run_heartbeat_loop,
 )
 
 CLAIM_ID = "claim-7f3a9c0d11"
@@ -511,3 +516,193 @@ def test_refused_answer_without_holder(tmp_path: Path, answer: Any, replayed: bo
     assert decision.verdict == "refused"
     assert decision.holder_thread_id is None and decision.holder_executor is None
     assert decision.replayed is replayed
+
+
+# T48 increment C1: heartbeat outcome, loop and supervisor (design v3 §2)
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (_hb_ok(), HeartbeatOutcome.ALIVE),
+        (TimeoutError(), HeartbeatOutcome.TRANSIENT),
+        ({"ok": False, "error": "weird"}, HeartbeatOutcome.TRANSIENT),
+        ({"ok": True, "state": "stale"}, HeartbeatOutcome.TRANSIENT),
+        ({"ok": False, "error": "stale"}, HeartbeatOutcome.LOST),
+        ({"ok": False, "error": "not_owner"}, HeartbeatOutcome.LOST),
+        ({"ok": False, "error": "not_found"}, HeartbeatOutcome.LOST),
+        ({"ok": False, "error": "owner_unknown"}, HeartbeatOutcome.LOST),
+    ],
+)
+def test_heartbeat_check_classifies(tmp_path: Path, answer: Any, expected: Any) -> None:
+    mk = _Magickit([_active(), answer])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert asyncio.run(gate.heartbeat_check(decision.request)) is expected
+    assert {"stale", "not_owner", "not_found", "owner_unknown"} == HEARTBEAT_LOSS_CODES
+
+
+def test_heartbeat_check_not_held_sends_nothing(tmp_path: Path) -> None:
+    mk = _Magickit([TimeoutError()])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    assert asyncio.run(gate.heartbeat_check(decision.request)) is HeartbeatOutcome.NOT_HELD
+    assert len(mk.calls) == 1
+
+
+class _Sleeps:
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        await asyncio.sleep(0)
+
+
+def test_heartbeat_loop_continues_on_transient_and_returns_lost(tmp_path: Path) -> None:
+    lost = {"ok": False, "error": "owner_unknown"}
+    mk = _Magickit([_active(), _hb_ok(), TimeoutError(), {"error": "weird"}, _hb_ok(), lost])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    sleeps = _Sleeps()
+    outcome = asyncio.run(run_heartbeat_loop(gate, decision.request, sleep=sleeps))
+    assert outcome is HeartbeatOutcome.LOST
+    assert [name for name, _ in mk.calls] == [TOOL_CLAIM] + [TOOL_HEARTBEAT] * 5
+    assert "identity_release" not in [name for name, _ in mk.calls]
+
+
+def test_heartbeat_loop_waits_interval_between_calls(tmp_path: Path) -> None:
+    mk = _Magickit([_active(), _hb_ok(), {"ok": False, "error": "stale"}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+    sleeps = _Sleeps()
+    asyncio.run(run_heartbeat_loop(gate, decision.request, sleep=sleeps))
+    assert sleeps.waits == [HEARTBEAT_INTERVAL_S, HEARTBEAT_INTERVAL_S]
+    assert HEARTBEAT_INTERVAL_S == 60.0
+
+
+def test_supervisor_reports_lost_without_stop(tmp_path: Path) -> None:
+    mk = _Magickit([_active(), {"ok": False, "error": "not_found"}])
+    gate, _ = _gate(tmp_path, mk)
+    decision = _acquire(gate)
+
+    async def run() -> tuple[Any, Any]:
+        sup = HeartbeatSupervisor(gate, decision.request, sleep=_Sleeps())
+        first = await sup.start()
+        return first, await sup.stop()
+
+    first, after_stop = asyncio.run(run())
+    assert first is HeartbeatOutcome.LOST and after_stop is HeartbeatOutcome.LOST
+
+
+def test_supervisor_stop_waits_for_in_flight_heartbeat(tmp_path: Path) -> None:
+    order: list[str] = []
+    entered = asyncio.Event()
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        if name == TOOL_CLAIM:
+            return _active()
+        order.append("heartbeat-sent")
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            order.append("heartbeat-ended")
+        return _hb_ok()
+
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    decision = _acquire(gate)
+
+    async def run() -> Any:
+        sup = HeartbeatSupervisor(gate, decision.request, sleep=_Sleeps())
+        sup.start()
+        await entered.wait()
+        result = await sup.stop()
+        order.append("release-may-start")
+        return result
+
+    assert asyncio.run(run()) is None
+    assert order == ["heartbeat-sent", "heartbeat-ended", "release-may-start"]
+
+
+def test_supervisor_stop_propagates_caller_cancel(tmp_path: Path) -> None:
+    # PR #812 gate round 1 Obj 3: a cancel of the caller while stop() waits on the loop's
+    # cancellation cleanup is raised, and the loop's task is still drained to its end first.
+    entered = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+    order: list[str] = []
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        if name == TOOL_CLAIM:
+            return _active()
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await cleanup_gate.wait()
+            order.append("heartbeat-ended")
+            raise
+        return _hb_ok()
+
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    decision = _acquire(gate)
+
+    async def run() -> None:
+        sup = HeartbeatSupervisor(gate, decision.request, sleep=_Sleeps())
+        task = sup.start()
+        await entered.wait()
+        waiter = asyncio.ensure_future(sup.stop())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        cleanup_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert task.done()
+        order.append("waiter-cancelled")
+
+    asyncio.run(run())
+    assert order == ["heartbeat-ended", "waiter-cancelled"]
+
+
+@pytest.mark.parametrize("translated", [RuntimeError, TimeoutError])
+def test_supervisor_stop_ends_loop_when_rpc_swallows_cancel(
+    tmp_path: Path, translated: type[Exception]
+) -> None:
+    # PR #812 gate round 2 Obj 1: an RPC whose cancellation cleanup raises an ordinary exception
+    # is classified TRANSIENT by heartbeat_check; the explicit stop signal still ends the loop,
+    # stop() completes, and no further heartbeat is sent. A second heartbeat (the old behaviour)
+    # would answer ``stale`` and end the loop as LOST, so the assertions tell the two apart.
+    entered = asyncio.Event()
+    heartbeats: list[str] = []
+
+    async def call(name: str, args: dict[str, Any]) -> Any:
+        if name == TOOL_CLAIM:
+            return _active()
+        heartbeats.append(name)
+        if len(heartbeats) > 1:
+            return {"ok": False, "error": "stale"}
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise translated("cancel cleanup failed") from None
+        return _hb_ok()
+
+    store = IdentityClaimStore(tmp_path, guard=_OpenGuard(), sync_dir=lambda p: None)
+    gate = IdentityClaimGate(enabled=True, store=store, call_tool=call, new_request_id=_ids())
+    decision = _acquire(gate)
+
+    async def run() -> tuple[Any, bool]:
+        sup = HeartbeatSupervisor(gate, decision.request, sleep=_Sleeps())
+        task = sup.start()
+        await entered.wait()
+        result = await asyncio.wait_for(sup.stop(), timeout=5)
+        return result, task.done()
+
+    result, done = asyncio.run(run())
+    assert result is None
+    assert done
+    assert heartbeats == [TOOL_HEARTBEAT]

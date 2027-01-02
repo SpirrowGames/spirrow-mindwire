@@ -71,6 +71,7 @@ structurally out of the loop.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -120,8 +121,11 @@ from ..github.client import CheckRollup, CiState, PrRef, PrState, parse_pr_ref
 from ..identity.claim_gate import (
     RECOVER_LIST_COMMAND,
     ClaimDecision,
+    HeartbeatOutcome,
+    HeartbeatSupervisor,
     HeldClaim,
     IdentityClaimGate,
+    IdentityClaimLost,
     NoticeKind,
     NotStartedProof,
     held_notice_kind,
@@ -1177,6 +1181,15 @@ class Conductor:
         # T48 increment A1: every identity claim taken in this run, by request id, with the
         # proof (if any) that nothing started under it. Read at run end (increment A2).
         self._held_claims: dict[str, HeldClaim] = {}
+        # T48 increment C1: one heartbeat supervisor per held claim whose session was spawned,
+        # by request id. Started in :meth:`_spawn`, stopped and awaited at run end by
+        # :meth:`_stop_heartbeats` before any end-of-run notice or release.
+        self._heartbeats: dict[str, HeartbeatSupervisor] = {}
+        # T48 C1: the task the rounds run in while an identity claim gate is enabled, and the
+        # request id of the first claim a heartbeat reported ``LOST`` for (set by
+        # :meth:`_on_heartbeat_done`, read by :meth:`_run_rounds_watched`).
+        self._rounds_task: asyncio.Future[ConductorOutcome] | None = None
+        self._claim_lost: str | None = None
         # T48 increment A2b-1b: the identity each held claim was taken for (by request id), the
         # ``exit_confirmed`` the board end read for each identity, and the notice kind of each
         # held claim computed at run end. Read at run end (increment A2b-2). Read at e8696925 on
@@ -1301,7 +1314,7 @@ class Conductor:
         self._held_claim_kinds = {}
         try:
             try:
-                outcome = await self._run_rounds(sessions)
+                outcome = await self._run_rounds_watched(sessions)
             except _BudgetYield as y:
                 outcome = self._stop(
                     y.rounds, StopReason.BUDGET_YIELD, y.last_msg_id, y.forced, y.forced_saveable
@@ -1323,6 +1336,7 @@ class Conductor:
                     self._thread_ref.thread_id,
                     type(cleanup_exc).__name__,
                 )
+            await self._stop_heartbeats_keeping_failure()
             self._record_held_claim_kinds()
             # T48 A2b-2b-2 (raised end): only for an ``Exception``; a cancel or interrupt does
             # not wait on a read and a post. Nothing the notice raises, a cancel included,
@@ -1340,7 +1354,15 @@ class Conductor:
                     )
             raise orig
         try:
-            await self._end_board_sessions(sessions)
+            try:
+                await self._end_board_sessions(sessions)
+            except BaseException:
+                # A board end that raises (or is cancelled) still stops every heartbeat; nothing
+                # the stop raises replaces the board end's own failure. Pinned by tests/
+                # test_conductor_heartbeat_wiring.py::test_board_end_failure_still_stops_heartbeat.
+                await self._stop_heartbeats_keeping_failure()
+                raise
+            await self._stop_heartbeats()
             self._record_held_claim_kinds()
             # After the board end, so a slow or cancelled re-read cannot hold it (Obj-28-4).
             await self._finalize_stop_row()
@@ -1354,6 +1376,111 @@ class Conductor:
             self._report_unresolved_claims()
             self._release_etiquette_delivery()
         return outcome
+
+    async def _run_rounds_watched(self, sessions: dict[str, SessionHandle]) -> ConductorOutcome:
+        """Run the rounds; with an enabled identity claim gate, in a task a confirmed loss cancels.
+
+        T48 C1 (design v3 §2): a heartbeat loop never cancels anything itself. It ends with
+        ``LOST``, and :meth:`_on_heartbeat_done` cancels the rounds task — the same cancellation
+        the run's wall-clock budget uses, so the dispatch in flight stops as it does there. The
+        cancel is then raised as :class:`IdentityClaimLost`, an ``Exception``, so the raised end
+        (board end, heartbeat stop, held-claim notice) runs. A cancel of ``run()`` itself from
+        outside stays a plain ``CancelledError``. With no enabled gate the rounds are awaited
+        directly, exactly as before. Pinned by
+        tests/test_conductor_heartbeat_wiring.py::test_lost_mid_run_cancels_rounds and
+        ::test_outside_cancel_stays_cancel_and_stops_heartbeat.
+        """
+        gate = self._identity_claim_gate
+        if gate is None or not gate.enabled:
+            return await self._run_rounds(sessions)
+        self._claim_lost = None
+        current = asyncio.current_task()
+        # The caller may already carry cancel requests it caught without ``uncancel()``; only a
+        # request made after this point is an outside cancel (PR #812 gate round 1 Obj 4, pinned
+        # by tests/test_conductor_heartbeat_wiring.py::test_lost_in_previously_cancelled_caller).
+        baseline = current.cancelling() if current is not None else 0
+        task = asyncio.ensure_future(self._run_rounds(sessions))
+        self._rounds_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            outside = current is not None and current.cancelling() > baseline
+            if self._claim_lost is not None and not outside:
+                raise IdentityClaimLost(self._claim_lost) from None
+            raise
+        finally:
+            self._rounds_task = None
+
+    def _on_heartbeat_done(self, request_id: str, task: asyncio.Future[HeartbeatOutcome]) -> None:
+        """Done callback of a heartbeat loop: on ``LOST``, cancel the rounds (first loss wins)."""
+        if task.cancelled() or task.exception() is not None:
+            return
+        if task.result() is not HeartbeatOutcome.LOST or self._claim_lost is not None:
+            return
+        rounds = self._rounds_task
+        if rounds is None or rounds.done():
+            return
+        self._claim_lost = request_id
+        logger.warning("identity_claim.heartbeat_lost_cancel thread=%s", self._thread_ref.thread_id)
+        rounds.cancel()
+
+    async def _stop_heartbeats_keeping_failure(self) -> None:
+        """:meth:`_stop_heartbeats` on a path that is already failing: whatever the stop raises,
+        a cancel included, is logged and not raised, so it never replaces the failure in flight
+        (PR #812 gate round 2 advisory 2: one helper for the raised-rounds and board-end paths).
+        Each supervisor failure is already logged as ``identity_claim.heartbeat_stop_failed``
+        by :meth:`_stop_heartbeats`; this helper records only that it suppressed the raised
+        failure, under its own event ``identity_claim.heartbeat_stop_suppressed`` at warning
+        level, so log monitoring counts one error per failed supervisor (round 3 advisory 1;
+        pinned by ...::test_failed_supervisor_does_not_skip_the_others). Pinned by
+        tests/test_conductor_heartbeat_wiring.py::
+        test_board_end_failure_still_stops_heartbeat and
+        ::test_failed_supervisor_does_not_skip_the_others.
+        """
+        try:
+            await self._stop_heartbeats()
+        except BaseException as hb_exc:
+            logger.warning(
+                "identity_claim.heartbeat_stop_suppressed thread=%s (%s)",
+                self._thread_ref.thread_id,
+                type(hb_exc).__name__,
+            )
+
+    async def _stop_heartbeats(self) -> None:
+        """Stop every heartbeat supervisor of this run and wait for each to finish (T48 C1).
+
+        Runs after the board end and before the held-claim notice, so no local heartbeat is
+        still running when the claim is reported or (from C2) released. A loop that had already
+        ended on ``LOST`` is logged. Every supervisor is stopped even when an earlier one fails;
+        the failures are logged and then raised, a cancel ahead of any other failure. Pinned by
+        tests/test_conductor_heartbeat_wiring.py::test_run_end_stops_heartbeat_before_notice,
+        ::test_raised_end_stops_heartbeat and ::test_failed_supervisor_does_not_skip_the_others.
+        """
+        supervisors, self._heartbeats = self._heartbeats, {}
+        failures: list[BaseException] = []
+        for request_id, supervisor in supervisors.items():
+            try:
+                outcome = await supervisor.stop()
+            except BaseException as exc:
+                logger.error(
+                    "identity_claim.heartbeat_stop_failed thread=%s request_id=%s (%s)",
+                    self._thread_ref.thread_id,
+                    request_id,
+                    type(exc).__name__,
+                )
+                failures.append(exc)
+                continue
+            if outcome is HeartbeatOutcome.LOST:
+                logger.warning(
+                    "identity_claim.heartbeat_lost thread=%s request_id=%s",
+                    self._thread_ref.thread_id,
+                    request_id,
+                )
+        for failure in failures:
+            if isinstance(failure, asyncio.CancelledError):
+                raise failure
+        if failures:
+            raise failures[0]
 
     def _record_held_claim_kinds(self) -> None:
         """Classify every held claim of this run once, from the board end's ``exit_confirmed``.
@@ -5998,6 +6125,14 @@ class Conductor:
                         self._thread_ref, role, identity, **spawn_kwargs
                     )
                 self._any_role_spawned = True
+                if held_claim is not None and held_claim.decision.request is not None and gate:
+                    request_id = held_claim.decision.request.request_id
+                    if request_id not in self._heartbeats:
+                        supervisor = HeartbeatSupervisor(gate, held_claim.decision.request)
+                        supervisor.start().add_done_callback(
+                            functools.partial(self._on_heartbeat_done, request_id)
+                        )
+                        self._heartbeats[request_id] = supervisor
                 return handle
             except NaysayerBackendHeld as held:
                 if self._stop_slot is not None:
