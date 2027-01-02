@@ -19,12 +19,16 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from ..filesystem.file_lock import held_lock
 from .select import Dispatch, Outcome, Park, Wait
 
 STATE_FILENAME = "executor-pool-state.json"
+#: Upper bound on waiting for the state file's cross-process lock, in seconds.
+STATE_LOCK_WAIT_S = 2.0
 STATE_VERSION = 1
 
 
@@ -104,8 +108,20 @@ class ExecutorStateStore:
     must not guess timers or a stranded commit it cannot read.
     """
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, *, lock_wait_s: float = STATE_LOCK_WAIT_S) -> None:
         self.path = state_dir / STATE_FILENAME
+        self.lock_wait_s = lock_wait_s
+
+    def locked(self) -> AbstractContextManager[None]:
+        """Hold the store's side lock (``executor-pool-state.json.lock``) from load to save.
+
+        Several conductors in flight share this one file (unit 5, PR-A0), so a caller that loads,
+        changes and saves holds this around all three. Not taken in time: raises
+        :class:`~spirrow_mindwire.filesystem.file_lock.FileLockTimeoutError`, an ``OSError``, the
+        same failure a save already raises; nothing is written
+        (``tests/test_file_lock.py::test_executor_state_lock_timeout_saves_nothing``).
+        """
+        return held_lock(self.path, self.lock_wait_s)
 
     def load(self) -> dict[str, ThreadExecState]:
         try:

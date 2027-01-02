@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import CONTINUATION_LEDGER_FILENAME
+from ..filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 
 __all__ = [
     "CONTINUATION_LEDGER_FILENAME",
@@ -159,10 +160,19 @@ def read_ledger(path: Path) -> LedgerRead:
 
 
 def _append_once(path: Path, row: dict[str, Any]) -> bool:
-    """Append ``row`` unless a row with the same key is already there. ``True`` = written."""
+    """Append ``row`` unless a row with the same key is already there. ``True`` = written.
+
+    The duplicate check and the append run under one side lock, so two conductors cannot both
+    pass the check (PR-A0 A0b)."""
     key = row_key(row)
     if key is None:  # a caller bug, not data: never write a row the reader would reject
         raise ValueError(f"not a ledger row: {row!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with held_lock(path, APPEND_LOCK_WAIT_S):
+        return _append_once_locked(path, row, key)
+
+
+def _append_once_locked(path: Path, row: dict[str, Any], key: Any) -> bool:
     if any(row_key(r) == key for r in read_ledger(path).rows):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)

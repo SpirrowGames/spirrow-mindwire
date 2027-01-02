@@ -27,6 +27,11 @@ So the append is read-modify-write through ``update_task(description=...)`` ("Ne
 (stored in notes)" in Magickit's own docstring). What this module does about that:
 
 * (a) appends to the same task from this process are serialised by a per-(project, task) lock;
+* (a') appends to the same task from every process on this host are serialised by a file lock,
+  ``<root>/<project_id>/<task_id>.lock``, held from before the read until after the Magickit write
+  (thread T-adr23-unit5-parallel-dispatch-configurable-n, Bohr msg-15564: with N≥2 children on
+  one host the overwrite below became reachable there; pinned by
+  ``tests/test_ledger_notes_host_lock.py::test_two_processes_appending_to_one_task_keep_both``);
 * (d) every append first writes a **recovery record** — the full notes it read, their sha256, and
   the text it is about to append — to its own file, and only then writes Magickit. An append by
   another mindwire process that this write overwrote can be rebuilt from that process's record.
@@ -50,9 +55,18 @@ Records are never deleted by this module: they are the recovery data (Einstein m
 unbounded growth as a non-blocking advisory).
 
 **Strategy 3 does not detect collisions. Recovery from an overlap relies on the journal.** A
-write by another process, or by a person in the Magickit UI, that lands between this module's read
+write by a process on another host (the file lock of (a') is per host), or by a person in the
+Magickit UI, that lands between this module's read
 and its write is overwritten, and nothing here notices. A person's write leaves no record, so it
-cannot be recovered from here at all. The permanent fix is an append operation on the Magickit side
+cannot be recovered from here at all. Across hosts an append can be lost; it can be rebuilt by
+hand from the journal of the host that wrote it, and automatic detection of the overwrite is not
+guaranteed. As of develop ``8fecbad8`` no turn runs on a remote executor (the local gate refuses
+a remote pick, ``tests/test_executor_pool_local_gate.py::``
+``test_remote_selection_is_refused_without_a_request``), so this cross-host case is not reachable
+there yet; it must be re-checked when remote turn requests are wired in (thread
+T-adr23-unit5-parallel-dispatch-configurable-n, Obj-16-1).
+
+The permanent fix is an append operation on the Magickit side
 (another repository); there is deliberately no post-write check here, because reading back what
 you just wrote cannot show that you overwrote someone else (Einstein msg-5299).
 
@@ -80,6 +94,7 @@ from ulid import ULID
 
 from .._time import iso_z
 from ..filesystem.atomic import atomic_write_text
+from ..filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 from ..value_objects import Event
 from .client import MagickitMcpError, McpToolCaller
 
@@ -256,6 +271,21 @@ class LedgerNotes:
     locks: TaskLocks = field(default_factory=lambda: PROCESS_TASK_LOCKS)
     now: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     new_id: Callable[[], str] = field(default=lambda: PROCESS_ULIDS())
+    lock_wait_s: float = APPEND_LOCK_WAIT_S
+
+    @asynccontextmanager
+    async def _host_lock(self, task_id: str) -> AsyncIterator[None]:
+        """The per-(project, task) file lock ``<root>/<project>/<task>.lock`` — strategy 3 (a').
+
+        Taken after the in-process :class:`TaskLocks` and before the read, released after the
+        Magickit write (in ``finally``, so a cancelled append releases it too). The wait is
+        synchronous and at most :attr:`lock_wait_s`; a wait that runs out raises
+        :class:`~spirrow_mindwire.filesystem.file_lock.FileLockTimeoutError` (an ``OSError``),
+        which becomes ``unexpected_error`` with nothing written to the journal or Magickit
+        (``tests/test_ledger_notes_host_lock.py::test_a_lock_wait_past_the_limit_writes_nothing``).
+        """
+        with held_lock(self.journal.root / self.project_id / task_id, self.lock_wait_s):
+            yield
 
     async def get_task(self, task_id: str) -> dict[str, Any]:
         """Return the task (with its notes and phase). Errors raise :class:`LedgerError`."""
@@ -280,7 +310,7 @@ class LedgerNotes:
             text = _require(text, "text")
             # Refuse a path-unsafe id before locking or reading anything.
             self.journal.check_identifiers(self.project_id, task_id)
-            async with self.locks.hold(self.project_id, task_id):
+            async with self.locks.hold(self.project_id, task_id), self._host_lock(task_id):
                 # Issued under the per-task lock, never before it: the id orders the record
                 # files, so it must follow the order the read-modify-write cycles run in. An id
                 # taken before the lock lets a later holder carry an earlier id (PR #439 gate).

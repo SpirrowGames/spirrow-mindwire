@@ -256,11 +256,17 @@ async def test_task_lock_is_evicted_when_the_holder_raises() -> None:
 
 
 @pytest.mark.anyio
-async def test_without_the_shared_lock_the_race_is_real(journal: LedgerJournal) -> None:
-    """Control for the test above: the fake does interleave, so the lock is what saved it."""
+async def test_without_the_shared_lock_the_race_is_real(
+    journal: LedgerJournal, tmp_path: Path
+) -> None:
+    """Control for the test above: the fake does interleave, so the lock is what saved it.
+
+    The two sides use separate journal roots, like two hosts: the per-host file lock (a') is not
+    shared either, so this is the cross-host overwrite the module docstring describes.
+    """
     mcp = _FakeMagickit({"T42": "base"}, yield_between=True)
     a = _notes(mcp, [], journal, locks=TaskLocks())
-    b = _notes(mcp, [], journal, locks=TaskLocks())
+    b = _notes(mcp, [], LedgerJournal(tmp_path / "other-host"), locks=TaskLocks())
     await asyncio.gather(a.append_note("T42", "from-a"), b.append_note("T42", "from-b"))
     assert ("from-a" in mcp.notes["T42"]) != ("from-b" in mcp.notes["T42"])
 
@@ -675,7 +681,8 @@ async def test_an_unwritable_record_means_no_append_and_no_tmp_left(
     assert events[0].fields["reason"] == LedgerFailure.JOURNAL_UNAVAILABLE.value
     assert "journal_event_id" not in events[0].fields
     leftovers = list(journal.root.rglob("*")) if journal.root.exists() else []
-    assert [p for p in leftovers if p.is_file()] == []  # neither .json nor .json.tmp
+    # Neither .json nor .json.tmp; the per-task ``.lock`` side file (a') is kept by design.
+    assert [p for p in leftovers if p.is_file() and p.suffix != ".lock"] == []
 
 
 @pytest.mark.anyio

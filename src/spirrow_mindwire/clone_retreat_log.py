@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .config import CLONE_RETREAT_LOG_FILENAME
+from .filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 
 if TYPE_CHECKING:
     from .clone_retreat import RetreatResult
@@ -102,9 +103,10 @@ def _now_iso(at: datetime | None) -> str:
 def _append(path: Path, row: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(row, ensure_ascii=False, sort_keys=True)
-    prefix = "" if _ends_with_newline_or_empty(path) else "\n"
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(prefix + line + "\n")
+    with held_lock(path, APPEND_LOCK_WAIT_S):
+        prefix = "" if _ends_with_newline_or_empty(path) else "\n"
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(prefix + line + "\n")
 
 
 def _ends_with_newline_or_empty(path: Path) -> bool:

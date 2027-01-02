@@ -237,28 +237,47 @@ def test_a_failed_compaction_is_a_warning_and_keeps_the_appended_row(
     assert "compaction" in caplog.text
 
 
-def test_overlapping_compactions_use_their_own_temp_files(
+def test_a_compaction_mid_swap_shuts_out_other_writers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#465 PR-gate on c7a8343: two Conductors compacting at once must not share a temp file.
-    The first compaction's swap is held open while a second compaction runs to completion;
-    both must prepare distinct temp files, both swaps succeed, and the result is well-formed."""
+    """#465 PR-gate on c7a8343 modelled two Conductors overlapping inside one compaction; that
+    interleaving lost the second Conductor's appended row. PR-A0 A0b (T-adr23-unit5, v13
+    msg-15422 §1) puts the compaction's read-and-replace under the file's side lock, so while
+    the first compaction is mid-swap another append or compaction is refused (an ``OSError``,
+    which the caller already treats as fail-open), the first swap succeeds, and the file is
+    well-formed with no temp file left."""
+    import spirrow_mindwire.decider.annotation as ann
+    from spirrow_mindwire.filesystem.file_lock import FileLockTimeoutError
+
     path = _ann_path(tmp_path)
     for i in range(10):
         append_annotation(path, _ann(i))
+    monkeypatch.setattr(ann, "APPEND_LOCK_WAIT_S", 0.05)
     real_replace = os.replace
     sources: list[str] = []
+    refused: list[str] = []
 
     def overlapping_replace(src: Any, dst: Any) -> None:
         sources.append(str(src))
         if len(sources) == 1:
-            append_annotation(path, _ann(10))
-            compact_annotations(path, keep_lines=4)  # a second "Conductor", mid-swap
+
+            def other_append() -> None:
+                append_annotation(path, _ann(10))
+
+            def other_compact() -> None:
+                compact_annotations(path, keep_lines=4)
+
+            for name, call in (("append", other_append), ("compact", other_compact)):
+                try:
+                    call()
+                except FileLockTimeoutError:
+                    refused.append(name)
         real_replace(src, dst)
 
     monkeypatch.setattr(os, "replace", overlapping_replace)
     compact_annotations(path, keep_lines=3)
-    assert len(sources) == 2 and sources[0] != sources[1]
+    assert refused == ["append", "compact"]
+    assert len(sources) == 1
     found, skipped = read_annotations(path)
     assert skipped == 0
     assert sorted(k[2] for k in found) == ["m7", "m8", "m9"]

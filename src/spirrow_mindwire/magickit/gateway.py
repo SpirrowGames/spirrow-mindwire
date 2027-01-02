@@ -60,6 +60,7 @@ from ..conductor.control_block import (
     parse_tier_c,
 )
 from ..conductor.disposition import body_disposition
+from ..filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 from ..value_objects import Role, ThreadRef
 from .client import MagickitMcpError, McpToolCaller
 
@@ -162,7 +163,10 @@ class MagickitChatroomGateway:
         }
         try:
             self._tier_c_send_log.parent.mkdir(parents=True, exist_ok=True)
-            with self._tier_c_send_log.open("a", encoding="utf-8") as fh:
+            with (
+                held_lock(self._tier_c_send_log, APPEND_LOCK_WAIT_S),
+                self._tier_c_send_log.open("a", encoding="utf-8") as fh,
+            ):
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
             # The post already landed; a lost record only makes this msg_id ``unattributed``.

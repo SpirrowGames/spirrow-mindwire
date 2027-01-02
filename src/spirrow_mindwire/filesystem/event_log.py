@@ -4,13 +4,11 @@
 line is one serialized :data:`spirrow_mindwire.schema.Event`.
 
 Concurrency contract:
-- The **caller** (watcher) is responsible for serializing appends to a
-  given thread's log. ``EventLogWriter`` holds no lock; concurrent
-  ``append()`` calls on the same instance from different threads /
-  processes can interleave bytes within a single line.
-- Per-thread serialization comes naturally from the Phase 0 design
-  (single watcher process, per-thread asyncio task), so this is a
-  contract of inheritance, not an enforcement gap.
+- ``append()`` holds the log's side lock (:func:`~spirrow_mindwire.filesystem.file_lock.held_lock`,
+  ``<name>.lock``) for the write. The path carries no project, and from ADR-23 unit 5 several
+  conductors run at once, so two processes may append to one log (PR-A0 A0b, Obj-13-4). A lock
+  not taken within :data:`~spirrow_mindwire.filesystem.file_lock.APPEND_LOCK_WAIT_S` raises an
+  ``OSError`` and nothing is written.
 
 Atomicity & durability:
 - ``append()`` does one binary ``write()`` of ``payload + b"\\n"``,
@@ -33,6 +31,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
+from spirrow_mindwire.filesystem.file_lock import APPEND_LOCK_WAIT_S, held_lock
 from spirrow_mindwire.schema import Event
 
 _EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
@@ -42,7 +41,7 @@ class EventLogWriter:
     """Append :data:`Event` instances to a thread's JSONL log.
 
     See module docstring for the concurrency / durability contract.
-    Briefly: caller serializes appends, no internal lock; one binary
+    Briefly: a side lock around each append; one binary
     ``write()`` per event; best-effort durability (no fsync).
     """
 
@@ -60,7 +59,8 @@ class EventLogWriter:
         # preserving the "<4KB write(2) is atomic" property described in
         # docs/logging-design.md and avoiding an encode/decode round
         # trip.
-        with open(self._log_path, "ab") as f:
+        # The path carries no project, so two conductors may share it (PR-A0 A0b, Obj-13-4).
+        with held_lock(self._log_path, APPEND_LOCK_WAIT_S), open(self._log_path, "ab") as f:
             f.write(payload)
 
 
